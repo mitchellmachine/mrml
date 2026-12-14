@@ -616,7 +616,7 @@ fn help() {
         "[-C PATH] rev-list --count --max-count=N <full-commit-id>",
         "[-C PATH] symbolic-ref [--short] [-q] HEAD",
         "[-C PATH] rev-parse [--verify] [--quiet|-q] --abbrev-ref[=strict|loose] HEAD",
-        "[-C PATH] rev-parse --verify <full-object-id>^{tree}",
+        "[-C PATH] rev-parse --verify <full-object-id>^{tree|blob}",
         "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
@@ -3808,12 +3808,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
             rev_parse_abbreviated_head(repository, tail)
         }
         "rev-parse" if is_rev_parse_short(tail) => rev_parse_short(repository, tail),
-        "rev-parse" if matches!(tail, [flag, selector] if flag == "--verify" && selector.ends_with("^{tree}")) => {
+        "rev-parse" if matches!(tail, [flag, selector] if flag == "--verify"
+            && (selector.ends_with("^{tree}") || selector.ends_with("^{blob}"))) =>
+        {
             check_exact_graph_query_environment()?;
-            let id = Repository::verified_exact_tree_at(
-                repository.unwrap_or("."),
-                tail[1].strip_suffix("^{tree}").unwrap_or(&tail[1]),
-            ).map_err(|error| anyhow!("{}", error))?;
+            let start = repository.unwrap_or(".");
+            let id = if let Some(name) = tail[1].strip_suffix("^{blob}") {
+                Repository::verified_exact_blob_at(start, name)
+            } else {
+                Repository::verified_exact_tree_at(start, tail[1].strip_suffix("^{tree}").unwrap_or(&tail[1]))
+            }.map_err(|error| anyhow!("{}", error))?;
             mrml_runtime::write_stdout(format_args!("{id}\n")).map_err(|error| anyhow!("{}", error))?;
             Ok(())
         }

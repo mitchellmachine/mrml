@@ -2264,7 +2264,9 @@ fn exact_tree_peel_fixture(stock: &Path, native: &Path, root: &Path, format: &st
     let blob_tag = revision("refs/tags/blob-tag");
     git(&primary, &["tag", "-a", "-m", "nested tag", "nested-tag", &commit_tag]);
     let nested = revision("refs/tags/nested-tag");
-    for id in [&commit, &nested] {
+    git(&primary, &["tag", "-a", "-m", "nested blob tag", "nested-blob", &blob_tag]);
+    let nested_blob = revision("refs/tags/nested-blob");
+    for id in [&commit, &nested, &nested_blob] {
         let object = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
         let path = incomplete.join(&object);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2289,8 +2291,8 @@ fn exact_tree_peel_fixture(stock: &Path, native: &Path, root: &Path, format: &st
     compare(&primary, &commit, "^{commit}", &commit);
     compare(&linked, &nested, "^{commit}", &commit);
 
-    let refuse = |cwd: &Path, name: &str, check_stock: bool| {
-        let selector = format!("{name}^{{tree}}");
+    let refuse = |cwd: &Path, name: &str, suffix: &str, check_stock: bool| {
+        let selector = format!("{name}{suffix}");
         let args = ["rev-parse", "--verify", &selector];
         if check_stock {
             let reference = run(stock, cwd, &scope, &args);
@@ -2303,16 +2305,37 @@ fn exact_tree_peel_fixture(stock: &Path, native: &Path, root: &Path, format: &st
     };
     let absent = "0".repeat(commit.len());
     for id in [&blob, &blob_tag, &absent] {
-        refuse(&primary, id, true);
+        refuse(&primary, id, "^{tree}", true);
     }
     for name in ["HEAD", "refs/tags/tree-tag", &commit[..8], "HEAD@{0}", "HEAD:tracked"] {
-        refuse(&primary, name, false);
+        refuse(&primary, name, "^{tree}", false);
     }
-    refuse(&incomplete, &commit, false);
-    refuse(&incomplete, &nested, true);
-    refuse(&bare, &commit, false);
+    refuse(&incomplete, &commit, "^{tree}", false);
+    refuse(&incomplete, &nested, "^{tree}", true);
+    refuse(&bare, &commit, "^{tree}", false);
+
+    for id in [&blob, &blob_tag, &nested_blob] {
+        compare(&primary, id, "^{blob}", &blob);
+    }
+    compare(&linked, &nested_blob, "^{blob}", &blob);
+    for id in [&commit_tag, &tree_tag, &blob_tag, &nested, &nested_blob] {
+        compare(&primary, id, "^{tag}", id);
+    }
+    compare(&incomplete, &nested_blob, "^{tag}", &nested_blob);
+
+    for id in [&commit, &tree, &commit_tag, &tree_tag, &absent] {
+        refuse(&primary, id, "^{blob}", true);
+    }
+    refuse(&incomplete, &nested_blob, "^{blob}", true);
+    for name in ["HEAD", "refs/tags/blob-tag", &blob[..8], "HEAD:tracked"] {
+        refuse(&primary, name, "^{blob}", false);
+    }
+    for id in [&commit, &tree, &blob, &absent] {
+        refuse(&primary, id, "^{tag}", true);
+    }
     assert_eq!(ref_inventory_snapshot(&scope), before);
-    println!("{format}: 8 full-ID peel stock comparisons; 11 refusals; metadata unchanged");
+    println!("{format}: 8 full-ID commit/tree comparisons; 11 refusals; metadata unchanged");
+    println!("{format}: 10 full-ID blob/tag comparisons; 14 refusals; metadata unchanged");
 }
 
 fn main() {

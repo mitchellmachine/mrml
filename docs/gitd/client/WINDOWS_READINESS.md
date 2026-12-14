@@ -483,6 +483,18 @@ or wrong-kind objects, incomplete tag chains, abbreviations, ref names
 and longer expressions are refused before stdout. The existing
 `^{commit}` behavior remains available.
 
+## Verifying a blob or annotated tag from a full local object ID
+
+`mrml-git rev-parse --verify FULL-OBJECT-ID^{blob}` selects a blob
+directly or through annotated tags. It uses the same 128-object peel
+bound and full SHA-1 or SHA-256 ID rules as `^{tree}`. Missing
+targets, wrong object types, ref names, abbreviated IDs, and compound
+expressions are refused before stdout.
+
+The existing `FULL-OBJECT-ID^{tag}` query returns the exact annotated
+tag object ID, including the outer ID of a nested tag, without reading its
+target. A full commit, tree or blob ID is refused for that suffix.
+
 ## Finding a unique exact local merge base
 
 Use two full IDs in the repository's SHA-1 or SHA-256 format with

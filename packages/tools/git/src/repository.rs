@@ -926,17 +926,7 @@ impl Repository {
 
     /// Resolve a full local object ID to an existing tree, without ref resolution.
     pub fn verified_exact_tree_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
-        let (repo, _) = Self::inspect_worktree_at(start, true)?;
-        let id = ObjectId::parse_for(repo.object_format, revision)
-            .ok_or(RepositoryError::InvalidReference)?;
-        repo.storage_names_with_pack_metadata(true, true)?;
-        if repo.physical_ref_records(true)?.iter()
-            .any(|(name, _)| name.starts_with("refs/replace/"))
-        {
-            return Err(RepositoryError::UnsupportedLayout);
-        }
-        repo.fsck_remaining.set(Some(64 * 1024 * 1024));
-
+        let (repo, id) = Self::exact_peel_repository(start, revision)?;
         // The shared walker verifies each tag's declared target type and
         // bounds the entire tag chain to 128 object reads.
         let id = repo.peeled_tag_target(id)?.unwrap_or(id);
@@ -954,6 +944,30 @@ impl Repository {
         }
         parse_tree_with_format(&object.contents, repo.object_format)?;
         Ok(id)
+    }
+
+    /// Resolve a full local object ID to a blob, following typed annotated tags.
+    pub fn verified_exact_blob_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
+        let (repo, id) = Self::exact_peel_repository(start, revision)?;
+        let id = repo.peeled_tag_target(id)?.unwrap_or(id);
+        if repo.read_object(id)?.kind != ObjectKind::Blob {
+            return Err(RepositoryError::InvalidReference);
+        }
+        Ok(id)
+    }
+
+    fn exact_peel_repository(start: &str, revision: &str) -> Result<(Self, ObjectId), RepositoryError> {
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        let id = ObjectId::parse_for(repo.object_format, revision)
+            .ok_or(RepositoryError::InvalidReference)?;
+        repo.storage_names_with_pack_metadata(true, true)?;
+        if repo.physical_ref_records(true)?.iter()
+            .any(|(name, _)| name.starts_with("refs/replace/"))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        repo.fsck_remaining.set(Some(64 * 1024 * 1024));
+        Ok((repo, id))
     }
 
     /// Resolve and verify the complete object ID before choosing its display prefix.
