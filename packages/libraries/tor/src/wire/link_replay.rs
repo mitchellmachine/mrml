@@ -324,3 +324,117 @@ fn netinfo_cannot_precede_versions_in_setup_progress() {
     );
     assert_eq!(count, 1);
 }
+
+#[test]
+fn responder_flight_retains_complete_records_across_read_boundaries() {
+    use super::{auth_challenge, certs};
+    use core::cell::Cell;
+
+    // The certificate payloads are opaque fixture bytes. Completing this
+    // transcript supplies framing observations, never peer authentication.
+    const CERTS: [u8; 19] = [
+        0, 0, 0, 0, 129, 0, 12, 2, 4, 0, 2, 0x11, 0x12, 5, 0, 3, 0x21, 0x22, 0x23,
+    ];
+    let mut challenge = [0x36; 43];
+    challenge[..7].copy_from_slice(&[0, 0, 0, 0, 130, 0, 36]);
+    challenge[39..].copy_from_slice(&[0, 1, 0, 3]);
+    let netinfo = netinfo_frame();
+
+    let v4 = [0, 0, 7, 0, 2, 0, 4];
+    let v5 = versions::initial_offer();
+    for (version, offer) in [(4, &v4[..]), (5, &v5[..])] {
+        let certs_start = offer.len() + VPADDING.len();
+        let challenge_start = certs_start + CERTS.len();
+        let netinfo_start = challenge_start + challenge.len();
+        let end = netinfo_start + netinfo.len();
+        let mut bytes = [0; 9 + VPADDING.len() + CERTS.len() + 43 + FIXED_LEN];
+        bytes[..offer.len()].copy_from_slice(offer);
+        bytes[offer.len()..certs_start].copy_from_slice(&VPADDING);
+        bytes[certs_start..challenge_start].copy_from_slice(&CERTS);
+        bytes[challenge_start..netinfo_start].copy_from_slice(&challenge);
+        bytes[netinfo_start..end].copy_from_slice(&netinfo);
+
+        let expected_frames: &[&[u8]] = &[&VPADDING, &CERTS, &challenge, &netinfo];
+        // Cross a VERSIONS boundary, the CERTS length, the challenge data,
+        // and the NETINFO address. Several reads also finish the prior cell.
+        let cuts = [
+            offer.len() - 1,
+            certs_start + 6,
+            challenge_start + 20,
+            netinfo_start + 13,
+        ];
+        let fragmented = [
+            &bytes[..cuts[0]],
+            &bytes[cuts[0]..cuts[1]],
+            &bytes[cuts[1]..cuts[2]],
+            &bytes[cuts[2]..cuts[3]],
+            &bytes[cuts[3]..end],
+        ];
+        let coalesced = [&bytes[..end]];
+        for (reads, seen_before_read) in [
+            (&fragmented[..], &[0, 0, 1, 2, 3][..]),
+            (&coalesced[..], &[0][..]),
+        ] {
+            let visits = Cell::new(0);
+            let milestones = Cell::new(0);
+            let expected_progress = [
+                SetupProgress::AwaitingVersions,
+                SetupProgress::FramingNegotiated(version),
+                SetupProgress::NetinfoObserved(version),
+            ];
+            let reads = reads
+                .iter()
+                .copied()
+                .zip(seen_before_read)
+                .map(|(read, seen)| {
+                    assert_eq!(visits.get(), *seen);
+                    assert!(milestones.get() < expected_progress.len());
+                    read
+                });
+            let mut initial = [0; 9];
+            let mut storage = [0; FIXED_LEN];
+            let report = replay(
+                reads,
+                &mut initial[..offer.len()],
+                &mut storage,
+                |event| {
+                    let index = milestones.get();
+                    assert_eq!(event, expected_progress[index]);
+                    if event == SetupProgress::NetinfoObserved(version) {
+                        assert_eq!(visits.get(), 3);
+                    }
+                    milestones.set(index + 1);
+                },
+                |link, cell| {
+                    let index = visits.get();
+                    assert_eq!(link.version(), version);
+                    assert_eq!(cell.encoded, expected_frames[index]);
+                    match cell.frame.command {
+                        128 => {}
+                        129 => {
+                            let unverified = certs::select(cell.encoded).unwrap();
+                            assert_eq!(unverified.identity_to_signing, &[0x11, 0x12]);
+                            assert_eq!(unverified.signing_to_tls, &[0x21, 0x22, 0x23]);
+                        }
+                        130 => {
+                            let unverified = auth_challenge::inspect(cell.encoded).unwrap();
+                            assert_eq!(unverified.challenge, &[0x36; 32]);
+                            assert!(unverified.methods().eq([3]));
+                        }
+                        8 => assert_eq!(
+                            netinfo::inspect(cell.encoded).unwrap().other_address,
+                            Some(Ipv4Addr::new(192, 0, 2, 4).into())
+                        ),
+                        _ => panic!("unexpected cell in the fixture flight"),
+                    }
+                    visits.set(index + 1);
+                },
+            )
+            .unwrap();
+            assert_eq!(milestones.get(), expected_progress.len());
+            assert_eq!(visits.get(), expected_frames.len());
+            assert_eq!(report.cells, expected_frames.len());
+            assert_eq!(report.consumed, end);
+        }
+    }
+}
