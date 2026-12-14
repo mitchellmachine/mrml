@@ -19,6 +19,7 @@ type Outcome = Result<(), GigaFsModelError>;
 enum Op {
     Create(u64, &'static str, StorageObjectKind),
     Rename(u64, &'static str, u64, &'static str),
+    MoveDirectory(u64, &'static str, u64, u64, &'static str),
     Move(u64, &'static str, u64, u64, &'static str),
     Remove(u64, &'static str, u64),
     Retire(u64, &'static str, u64),
@@ -46,7 +47,8 @@ impl Reference {
                 let value = self.children(parent).remove(old).unwrap();
                 self.children(parent).insert(new, value);
             }
-            Op::Move(parent, old, _, destination, new) => {
+            Op::Move(parent, old, _, destination, new)
+            | Op::MoveDirectory(parent, old, _, destination, new) => {
                 let value = self.children(parent).remove(old).unwrap();
                 self.children(destination).insert(new, value);
             }
@@ -83,6 +85,13 @@ fn execute(model: &mut Model, op: Op, next_id: u64) -> Outcome {
         Op::Rename(parent, old, expected, new) => {
             model.rename(id(parent), name(old), id(expected), name(new))
         }
+        Op::MoveDirectory(parent, old, expected, destination, new) => model.move_directory(
+            id(parent),
+            name(old),
+            id(expected),
+            id(destination),
+            name(new),
+        ),
         Op::Move(parent, old, expected, destination, new) => model.move_empty_file(
             id(parent),
             name(old),
@@ -250,5 +259,56 @@ fn refusal_leaves_room_and_identity_for_the_next_create() {
         (Create(2, "four", File), Ok(())),
         (Rename(2, "four", 6, "two"), Ok(())),
         (Remove(2, "two", 4), Err(GigaFsModelError::StaleObject)),
+    ]);
+}
+
+#[test]
+fn directory_moves_preserve_the_subtree_and_refuse_cycles() {
+    run(&[
+        (Create(1, "branch", Directory), Ok(())),
+        (Create(1, "target", Directory), Ok(())),
+        (Create(2, "inner", Directory), Ok(())),
+        (Create(2, "leaf", File), Ok(())),
+        (Create(4, "deep", File), Ok(())),
+        (Create(3, "a", File), Ok(())),
+        (Create(3, "z", File), Ok(())),
+        (
+            MoveDirectory(1, "branch", 2, 2, "self"),
+            Err(InvalidState.into()),
+        ),
+        (
+            MoveDirectory(1, "branch", 2, 4, "cycle"),
+            Err(InvalidState.into()),
+        ),
+        (
+            MoveDirectory(1, "branch", 1, 3, "root"),
+            Err(DirectoryError::InvalidKind.into()),
+        ),
+        (
+            MoveDirectory(2, "leaf", 5, 3, "file"),
+            Err(DirectoryError::InvalidKind.into()),
+        ),
+        (
+            MoveDirectory(1, "branch", 3, 3, "stale"),
+            Err(GigaFsModelError::StaleObject),
+        ),
+        (
+            MoveDirectory(1, "branch", 2, 1, "same"),
+            Err(SameDirectory.into()),
+        ),
+        (
+            MoveDirectory(1, "branch", 2, 3, "a"),
+            Err(AlreadyExists.into()),
+        ),
+        (MoveDirectory(1, "branch", 2, 3, "moved"), Ok(())),
+        (
+            MoveDirectory(2, "inner", 4, 3, "full"),
+            Err(Capacity.into()),
+        ),
+        (
+            MoveDirectory(3, "moved", 2, 4, "cycle"),
+            Err(InvalidState.into()),
+        ),
+        (MoveDirectory(3, "moved", 2, 1, "returned"), Ok(())),
     ]);
 }

@@ -191,37 +191,111 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         destination_parent: StorageObjectId,
         new_name: StorageName,
     ) -> Result<(), GigaFsModelError> {
-        let source = self.directory_index(source_parent)?;
-        let destination = self.directory_index(destination_parent)?;
-        if source == destination {
+        self.move_binding(
+            (source_parent, old_name),
+            expected,
+            (destination_parent, new_name),
+            StorageObjectKind::File,
+        )
+    }
+
+    /// Moves a synthetic directory binding while retaining its subtree.
+    pub fn move_directory(
+        &mut self,
+        source_parent: StorageObjectId,
+        old_name: StorageName,
+        expected: StorageObjectId,
+        destination_parent: StorageObjectId,
+        new_name: StorageName,
+    ) -> Result<(), GigaFsModelError> {
+        self.move_binding(
+            (source_parent, old_name),
+            expected,
+            (destination_parent, new_name),
+            StorageObjectKind::Directory,
+        )
+    }
+
+    fn move_binding(
+        &mut self,
+        (source_parent, old_name): (StorageObjectId, StorageName),
+        expected: StorageObjectId,
+        (destination_parent, new_name): (StorageObjectId, StorageName),
+        kind: StorageObjectKind,
+    ) -> Result<(), GigaFsModelError> {
+        let source_index = self.directory_index(source_parent)?;
+        let destination_index = self.directory_index(destination_parent)?;
+        if source_index == destination_index {
             return Err(DirectoryError::SameDirectory.into());
         }
         if expected.volume() != self.root.volume() {
             return Err(DirectoryError::WrongVolume.into());
         }
-        let [source, destination] = self
-            .directories
-            .get_disjoint_mut([source, destination])
-            .map_err(|_| DirectoryError::InvalidState)?;
-        let source = source.as_mut().ok_or(DirectoryError::InvalidState)?;
-        let destination = destination.as_mut().ok_or(DirectoryError::InvalidState)?;
+        if expected == self.root {
+            return Err(DirectoryError::InvalidKind.into());
+        }
+        let source = self.directories[source_index]
+            .as_ref()
+            .ok_or(DirectoryError::InvalidState)?;
+        let destination = self.directories[destination_index]
+            .as_ref()
+            .ok_or(DirectoryError::InvalidState)?;
         let index = source.find_name(old_name).ok_or(DirectoryError::NotFound)?;
         let old = source.entry(index).ok_or(DirectoryError::InvalidState)?;
         if old.object() != expected {
             return Err(GigaFsModelError::StaleObject);
         }
-        if old.kind() != StorageObjectKind::File {
+        if old.kind() != kind {
             return Err(DirectoryError::InvalidKind.into());
+        }
+        if kind == StorageObjectKind::Directory {
+            self.directory(expected)?;
+            self.check_move_ancestry(expected, destination_parent)?;
         }
         let slot = destination.preflight_insert(new_name, expected)?;
         source.next_generation()?;
         destination.next_generation()?;
-        let entry = DirectoryEntry::new(new_name, expected, old.kind(), old.metadata_generation())
+        let entry = DirectoryEntry::new(new_name, expected, kind, old.metadata_generation())
             .map_err(|_| DirectoryError::InvalidState)?;
+        let [source, destination] = self
+            .directories
+            .get_disjoint_mut([source_index, destination_index])
+            .map_err(|_| DirectoryError::InvalidState)?;
+        let source = source.as_mut().ok_or(DirectoryError::InvalidState)?;
+        let destination = destination.as_mut().ok_or(DirectoryError::InvalidState)?;
 
         source.remove_and_advance(index)?;
         destination.insert_preflighted(slot, entry);
         Ok(())
+    }
+
+    fn check_move_ancestry(
+        &self,
+        moved: StorageObjectId,
+        mut ancestor: StorageObjectId,
+    ) -> Result<(), DirectoryError> {
+        // The model has one incoming directory binding per non-root slot.
+        // Walk at most D slots, following the live parent bindings.
+        for _ in 0..D {
+            if ancestor == moved {
+                return Err(DirectoryError::InvalidState);
+            }
+            if ancestor == self.root {
+                return Ok(());
+            }
+            ancestor = self
+                .directories
+                .iter()
+                .flatten()
+                .find(|parent| {
+                    parent.entries.iter().flatten().any(|entry| {
+                        entry.kind() == StorageObjectKind::Directory && entry.object() == ancestor
+                    })
+                })
+                .ok_or(DirectoryError::InvalidState)?
+                .object();
+        }
+        Err(DirectoryError::InvalidState)
     }
 
     /// Retires an empty synthetic directory and releases its directory slot.

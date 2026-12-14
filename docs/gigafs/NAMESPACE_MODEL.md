@@ -63,6 +63,12 @@ an explicit parent. An optional expected ID rejects a stale name binding.
 Inspection leaves the directory generation and outstanding continuations
 intact.
 
+A synthetic directory binding can move between distinct parents while
+retaining its ID and every descendant. The model checks the destination's
+existing parent chain for cycles before changing either parent. Only the
+two changed parent listings are invalidated. The moved directory's own
+content cursor remains valid.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text
