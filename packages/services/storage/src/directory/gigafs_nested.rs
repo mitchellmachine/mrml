@@ -1626,6 +1626,40 @@ mod tests {
     }
 
     #[test]
+    fn retirement_frees_parent_entry_and_directory_slot_for_separate_insertions() {
+        let mut model = GigaFsNestedModel::<4, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let source = model.create(root, name("source"), directory).unwrap();
+        let destination = model.create(root, name("destination"), directory).unwrap();
+        let retired = model.create(source, name("child"), directory).unwrap();
+        let stays = model.create(source, name("stays"), file).unwrap();
+        let counts = |directories, files, remaining_slots| {
+            Ok(GigaFsChildSummary { directories, files, remaining_slots })
+        };
+        assert_eq!(model.child_summary(source), counts(1, 1, 0));
+        assert_eq!(model.remaining_directory_slots(), 0);
+
+        model.retire_empty_directory(source, name("child"), retired).unwrap();
+        assert_eq!(model.child_summary(source), counts(0, 1, 1));
+        assert_eq!(model.remaining_directory_slots(), 1);
+
+        let replacement_file = model.create(source, name("child"), file).unwrap();
+        assert_ne!(replacement_file, retired);
+        assert_eq!(model.child_summary(source), counts(0, 2, 0));
+        assert_eq!(model.remaining_directory_slots(), 1);
+
+        let replacement_directory = model.create(destination, name("child"), directory).unwrap();
+        assert_ne!(replacement_directory, retired);
+        assert_eq!(model.child_summary(destination), counts(1, 0, 1));
+        assert_eq!(model.remaining_directory_slots(), 0);
+        assert_eq!(model.resolve_typed(source, &[name("child")]), Ok((replacement_file, file)));
+        assert_eq!(model.lookup(source, name("stays")), Ok(stays));
+        assert_eq!(model.child_summary(retired), Err(DirectoryError::WrongDirectory.into()));
+    }
+
+    #[test]
     fn retirement_reuses_a_directory_slot_without_reviving_its_identity() {
         let mut model = GigaFsNestedModel::<3, 2>::new(volume()).unwrap();
         let root = model.root();
