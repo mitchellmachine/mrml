@@ -16,6 +16,10 @@ struct QueuedEcho<'a> {
     phase: ReplyPhase,
     queued: [u8; MAX_RELAY_DATA],
     queued_len: usize,
+    now: &'a Cell<u64>,
+    connected_ready: &'a Cell<bool>,
+    entropy_calls: &'a Cell<usize>,
+    begin_calls: &'a Cell<usize>,
     peer_finished: &'a Cell<bool>,
     receive_calls: &'a Cell<usize>,
     fenced: &'a Cell<bool>,
@@ -30,10 +34,11 @@ impl CircuitTransport for QueuedEcho<'_> {
     }
 
     fn now(&mut self) -> Result<u64, Error> {
-        Ok(1)
+        Ok(self.now.get())
     }
 
     fn fill_entropy(&mut self, output: &mut [u8]) -> Result<(), Error> {
+        self.entropy_calls.set(self.entropy_calls.get() + 1);
         output.copy_from_slice(&[0, 7]);
         Ok(())
     }
@@ -45,6 +50,7 @@ impl CircuitTransport for QueuedEcho<'_> {
         match (&self.phase, message.command) {
             (ReplyPhase::AwaitingBegin, BEGIN) => {
                 assert_eq!(message.data, b"ordered.example:443\0");
+                self.begin_calls.set(self.begin_calls.get() + 1);
                 self.phase = ReplyPhase::ConnectedPending;
             }
             (ReplyPhase::Open, DATA) => {
@@ -69,6 +75,9 @@ impl CircuitTransport for QueuedEcho<'_> {
         assert_eq!(deadline, self.admitted.deadline);
         self.receive_calls.set(self.receive_calls.get() + 1);
         let (command, data): (u8, &[u8]) = match self.phase {
+            ReplyPhase::ConnectedPending if !self.connected_ready.get() => {
+                return Ok(Poll::Pending);
+            }
             ReplyPhase::ConnectedPending => {
                 self.phase = ReplyPhase::Open;
                 (CONNECTED, &[])
@@ -118,6 +127,10 @@ fn paired_stream_delivers_residual_and_queued_data_before_clean_end() {
         deadline: 10,
     };
     let slot = ConsumerSlot::new(request.destination, request.isolation);
+    let now = Cell::new(1);
+    let connected_ready = Cell::new(true);
+    let entropy_calls = Cell::new(0);
+    let begin_calls = Cell::new(0);
     let peer_finished = Cell::new(false);
     let receive_calls = Cell::new(0);
     let fenced = Cell::new(false);
@@ -129,6 +142,10 @@ fn paired_stream_delivers_residual_and_queued_data_before_clean_end() {
                 phase: ReplyPhase::AwaitingBegin,
                 queued: [0; MAX_RELAY_DATA],
                 queued_len: 0,
+                now: &now,
+                connected_ready: &connected_ready,
+                entropy_calls: &entropy_calls,
+                begin_calls: &begin_calls,
                 peer_finished: &peer_finished,
                 receive_calls: &receive_calls,
                 fenced: &fenced,
@@ -182,4 +199,71 @@ fn paired_stream_delivers_residual_and_queued_data_before_clean_end() {
     ));
     drain_acknowledged.set(true);
     assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+}
+
+#[test]
+fn waits_for_connected_without_reoffering_an_accepted_begin() {
+    let request = Connect {
+        destination: Destination::new("ordered.example", NonZeroU16::new(443).unwrap()).unwrap(),
+        isolation: Isolation(NonZeroU64::MIN),
+        deadline: 10,
+    };
+    let slot = ConsumerSlot::new(request.destination, request.isolation);
+    let now = Cell::new(1);
+    let connected_ready = Cell::new(false);
+    let entropy_calls = Cell::new(0);
+    let begin_calls = Cell::new(0);
+    let peer_finished = Cell::new(false);
+    let receive_calls = Cell::new(0);
+    let fenced = Cell::new(false);
+    let drain_acknowledged = Cell::new(false);
+    let mut stream = slot
+        .connect(request, |admitted| {
+            Ok(QueuedEcho {
+                admitted,
+                phase: ReplyPhase::AwaitingBegin,
+                queued: [0; MAX_RELAY_DATA],
+                queued_len: 0,
+                now: &now,
+                connected_ready: &connected_ready,
+                entropy_calls: &entropy_calls,
+                begin_calls: &begin_calls,
+                peer_finished: &peer_finished,
+                receive_calls: &receive_calls,
+                fenced: &fenced,
+                drain_acknowledged: &drain_acknowledged,
+            })
+        })
+        .unwrap();
+    assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+    assert_eq!(begin_calls.get(), 1);
+    assert_eq!(receive_calls.get(), 0);
+
+    for tick in 2..=4 {
+        now.set(tick);
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.status(), StreamStatus::Opening);
+        assert_eq!(receive_calls.get(), (tick - 1) as usize);
+        assert_eq!((begin_calls.get(), entropy_calls.get()), (1, 1));
+        assert!(!fenced.get());
+    }
+    assert_eq!(stream.poll_write(b"ping"), Err(Error::NotOpen));
+
+    now.set(5);
+    connected_ready.set(true);
+    assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(stream.status(), StreamStatus::Open);
+    assert_eq!(receive_calls.get(), 4);
+    assert_eq!((begin_calls.get(), entropy_calls.get()), (1, 1));
+    assert_eq!(stream.poll_write(b"ping"), Ok(Poll::Ready(4)));
+    let mut output = [0; 4];
+    assert_eq!(stream.poll_read(&mut output), Ok(Poll::Ready(4)));
+    assert_eq!(&output, b"ping");
+
+    peer_finished.set(true);
+    assert_eq!(stream.poll_read(&mut output), Ok(Poll::Ready(0)));
+    let mut pending = stream.retire_with(output);
+    assert_eq!(pending.poll_complete(), Ok(Poll::Pending));
+    drain_acknowledged.set(true);
+    assert_eq!(pending.poll_complete(), Ok(Poll::Ready(*b"ping")));
 }
