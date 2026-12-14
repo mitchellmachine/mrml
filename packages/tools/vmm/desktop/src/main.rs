@@ -2,6 +2,7 @@
 mod braille;
 #[cfg(all(test, target_os = "linux"))]
 mod brltty_check;
+mod presentation;
 mod reader;
 #[cfg(windows)]
 mod reader_client;
@@ -315,21 +316,13 @@ impl Console<'_> {
             self.braille.update(self.view, self.revision);
             self.last_announcement = self.revision;
         }
-        for &event in &events {
-            let text = match event {
-                Announcement::Focus(control, selected) => format!(
-                    "{} {}{}",
-                    control.accessible_name(),
-                    control.role(),
-                    if selected { " selected" } else { "" }
-                ),
-                Announcement::Line(line) => line.text().to_owned(),
-            };
+        presentation::announce(&events, |text, focus| {
             println!("{text}");
             if let Some(voice) = &self.voice {
-                voice.say(&text, matches!(event, Announcement::Focus(..)))?;
+                voice.say(text, focus)?;
             }
-        }
+            Ok(())
+        })?;
         if self.window.is_some() {
             let frame = self.frame()?;
             self.window
@@ -394,27 +387,17 @@ impl Console<'_> {
                 }
             }
             "cells" | "pan next" | "pan prev" => {
-                if line != "cells" {
-                    self.braille
-                        .pan(self.view, self.revision, line == "pan next")?;
-                }
-                let dots: String = self
-                    .braille
-                    .cells()
-                    .iter()
-                    .map(|&b| char::from_u32(0x2800 + u32::from(b)).unwrap())
-                    .collect();
-                println!(
-                    "display {} {} {dots}",
-                    self.braille.epoch(),
-                    self.braille.description(self.view)
-                );
-                if let Some(window) = &mut self.window {
-                    window.cells(self.braille.cells())?;
-                }
-                if let Some(voice) = self.voice.as_ref().filter(|_| line != "cells") {
-                    voice.say(&self.braille.description(self.view), true)?;
-                }
+                let window = &mut self.window;
+                presentation::review_cells(
+                    line,
+                    &mut self.braille,
+                    self.view,
+                    self.revision,
+                    |cells| window.as_mut().map_or(Ok(()), |w| w.cells(cells)),
+                    self.voice
+                        .as_ref()
+                        .map(|v| move |text: &str| v.say(text, true)),
+                )?;
             }
             line if line.starts_with("focus ") || line.starts_with("activate ") => {
                 let (action, id) = line.split_once(' ').ok_or("control ID required")?;

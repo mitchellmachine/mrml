@@ -1,0 +1,121 @@
+use super::{Result, braille::Braille};
+use mrml_desktop::semantics::{Announcement, Snapshot};
+
+pub(super) fn announce(
+    events: &[Announcement],
+    mut emit: impl FnMut(&str, bool) -> Result<()>,
+) -> Result<()> {
+    for &event in events {
+        let text = match event {
+            Announcement::Focus(control, selected) => format!(
+                "{} {}{}",
+                control.accessible_name(),
+                control.role(),
+                if selected { " selected" } else { "" }
+            ),
+            Announcement::Line(line) => line.text().to_owned(),
+        };
+        emit(&text, matches!(event, Announcement::Focus(..)))?;
+    }
+    Ok(())
+}
+
+/// The cells query presents the retained projection. Only a pan requests speech.
+pub(super) fn review_cells(
+    command: &str,
+    display: &mut Braille,
+    view: Snapshot,
+    revision: u32,
+    present: impl FnOnce(&[u8]) -> Result<()>,
+    speak: Option<impl FnOnce(&str) -> Result<()>>,
+) -> Result<()> {
+    if command != "cells" {
+        display.pan(view, revision, command == "pan next")?;
+    }
+    let dots: String = display
+        .cells()
+        .iter()
+        .map(|&b| char::from_u32(0x2800 + u32::from(b)).unwrap())
+        .collect();
+    println!(
+        "display {} {} {dots}",
+        display.epoch(),
+        display.description(view)
+    );
+    present(display.cells())?;
+    if let Some(speak) = speak.filter(|_| command != "cells") {
+        speak(&display.description(view))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::num::NonZeroU64;
+    use mrml_desktop::semantics::{Reader, event_batch, read_events};
+    use mrml_desktop::{Desktop, Event, Key, RouteError, TerminalRoute};
+
+    #[test]
+    fn terminal_focus_is_announced_once_across_retained_cell_queries() {
+        struct Dummy;
+        impl TerminalRoute for Dummy {
+            fn launch_terminal(&mut self) -> std::result::Result<NonZeroU64, RouteError> {
+                Ok(NonZeroU64::MIN)
+            }
+            fn send_key(&mut self, _: NonZeroU64, _: Key) -> std::result::Result<(), RouteError> {
+                unreachable!()
+            }
+            fn retire_terminal(&mut self, _: NonZeroU64) -> std::result::Result<(), RouteError> {
+                unreachable!()
+            }
+        }
+
+        let mut desktop = Desktop::new(960, 520).unwrap();
+        let mut reader = Reader::default();
+        event_batch(&mut reader, desktop.public_snapshot(None), 1);
+        desktop.event(Event::SuperEnter, &mut Dummy).unwrap();
+        let view = desktop.public_snapshot(None);
+        let batch = event_batch(&mut reader, view, 2);
+        let mut events = Vec::new();
+        assert_eq!(read_events(&batch, 2, |e| events.push(e)), Some(true));
+        let mut display = Braille::new(40).unwrap();
+        display.update(view, 2);
+        let mut requests = Vec::new();
+        announce(&events, |text, focus| {
+            requests.push((text.to_owned(), focus));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(requests, [("CLISHELL terminal".to_owned(), true)]);
+
+        let retained = [
+            9, 7, 10, 14, 19, 17, 7, 7, 0, 30, 17, 23, 13, 10, 29, 1, 7, 0, 11, 21, 9, 37, 14, 17,
+            25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let epoch = display.epoch();
+        assert_eq!(display.cells(), &retained);
+        let mut presentations = 0;
+        for _ in 0..2 {
+            review_cells(
+                "cells",
+                &mut display,
+                view,
+                2,
+                |cells| {
+                    assert_eq!(cells, retained.as_slice());
+                    presentations += 1;
+                    Ok(())
+                },
+                Some(|text: &str| {
+                    requests.push((text.to_owned(), true));
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            assert_eq!(display.epoch(), epoch);
+        }
+        assert_eq!(presentations, 2);
+        assert_eq!(requests, [("CLISHELL terminal".to_owned(), true)]);
+    }
+}
