@@ -8330,6 +8330,9 @@ pub enum SupervisionState {
     Faulted = 3,
 }
 
+/// A Query response reports lifecycle state only. Its zero detail field is
+/// neither a supervisor cleanup observation nor proof that backing can be
+/// reused; those remain with the respective owners.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SupervisionResponse {
     pub request_id: u64,
