@@ -30,13 +30,24 @@ impl Braille {
         })
     }
     pub fn update(&mut self, view: Snapshot, revision: u32) {
-        // Only carry the review position across identical public snapshots.
-        // Redraw even then so routing belongs to the new revision and epoch.
-        if self.drawn_view != Some(view) || self.revision.checked_add(1) != Some(revision) {
+        let keep_page = self.revision.checked_add(1) == Some(revision)
+            && self.drawn_view.is_some_and(|old| {
+                old == view || (self.offset != 0 && self.same_focused_label(old, view))
+            });
+        if !keep_page {
             self.review = view.focus();
             self.offset = 0;
         }
         self.draw(view, revision);
+    }
+    fn same_focused_label(&self, old: Snapshot, current: Snapshot) -> bool {
+        // A parsed snapshot's focus is visible. Terminal controls also carry
+        // the application's incarnation; ordinary desktop slots are fixed.
+        old.focus() == self.review
+            && current.focus() == self.review
+            && (!matches!(self.review, Control::Terminal | Control::CloseTerminal)
+                || old.instance() == current.instance())
+            && self.label(old) == self.label(current)
     }
     fn label(&self, view: Snapshot) -> String {
         let mut label = format!(

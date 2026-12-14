@@ -120,6 +120,41 @@ mod tests {
     }
 
     #[test]
+    fn revealing_the_terminal_keeps_the_focused_button_page() {
+        use mrml_desktop::Control;
+
+        let mut desktop = Desktop::new(960, 520).unwrap();
+        desktop.event(Event::SuperEnter, &mut Dummy).unwrap();
+        let button = Control::TaskManagerButton;
+        desktop.activate(button, &mut Dummy).unwrap();
+        assert!(desktop.focus_node(button, 0));
+        let before = desktop.public_snapshot(None);
+        assert!(!before.nodes().any(|node| node == Control::Terminal));
+        assert_eq!(before.focus(), button);
+        let mut reader = Reader::default();
+        event_batch(&mut reader, before, 1);
+        let mut display = Braille::new(20).unwrap();
+        display.update(before, 1);
+        display.pan(before, 1, true).unwrap();
+        let page = [11, 21, 9, 37, 14, 17, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(display.description(before), "focused");
+        assert_eq!(display.cells(), page);
+        let epoch = display.epoch();
+
+        desktop.event(Event::ActivateFocused, &mut Dummy).unwrap();
+        let after = Snapshot::parse(*desktop.public_snapshot(None).bytes()).unwrap();
+        assert!(after.nodes().any(|node| node == Control::Terminal));
+        assert_eq!(after.focus(), button);
+        let batch = event_batch(&mut reader, after, 2);
+        assert_eq!(read_events(&batch, 2, |_| {}), Some(true));
+        display.update(after, 2);
+        assert_eq!(display.description(after), "focused");
+        assert_eq!(display.cells(), page);
+        assert!(display.epoch() > epoch);
+        assert_eq!(display.route(2, display.epoch(), 0).unwrap(), [4, button.slot(), 0, 0]);
+    }
+
+    #[test]
     fn terminal_second_page_survives_an_unchanged_public_revision() {
         use mrml_desktop::Control;
 
