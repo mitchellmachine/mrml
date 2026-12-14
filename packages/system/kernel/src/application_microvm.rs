@@ -248,7 +248,7 @@ mod tests {
     use super::*;
     use crate::{
         IsolationAdmissionTable, IsolationApplicationRouteError, IsolationMode, ObjectId,
-        route_isolation_application,
+        RoutedIsolationApplication, route_isolation_application,
     };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -307,6 +307,79 @@ mod tests {
             IsolationPlacement::Microvm,
         )
         .unwrap()
+    }
+
+    // Models only the by-value result of a hosted owner after route retirement.
+    // The success token comes from the existing backend; it is not native proof.
+    struct HostedFinishOwner {
+        launcher: PreparedMicrovmApplicationBackend<Factory>,
+        route: RoutedIsolationApplication<ApplicationMicrovmEndpoint>,
+        admission: IsolationAdmissionTable<1>,
+    }
+
+    impl HostedFinishOwner {
+        fn new(fail_destroy: bool) -> Self {
+            let mut launcher = PreparedMicrovmApplicationBackend::new(Factory {
+                fail_destroy,
+                ..Factory::default()
+            });
+            let mut admission =
+                IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 14, 9).unwrap();
+            let route = route_isolation_application(&mut admission, &mut launcher, spec(3)).unwrap();
+            Self {
+                launcher,
+                route,
+                admission,
+            }
+        }
+
+        fn finish_retired_route(
+            mut self,
+        ) -> Result<RetiredApplicationMicrovm, (Self, ApplicationMicrovmError<FactoryError>)> {
+            assert!(!self.route.is_live_in(&self.admission));
+            let endpoint = *self.route.endpoint();
+            match self.launcher.retire_guest(&endpoint) {
+                Ok(retired) => Ok(retired),
+                Err(error) => Err((self, error)),
+            }
+        }
+    }
+
+    #[test]
+    fn owned_host_finish_returns_the_exact_success_endpoint() {
+        let mut owner = HostedFinishOwner::new(false);
+        let endpoint = *owner.route.endpoint();
+        assert!(owner.route.is_live_in(&owner.admission));
+        owner.route.retire_in(&mut owner.admission).unwrap();
+        let Ok(retired) = owner.finish_retired_route() else {
+            panic!("ordinary hosted cleanup must complete");
+        };
+        assert_eq!(retired.endpoint(), endpoint);
+    }
+
+    #[test]
+    fn owned_host_finish_returns_the_original_owner_for_retry() {
+        let mut owner = HostedFinishOwner::new(true);
+        let endpoint = *owner.route.endpoint();
+        *owner.launcher.active_guest_mut(endpoint).unwrap() = 44;
+        owner.route.retire_in(&mut owner.admission).unwrap();
+        let Err((mut owner, error)) = owner.finish_retired_route() else {
+            panic!("hosted cleanup refusal must retain its owner");
+        };
+        assert_eq!(error, ApplicationMicrovmError::Backend(FactoryError::Destroy));
+        assert_eq!(*owner.route.endpoint(), endpoint);
+        assert!(!owner.route.is_live_in(&owner.admission));
+        assert_eq!(owner.launcher.active(), Some(endpoint));
+        assert_eq!(
+            owner.launcher.active_guest(endpoint),
+            Err(ApplicationMicrovmAccessError::Retiring)
+        );
+        assert_eq!(owner.launcher.factory().destroy_calls, 1);
+        owner.launcher.factory_mut().fail_destroy = false;
+        let Ok(retired) = owner.finish_retired_route() else {
+            panic!("the returned owner must complete its own hosted retry");
+        };
+        assert_eq!(retired.endpoint(), endpoint);
     }
 
     #[test]
