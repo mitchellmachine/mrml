@@ -184,6 +184,8 @@ pub struct DnsReply {
     record_type: RecordType,
     nonexistent: bool,
     minimum_ttl: Option<u32>,
+    minimum_positive_ttl: Option<u32>,
+    discovery_expires_at: Option<core::time::Duration>,
 }
 
 impl DnsReply {
@@ -197,6 +199,10 @@ impl DnsReply {
 
     pub(crate) fn minimum_ttl(&self) -> Option<u32> {
         self.minimum_ttl
+    }
+
+    pub(crate) fn discovery_expires_at(&self) -> Option<core::time::Duration> {
+        self.discovery_expires_at
     }
 
     fn limit_ttl(&mut self, ttl: Option<u32>) {
@@ -290,6 +296,7 @@ impl DnsReply {
         // unrelated names. Rescans are bounded by MAX_RECORDS * MAX_ALIASES.
         let mut current = question.name.clone();
         let mut minimum_ttl = None;
+        let mut minimum_positive_ttl = None;
         for depth in 0..=MAX_ALIASES {
             let mut alias = None;
             let mut records = Vector::new();
@@ -310,6 +317,9 @@ impl DnsReply {
                         return Err(MalformedReply);
                     }
                     minimum_ttl = min_ttl(minimum_ttl, Some(rr.ttl));
+                    if rr.ttl > 0 {
+                        minimum_positive_ttl = min_ttl(minimum_positive_ttl, Some(rr.ttl));
+                    }
                     alias = Some(target);
                 } else if rr.kind == question.record_type as u16 {
                     if code == 3
@@ -318,6 +328,9 @@ impl DnsReply {
                         return Err(MalformedReply);
                     }
                     minimum_ttl = min_ttl(minimum_ttl, Some(rr.ttl));
+                    if rr.ttl > 0 {
+                        minimum_positive_ttl = min_ttl(minimum_positive_ttl, Some(rr.ttl));
+                    }
                     records
                         .try_push(rr.data)
                         .map_err(|_| DnsError::Allocation)?;
@@ -332,6 +345,8 @@ impl DnsReply {
                         record_type: question.record_type,
                         nonexistent: code == 3,
                         minimum_ttl,
+                        minimum_positive_ttl,
+                        discovery_expires_at: None,
                     });
                 }
                 Some(_) if !records.is_empty() => return Err(MalformedReply),

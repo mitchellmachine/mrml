@@ -6,8 +6,9 @@ use super::{
 use crate::Url;
 use crate::service_binding::{ServiceBinding, ServiceBindingMode};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::time::Duration;
 use mrml_runtime::{
-    JoinHandle, Receiver, Shared, TryRecvError, Vector, blocking_channel, fill_random,
+    IoBudget, JoinHandle, Receiver, Shared, TryRecvError, Vector, blocking_channel, fill_random,
     spawn_joinable,
 };
 
@@ -113,10 +114,14 @@ impl DnsDiscovery {
         origin: &Url,
         resolver: Shared<EncryptedResolver>,
     ) -> Result<Self, DiscoveryError> {
-        Self::start_with(origin, move |question| resolver.query(question))
+        Self::start_with(origin, None, move |question| resolver.query(question))
     }
 
-    fn start_with<F>(origin: &Url, query: F) -> Result<Self, DiscoveryError>
+    fn start_with<F>(
+        origin: &Url,
+        budget: Option<IoBudget>,
+        query: F,
+    ) -> Result<Self, DiscoveryError>
     where
         F: Fn(&DnsQuestion) -> Result<DnsReply, DnsError> + Send + Sync + 'static,
     {
@@ -145,10 +150,12 @@ impl DnsDiscovery {
             let sender = sender.clone();
             let stop = batch.stop.clone();
             let permit = permit.clone();
+            let budget = budget.clone();
             let worker = spawn_joinable(move || {
                 let _permit = permit;
                 let mut question = question;
-                let answer = find_answer(&mut question, &stop, &*query);
+                let elapsed = || budget.as_ref().map(IoBudget::elapsed);
+                let answer = find_answer(&mut question, &stop, elapsed, &*query);
                 let _ = sender.try_send(DnsObservation { question, answer });
             })
             .map_err(|_| DiscoveryError::WorkerStart)?;
@@ -215,14 +222,17 @@ impl Drop for DnsDiscovery {
 pub(crate) fn start_bounded_discovery(
     origin: &Url,
     resolver: Shared<EncryptedResolver>,
-    budget: mrml_runtime::IoBudget,
+    budget: IoBudget,
 ) -> Result<DnsDiscovery, DiscoveryError> {
-    DnsDiscovery::start_with(origin, move |question| resolver.query_bounded(question, budget.clone()))
+    DnsDiscovery::start_with(origin, Some(budget.clone()), move |question| {
+        resolver.query_bounded(question, budget.clone())
+    })
 }
 
 fn find_answer<F>(
     question: &mut DnsQuestion,
     stop: &AtomicBool,
+    elapsed: impl Fn() -> Option<Duration>,
     query: &F,
 ) -> Result<DiscoveryAnswer, DnsError>
 where
@@ -231,6 +241,7 @@ where
     let mut seen = Vector::new();
     let mut hops = 0;
     let mut alias_ttl = None;
+    let mut expires_at: Option<Duration> = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return Err(DnsError::DiscoveryCancelled);
@@ -239,9 +250,17 @@ where
         if question.record_type != RecordType::Https {
             return Ok(DiscoveryAnswer::Reply(reply));
         }
+        // All observations are on this request's owner-local clock. A
+        // zero-TTL answer can be used in this one call, without extending
+        // a positive lifetime already observed for another hop.
+        if let Some((received, ttl)) = elapsed().zip(reply.minimum_positive_ttl) {
+            let expiry = received.saturating_add(Duration::from_secs(u64::from(ttl)));
+            expires_at = Some(expires_at.map_or(expiry, |previous| previous.min(expiry)));
+        }
 
         let Some(alias) = select_alias(&reply)? else {
             reply.limit_ttl(alias_ttl);
+            reply.discovery_expires_at = expires_at;
             return Ok(DiscoveryAnswer::Reply(reply));
         };
         alias_ttl = super::min_ttl(alias_ttl, reply.minimum_ttl());
@@ -320,6 +339,10 @@ mod tests {
     use crate::dns::{HEADER_LEN, MAX_NAME};
 
     fn answer(question: &DnsQuestion, records: &[&[u8]]) -> DnsReply {
+        answer_with_ttl(question, records, 60)
+    }
+
+    fn answer_with_ttl(question: &DnsQuestion, records: &[&[u8]], ttl: u32) -> DnsReply {
         let mut message = [0; HEADER_LEN + MAX_NAME + 4];
         let size = question.encode(&mut message);
         message[2..4].copy_from_slice(&[0x81, 0x80]);
@@ -331,7 +354,8 @@ mod tests {
             packet
                 .try_extend_from_slice(&(question.record_type() as u16).to_be_bytes())
                 .unwrap();
-            packet.try_extend_from_slice(&[0, 1, 0, 0, 0, 60]).unwrap();
+            packet.try_extend_from_slice(&[0, 1]).unwrap();
+            packet.try_extend_from_slice(&ttl.to_be_bytes()).unwrap();
             packet
                 .try_extend_from_slice(&(record.len() as u16).to_be_bytes())
                 .unwrap();
@@ -341,11 +365,41 @@ mod tests {
     }
 
     #[test]
+    fn https_alias_lifetime_counts_from_each_bounded_reply() {
+        use core::cell::Cell;
+
+        let mut question = DnsQuestion::new("origin.example", RecordType::Https).unwrap();
+        let received = Cell::new(Duration::ZERO);
+        let observation = find_answer(
+            &mut question,
+            &AtomicBool::new(false),
+            || Some(received.get()),
+            &|q| {
+                let name = q.name().wire();
+                let (second, ttl, record): (u64, u32, &[u8]) = match name {
+                    b"\x06origin\x07example\0" => (1, 4, b"\0\0\x04edge\x07example\0"),
+                    b"\x04edge\x07example\0" => (3, 0, b"\0\0\x05final\x07example\0"),
+                    b"\x05final\x07example\0" => (4, 60, b"\0\x01\0"),
+                    _ => panic!("unexpected HTTPS lookup"),
+                };
+                received.set(Duration::from_secs(second));
+                Ok(answer_with_ttl(q, &[record], ttl))
+            },
+        )
+        .unwrap();
+        let DiscoveryAnswer::Reply(reply) = observation else {
+            panic!("expected final service reply");
+        };
+        assert_eq!(reply.discovery_expires_at(), Some(Duration::from_secs(5)));
+        assert_eq!(reply.canonical_name(), &DnsName::parse("final.example").unwrap());
+    }
+
+    #[test]
     fn an_outstanding_aaaa_query_does_not_hold_up_a_or_https() {
         let (release, hold) = blocking_channel(1);
         let origin = Url::parse("https://www.example:8443/private").unwrap();
         let mut discovery =
-            DnsDiscovery::start_with(&origin, move |question| match question.record_type() {
+            DnsDiscovery::start_with(&origin, None, move |question| match question.record_type() {
                 RecordType::Https => {
                     assert_eq!(
                         question.name().wire(),
@@ -394,7 +448,7 @@ mod tests {
     fn https_alias_replaces_the_qname_without_reapplying_the_origin_port() {
         let origin = Url::parse("https://www.example:8443/").unwrap();
         let mut question = DnsQuestion::for_https_origin(&origin).unwrap();
-        let response = find_answer(&mut question, &AtomicBool::new(false), &|q| {
+        let response = find_answer(&mut question, &AtomicBool::new(false), || None, &|q| {
             if q.name() == &DnsName::parse("_8443._https.www.example").unwrap() {
                 // AliasMode takes precedence over ServiceMode in a mixed RRset.
                 return Ok(answer(q, &[b"\0\x01\0", b"\0\0\x04edge\x07example\0"]));
@@ -419,11 +473,11 @@ mod tests {
         let mut question = DnsQuestion::new("origin.example", RecordType::Https).unwrap();
         let stop = AtomicBool::new(false);
         assert!(matches!(
-            find_answer(&mut question, &stop, &|q| Ok(answer(q, &[b"\0\0\0"]))),
+            find_answer(&mut question, &stop, || None, &|q| Ok(answer(q, &[b"\0\0\0"]))),
             Ok(DiscoveryAnswer::ServiceUnavailable)
         ));
         assert!(matches!(
-            find_answer(&mut question, &stop, &|q| {
+            find_answer(&mut question, &stop, || None, &|q| {
                 if q.name() == &DnsName::parse("origin.example").unwrap() {
                     Ok(answer(q, &[b"\0\0\x04edge\x07example\0"]))
                 } else {
@@ -439,7 +493,7 @@ mod tests {
         let mut question = DnsQuestion::new("origin.example", RecordType::Https).unwrap();
         let stop = AtomicBool::new(false);
         assert!(matches!(
-            find_answer(&mut question, &stop, &|q| {
+            find_answer(&mut question, &stop, || None, &|q| {
                 assert_eq!(q.name(), &DnsName::parse("origin.example").unwrap());
                 stop.store(true, Ordering::Release);
                 Ok(answer(q, &[b"\0\0\x04edge\x07example\0"]))

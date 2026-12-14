@@ -22,10 +22,12 @@ use mrml_runtime::{
 use mrml_tls::{QuicAlpn, TlsClientStream};
 
 const RESOLUTION_DELAY: Duration = Duration::from_millis(25);
+const PREF64_TIMEOUT: Duration = Duration::from_secs(1);
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
 const TLS_PROGRESS_DELAY: Duration = Duration::from_millis(250);
 const MAX_ATTEMPTS: usize = 32;
+const MAX_EXAMINED_CANDIDATES: usize = 128;
 const MAX_ACTIVE: usize = 4;
 const MAX_SERVICES: usize = 8;
 const MAX_TARGETS: usize = MAX_SERVICES + 2;
@@ -404,7 +406,8 @@ struct Plan {
     https_expires: Option<Duration>,
     primary_family: usize,
     nat64: Option<Nat64Prefix>,
-    started: Vector<Candidate>,
+    examined: Vector<Candidate>,
+    attempts_started: usize,
     last_started_family: [Option<usize>; MAX_SERVICES + 2],
 }
 
@@ -434,7 +437,8 @@ impl Plan {
             https_expires: None,
             primary_family: usize::from(!prefer_ipv6),
             nat64,
-            started: Vector::new(),
+            examined: Vector::new(),
+            attempts_started: 0,
             last_started_family: [None; MAX_SERVICES + 2],
         };
         plan.target(origin)?;
@@ -523,6 +527,10 @@ impl Plan {
         reply: &DnsReply,
         now: Duration,
     ) -> Result<(), HappyEyeballsError> {
+        let expires_at = reply.discovery_expires_at();
+        if expires_at.is_some_and(|expiry| now >= expiry) {
+            return Err(HappyEyeballsError::NoConnection);
+        }
         let mut service_records = false;
         for record in reply.records() {
             let DnsRecord::Https(binding) = record else {
@@ -586,7 +594,33 @@ impl Plan {
             .try_push(without_https(u32::MAX, origin.port, 0))
             .map_err(|_| HappyEyeballsError::Limit)?;
         self.https = true;
-        self.https_expires = single_operation_expiry(now, reply.minimum_ttl());
+        self.https_expires = expires_at;
+        Ok(())
+    }
+
+    fn https_current(&self, now: Duration) -> bool {
+        self.https && self.https_expires.is_none_or(|expiry| now < expiry)
+    }
+
+    fn search_limit_reached(&self) -> bool {
+        self.examined.len() >= MAX_EXAMINED_CANDIDATES || self.attempts_started >= MAX_ATTEMPTS
+    }
+
+    fn examine(&mut self, candidate: Candidate) -> Result<(), HappyEyeballsError> {
+        self.examined
+            .try_push(candidate)
+            .map_err(|_| HappyEyeballsError::Limit)
+    }
+
+    fn record_start(&mut self, candidate: Candidate, family: usize) {
+        self.attempts_started += 1;
+        self.last_started_family[candidate.service] = Some(family);
+    }
+
+    fn check_search_limit(&self, active: usize) -> Result<(), HappyEyeballsError> {
+        if active == 0 && self.search_limit_reached() {
+            return Err(HappyEyeballsError::Limit);
+        }
         Ok(())
     }
 
@@ -594,8 +628,9 @@ impl Plan {
         &self,
         now: Duration,
         selected_source: impl Fn(Candidate) -> Option<SelectedSource>,
+        ready: impl Fn(IpAddr) -> bool,
     ) -> Option<Candidate> {
-        if !self.https || self.https_expires.is_some_and(|expiry| now >= expiry) {
+        if !self.https_current(now) || self.search_limit_reached() {
             return None;
         }
         let delay_elapsed = self
@@ -625,6 +660,9 @@ impl Plan {
                 // transitive and avoids promoting a partially observed path.
                 let mut sources_complete = true;
                 for ip in addresses(0).iter().chain(addresses(1).iter()).copied() {
+                    if !ready(ip) {
+                        continue;
+                    }
                     let endpoint = SocketAddr::new(ip, service.port);
                     let family = usize::from(ip.is_ipv4());
                     for transport in [
@@ -634,7 +672,7 @@ impl Plan {
                     .into_iter()
                     .flatten()
                     {
-                        if self.started.iter().any(|attempt| {
+                        if self.examined.iter().any(|attempt| {
                             attempt.endpoint == endpoint && attempt.transport == transport
                         }) {
                             continue;
@@ -703,9 +741,7 @@ fn dial_endpoint(
     match endpoint.ip() {
         IpAddr::V4(ip) if !ipv4_route => prefix
             .filter(|prefix| {
-                ip.octets()[0] != 0
-                    && !ip.is_loopback()
-                    && !ip.is_link_local()
+                synthesis_candidate(ip)
                     && (*prefix != WELL_KNOWN_PREFIX || well_known_prefix_destination(ip))
             })
             .map(|prefix| SocketAddr::new(prefix.synthesize(ip).into(), endpoint.port())),
@@ -737,6 +773,30 @@ fn well_known_prefix_destination(ip: Ipv4Addr) -> bool {
         | [203, 0, 113, _] => false,
         _ => true,
     }
+}
+
+fn needs_pref64(ip: IpAddr, ipv4_route_available: impl FnOnce(Ipv4Addr) -> bool) -> bool {
+    match ip {
+        IpAddr::V4(ip) => synthesis_candidate(ip) && !ipv4_route_available(ip),
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn synthesis_candidate(ip: Ipv4Addr) -> bool {
+    ip.octets()[0] != 0 && !ip.is_loopback() && !ip.is_link_local()
+}
+
+// A completed answer is usable only if the worker obtained it before the
+// independent probe cutoff. A delayed observation does not extend the probe.
+fn prefix_result(
+    deadline: Duration,
+    now: Duration,
+    completed: Option<(Duration, Option<Nat64Prefix>)>,
+) -> Option<Option<Nat64Prefix>> {
+    if let Some((received, prefix)) = completed {
+        return Some(if received < deadline { prefix } else { None });
+    }
+    (now >= deadline).then_some(None)
 }
 
 fn push_address(addresses: &mut Vector<IpAddr>, address: IpAddr) -> Result<(), HappyEyeballsError> {
@@ -875,10 +935,10 @@ impl Drop for Workers {
     }
 }
 
-fn connect(
+fn connect<R: DirectRoutePolicy>(
     origin: &Url,
     resolver: Shared<EncryptedResolver>,
-    route: &mut impl DirectRoutePolicy,
+    route: &mut R,
     budget: IoBudget,
 ) -> Result<(Candidate, Connection), HappyEyeballsError> {
     if !route.network_is_current() {
@@ -904,14 +964,15 @@ fn connect(
         active: 0,
     };
     let (prefix_tx, prefix_rx) = blocking_channel(1);
-    let mut prefix_pending = plan.nat64.is_none() && route.discover_nat64();
-    if prefix_pending {
+    let mut prefix_deadline = None;
+    if plan.nat64.is_none() && route.discover_nat64() {
         let resolver = resolver.clone();
-        let budget = budget.clone();
+        let budget = budget.capped(PREF64_TIMEOUT);
+        prefix_deadline = Some(budget.duration());
         let worker = spawn_joinable(move || {
             let prefix = DnsQuestion::new("ipv4only.arpa", RecordType::Aaaa)
                 .ok()
-                .and_then(|question| resolver.query_bounded(&question, budget).ok())
+                .and_then(|question| resolver.query_bounded(&question, budget.clone()).ok())
                 .and_then(|reply| {
                     let mut addresses = [None; MAX_ADDRESSES];
                     for (slot, record) in addresses.iter_mut().zip(reply.records()) {
@@ -921,7 +982,7 @@ fn connect(
                     }
                     Nat64Prefix::from_resolver_answers(addresses.into_iter().flatten())
                 });
-            let _ = prefix_tx.try_send(prefix);
+            let _ = prefix_tx.try_send((budget.elapsed(), prefix));
         })
         .map_err(|_| HappyEyeballsError::Worker)?;
         workers.address_jobs.push(worker);
@@ -1026,27 +1087,27 @@ fn connect(
             }
             pacing.failed(serial);
         }
-        if prefix_pending && let Ok(prefix) = prefix_rx.try_recv() {
-            plan.set_nat64(prefix);
-            prefix_pending = false;
-        }
         let now = budget.elapsed();
-        let mut next = if prefix_pending {
-            None
-        } else {
-            plan.next(now, |candidate| {
-                route.selected_source(candidate.endpoint, candidate.transport)
-            })
+        if let Some(deadline) = prefix_deadline
+            && let Some(prefix) = prefix_result(deadline, now, prefix_rx.try_recv().ok())
+        {
+            plan.set_nat64(prefix);
+            prefix_deadline = None;
+        }
+        let next_ready = |plan: &Plan, route: &R| {
+            plan.next(
+                now,
+                |candidate| route.selected_source(candidate.endpoint, candidate.transport),
+                |ip| {
+                    prefix_deadline.is_none()
+                        || !needs_pref64(ip, |ip| route.ipv4_route_available(ip))
+                },
+            )
         };
+        let mut next = next_ready(&plan, route);
         if workers.active < MAX_ACTIVE && pacing.allows_start(now) {
             while let Some(mut candidate) = next {
-                if plan.started.len() >= MAX_ATTEMPTS {
-                    return Err(HappyEyeballsError::Limit);
-                }
-                let serial = plan.started.len();
-                plan.started
-                    .try_push(candidate)
-                    .map_err(|_| HappyEyeballsError::Limit)?;
+                plan.examine(candidate)?;
                 let logical_family = usize::from(candidate.endpoint.is_ipv4());
                 let ipv4_route = match candidate.endpoint.ip() {
                     IpAddr::V4(ip) => route.ipv4_route_available(ip),
@@ -1055,21 +1116,27 @@ fn connect(
                 let Some(endpoint) = dial_endpoint(candidate.endpoint, ipv4_route, plan.nat64)
                 else {
                     no_ipv4_route = true;
-                    next = plan.next(now, |candidate| {
-                        route.selected_source(candidate.endpoint, candidate.transport)
-                    });
+                    next = next_ready(&plan, route);
                     continue;
                 };
                 candidate.endpoint = endpoint;
                 if !route.permits_endpoint(origin, candidate.endpoint, candidate.transport) {
-                    next = plan.next(now, |candidate| {
-                        route.selected_source(candidate.endpoint, candidate.transport)
-                    });
+                    next = next_ready(&plan, route);
                     continue;
                 }
                 if !route.network_is_current() {
                     return Err(HappyEyeballsError::NetworkChanged);
                 }
+                // Policy callbacks may take time after the candidate was
+                // selected. Let already-started attempts continue on expiry.
+                let started_at = budget.elapsed();
+                if started_at >= budget.duration() {
+                    return Err(HappyEyeballsError::Deadline);
+                }
+                if !plan.https_current(started_at) {
+                    break;
+                }
+                let serial = plan.attempts_started;
                 let tx = attempt_tx.clone();
                 let host =
                     Text::try_from_str(&origin.host).map_err(|_| HappyEyeballsError::Limit)?;
@@ -1088,16 +1155,24 @@ fn connect(
                 .map_err(|_| HappyEyeballsError::Worker)?;
                 *slot = Some((serial, worker));
                 workers.active += 1;
-                plan.last_started_family[candidate.service] = Some(logical_family);
-                pacing.started(serial, now);
+                plan.record_start(candidate, logical_family);
+                pacing.started(serial, started_at);
                 break;
             }
         }
+        // Active attempts can still authenticate after either limit is
+        // reached. Process their completion before reporting exhaustion.
+        plan.check_search_limit(workers.active)?;
         if next.is_none()
-            && !prefix_pending
             && workers.active == 0
             && discovery_done
             && address_pending == 0
+            && !(prefix_deadline.is_some()
+                && plan
+                    .next(now, |_| None, |ip| {
+                        needs_pref64(ip, |ip| route.ipv4_route_available(ip))
+                    })
+                    .is_some())
         {
             return Err(if no_ipv4_route {
                 HappyEyeballsError::NoUsableIpv4Route
@@ -1111,6 +1186,136 @@ fn connect(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skipped_candidates_leave_the_admitted_start_budget_available() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        let mut service = without_https(1, 443, 0);
+        let address: Ipv6Addr = "2001:db8::".parse().unwrap();
+        for suffix in 1..=MAX_ATTEMPTS as u128 {
+            service.hints[0].push(Ipv6Addr::from(u128::from(address) + suffix).into());
+        }
+        service.hints[1] = [
+            Ipv4Addr::new(192, 0, 2, 1).into(),
+            Ipv4Addr::new(192, 0, 2, 2).into(),
+        ]
+        .into();
+        plan.services.push(service);
+
+        // These ordinary IPv6 choices were examined and skipped by policy.
+        for _ in 0..MAX_ATTEMPTS {
+            let candidate = plan.next(Duration::ZERO, |_| None, |_| true).unwrap();
+            assert!(candidate.endpoint.is_ipv6());
+            plan.examine(candidate).unwrap();
+        }
+        assert_eq!(plan.attempts_started, 0);
+        assert_eq!(plan.last_started_family[0], None);
+
+        let admitted = plan.next(Duration::ZERO, |_| None, |_| true).unwrap();
+        assert!(admitted.endpoint.is_ipv4());
+        for port in 1..MAX_ATTEMPTS as u16 {
+            let earlier = Candidate {
+                endpoint: SocketAddr::new(admitted.endpoint.ip(), port),
+                ..admitted
+            };
+            plan.examine(earlier).unwrap();
+            plan.record_start(earlier, 1);
+        }
+        plan.examine(admitted).unwrap();
+        plan.record_start(admitted, 1);
+        assert_eq!(plan.attempts_started, MAX_ATTEMPTS);
+        assert!(plan.next(Duration::ZERO, |_| None, |_| true).is_none());
+        assert_eq!(plan.check_search_limit(1), Ok(()));
+        assert_eq!(plan.check_search_limit(0), Err(HappyEyeballsError::Limit));
+    }
+
+    #[test]
+    fn examined_candidate_cap_also_leaves_in_flight_attempts_eligible() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        let mut service = without_https(1, 443, 0);
+        service.hints[0].push("2001:db8::5".parse().unwrap());
+        plan.services.push(service);
+        let fresh = plan.next(Duration::ZERO, |_| None, |_| true).unwrap();
+        for port in 1..=MAX_EXAMINED_CANDIDATES as u16 {
+            plan.examine(Candidate {
+                endpoint: SocketAddr::new(fresh.endpoint.ip(), port),
+                ..fresh
+            })
+            .unwrap();
+        }
+        assert_eq!(plan.attempts_started, 0);
+        assert!(plan.next(Duration::ZERO, |_| None, |_| true).is_none());
+        assert_eq!(plan.check_search_limit(1), Ok(()));
+        assert_eq!(plan.check_search_limit(0), Err(HappyEyeballsError::Limit));
+    }
+
+    #[test]
+    fn expired_https_chain_does_not_start_another_candidate() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.https_expires = Some(Duration::from_secs(5));
+        plan.targets[0].answered = [true, true];
+        let mut service = without_https(1, 443, 0);
+        service.hints[0].push("2001:db8::1".parse().unwrap());
+        service.hints[0].push("2001:db8::2".parse().unwrap());
+        plan.services.push(service);
+
+        let first = plan.next(Duration::from_secs(4), |_| None, |_| true).unwrap();
+        plan.examined.push(first);
+        assert!(plan.next(Duration::from_secs(4), |_| None, |_| true).is_some());
+        assert!(!plan.https_current(Duration::from_secs(5)));
+        assert!(plan.next(Duration::from_secs(5), |_| None, |_| true).is_none());
+        assert_eq!(&plan.examined[..], &[first]);
+    }
+
+    #[test]
+    fn pref64_probe_only_defers_ipv4_candidates_that_need_translation() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        let native: IpAddr = "2001:db8::5".parse().unwrap();
+        let translated: IpAddr = "192.0.2.5".parse().unwrap();
+        let direct: Ipv4Addr = "192.0.2.6".parse().unwrap();
+        let mut service = without_https(1, 443, 0);
+        service.hints = [[native].into(), [translated, direct.into()].into()];
+        plan.services.push(service);
+
+        let available = |ip| ip == direct;
+        let before_deadline = Duration::from_millis(999);
+        let ready = |ip| !needs_pref64(ip, available);
+        let first = plan.next(before_deadline, |_| None, ready).unwrap();
+        assert_eq!(first.endpoint.ip(), native);
+        plan.examined.push(first);
+        plan.last_started_family[0] = Some(0);
+        let second = plan.next(before_deadline, |_| None, ready).unwrap();
+        assert_eq!(second.endpoint.ip(), IpAddr::V4(direct));
+        plan.examined.push(second);
+        assert!(plan.next(before_deadline, |_| None, ready).is_none());
+
+        let prefix = Nat64Prefix::new("2001:db8:64::".parse().unwrap(), 96).unwrap();
+        let completed = Some((before_deadline, Some(prefix)));
+        assert_eq!(prefix_result(PREF64_TIMEOUT, PREF64_TIMEOUT, completed), Some(Some(prefix)));
+        plan.set_nat64(Some(prefix));
+        let resumed = plan.next(PREF64_TIMEOUT, |_| None, |_| true).unwrap();
+        assert_eq!(resumed.endpoint.ip(), translated);
+        assert_eq!(
+            dial_endpoint(resumed.endpoint, false, plan.nat64),
+            Some(SocketAddr::new(prefix.synthesize("192.0.2.5".parse().unwrap()).into(), 443))
+        );
+    }
+
+    #[test]
+    fn pref64_probe_cutoff_does_not_wait_for_a_late_worker_result() {
+        let prefix = Nat64Prefix::new("2001:db8:64::".parse().unwrap(), 96).unwrap();
+        let deadline = Duration::from_millis(100);
+        assert_eq!(prefix_result(deadline, deadline - Duration::from_millis(1), None), None);
+        assert_eq!(prefix_result(deadline, deadline, None), Some(None));
+        assert_eq!(prefix_result(deadline, deadline, Some((deadline, Some(prefix)))), Some(None));
+    }
+
     #[test]
     fn shared_request_head_keeps_origin_and_framing_under_client_control() {
         let origin = Url::parse("https://www.example:8443/resource").unwrap();
@@ -1159,12 +1364,12 @@ mod tests {
             };
             SelectedSource::new(ip.parse().unwrap(), prefix, false)
         };
-        let first = plan.next(Duration::ZERO, source).unwrap();
+        let first = plan.next(Duration::ZERO, source, |_| true).unwrap();
         assert_eq!(first.endpoint, SocketAddr::new(nearer, 8443));
-        plan.started.push(first);
+        plan.examined.push(first);
         plan.last_started_family[0] = Some(0);
         assert_eq!(
-            plan.next(Duration::ZERO, source).unwrap().endpoint,
+            plan.next(Duration::ZERO, source, |_| true).unwrap().endpoint,
             SocketAddr::new(ipv4, 8443)
         );
     }
@@ -1184,7 +1389,7 @@ mod tests {
                 .then(|| SelectedSource::new("2001:db8:1::1".parse().unwrap(), 64, false).unwrap())
         };
         assert_eq!(
-            plan.next(Duration::ZERO, source).unwrap().endpoint.ip(),
+            plan.next(Duration::ZERO, source, |_| true).unwrap().endpoint.ip(),
             original
         );
     }
@@ -1215,10 +1420,10 @@ mod tests {
         service.hints = [[synthesized.ip()].into(), [ipv4.ip()].into()];
         plan.services.push(service);
         plan.set_nat64(Some(prefix));
-        let candidate = plan.next(Duration::ZERO, |_| None).unwrap();
+        let candidate = plan.next(Duration::ZERO, |_| None, |_| true).unwrap();
         assert_eq!(candidate.endpoint, ipv4);
-        plan.started.push(candidate);
-        assert!(plan.next(Duration::ZERO, |_| None).is_none());
+        plan.examined.push(candidate);
+        assert!(plan.next(Duration::ZERO, |_| None, |_| true).is_none());
     }
 
     #[test]
@@ -1290,6 +1495,37 @@ mod tests {
     }
 
     #[test]
+    fn failure_rearms_only_the_newest_attempts_deadline() {
+        fn tick(pacing: &mut Pacing, starts: &mut Vector<u64>, millis: u64, count: usize) {
+            let now = Duration::from_millis(millis);
+            if pacing.allows_start(now) {
+                pacing.started(starts.len(), now);
+                starts.push(millis);
+            }
+            assert_eq!(starts.len(), count, "at {millis} ms");
+        }
+
+        let mut pacing = Pacing::default();
+        let mut starts = Vector::new();
+        tick(&mut pacing, &mut starts, 0, 1);
+        tick(&mut pacing, &mut starts, 249, 1);
+        tick(&mut pacing, &mut starts, 250, 2);
+        pacing.tcp_connected(1, Duration::from_millis(300));
+        pacing.failed(0);
+        tick(&mut pacing, &mut starts, 320, 2);
+        tick(&mut pacing, &mut starts, 500, 2);
+        tick(&mut pacing, &mut starts, 549, 2);
+        tick(&mut pacing, &mut starts, 550, 3);
+        pacing.failed(2);
+        tick(&mut pacing, &mut starts, 555, 4);
+        tick(&mut pacing, &mut starts, 555, 4);
+        tick(&mut pacing, &mut starts, 800, 4);
+        tick(&mut pacing, &mut starts, 804, 4);
+        tick(&mut pacing, &mut starts, 805, 5);
+        assert_eq!(&starts[..], &[0, 250, 550, 555, 805]);
+    }
+
+    #[test]
     fn service_hints_survive_a_temporary_address_lookup_failure() {
         let origin = DnsName::parse("fixture.example").unwrap();
         let mut plan = Plan::new(origin, true, None).unwrap();
@@ -1305,7 +1541,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            plan.next(Duration::ZERO, |_| None)
+            plan.next(Duration::ZERO, |_| None, |_| true)
                 .unwrap()
                 .endpoint
                 .is_ipv6()
@@ -1323,21 +1559,21 @@ mod tests {
             addresses: [IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
             expires: None,
         });
-        assert!(plan.next(Duration::from_millis(24), |_| None).is_none());
-        let first = plan.next(Duration::from_millis(25), |_| None).unwrap();
+        assert!(plan.next(Duration::from_millis(24), |_| None, |_| true).is_none());
+        let first = plan.next(Duration::from_millis(25), |_| None, |_| true).unwrap();
         assert!(first.endpoint.is_ipv4());
-        plan.started.push(first);
+        plan.examined.push(first);
         plan.targets[0].answers[0] = Some(AddressAnswer {
             addresses: [IpAddr::V6(Ipv6Addr::LOCALHOST)].into(),
             expires: None,
         });
         assert!(
-            plan.next(Duration::from_millis(26), |_| None)
+            plan.next(Duration::from_millis(26), |_| None, |_| true)
                 .unwrap()
                 .endpoint
                 .is_ipv6()
         );
         plan.targets[0].answers[0].as_mut().unwrap().expires = Some(Duration::from_millis(27));
-        assert!(plan.next(Duration::from_millis(27), |_| None).is_none());
+        assert!(plan.next(Duration::from_millis(27), |_| None, |_| true).is_none());
     }
 }

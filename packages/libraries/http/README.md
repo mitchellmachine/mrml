@@ -243,10 +243,23 @@ network-change detection need a route owner that can provide those inputs.
 This bounded ordering does not establish full RFC 6724 conformance. There is
 no cached path history, active latency probe, or interface configuration change.
 
-Windows and Linux loopback tests cover direct HTTP/1.1, HTTP/2, and HTTP/3.
-NAT64 was tested with synthetic addresses, not a live translator. The
-RFC 6052 well-known prefix is limited to global IPv4 unicast. Standalone
-DoQ resolver tests do not qualify end-to-end Happy Eyeballs over DoQ.
+Optional PREF64 discovery has a one-second budget within the original
+deadline. Native candidates can start while it runs. A network-specific
+prefix supplied by the route owner uses the existing endpoint admission
+policy. Native IPv4 eligibility is independent of synthesis.
+
+Positive HTTPS alias-hop lifetimes start at receipt. The earliest expiry
+limits new attempts while existing attempts can finish. Each call examines
+at most 128 distinct logical endpoint and transport pairs and starts at most
+32 admitted attempts. Reaching either limit leaves any active attempts running.
+
+Loopback tests on Windows and non-root Debian cover direct HTTP/1.1, HTTP/2,
+and HTTP/3. Standalone DoQ tests exercise the resolver directly. A separate
+IPv4 loopback test runs Happy Eyeballs through an authenticated DoQ resolver
+and reaches a distinct HTTP/3 service port while preserving the requested
+origin. Live resolvers and routed IPv6 DoQ remain unverified. NAT64 tests use
+synthetic addresses. The RFC 6052 well-known prefix is limited to global IPv4
+unicast, and a live NAT64 translator remains unverified.
 
 The client validates lowercase caller header names and values before DNS.
 It accepts at most 252 caller fields under a shared 16 KiB request-head

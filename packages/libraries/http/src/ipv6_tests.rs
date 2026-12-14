@@ -3,6 +3,9 @@ use core::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use mrml_runtime::{TcpListener, read_file, spawn_joinable};
 use mrml_tls::{TlsServerConfig, TlsServerStream};
 
+#[path = "direct_doq_tests.rs"]
+mod direct_doq;
+
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0))
 }
