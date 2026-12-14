@@ -101,6 +101,25 @@ compares logical entry probes and excludes lookups and sort comparisons.
 The compile-only Storage example finds an existing file ID and reports
 its relative depth and current parent ID after a move within the view.
 
+The Storage caller example also shows how to collect exact native-name
+matches from a preselected synthetic subtree. A parent-local lookup needs
+the parent ID, and component resolution needs a known sequence of names.
+For repeated basenames inside a view, filter the typed subtree visitor.
+Each result contains its parent ID, child ID and kind. Distinct parents
+produce distinct bindings in the visitor's breadth-first order, with
+siblings in exact UTF-8 byte order. Matching uses case-sensitive
+StorageName equality. The caller retains the same child ID after an
+in-view move and receives its current parent ID on the next search.
+
+The caller supplies the depth bound and a result slice. The example fills
+a prefix, preserves the unused suffix, and stops as soon as the slice
+fills. A full prefix does not say whether further matches exist. An
+empty slice returns zero without validating the view or traversing it.
+The filter adds constant scratch beyond the visitor and caller buffer.
+It visits bindings under the selected root and leaves directory
+generations intact. View selection and authorization remain the caller's
+responsibility under the existing Storage boundary.
+
 Nested inspection reads a child's native name, kind, and stable ID under
 an explicit parent. An optional expected ID rejects a stale name binding.
 Inspection leaves the directory generation and outstanding continuations
