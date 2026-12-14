@@ -639,6 +639,7 @@ fn help() {
         "[-C PATH] ls-tree -z <full-tree-id>",
         "[-C PATH] ls-tree --name-only -z <full-tree-id>",
         "[-C PATH] ls-tree --object-only <full-tree-id>",
+        "[-C PATH] ls-tree {--long|-l} [-z] <full-tree-id>",
         "[-C PATH] cat-file blob <full-blob-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
@@ -2346,12 +2347,14 @@ enum ExactTreeOutput {
     RecordsNul,
     NamesNul,
     ObjectIds,
+    Long { nul: bool },
 }
 
 fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput) -> Result<()> {
     let form = match mode {
         ExactTreeOutput::RecordsNul | ExactTreeOutput::NamesNul => "ls-tree -z",
         ExactTreeOutput::ObjectIds => "ls-tree --object-only",
+        ExactTreeOutput::Long { .. } => "ls-tree --long",
     };
     check_exact_graph_query_environment()?;
     let repo = native_repository(Some(start))?;
@@ -2375,6 +2378,7 @@ fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput) -> Result<()>
     let entries = parse_tree_with_format(&object.contents, repo.object_format())
         .map_err(|error| anyhow!("{}", error))?;
     let mut output = Text::new();
+    let mut blob_budget = mrml_git::MAX_DIFF_OUTPUT;
     for entry in &entries {
         let kind = match entry.mode {
             0o40000 => "tree",
@@ -2390,6 +2394,27 @@ fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput) -> Result<()>
             ),
             ExactTreeOutput::NamesNul => (Text::new(), entry.name.as_str(), '\0'),
             ExactTreeOutput::ObjectIds => (format!("{}", entry.id), "", '\n'),
+            ExactTreeOutput::Long { nul } => {
+                if !nul && !entry.name.bytes().all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'"' | b'\\')) {
+                    return Err(anyhow!("ls-tree --long requires -z for names needing quoting"));
+                }
+                let size = if kind == "tree" {
+                    format!("{:>7}", "-")
+                } else {
+                    let blob = repo.read_object(entry.id).map_err(|error| anyhow!("{}", error))?;
+                    if blob.kind != mrml_git::ObjectKind::Blob {
+                        return Err(anyhow!("ls-tree file entry requires a blob object"));
+                    }
+                    blob_budget = blob_budget.checked_sub(blob.contents.len())
+                        .ok_or_else(|| anyhow!("ls-tree blob sizes exceed listing bounds"))?;
+                    format!("{:>7}", blob.contents.len())
+                };
+                (
+                    format!("{:06o} {kind} {} {size}\t", entry.mode, entry.id),
+                    entry.name.as_str(),
+                    if nul { '\0' } else { '\n' },
+                )
+            }
         };
         if prefix.len() + name.len() + 1
             > mrml_git::MAX_DIFF_OUTPUT.saturating_sub(output.len())
@@ -4114,6 +4139,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "ls-tree" if matches!(tail, [names, nul, _] if names == "--name-only" && nul == "-z") => {
             list_exact_tree(repository.unwrap_or("."), &tail[2], ExactTreeOutput::NamesNul)
+        }
+        "ls-tree" if matches!(tail,
+            [long, _] | [long, _, _] if matches!(long.as_str(), "--long" | "-l")
+        ) || matches!(tail, [nul, long, _] if nul == "-z" && matches!(long.as_str(), "--long" | "-l")) => {
+            let (id, nul) = match tail {
+                [_, id] => (id, false),
+                [first, second, id] if first == "-z" || second == "-z" => (id, true),
+                _ => return Err(anyhow!("expected ls-tree --long [-z] FULL_TREE_ID")),
+            };
+            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Long { nul })
         }
         "ls-tree" if matches!(tail, [flag, _] if flag == "--object-only") => {
             list_exact_tree(repository.unwrap_or("."), &tail[1], ExactTreeOutput::ObjectIds)

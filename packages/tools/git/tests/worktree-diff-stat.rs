@@ -2681,6 +2681,69 @@ fn quoted_tree_name_fixture(stock: &Path, native: &Path, root: &Path, format: &s
     println!("{format}: quoted text and literal NUL tree listings match stock; metadata unchanged");
 }
 
+fn exact_tree_long_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    fs::create_dir_all(primary.join("dir")).unwrap();
+    let git = |args: &[&str]| checked(run(stock, &primary, &scope, args));
+    let git_id = |args: &[&str]| String::from_utf8(git(args)).unwrap().trim_end().to_owned();
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&["config", "--local", "core.autocrlf", "false"]);
+    for (name, bytes) in [
+        ("a file", &b"one\n"[..]),
+        ("binary", &b"a\0b"[..]),
+        ("dir/caf\u{e9}", &b"one\n"[..]),
+        ("empty", &b""[..]),
+        ("exec", &b"run me\n"[..]),
+    ] {
+        fs::write(primary.join(name), bytes).unwrap();
+    }
+    git(&["add", "--", "."]);
+    git(&["update-index", "--chmod=+x", "--", "exec"]);
+    checked(command(stock, &primary, &scope, &["commit", "-qm", "Fixture"])
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output().unwrap());
+
+    let tree = git_id(&["rev-parse", "HEAD^{tree}"]);
+    let child = git_id(&["rev-parse", "HEAD:dir"]);
+    let empty = checked(command(stock, &primary, &scope, &["mktree"])
+        .stdin(std::process::Stdio::null()).output().unwrap());
+    let empty = std::str::from_utf8(&empty).unwrap().trim_end();
+    let one = git_id(&["rev-parse", "HEAD:a file"]);
+    let binary = git_id(&["rev-parse", "HEAD:binary"]);
+    let empty_blob = git_id(&["rev-parse", "HEAD:empty"]);
+    let exec = git_id(&["rev-parse", "HEAD:exec"]);
+    let text = format!(
+        "100644 blob {one}       4\ta file\n100644 blob {binary}       3\tbinary\n\
+         040000 tree {child}       -\tdir\n100644 blob {empty_blob}       0\tempty\n\
+         100755 blob {exec}       7\texec\n"
+    );
+    let nul = text.replace('\n', "\0");
+    let child_nul = format!("100644 blob {one}       4\tcaf\u{e9}\0");
+    let before = ref_inventory_snapshot(&scope);
+    for (cwd, args, expected) in [
+        (&primary, &["ls-tree", "--long", &tree][..], text.as_bytes()),
+        (&primary, &["ls-tree", "-l", &tree][..], text.as_bytes()),
+        (&scope, &["-C", "primary", "ls-tree", "--long", &tree][..], text.as_bytes()),
+        (&primary, &["ls-tree", "-l", "-z", &tree][..], nul.as_bytes()),
+        (&primary, &["ls-tree", "-z", "--long", &child][..], child_nul.as_bytes()),
+        (&primary, &["ls-tree", "--long", empty][..], &b""[..]),
+        (&primary, &["ls-tree", "--long", "-z", empty][..], &b""[..]),
+    ] {
+        for exe in [stock, native] {
+            let result = run(exe, cwd, &scope, args);
+            assert_eq!(result.status.code(), Some(0), "{format}: {args:?}: {result:?}");
+            assert_eq!(result.stdout, expected, "{format}: {args:?}");
+            assert!(result.stderr.is_empty(), "{result:?}");
+        }
+    }
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 7 long ls-tree stock comparisons; metadata unchanged");
+}
+
 fn exact_tree_nul_fixture(
     stock: &Path, native: &Path, root: &Path, format: &str, mode: &str,
 ) {
@@ -3499,7 +3562,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -3508,7 +3571,11 @@ fn main() {
             if mode == "--ls-tree-quoted-text" {
                 quoted_tree_name_fixture(stock, native, root, format);
             } else {
-                exact_tree_nul_fixture(stock, native, root, format, mode.to_str().unwrap());
+                if mode == "--ls-tree-long" {
+                    exact_tree_long_fixture(stock, native, root, format);
+                } else {
+                    exact_tree_nul_fixture(stock, native, root, format, mode.to_str().unwrap());
+                }
             }
         }
         return;

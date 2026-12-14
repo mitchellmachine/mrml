@@ -494,6 +494,14 @@ Use `mrml-git ls-tree --object-only FULL_TREE_ID` for full object IDs,
 one per direct entry in the same order, each followed by LF. Repeated
 IDs are preserved. This form accepts no additional output flags.
 
+Use `mrml-git ls-tree --long FULL_TREE_ID` or `-l` to add a
+right-aligned byte size to each file row and a dash to each subtree
+row. This form reads local file blobs with a 16 MiB total decoded
+byte limit. Text output accepts printable ASCII names that need no
+quoting, including spaces. Add a separate `-z` before or after the
+long flag for literal UTF-8 names and NUL terminators. Other output
+selectors and custom formatting cannot be combined with this form.
+
 These forms accept trees up to 1 MiB. Commit and tag IDs, abbreviated
 IDs, ref names, links, submodules, nested working directories, pathspecs
 and recursive combinations are outside this profile. Existing text
