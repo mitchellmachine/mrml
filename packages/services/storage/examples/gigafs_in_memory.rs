@@ -217,6 +217,43 @@ mod tests {
     }
 
     #[test]
+    fn picker_rejects_cached_selection_after_view_retirement() {
+        let mut model = GigaFsNestedModel::<2, 1>::new(VolumeId::new([88; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view_name = name("inbox");
+        let child_name = name("Draft");
+        let view = model.create(root, view_name, directory).unwrap();
+        let selected = model.create(view, child_name, file).unwrap();
+        let mut cached = [(view_name, root, directory)];
+        assert_eq!(model.enumerate_page_typed(view, None, &mut cached), Ok((1, None)));
+        assert_eq!(
+            selections_in_displayed_page(&model, view, &[selected], &cached),
+            Ok(Some([Some(selected)]))
+        );
+
+        model.remove_empty_file(view, child_name, selected).unwrap();
+        model.retire_empty_directory(root, view_name, view).unwrap();
+        let current_view = model.create(root, view_name, directory).unwrap();
+        let replacement = model.create(current_view, child_name, file).unwrap();
+        assert_ne!(current_view, view);
+        assert_ne!(replacement, selected);
+        assert_eq!(
+            selections_in_displayed_page(&model, view, &[selected], &cached),
+            Err(mrml_storage::DirectoryError::WrongDirectory.into())
+        );
+
+        let mut displayed = cached;
+        assert_eq!(model.enumerate_page_typed(current_view, None, &mut displayed), Ok((1, None)));
+        assert_eq!(displayed, [(child_name, replacement, file)]);
+        assert_eq!(
+            selections_in_displayed_page(&model, current_view, &[selected, replacement], &displayed),
+            Ok(Some([None, Some(replacement)]))
+        );
+    }
+
+    #[test]
     fn picker_refreshes_multiple_bindings_in_request_order_with_one_view_walk() {
         let mut model = GigaFsNestedModel::<5, 2>::new(VolumeId::new([85; 16]).unwrap()).unwrap();
         let root = model.root();
