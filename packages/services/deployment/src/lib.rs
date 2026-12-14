@@ -11,20 +11,21 @@ use core::array;
 
 use mrml_crypto::Sha3_256;
 use mrml_kernel::{
-    ActivatedReleaseTotalMicrovmInventory, Capability, CapabilitySpace, ObjectId,
-    ReleaseInventoryError, Rights, RuntimeDomainAssignmentPlan,
+    bind_verified_application_image, ActivatedReleaseTotalMicrovmInventory,
+    ApplicationArtifactBindingError, Capability, CapabilitySpace, ObjectId, ReleaseInventoryError,
+    Rights, RuntimeDomainAssignmentPlan, VerifiedApplicationImage, VerifiedArtifact,
 };
 use mrml_package_format::{
-    ActivatedSystemGeneration, ActivatedSystemGenerationError, ActivatedSystemRelease,
-    InterfaceCatalogError, InterfaceCatalogView, MAX_SYSTEM_RELEASE_BYTES,
+    parse_system_release, ActivatedSystemGeneration, ActivatedSystemGenerationError,
+    ActivatedSystemRelease, InterfaceCatalogError, InterfaceCatalogView,
     SystemGenerationDecodeError, SystemGenerationView, SystemReleaseError, SystemReleaseIdentity,
-    parse_system_release,
+    MAX_SYSTEM_RELEASE_BYTES,
 };
 use mrml_storage::{
     ExtentMap, FileMetadata, FileReadBackend, FileReadError, FileState, FileWriteBackend,
-    FileWriteCommitError, FileWriteError, MAX_FILE_READ_BYTES, MetadataPointer, PreparedFileWrite,
+    FileWriteCommitError, FileWriteError, MetadataPointer, PreparedFileWrite,
     StorageAuthorityTable, StorageHandle, StoragePrincipal, StorageTransaction, TransactionError,
-    TransactionReceipt,
+    TransactionReceipt, MAX_FILE_READ_BYTES,
 };
 
 pub const DEPLOYMENT_CHECKPOINT_BYTES: usize = 424;
@@ -35,6 +36,59 @@ const LEGACY_DEPLOYMENT_CHECKPOINT_VERSION: u16 = 2;
 const DEPLOYMENT_CHECKPOINT_MAGIC: [u8; 8] = *b"MRMLDA3\0";
 const DEPLOYMENT_CHECKPOINT_VERSION: u16 = 3;
 const DEPLOYMENT_RECOVERY_STATE_MAGIC: [u8; 16] = *b"MRML-DEPLSTATE2\0";
+
+/// A read-only member of the exact release currently selected by Deployment.
+/// The ApplicationImage role comes from the separately verified artifact, not
+/// from a package name. This value owns no file bytes, READ grant, or launch
+/// permission and cannot establish which artifact file version is retained.
+pub struct PreparedApplicationMember<'a> {
+    package_id: &'a str,
+    image: VerifiedApplicationImage,
+    inspect: Capability,
+    active: ActivatedSystemRelease,
+}
+
+impl<'a> PreparedApplicationMember<'a> {
+    /// Refuses a replaced release or withdrawn inspection capability before
+    /// describing the member to a consumer.
+    pub fn seal<const CANDIDATES: usize, const CAPS: usize>(
+        self,
+        service: &DeploymentService<CANDIDATES>,
+        capabilities: &CapabilitySpace<CAPS>,
+    ) -> Result<SelectedApplicationMember<'a>, DeploymentError> {
+        service.authorize(capabilities, self.inspect, Rights::READ)?;
+        if service.active_release != Some(self.active) {
+            return Err(DeploymentError::StaleActiveGeneration);
+        }
+        Ok(SelectedApplicationMember {
+            package_id: self.package_id,
+            image: self.image,
+            active: self.active,
+        })
+    }
+}
+
+/// Non-authorizing signed catalog identity. Any later byte loan must obtain
+/// independent file-version and Storage READ custody from its actual owner.
+pub struct SelectedApplicationMember<'a> {
+    package_id: &'a str,
+    image: VerifiedApplicationImage,
+    active: ActivatedSystemRelease,
+}
+
+impl<'a> SelectedApplicationMember<'a> {
+    pub const fn package_id(&self) -> &'a str {
+        self.package_id
+    }
+
+    pub const fn image(&self) -> &VerifiedApplicationImage {
+        &self.image
+    }
+
+    pub const fn active_release(&self) -> ActivatedSystemRelease {
+        self.active
+    }
+}
 
 /// A capability-derived assignment transaction bound to the activated release
 /// observed at preparation. Sealing rechecks both the exact inspection handle
@@ -450,6 +504,46 @@ impl<const CANDIDATES: usize> DeploymentService<CANDIDATES> {
         })
     }
 
+    /// Reads only application member identity from a complete signed release.
+    /// The caller must independently select the artifact's verification root;
+    /// neither this record nor its seal authorizes a Storage file or execution.
+    pub fn begin_application_member<'a, const CAPS: usize>(
+        &self,
+        capabilities: &CapabilitySpace<CAPS>,
+        inspect: Capability,
+        release_bytes: &'a [u8],
+        package_id: &str,
+        artifact: &VerifiedArtifact,
+    ) -> Result<PreparedApplicationMember<'a>, DeploymentError> {
+        self.authorize(capabilities, inspect, Rights::READ)?;
+        let active = self
+            .active_release
+            .ok_or(DeploymentError::MissingActiveRelease)?;
+        let release =
+            parse_system_release(release_bytes).map_err(DeploymentError::InvalidSystemRelease)?;
+        if release.identity() != active.release()
+            || release.generation().digest() != *active.generation().generation_digest()
+        {
+            return Err(DeploymentError::StaleActiveGeneration);
+        }
+        let package =
+            release
+                .generation()
+                .package(package_id)
+                .ok_or(DeploymentError::ApplicationMember(
+                    ApplicationArtifactBindingError::PackageAbsent,
+                ))?;
+        let image =
+            bind_verified_application_image(package.package_id(), release.generation(), artifact)
+                .map_err(DeploymentError::ApplicationMember)?;
+        Ok(PreparedApplicationMember {
+            package_id: package.package_id(),
+            image,
+            inspect,
+            active,
+        })
+    }
+
     /// Reads the exact activated release source through storage authority and
     /// begins complete runtime assignment from those verified bytes. Deployment
     /// authority is checked before storage access. Reads are bounded and may be
@@ -576,6 +670,7 @@ pub enum DeploymentError {
     InvalidActivation(ActivatedSystemGenerationError),
     MissingActiveRelease,
     ReleaseInventory(ReleaseInventoryError),
+    ApplicationMember(ApplicationArtifactBindingError),
     InvalidCheckpoint,
     InvalidRecoveryState,
 }
@@ -1762,15 +1857,16 @@ const fn all_zero(value: &[u8; 64]) -> bool {
 mod tests {
     use super::*;
     use mrml_crypto::{
-        LAMPORT_PRIVATE_KEY_BYTES, LAMPORT_PUBLIC_KEY_BYTES, LAMPORT_SIGNATURE_BYTES,
+        lamport_public_key, lamport_sign, Sha3_512, LAMPORT_PRIVATE_KEY_BYTES,
+        LAMPORT_PUBLIC_KEY_BYTES, LAMPORT_SIGNATURE_BYTES,
     };
     use mrml_package_format::{
+        encode_interface_catalog, encode_runtime_inventory, encode_system_generation,
+        encode_system_release, encode_system_release_with_runtime_inventory,
         ComponentInterfaceProvider, ComponentInterfaceRequirement, ComponentProviderForms,
         RuntimeInventoryRecord, RuntimeIsolationClass, RuntimeIsolationPlacement,
-        SYSTEM_RELEASE_HEADER_BYTES, SYSTEM_RELEASE_RUNTIME_HEADER_BYTES,
-        SystemGenerationDigestRecord, encode_interface_catalog, encode_runtime_inventory,
-        encode_system_generation, encode_system_release,
-        encode_system_release_with_runtime_inventory,
+        SystemGenerationDigestRecord, SYSTEM_RELEASE_HEADER_BYTES,
+        SYSTEM_RELEASE_RUNTIME_HEADER_BYTES,
     };
     use mrml_storage::{
         CowMetadataImage, CowMetadataWrite, CowPublicationBackend, CowPublicationPlan,
@@ -2150,22 +2246,25 @@ mod tests {
         }
     }
 
-    fn signed_runtime_candidate() -> (
+    fn signed_runtime_candidate_with_digest(
+        package_id: &str,
+        artifact_digest: [u8; 64],
+        private: &[u8; LAMPORT_PRIVATE_KEY_BYTES],
+    ) -> (
         GenerationCandidate,
         SystemReleaseIdentity,
         [u8; TEST_RUNTIME_RELEASE_BYTES],
         usize,
     ) {
-        let artifact_digest = [0x2f; 64];
         let records = [SystemGenerationDigestRecord {
-            package_id: "org.mrml.zstd",
+            package_id,
             version: 3,
             artifact_digest: &artifact_digest,
         }];
         let mut generation = [0; 128];
         let generation_length = encode_system_generation(7, &records, &mut generation).unwrap();
         let provider = ComponentInterfaceProvider::exact(
-            "org.mrml.zstd",
+            package_id,
             "org.mrml.interface.compression.zstd",
             3,
             [0x6a; 32],
@@ -2173,7 +2272,7 @@ mod tests {
         )
         .unwrap();
         let requirement = ComponentInterfaceRequirement::exact(
-            "org.mrml.zstd",
+            package_id,
             "org.mrml.interface.compression.zstd",
             3,
             [0x6a; 32],
@@ -2183,7 +2282,7 @@ mod tests {
         let catalog_length =
             encode_interface_catalog(7, &[requirement], &[provider], &mut catalog).unwrap();
         let runtime_record = RuntimeInventoryRecord {
-            package_id: "org.mrml.zstd",
+            package_id,
             version: 3,
             artifact_digest: &artifact_digest,
             class: RuntimeIsolationClass::MicrovmEligible,
@@ -2197,13 +2296,12 @@ mod tests {
         };
         let mut runtime = [0; 256];
         let runtime_length = encode_runtime_inventory(7, &[runtime_record], &mut runtime).unwrap();
-        let private = [0x5a; LAMPORT_PRIVATE_KEY_BYTES];
         let mut release = [0; TEST_RUNTIME_RELEASE_BYTES];
         let release_length = encode_system_release_with_runtime_inventory(
             &generation[..generation_length],
             &catalog[..catalog_length],
             &runtime[..runtime_length],
-            &private,
+            private,
             &mut release,
         )
         .unwrap();
@@ -2216,6 +2314,117 @@ mod tests {
         )
         .unwrap();
         (candidate, parsed.identity(), release, release_length)
+    }
+
+    fn signed_runtime_candidate() -> (
+        GenerationCandidate,
+        SystemReleaseIdentity,
+        [u8; TEST_RUNTIME_RELEASE_BYTES],
+        usize,
+    ) {
+        signed_runtime_candidate_with_digest(
+            "org.mrml.zstd",
+            [0x2f; 64],
+            &[0x5a; LAMPORT_PRIVATE_KEY_BYTES],
+        )
+    }
+
+    #[test]
+    fn current_application_member_is_read_only_and_expires_with_owner_selection() {
+        use mrml_kernel::{artifact_statement, ArtifactKind, TrustRoot};
+
+        let image_bytes = b"inert-application-data";
+        let image_digest = Sha3_512::digest(image_bytes);
+        let private = [0x39; LAMPORT_PRIVATE_KEY_BYTES];
+        let mut public = [0; LAMPORT_PUBLIC_KEY_BYTES];
+        lamport_public_key(&private, &mut public).unwrap();
+        let mut signature = [0; LAMPORT_SIGNATURE_BYTES];
+        lamport_sign(
+            &private,
+            &artifact_statement(
+                ArtifactKind::ApplicationImage,
+                3,
+                image_bytes.len() as u64,
+                image_digest,
+            ),
+            &mut signature,
+        )
+        .unwrap();
+        let verified = TrustRoot::new(ArtifactKind::ApplicationImage, Sha3_512::digest(&public), 3)
+            .verify(3, image_bytes, &public, &signature)
+            .unwrap();
+        let (candidate, _, release, release_length) = signed_runtime_candidate_with_digest(
+            "org.mrml.app.fixture",
+            image_digest,
+            &[0x3a; LAMPORT_PRIVATE_KEY_BYTES],
+        );
+        let (capabilities, control, inspect) = authority();
+        let mut service = DeploymentService::<1>::new(ObjectId(0x4445_504c_4f59)).unwrap();
+        let id = service.stage(&capabilities, control, candidate).unwrap();
+        let prepared = service
+            .prepare_activation(&capabilities, control, id, None)
+            .unwrap();
+        service
+            .commit_activation(&capabilities, control, prepared)
+            .unwrap();
+
+        let member = service
+            .begin_application_member(
+                &capabilities,
+                inspect,
+                &release[..release_length],
+                "org.mrml.app.fixture",
+                &verified,
+            )
+            .unwrap();
+        let selected = member.seal(&service, &capabilities).unwrap();
+        assert_eq!(selected.package_id(), "org.mrml.app.fixture");
+        assert_eq!(selected.image().artifact_digest(), image_digest);
+        assert_eq!(
+            selected.active_release(),
+            service
+                .active_release(&capabilities, inspect)
+                .unwrap()
+                .unwrap()
+        );
+
+        let pending = service
+            .begin_application_member(
+                &capabilities,
+                inspect,
+                &release[..release_length],
+                "org.mrml.app.fixture",
+                &verified,
+            )
+            .unwrap();
+        let next = GenerationCandidate::new(8, [0x48; 64], [0x49; 64], 0x701, 3).unwrap();
+        let next_id = service.stage(&capabilities, control, next).unwrap();
+        let expected = service.active(&capabilities, inspect).unwrap().unwrap();
+        let next_prepared = service
+            .prepare_activation(
+                &capabilities,
+                control,
+                next_id,
+                Some((expected.generation(), expected.activation_sequence())),
+            )
+            .unwrap();
+        service
+            .commit_activation(&capabilities, control, next_prepared)
+            .unwrap();
+        assert!(matches!(
+            pending.seal(&service, &capabilities),
+            Err(DeploymentError::StaleActiveGeneration)
+        ));
+        assert!(matches!(
+            service.begin_application_member(
+                &capabilities,
+                inspect,
+                &release[..release_length],
+                "org.mrml.app.fixture",
+                &verified
+            ),
+            Err(DeploymentError::MissingActiveRelease)
+        ));
     }
 
     #[test]

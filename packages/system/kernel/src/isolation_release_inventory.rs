@@ -5,9 +5,10 @@ use mrml_package_format::{
 };
 
 use crate::{
-    ArtifactKind, HostSubstrateReason, IsolationPlacement, IsolationServiceSpec, ObjectId,
-    TotalMicrovmClass, TotalMicrovmInventoryEntry, VerifiedExecutable,
-    TotalMicrovmRuntimeError, isolation_total_runtime::TotalMicrovmInventory,
+    ArtifactKind, HostSubstrateReason, IsolationApplicationSpec, IsolationPlacement,
+    IsolationServiceSpec, ObjectId, TotalMicrovmClass, TotalMicrovmInventoryEntry,
+    TotalMicrovmRuntimeError, VerifiedApplicationImage, VerifiedExecutable,
+    isolation_total_runtime::TotalMicrovmInventory,
 };
 
 /// Policy-selected package-to-domain assignment for a complete authenticated
@@ -609,15 +610,55 @@ impl<const N: usize> ActivatedReleaseTotalMicrovmInventory<N> {
         };
         package_id != service_package
             && spec.domain() != service.domain()
-            && spec.system_generation() == self.system_generation()
-            && spec.policy_generation() == self.policy_generation()
-            && spec.placement() == IsolationPlacement::Microvm
             && artifact.kind() == ArtifactKind::ApplicationImage
-            && artifact.version() == spec.application_generation()
-            && artifact.digest() == &spec.application_artifact()
-            && permitted(self.eligible_package_slot(spec.domain(), package_id, executable))
+            && self.matches_application_record(
+                spec,
+                package_id,
+                artifact.version(),
+                artifact.digest(),
+            )
             && service_image.artifact().version() == service.provider_generation()
             && permitted(self.service_package_slot(service, service_package, service_image))
+    }
+
+    /// Matches an independently verified application identity to this sealed
+    /// assignment and the caller's exact selected activation. A later owner
+    /// must still confirm that the selection is current. This check does not
+    /// lend image bytes or authorize a domain, projection, or guest launch.
+    pub fn matches_sealed_application_identity(
+        &self,
+        selected: ActivatedSystemRelease,
+        spec: IsolationApplicationSpec,
+        package_id: &str,
+        image: VerifiedApplicationImage,
+    ) -> bool {
+        let digest = image.artifact_digest();
+        selected == self.active_release()
+            && image.system_generation() == self.system_generation()
+            && self.matches_application_record(
+                spec,
+                package_id,
+                image.application_generation(),
+                &digest,
+            )
+    }
+
+    fn matches_application_record(
+        &self,
+        spec: IsolationApplicationSpec,
+        package_id: &str,
+        version: u64,
+        digest: &[u8; 64],
+    ) -> bool {
+        spec.system_generation() == self.system_generation()
+            && spec.policy_generation() == self.policy_generation()
+            && spec.placement() == IsolationPlacement::Microvm
+            && version == spec.application_generation()
+            && digest == &spec.application_artifact()
+            && self
+                .eligible_package_identity_slot(spec.domain(), package_id, version, digest)
+                .and_then(|slot| self.release.packages[slot])
+                .is_some_and(|record| record.permits_microvm)
     }
 
     fn eligible_package_slot(
@@ -627,14 +668,29 @@ impl<const N: usize> ActivatedReleaseTotalMicrovmInventory<N> {
         executable: &VerifiedExecutable<'_>,
     ) -> Option<usize> {
         let artifact = executable.artifact();
+        self.eligible_package_identity_slot(
+            domain,
+            package_id,
+            artifact.version(),
+            artifact.digest(),
+        )
+    }
+
+    fn eligible_package_identity_slot(
+        &self,
+        domain: ObjectId,
+        package_id: &str,
+        version: u64,
+        digest: &[u8; 64],
+    ) -> Option<usize> {
         let name_digest = Sha3_256::digest(package_id.as_bytes());
         self.release.packages.iter().position(|package| {
             package.as_ref().is_some_and(|package| {
                 package.name_digest == name_digest
                     && package.domain == domain
                     && package.class == TotalMicrovmClass::MicrovmEligible
-                    && package.version == artifact.version()
-                    && &package.artifact_digest == artifact.digest()
+                    && package.version == version
+                    && &package.artifact_digest == digest
             })
         })
     }
@@ -847,14 +903,19 @@ pub fn total_inventory_from_system_release_assignments<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mrml_crypto::{LAMPORT_PRIVATE_KEY_BYTES, LAMPORT_PUBLIC_KEY_BYTES, lamport_public_key};
-use mrml_package_format::{
+    use mrml_crypto::{
+        LAMPORT_PRIVATE_KEY_BYTES, LAMPORT_PUBLIC_KEY_BYTES, LAMPORT_SIGNATURE_BYTES, Sha3_512,
+        lamport_public_key, lamport_sign,
+    };
+    use mrml_package_format::{
         ComponentInterfaceProvider, ComponentInterfaceRequirement, ComponentProviderForms,
         MAX_SYSTEM_RELEASE_BYTES, RuntimeInventoryRecord, RuntimeIsolationPlacement,
         SystemGenerationDigestRecord, encode_interface_catalog, encode_runtime_inventory,
         encode_system_generation, encode_system_release,
         encode_system_release_with_runtime_inventory,
     };
+
+    use crate::{TrustRoot, artifact_statement, bind_verified_application_image};
 
     const POLICY: u64 = 19;
 
@@ -877,16 +938,38 @@ use mrml_package_format::{
         reason: &str,
     ) -> ([u8; MAX_SYSTEM_RELEASE_BYTES], usize, [u8; 64]) {
         let digest = [0x41; 64];
+        build_release_member(
+            include_runtime,
+            runtime_generation,
+            class,
+            reason,
+            "org.mrml.service.config",
+            5,
+            &digest,
+            0x67,
+        )
+    }
+
+    fn build_release_member(
+        include_runtime: bool,
+        runtime_generation: u64,
+        class: RuntimeIsolationClass,
+        reason: &str,
+        package_id: &str,
+        version: u64,
+        digest: &[u8; 64],
+        signing_seed: u8,
+    ) -> ([u8; MAX_SYSTEM_RELEASE_BYTES], usize, [u8; 64]) {
         let generation_record = SystemGenerationDigestRecord {
-            package_id: "org.mrml.service.config",
-            version: 5,
-            artifact_digest: &digest,
+            package_id,
+            version,
+            artifact_digest: digest,
         };
         let mut generation = [0; 160];
         let generation_length =
             encode_system_generation(13, &[generation_record], &mut generation).unwrap();
         let provider = ComponentInterfaceProvider::exact(
-            "org.mrml.service.config",
+            package_id,
             "org.mrml.interface.config",
             1,
             [0x52; 32],
@@ -894,7 +977,7 @@ use mrml_package_format::{
         )
         .unwrap();
         let requirement = ComponentInterfaceRequirement::exact(
-            "org.mrml.service.config",
+            package_id,
             "org.mrml.interface.config",
             1,
             [0x52; 32],
@@ -917,9 +1000,9 @@ use mrml_package_format::{
                 )
             };
         let runtime_record = RuntimeInventoryRecord {
-            package_id: "org.mrml.service.config",
-            version: 5,
-            artifact_digest: &digest,
+            package_id,
+            version,
+            artifact_digest: digest,
             class,
             must_run: true,
             preferred,
@@ -931,7 +1014,7 @@ use mrml_package_format::{
         let mut runtime = [0; 256];
         let runtime_length =
             encode_runtime_inventory(runtime_generation, &[runtime_record], &mut runtime).unwrap();
-        let private = [0x67; LAMPORT_PRIVATE_KEY_BYTES];
+        let private = [signing_seed; LAMPORT_PRIVATE_KEY_BYTES];
         let mut public = [0; LAMPORT_PUBLIC_KEY_BYTES];
         lamport_public_key(&private, &mut public).unwrap();
         let key_id = mrml_crypto::Sha3_512::digest(&public);
@@ -1096,6 +1179,111 @@ use mrml_package_format::{
         assert_eq!(bound.system_generation(), 13);
         assert_eq!(bound.policy_generation(), POLICY);
         assert_eq!(bound.release().signer(), &key_id);
+    }
+
+    #[test]
+    fn sealed_assignment_matches_verified_application_only_for_selected_activation() {
+        const PACKAGE: &str = "org.mrml.app.console";
+        let payload = b"disposable-application-identity";
+        let private = [0x6b; LAMPORT_PRIVATE_KEY_BYTES];
+        let mut public = [0; LAMPORT_PUBLIC_KEY_BYTES];
+        lamport_public_key(&private, &mut public).unwrap();
+        let digest = Sha3_512::digest(payload);
+        let statement = artifact_statement(
+            ArtifactKind::ApplicationImage,
+            7,
+            payload.len() as u64,
+            digest,
+        );
+        let mut signature = [0; LAMPORT_SIGNATURE_BYTES];
+        lamport_sign(&private, &statement, &mut signature).unwrap();
+        let artifact = TrustRoot::new(
+            ArtifactKind::ApplicationImage,
+            Sha3_512::digest(&public),
+            7,
+        )
+        .verify(7, payload, &public, &signature)
+        .unwrap();
+
+        let (release, length, key_id) = build_release_member(
+            true,
+            13,
+            RuntimeIsolationClass::MicrovmEligible,
+            "",
+            PACKAGE,
+            7,
+            artifact.digest(),
+            0x69,
+        );
+        let parsed = parse_system_release(&release[..length]).unwrap();
+        let image =
+            bind_verified_application_image(PACKAGE, parsed.generation(), &artifact).unwrap();
+        let generation = ActivatedSystemGeneration::new(
+            13,
+            parsed.generation().digest(),
+            parsed.interface_catalog().digest(),
+            7,
+            0x5155,
+            3,
+        )
+        .unwrap();
+        let active = ActivatedSystemRelease::new(generation, parsed.identity());
+        let domain = ObjectId(0x700);
+        let mut plan =
+            RuntimeDomainAssignmentPlan::<1>::new(&release[..length], &key_id, active, POLICY)
+                .unwrap();
+        plan.assign(PACKAGE, domain).unwrap();
+        let inventory = plan.seal().unwrap();
+        let spec = image
+            .route_spec(domain, ObjectId(0x701), POLICY, IsolationPlacement::Microvm)
+            .unwrap();
+        assert!(inventory.matches_sealed_application_identity(active, spec, PACKAGE, image));
+        assert!(!inventory.matches_sealed_application_identity(
+            active,
+            spec,
+            "org.mrml.app.other",
+            image
+        ));
+
+        let stale_generation = ActivatedSystemGeneration::new(
+            13,
+            parsed.generation().digest(),
+            parsed.interface_catalog().digest(),
+            8,
+            0x5155,
+            3,
+        )
+        .unwrap();
+        let stale = ActivatedSystemRelease::new(stale_generation, parsed.identity());
+        assert!(!inventory.matches_sealed_application_identity(stale, spec, PACKAGE, image));
+        let wrong_domain = image
+            .route_spec(
+                ObjectId(0x702),
+                ObjectId(0x701),
+                POLICY,
+                IsolationPlacement::Microvm,
+            )
+            .unwrap();
+        assert!(!inventory.matches_sealed_application_identity(
+            active,
+            wrong_domain,
+            PACKAGE,
+            image
+        ));
+        let wrong_policy = image
+            .route_spec(
+                domain,
+                ObjectId(0x701),
+                POLICY + 1,
+                IsolationPlacement::Microvm,
+            )
+            .unwrap();
+        assert!(!inventory.matches_sealed_application_identity(
+            active,
+            wrong_policy,
+            PACKAGE,
+            image
+        ));
     }
 
     #[test]

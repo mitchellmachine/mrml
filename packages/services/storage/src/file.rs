@@ -1317,12 +1317,20 @@ pub(crate) mod tests {
     #[test]
     fn prepared_write_publishes_only_through_matching_metadata_plan() {
         let (state, mut data_backend) = state();
-        let mut authority = StorageAuthorityTable::<1>::new();
+        let mut authority = StorageAuthorityTable::<2>::new();
         let write = authority
             .insert(
                 object(7),
                 StorageObjectKind::File,
                 StorageRights::WRITE,
+                principal(),
+            )
+            .unwrap();
+        let read = authority
+            .insert(
+                object(7),
+                StorageObjectKind::File,
+                StorageRights::READ,
                 principal(),
             )
             .unwrap();
@@ -1382,6 +1390,70 @@ pub(crate) mod tests {
             (4, state.length())
         );
         assert_eq!((publication.verified, publication.replaced), (4, 1));
+
+        // Publication keeps the predecessor COW snapshot alive. The original
+        // READ grant still reaches it until its actual owner revokes that
+        // grant; the new file generation does not retire old readers by name.
+        let mut predecessor = [0; 16];
+        let mut successor = [0; 16];
+        assert_eq!(
+            state
+                .read(
+                    &authority,
+                    read,
+                    principal(),
+                    4090,
+                    &mut predecessor,
+                    &mut data_backend,
+                )
+                .unwrap(),
+            16
+        );
+        assert_eq!(&predecessor[..6], &[b'A'; 6]);
+        assert_eq!(&predecessor[6..], &[0; 10]);
+        assert_eq!(
+            committed
+                .read(
+                    &authority,
+                    read,
+                    principal(),
+                    4090,
+                    &mut successor,
+                    &mut data_backend,
+                )
+                .unwrap(),
+            16
+        );
+        assert_eq!(successor, patch);
+        assert_eq!(authority.revoke(read, principal()), Ok(1));
+        let calls = data_backend.calls;
+        predecessor.fill(0xa5);
+        successor.fill(0xa5);
+        assert!(matches!(
+            state.read(
+                &authority,
+                read,
+                principal(),
+                4090,
+                &mut predecessor,
+                &mut data_backend,
+            ),
+            Err(FileReadError::Authority(_))
+        ));
+        assert!(matches!(
+            committed.read(
+                &authority,
+                read,
+                principal(),
+                4090,
+                &mut successor,
+                &mut data_backend,
+            ),
+            Err(FileReadError::Authority(_))
+        ));
+        assert_eq!(data_backend.calls, calls);
+        assert_eq!(predecessor, [0xa5; 16]);
+        assert_eq!(successor, [0xa5; 16]);
 
         let (next, next_metadata, metadata_pointer) = successor_map(&patch);
         let prepared = state

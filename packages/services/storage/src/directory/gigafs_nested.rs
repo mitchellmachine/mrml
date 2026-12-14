@@ -196,16 +196,11 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         }
 
         let mut edges = [(self.root, self.root, None); D];
-        let mut count = 0;
-        for parent in self.directories.iter().flatten() {
-            for entry in parent.entries.iter().flatten() {
-                if entry.kind() == StorageObjectKind::Directory {
-                    *edges.get_mut(count).ok_or(DirectoryError::InvalidState)? =
-                        (entry.object(), parent.object(), Some(entry));
-                    count += 1;
-                }
-            }
-        }
+        let count = self.collect_directory_edges(
+            &mut edges,
+            |parent, entry| (entry.object(), parent, Some(entry)),
+            |_| {},
+        )?;
         let edges = &mut edges[..count];
         edges.sort_unstable_by_key(|edge| edge.0);
 
@@ -492,7 +487,7 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         &self,
         moved: StorageObjectId,
         mut ancestor: StorageObjectId,
-        mut visit: impl FnMut(bool),
+        visit: impl FnMut(bool),
     ) -> Result<(), DirectoryError> {
         if ancestor == moved {
             return Err(DirectoryError::InvalidState);
@@ -501,22 +496,12 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
             return Ok(());
         }
 
-        // Collect live edges once. IDs can outgrow their directory slot indices.
         let mut edges = [(self.root, self.root); D];
-        let mut count = 0;
-        for slot in &self.directories {
-            visit(false);
-            if let Some(parent) = slot {
-                for entry in parent.entries.iter().flatten() {
-                    visit(true);
-                    if entry.kind() == StorageObjectKind::Directory {
-                        *edges.get_mut(count).ok_or(DirectoryError::InvalidState)? =
-                            (entry.object(), parent.object());
-                        count += 1;
-                    }
-                }
-            }
-        }
+        let count = self.collect_directory_edges(
+            &mut edges,
+            |parent, entry| (entry.object(), parent),
+            visit,
+        )?;
         let edges = &mut edges[..count];
         edges.sort_unstable_by_key(|&(child, _)| child);
         for _ in 0..D {
@@ -532,6 +517,30 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
             }
         }
         Err(DirectoryError::InvalidState)
+    }
+
+    // Callers supply their own scratch and keep only the fields they need.
+    fn collect_directory_edges<'a, T>(
+        &'a self,
+        edges: &mut [T; D],
+        project: impl Fn(StorageObjectId, &'a DirectoryEntry) -> T,
+        mut visit: impl FnMut(bool),
+    ) -> Result<usize, DirectoryError> {
+        let mut count = 0;
+        for slot in &self.directories {
+            visit(false);
+            if let Some(parent) = slot {
+                for entry in parent.entries.iter().flatten() {
+                    visit(true);
+                    if entry.kind() == StorageObjectKind::Directory {
+                        *edges.get_mut(count).ok_or(DirectoryError::InvalidState)? =
+                            project(parent.object(), entry);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        Ok(count)
     }
 
     /// Retires an empty synthetic directory and releases its directory slot.
