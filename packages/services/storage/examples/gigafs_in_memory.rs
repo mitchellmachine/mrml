@@ -3,8 +3,22 @@
 use core::ops::ControlFlow;
 
 use mrml_storage::{
-    GigaFsDepthCounts, GigaFsInventory, GigaFsNestedModel, StorageName, StorageObjectKind, VolumeId,
+    GigaFsDepthCounts, GigaFsInventory, GigaFsModelError, GigaFsNestedModel, StorageName,
+    StorageObjectId, StorageObjectKind, VolumeId,
 };
+
+/// Returns a focus candidate only if the current binding is in the displayed page.
+fn focus_in_displayed_page<const D: usize, const N: usize>(
+    model: &GigaFsNestedModel<D, N>,
+    view: StorageObjectId,
+    focus: StorageObjectId,
+    displayed: &[(StorageName, StorageObjectId, StorageObjectKind)],
+) -> Result<Option<StorageObjectId>, GigaFsModelError> {
+    let Some((parent, name, kind)) = model.locate_binding_in_view(view, focus)? else {
+        return Ok(None);
+    };
+    Ok((parent == view && displayed.contains(&(name, focus, kind))).then_some(focus))
+}
 
 fn main() {
     let volume = VolumeId::new([42; 16]).expect("a synthetic volume ID");
@@ -68,17 +82,50 @@ fn main() {
         )
         .unwrap();
     assert_eq!((written, has_more), (1, false));
+
+    // On refresh, start a new typed page for the caller's selected directory.
+    let mut page = [(label, root, StorageObjectKind::Directory)];
+    let (written, _) = namespace.enumerate_page_typed(archive, None, &mut page).unwrap();
+    let displayed = &page[..written];
+    assert_eq!(focus_in_displayed_page(&namespace, archive, draft, displayed), Ok(Some(draft)));
+    // The selected directory itself has no row in this page. On None, the
+    // caller may leave focus on its existing Refresh control.
+    assert_eq!(focus_in_displayed_page(&namespace, archive, archive, displayed), Ok(None));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mrml_storage::StorageObjectId;
 
     type NameMatch = (StorageObjectId, StorageObjectId, StorageObjectKind);
 
     fn name(value: &str) -> StorageName {
         StorageName::new(value).unwrap()
+    }
+
+    #[test]
+    fn picker_focus_requires_a_current_row_in_the_displayed_page() {
+        let mut model = GigaFsNestedModel::<2, 2>::new(VolumeId::new([79; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let view = model.create(root, name("view"), StorageObjectKind::Directory).unwrap();
+        let file = StorageObjectKind::File;
+        let first = model.create(view, name("Draft"), file).unwrap();
+        let second = model.create(view, name("Notes"), file).unwrap();
+
+        let mut page = [(name("unused"), root, file)];
+        let (written, cursor) = model.enumerate_page_typed(view, None, &mut page).unwrap();
+        let displayed = &page[..written];
+        assert_eq!(model.locate_binding_in_view(view, view), Ok(None));
+        assert_eq!(focus_in_displayed_page(&model, view, view, displayed), Ok(None));
+        assert_eq!(focus_in_displayed_page(&model, view, first, displayed), Ok(Some(first)));
+        assert_eq!(focus_in_displayed_page(&model, view, second, displayed), Ok(None));
+
+        // Reading the binding leaves the current page continuation usable.
+        let (written, _) = model.enumerate_page_typed(view, cursor, &mut page).unwrap();
+        assert_eq!(
+            focus_in_displayed_page(&model, view, second, &page[..written]),
+            Ok(Some(second))
+        );
     }
 
     #[test]

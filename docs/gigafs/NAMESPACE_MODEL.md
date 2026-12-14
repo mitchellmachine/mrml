@@ -252,17 +252,16 @@ For a paged picker, start with the preselected directory of the caller's
 authorized view. Save the focused row's ID and append only the returned
 prefix on load-more. A sibling-directory edit leaves that continuation
 usable. If an edit to the selected directory makes the continuation stale,
-leave the displayed rows alone until the user refreshes. Start the refresh
-without a continuation and restore focus only if the saved ID is in the
-new visible rows. Otherwise focus an existing control such as Refresh.
-A same-name row with a fresh ID does not match. The picker need only
-examine its visible rows and can keep the moved item's destination private.
+leave the displayed rows as they are until the caller refreshes. Start
+the refresh with no continuation and display only the newly written rows.
 
-Use typed pages when a caller needs to resume across interactions. Use
-the immutable visitor for a single synchronous pass or to return a value
-from a prefix with early stop. The visitor supplies no continuation between
-interactions. The synthetic picker fixture verifies the page and ID behavior.
-Actual focus and view authorization remain caller responsibilities.
+The example's focus helper uses locate_binding_in_view and checks for a
+current direct binding in those displayed rows. A live descendant on an
+undisplayed page and the selected root itself both yield no focus candidate.
+A same-name replacement also has a different ID. The caller can keep
+focus on an existing control such as Refresh when there is no candidate.
+The selected directory and stored ID describe the synthetic view and
+focus preference. Authorization remains with the caller.
 
 The remaining directory slot count covers the entire model, including
 the slot already occupied by the root. A parent can have free entry slots
