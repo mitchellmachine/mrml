@@ -17,7 +17,7 @@ fn find_name_matches<const D: usize, const N: usize>(
     wanted: StorageName,
     output: &mut [Option<NameMatch>],
 ) -> Result<usize, GigaFsModelError> {
-    scan_name_matches(namespace, view, max_depth, wanted, output, false)
+    scan_name_matches(namespace, view, max_depth, wanted, None, output, false)
         .map(|(written, _)| written)
 }
 
@@ -27,9 +27,10 @@ fn find_name_matches_with_completion<const D: usize, const N: usize>(
     view: StorageObjectId,
     max_depth: usize,
     wanted: StorageName,
+    kind_filter: Option<StorageObjectKind>,
     output: &mut [Option<NameMatch>],
 ) -> Result<(usize, bool), GigaFsModelError> {
-    scan_name_matches(namespace, view, max_depth, wanted, output, true)
+    scan_name_matches(namespace, view, max_depth, wanted, kind_filter, output, true)
 }
 
 fn scan_name_matches<const D: usize, const N: usize>(
@@ -37,6 +38,7 @@ fn scan_name_matches<const D: usize, const N: usize>(
     view: StorageObjectId,
     max_depth: usize,
     wanted: StorageName,
+    kind_filter: Option<StorageObjectKind>,
     output: &mut [Option<NameMatch>],
     check_for_more: bool,
 ) -> Result<(usize, bool), GigaFsModelError> {
@@ -46,7 +48,7 @@ fn scan_name_matches<const D: usize, const N: usize>(
 
     let mut written = 0;
     let completion = namespace.visit_subtree_until(view, max_depth, |_, parent, name, child, kind| {
-        if name != wanted {
+        if name != wanted || kind_filter.is_some_and(|required| kind != required) {
             return ControlFlow::Continue(());
         }
         let Some(slot) = output.get_mut(written) else {
@@ -115,7 +117,15 @@ fn main() {
     assert_eq!(find_name_matches(&namespace, root, 2, label, &mut matches), Ok(1));
     assert_eq!(matches, [Some((archive, draft, StorageObjectKind::File))]);
     let (written, has_more) =
-        find_name_matches_with_completion(&namespace, root, 2, label, &mut matches).unwrap();
+        find_name_matches_with_completion(
+            &namespace,
+            root,
+            2,
+            label,
+            Some(StorageObjectKind::File),
+            &mut matches,
+        )
+        .unwrap();
     assert_eq!((written, has_more), (1, false));
 }
 
@@ -125,6 +135,36 @@ mod tests {
 
     fn name(value: &str) -> StorageName {
         StorageName::new(value).unwrap()
+    }
+
+    #[test]
+    fn files_only_completion_filters_before_filling_and_checking_the_prefix() {
+        let mut namespace = GigaFsNestedModel::<7, 4>::new(VolumeId::new([75; 16]).unwrap()).unwrap();
+        let root = namespace.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let label = name("Draft");
+        let early = namespace.create(root, name("early"), directory).unwrap();
+        let left = namespace.create(root, name("left"), directory).unwrap();
+        let right = namespace.create(root, name("right"), directory).unwrap();
+        let tail = namespace.create(root, name("tail"), directory).unwrap();
+        namespace.create(early, label, directory).unwrap();
+        namespace.create(tail, label, directory).unwrap();
+        let first = namespace.create(left, label, file).unwrap();
+
+        let query = |namespace: &GigaFsNestedModel<7, 4>, output: &mut [Option<NameMatch>]| {
+            find_name_matches_with_completion(namespace, root, 2, label, Some(file), output)
+        };
+        let mut one = [None];
+        assert_eq!(query(&namespace, &mut one), Ok((1, false)));
+        assert_eq!(one, [Some((left, first, file))]);
+
+        let second = namespace.create(right, label, file).unwrap();
+        assert_eq!(query(&namespace, &mut one), Ok((1, true)));
+        assert_eq!(one, [Some((left, first, file))]);
+        let mut both = [None; 2];
+        assert_eq!(query(&namespace, &mut both), Ok((2, false)));
+        assert_eq!(both, [Some((left, first, file)), Some((right, second, file))]);
     }
 
     #[test]
@@ -144,7 +184,7 @@ mod tests {
 
         namespace.create(left, name("draft"), file).unwrap();
         let query = |namespace: &GigaFsNestedModel<5, 2>, depth, output: &mut [Option<NameMatch>]| {
-            find_name_matches_with_completion(namespace, view, depth, wanted, output).unwrap()
+            find_name_matches_with_completion(namespace, view, depth, wanted, None, output).unwrap()
         };
         assert_eq!(query(&namespace, 2, &mut rows), (0, false));
         assert_eq!(rows, [sentinel]);

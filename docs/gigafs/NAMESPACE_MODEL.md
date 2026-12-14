@@ -134,6 +134,14 @@ search uses the current model, with no saved traversal position.
 Confirming an exact fit can require walking the remainder of the view.
 The existing result order, case comparison and stable IDs apply.
 
+A files-only picker supplies the file kind to the completion variant.
+The visitor checks both name and kind before writing a row or setting
+has_more. A same-name directory elsewhere in the selected view can
+still contain matching files, and the directory binding itself uses
+no result slot. A second matching file makes has_more true when the
+buffer holds one row. With room for both, both file IDs are returned
+in the same traversal order and has_more is false.
+
 Nested inspection reads a child's native name, kind, and stable ID under
 an explicit parent. An optional expected ID rejects a stale name binding.
 Inspection leaves the directory generation and outstanding continuations
