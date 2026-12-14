@@ -213,3 +213,47 @@ pub fn run() {
 fn cancelled_request_drains_before_the_same_owner_serves_the_next() {
     run();
 }
+
+#[cfg(test)]
+#[test]
+fn dropping_after_a_partial_read_keeps_the_slot_quarantined() {
+    let request = Connect {
+        destination: Destination::new("cancel.example", NonZeroU16::new(443).unwrap()).unwrap(),
+        isolation: Isolation(NonZeroU64::MIN),
+        deadline: 10,
+    };
+    let slot = ConsumerSlot::new(request.destination, request.isolation);
+    let signals = Signals::default();
+    let mut owner = MemoryOwner {
+        requests: [request; 2],
+        now: 1,
+        issued: 0,
+        retired: 0,
+    };
+
+    let mut stream = slot
+        .connect(request, |request| owner.allocate(request, &signals))
+        .unwrap();
+    assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+    assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(stream.poll_write(b"stop"), Ok(Poll::Ready(4)));
+    signals.reply.set(Some(11));
+    let mut scratch = [0; 2];
+    assert_eq!(stream.poll_read(&mut scratch), Ok(Poll::Ready(2)));
+    assert_eq!(&scratch, b"st");
+
+    stream.cancel();
+    assert_eq!(signals.fenced.get(), Some(11));
+    scratch.copy_from_slice(b"ok");
+    assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+    drop(stream);
+
+    assert_eq!(&scratch, b"ok");
+    assert_eq!((owner.issued, owner.retired), (1, 0));
+    assert!(matches!(
+        slot.connect(request, |_| -> Result<Circuit<'_>, Error> {
+            panic!("an abandoned slot must refuse before calling the allocator")
+        }),
+        Err(Error::Unavailable)
+    ));
+}
