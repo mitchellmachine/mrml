@@ -473,5 +473,21 @@ for the sort and its own wrapper. The current Storage wrappers may put
 their fixed arrays on the stack. Integrations that choose larger
 capacities must provision memory explicitly.
 
+The library's fake consumer shows the minimum read contract for one
+unchanged view. Keep typed row identities, start without a key, and
+resume strictly after the last native key when a page reports more rows.
+With an occupied view and an empty output buffer, report Capacity and
+leave the output and scratch untouched. A caller can retry that read
+with the same key and a nonempty buffer. Exact name ordering and the
+returned prefix are independent of any display label.
+
+This consumer is test-only. The library can target no_std environments
+with caller-owned row storage and scratch. Today's full synthetic model
+and its public cursor checks still live in Storage alongside its service
+dependencies. A future Linux, Windows, or Gigakernel caller must select
+and check its view through the applicable owner boundary. A future UEFI
+caller would supply an already selected read-only view and explicit
+scratch. The fixture performs neither native policy translation nor I/O.
+
 This checkpoint implements no on-disk mechanism. The design decisions are
 tracked separately in the [review log](../patents/REVIEW_LOG.md).
