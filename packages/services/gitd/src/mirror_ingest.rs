@@ -14,7 +14,8 @@ use mrml_git_core::{ObjectFormat, ObjectId, build_pack_index_v2, parse_pack_with
 use mrml_gitd::mirror_status as active_generation;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const MAX_REFS_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_REFS_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_HEAD_BYTES: u64 = 1024;
 #[path = "mirror_intake_limits.rs"]
 mod intake_limits;
 use intake_limits::{MAX_PACK_BYTES, SHA1_STATIC_INDEX_EXPANDED_BYTES};
@@ -32,7 +33,7 @@ pub fn ingest(
     verify_commits: impl FnOnce(Option<u64>, u64, &Path, &str) -> Result<Option<[u8; 32]>>,
 ) -> Result<()> {
     let refs = String::from_utf8(read_bytes(refs, MAX_REFS_BYTES)?)?;
-    let head = String::from_utf8(read_bytes(head, 1024)?)?;
+    let head = String::from_utf8(read_bytes(head, MAX_HEAD_BYTES)?)?;
     let pack = read_bytes(pack, MAX_PACK_BYTES)?;
     let signature = read_bytes(signature, mrml_openpgp::MAX_OPENPGP_SIGNATURE_BYTES as u64)?;
     let transcript = transcript(repository, format, generation, &pack, &refs, &head);
@@ -58,7 +59,7 @@ fn transcript(repository: &str, format: ObjectFormat, generation: u64, pack: &[u
     )
 }
 
-fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let source = OpenOptions::new().read(true).custom_flags(0o404000).open(path)?;
     if !source.metadata()?.is_file() {
         return Err("snapshot input must be a regular file".into());

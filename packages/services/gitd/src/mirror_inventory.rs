@@ -57,6 +57,17 @@ pub struct RefCounts {
     pub unchanged: usize,
 }
 
+impl std::fmt::Display for RefCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let matched = self.moved as u128 + self.unchanged as u128;
+        write!(
+            f, "previous_refs={} candidate_refs={} added={} moved={} removed={} unchanged={}",
+            matched + self.removed as u128, matched + self.added as u128,
+            self.added, self.moved, self.removed, self.unchanged,
+        )
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct SnapshotComparison {
     pub previous_head: FullRefName,
@@ -214,6 +225,42 @@ mod tests {
                     ("refs/heads/old", &RefChange::Removed(old)),
                     ("refs/tags/release", &RefChange::Moved { previous: tag, candidate: newer_tag }),
                 ],
+            );
+        }
+    }
+
+    #[test]
+    fn renders_ref_counts_for_stock_inventories() {
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        // IDs from stock Git commit-tree over the empty tree and its child.
+        let commits = [
+            (ObjectFormat::Sha1,
+                "ff8b99d632588af74b7fbf1bf3146d4eb560ba5a",
+                "3075116eac9afbbc193f163f212fcfa6948b1d5e"),
+            (ObjectFormat::Sha256,
+                "3122cd827f2e96ad53b3bc38838020e187bb8d1e46691e1a02c370045cbe6f10",
+                "01814510ab18a6b587061a4da751a5cc18ac4bb2d68919237c1ac5f95667f9ba"),
+        ];
+        for (format, first, second) in commits {
+            let transition = expected(&repository, format);
+            let old = format!("refs/heads/main {first}\nrefs/heads/old {first}\nrefs/tags/release {first}\n");
+            let new = format!(
+                "refs/heads/early {second}\nrefs/heads/main {first}\nrefs/tags/new {second}\nrefs/tags/release {second}\n",
+            );
+            let previous = inventory(transition, 7, &old, MAIN);
+            let changed = compare_snapshot_inventories(
+                transition, previous, inventory(transition, 9, &new, "refs/heads/early\n"),
+            ).unwrap();
+            assert_eq!(
+                changed.counts.to_string(),
+                "previous_refs=3 candidate_refs=4 added=2 moved=1 removed=1 unchanged=1",
+            );
+            let unchanged = compare_snapshot_inventories(
+                transition, previous, inventory(transition, 9, &old, MAIN),
+            ).unwrap();
+            assert_eq!(
+                unchanged.counts.to_string(),
+                "previous_refs=3 candidate_refs=3 added=0 moved=0 removed=0 unchanged=3",
             );
         }
     }

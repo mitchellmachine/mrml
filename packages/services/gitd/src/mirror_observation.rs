@@ -1,8 +1,8 @@
 use std::ffi::OsStr;
 
 pub(super) struct ExpectedTransition {
-    previous: u64,
-    candidate: u64,
+    pub(super) previous: u64,
+    pub(super) candidate: u64,
 }
 
 impl ExpectedTransition {

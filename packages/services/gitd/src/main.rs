@@ -29,7 +29,20 @@ const REQUEST_ID_LEASE_SIZE: u64 = 1 << 32;
 
 fn main() {
     let mut probe_args = std::env::args_os().skip(1);
-    if probe_args.next().as_deref() == Some(OsStr::new("mirror-check"))
+    let command = probe_args.next();
+    if command.as_deref() == Some(OsStr::new("mirror-ref-counts-v1")) {
+        let options: Vec<_> = probe_args.collect();
+        let (report, status) = match mirror_ref_counts(&options) {
+            Ok(report) => (report, 0),
+            Err((result, status)) => (format!("result={result}"), status),
+        };
+        println!("mirror-ref-counts-v1 {report} input=unverified");
+        if status != 0 {
+            std::process::exit(status);
+        }
+        return;
+    }
+    if command.as_deref() == Some(OsStr::new("mirror-check"))
         && let Some(config) = probe_args.next()
     {
         let config = Path::new(&config);
@@ -131,6 +144,68 @@ fn mirror_compare_exit_code(
     let (report, status) = expected.report(observed);
     println!("{report}");
     status
+}
+
+fn mirror_ref_counts(
+    options: &[std::ffi::OsString],
+) -> Result<String, (&'static str, i32)> {
+    use mrml_git_core::ObjectFormat;
+    use mrml_gitd::{
+        ExpectedSnapshotTransition, SnapshotComparisonError, SnapshotInventory,
+        compare_snapshot_inventories,
+    };
+
+    const USAGE: (&str, i32) = ("usage", 64);
+    let [repository, format, previous, candidate, previous_refs, previous_head, candidate_refs, candidate_head] =
+        options else {
+            return Err(USAGE);
+        };
+    let repository = RepositoryIdentity::parse(repository.to_str().ok_or(USAGE)?)
+        .map_err(|_| USAGE)?;
+    let format = match format.to_str() {
+        Some("sha1") => ObjectFormat::Sha1,
+        Some("sha256") => ObjectFormat::Sha256,
+        _ => return Err(USAGE),
+    };
+    let transition = mirror_observation::ExpectedTransition::parse(previous, candidate)
+        .ok_or(USAGE)?;
+    let expected = ExpectedSnapshotTransition {
+        repository: &repository,
+        format,
+        previous: transition.previous,
+        candidate: transition.candidate,
+    };
+    let read = |path: &OsStr, limit| {
+        String::from_utf8(mirror_ingest::read_bytes(Path::new(path), limit).ok()?).ok()
+    };
+    let old_refs = read(previous_refs, mirror_ingest::MAX_REFS_BYTES)
+        .ok_or(("invalid-previous", 2))?;
+    let old_head = read(previous_head, mirror_ingest::MAX_HEAD_BYTES)
+        .ok_or(("invalid-previous", 2))?;
+    let new_refs = read(candidate_refs, mirror_ingest::MAX_REFS_BYTES)
+        .ok_or(("invalid-candidate", 2))?;
+    let new_head = read(candidate_head, mirror_ingest::MAX_HEAD_BYTES)
+        .ok_or(("invalid-candidate", 2))?;
+    let report = compare_snapshot_inventories(
+        expected,
+        SnapshotInventory {
+            repository: &repository, format, generation: transition.previous,
+            refs: &old_refs, head: &old_head,
+        },
+        SnapshotInventory {
+            repository: &repository, format, generation: transition.candidate,
+            refs: &new_refs, head: &new_head,
+        },
+    ).map_err(|error| match error {
+        SnapshotComparisonError::InvalidPreviousInventory => ("invalid-previous", 2),
+        SnapshotComparisonError::InvalidCandidateInventory => ("invalid-candidate", 2),
+        SnapshotComparisonError::ScopeMismatch | SnapshotComparisonError::GenerationMismatch => USAGE,
+    })?;
+    Ok(format!(
+        "result=ok format={} previous={} candidate={} {} head_changed={}",
+        format.name(), transition.previous, transition.candidate,
+        report.counts, report.previous_head != report.candidate_head,
+    ))
 }
 
 fn run_arguments(arguments: Vec<String>) -> Result<(), ()> {
@@ -577,7 +652,7 @@ fn run_arguments(arguments: Vec<String>) -> Result<(), ()> {
     ] = arguments.as_slice()
     else {
         eprintln!(
-            "usage: mrml-gitd mirror-ingest CONFIG GENERATION PACK REFS HEAD KEY SIGNATURE | mirror-status CONFIG | mirror-check CONFIG [--probe-v1] [--expect GENERATION HEAD TIP] | mirror-check CONFIG --compare-v1 PREVIOUS CANDIDATE | validate-config CONFIG | listener-health CONFIG | recovery-status CONFIG | initialize-repository CONFIG REPOSITORY | initialize-protected-policy CONFIG REPOSITORY OPENPGP_PUBLIC ML_DSA_PUBLIC VALID_FROM VALID_UNTIL | initialize-token-store TOKEN_STORE PEPPER EXPECTED_UID | issue-token TOKEN_STORE PEPPER EXPECTED_UID REPOSITORY SCOPES VALID_FROM EXPIRES_AT REVOCATION_GENERATION LABEL | revoke-token TOKEN_STORE PEPPER EXPECTED_UID < TOKEN | dependencies-health CONFIG SIGNER_IDENTITY_HEX | recover-safe CONFIG SIGNER_IDENTITY_HEX | serve-h2 CONFIG SIGNER_IDENTITY_HEX | serve CONFIG SIGNER_IDENTITY_HEX | authority-health SOCKET CAPABILITY OWN_UID OWN_GID AUTHORITY_UID AUTHORITY_GID SIGNER_IDENTITY_HEX REQUEST_ID"
+            "usage: mrml-gitd mirror-ingest CONFIG GENERATION PACK REFS HEAD KEY SIGNATURE | mirror-ref-counts-v1 REPOSITORY FORMAT PREVIOUS CANDIDATE PREVIOUS_REFS PREVIOUS_HEAD CANDIDATE_REFS CANDIDATE_HEAD | mirror-status CONFIG | mirror-check CONFIG [--probe-v1] [--expect GENERATION HEAD TIP] | mirror-check CONFIG --compare-v1 PREVIOUS CANDIDATE | validate-config CONFIG | listener-health CONFIG | recovery-status CONFIG | initialize-repository CONFIG REPOSITORY | initialize-protected-policy CONFIG REPOSITORY OPENPGP_PUBLIC ML_DSA_PUBLIC VALID_FROM VALID_UNTIL | initialize-token-store TOKEN_STORE PEPPER EXPECTED_UID | issue-token TOKEN_STORE PEPPER EXPECTED_UID REPOSITORY SCOPES VALID_FROM EXPIRES_AT REVOCATION_GENERATION LABEL | revoke-token TOKEN_STORE PEPPER EXPECTED_UID < TOKEN | dependencies-health CONFIG SIGNER_IDENTITY_HEX | recover-safe CONFIG SIGNER_IDENTITY_HEX | serve-h2 CONFIG SIGNER_IDENTITY_HEX | serve CONFIG SIGNER_IDENTITY_HEX | authority-health SOCKET CAPABILITY OWN_UID OWN_GID AUTHORITY_UID AUTHORITY_GID SIGNER_IDENTITY_HEX REQUEST_ID"
         );
         std::process::exit(64);
     };

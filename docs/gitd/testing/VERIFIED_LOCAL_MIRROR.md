@@ -140,6 +140,27 @@ requires the authenticated publisher statement, the existing commit policy
 where configured, and independent storage-owner evidence for the exact
 export, generation and reservation.
 
+### Compare two exported ref inventories
+
+Run the counts-only report on two caller-supplied exports:
+
+    mrml-gitd mirror-ref-counts-v1 REPOSITORY FORMAT PREVIOUS CANDIDATE PREVIOUS_REFS PREVIOUS_HEAD CANDIDATE_REFS CANDIDATE_HEAD
+
+Use the same repository label and object format for both exports. Formats are
+`sha1` and `sha256`. Generations are positive canonical decimals in ascending
+order. Use the canonical sorted `refs.txt` and LF-terminated symbolic HEAD files
+from each export. Each supplied file must be a regular file. Each refs file is
+limited to 1 MiB and each HEAD file to 1 KiB.
+
+On exit 0, the command prints one `mirror-ref-counts-v1` line with `result=ok`,
+the format and generations, accepted row totals `previous_refs` and
+`candidate_refs`, `added`, `moved`, `removed`, `unchanged`, and
+`head_changed`. Identical refs can still report a symbolic HEAD change.
+Exit 2 reports `invalid-previous` or `invalid-candidate` for unreadable or
+invalid inventory files. Exit 64 reports `usage` for invalid arguments.
+Every result includes `input=unverified`. The comparison opens only the four
+supplied input files and grants no storage lease or publication authority.
+
 Mirror ingestion takes local signed snapshot artifacts. A scoped HTTPS
 credential authenticates to a Git server. Network authorization and snapshot
 provenance are independent. Keep any future Tor-scoped acquisition outside
