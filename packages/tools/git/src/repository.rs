@@ -4710,6 +4710,46 @@ impl Repository {
         Err(RepositoryError::UnsupportedFileType)
     }
 
+    /// Test exact commit ancestry in an ordinary checkout with complete local history.
+    pub fn exact_ancestry_at(
+        start: &str,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, RepositoryError> {
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        let ancestor = ObjectId::parse_for(repo.object_format, ancestor)
+            .ok_or(RepositoryError::InvalidReference)?;
+        let descendant = ObjectId::parse_for(repo.object_format, descendant)
+            .ok_or(RepositoryError::InvalidReference)?;
+        if repo.is_shallow()? {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let admin = read_directory(&repo.git_dir)?;
+        if let Some(info) = admin.iter().find(|entry| entry.name.eq_ignore_ascii_case("info")) {
+            if info.name != "info" || info.is_symlink || !info.is_directory
+                || read_directory(&join_path(&repo.git_dir, "info"))?
+                    .iter().any(|entry| entry.name.eq_ignore_ascii_case("grafts"))
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        repo.storage_names_with_pack_metadata(true, true)?;
+        repo.fsck_remaining.set(Some(MAX_FSCK_EXPANSION));
+        if repo.physical_ref_records(true)?.iter()
+            .any(|(name, _)| name.starts_with("refs/replace/"))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+
+        // Validate both explicit operands and read the entire descendant walk.
+        // Finding the requested ID must not hide an incomplete merge parent.
+        repo.read_commit(ancestor)?;
+        let reachable = repo.reachable_commits_with_pending_limit(
+            descendant, MAX_WORKTREE_ENTRIES, MAX_WORKTREE_ENTRIES,
+        )?;
+        Ok(reachable.contains(&ancestor))
+    }
+
     /// Count commits from a revision in the selected checkout, including a
     /// registered linked checkout. A shallow repository has no complete count.
     pub fn reachable_commit_count_at(
@@ -4737,6 +4777,15 @@ impl Repository {
         start: ObjectId,
         max_commits: usize,
     ) -> Result<Vector<ObjectId>, RepositoryError> {
+        self.reachable_commits_with_pending_limit(start, max_commits, usize::MAX)
+    }
+
+    fn reachable_commits_with_pending_limit(
+        &self,
+        start: ObjectId,
+        max_commits: usize,
+        max_pending: usize,
+    ) -> Result<Vector<ObjectId>, RepositoryError> {
         let mut pending = Vector::from([start]);
         let mut seen = mrml_git_core::ObjectIdSet::new(max_commits)
             .map_err(|_| RepositoryError::TooManyFiles)?;
@@ -4746,6 +4795,9 @@ impl Repository {
                 continue;
             }
             let commit = self.read_commit(id)?;
+            if commit.parents.len() > max_pending.saturating_sub(pending.len()) {
+                return Err(RepositoryError::TooManyFiles);
+            }
             commits.push(id);
             pending.extend(commit.parents.iter().copied());
         }

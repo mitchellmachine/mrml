@@ -451,6 +451,23 @@ This profile refuses ambiguous names, unsupported repository layouts,
 recursive aliases, an unborn operand that could be a worktree path, and
 arguments other than the HEAD revision or the options above.
 
+## Checking exact local commit ancestry
+
+Use `mrml-git merge-base --is-ancestor <ancestor-id> <descendant-id>`
+inside an ordinary primary or registered linked checkout. Both operands
+must be full commit IDs in the repository's SHA-1 or SHA-256 format.
+The command reports status 0 or 1 with no output after reading the
+complete descendant history. Status 1 means the ancestor was absent
+from that walk. Missing or invalid commits, a shallow repository,
+unsupported storage such as alternates, grafts or replacement refs,
+and exhausted limits produce an error instead.
+
+The walk uses the existing local object decoder and a cumulative
+512 MiB expansion limit, with at most 1,000,000 visited commits and
+1,000,000 pending commit IDs. Local ancestry establishes a graph
+relationship. Publication and signer verification require separate
+evidence.
+
 ## Read-only checkpoint preparation
 
 The Rust `Repository::prepare_checkpoint` API builds prospective blob and

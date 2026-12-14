@@ -611,6 +611,7 @@ fn help() {
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
+        "[-C PATH] merge-base --is-ancestor <full-commit-id> <full-commit-id>",
         "[-C PATH] symbolic-ref [--short] [-q] HEAD",
         "[-C PATH] rev-parse [--verify] [--quiet|-q] --abbrev-ref[=strict|loose] HEAD",
         "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
@@ -2746,6 +2747,32 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 println!("{}", output);
             }
             Ok(())
+        }
+        "merge-base" => {
+            let result = (|| {
+                let [option, ancestor, descendant] = tail else {
+                    return Err(anyhow!("merge-base requires --is-ancestor and two full commit IDs"));
+                };
+                if option != "--is-ancestor" {
+                    return Err(anyhow!("merge-base requires --is-ancestor and two full commit IDs"));
+                }
+                check_worktree_query_environment()?;
+                for key in ["GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"] {
+                    if mrml_runtime::environment_variable(key).is_some() {
+                        return Err(anyhow!("unsupported Git ancestry environment override"));
+                    }
+                }
+                Repository::exact_ancestry_at(repository.unwrap_or("."), ancestor, descendant)
+                    .map_err(|error| anyhow!("{}", error))
+            })();
+            match result {
+                Ok(true) => Ok(()),
+                Ok(false) => mrml_runtime::exit_process(1),
+                Err(error) => {
+                    let _ = mrml_runtime::write_stderr(format_args!("fatal: ancestry query refused: {error}\n"));
+                    mrml_runtime::exit_process(128);
+                }
+            }
         }
         "rev-list" if tail.len() == 2 && tail[0] == "--count" => {
             checked_positionals(&tail[1..])?;

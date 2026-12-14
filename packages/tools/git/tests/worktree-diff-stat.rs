@@ -1928,8 +1928,112 @@ fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str,
 }
 
 
+
+fn exact_ancestry_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    let linked = scope.join("linked");
+    let incomplete = scope.join("incomplete");
+    let outside = scope.join("outside");
+    let bare = scope.join("bare");
+    for directory in [&primary, &incomplete, &outside, &bare] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let object_format = format!("--object-format={format}");
+    let git = |cwd: &Path, args: &[&str]| {
+        checked(command(stock, cwd, &scope, args)
+            .env("TEMP", &scope).env("TMP", &scope).env("TMPDIR", &scope)
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    let revision = |name: &str| {
+        String::from_utf8(git(&primary, &["rev-parse", name])).unwrap().trim_end().to_owned()
+    };
+    for directory in [&primary, &incomplete] {
+        git(directory, &["init", "-q", "-b", "main", &object_format]);
+    }
+    git(&bare, &["init", "-q", "--bare", &object_format]);
+    // Keep every refusal within the fixture's discovery boundary.
+    fs::write(outside.join(".git"), b"unsupported fixture layout\n").unwrap();
+    fs::write(primary.join("tracked"), b"fixture\n").unwrap();
+    git(&primary, &["add", "--", "tracked"]);
+    git(&primary, &["commit", "-qm", "root"]);
+    let root_id = revision("HEAD");
+    let blob = revision("HEAD:tracked");
+    git(&primary, &["branch", "side"]);
+    git(&primary, &["commit", "--allow-empty", "-qm", "main"]);
+    let main_id = revision("HEAD");
+    git(&primary, &["checkout", "-q", "side"]);
+    git(&primary, &["commit", "--allow-empty", "-qm", "side"]);
+    let side_id = revision("HEAD");
+    git(&primary, &["checkout", "-q", "main"]);
+    git(&primary, &["merge", "--no-ff", "-qm", "merge", "side"]);
+    let merge_id = revision("HEAD");
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+
+    for id in [&root_id, &side_id, &merge_id] {
+        let filename = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+        let target = incomplete.join(&filename);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(primary.join(filename), target).unwrap();
+    }
+    let compare = |cwd: &Path, older: &str, newer: &str, code| {
+        let args = ["merge-base", "--is-ancestor", older, newer];
+        let before = ref_inventory_snapshot(&scope);
+        for exe in [stock, native] {
+            let result = run(exe, cwd, &scope, &args);
+            assert_eq!(result.status.code(), Some(code), "{format}: {result:?}");
+            assert!(result.stdout.is_empty() && result.stderr.is_empty(), "{result:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+    };
+    for (older, newer, code) in [
+        (&root_id, &root_id, 0), (&root_id, &main_id, 0), (&main_id, &root_id, 1),
+        (&main_id, &side_id, 1), (&side_id, &main_id, 1), (&main_id, &merge_id, 0),
+        (&side_id, &merge_id, 0), (&merge_id, &side_id, 1),
+    ] {
+        compare(&primary, older, newer, code);
+    }
+    compare(&linked, &root_id, &merge_id, 0);
+    compare(&linked, &side_id, &main_id, 1);
+
+    let refuse = |cwd: &Path, args: &[&str]| {
+        let before = ref_inventory_snapshot(&scope);
+        let actual = run(native, cwd, &scope, args);
+        assert_eq!(actual.status.code(), Some(128), "{format}: {args:?}: {actual:?}");
+        assert!(actual.stdout.is_empty() && !actual.stderr.is_empty(), "{actual:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+    };
+    let absent = "0".repeat(root_id.len());
+    let valid = ["merge-base", "--is-ancestor", &root_id, &merge_id];
+    refuse(&bare, &valid);
+    refuse(&outside, &valid);
+    refuse(&primary.join(".git"), &valid);
+    refuse(&incomplete, &["merge-base", "--is-ancestor", &side_id, &merge_id]);
+    refuse(&incomplete, &["merge-base", "--is-ancestor", &merge_id, &merge_id]);
+    for first in ["HEAD", &root_id[..8], &absent, &blob] {
+        refuse(&primary, &["merge-base", "--is-ancestor", first, &merge_id]);
+    }
+    refuse(&primary, &["merge-base", &root_id, &merge_id]);
+    fs::write(primary.join(".git/shallow"), format!("{main_id}\n")).unwrap();
+    refuse(&primary, &valid);
+    println!("{format}: 10 ancestry status/stream comparisons; 11 refusals; metadata unchanged");
+}
+
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--exact-ancestry" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            exact_ancestry_fixture(stock, native, root, format);
+        }
+        return;
+    }
+
     if let [stock, native, root, mode] = args.as_slice()
         && (mode == "--symbolic-head" || mode == "--abbreviated-head")
     {
