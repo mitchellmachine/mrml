@@ -85,6 +85,12 @@ after the command to select one component. Without a component selector,
 target's default selection. If you omit `--target`, the frontend uses the current host family,
 as it does with `--target host`.
 
+If the frontend reports `NoMatchingComponents`, run
+`./target/debug/mrml list --output structured` on Linux or
+`.\target\debug\mrml.exe list --output structured` in PowerShell. Find the
+component ID or path and check its
+[target declarations](../build/BUILD_SYSTEM.md#manifest-lockfile-profiles-and-isolation).
+
 To inspect the configured workspace, run:
 
 ```sh
