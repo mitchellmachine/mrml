@@ -388,6 +388,45 @@ mod tests {
     }
 
     #[test]
+    fn separate_hosted_launches_keep_active_readback_and_retirement_instance_local() {
+        let selected = spec(3);
+        let mut first = PreparedMicrovmApplicationBackend::new(Factory::default());
+        let mut sibling = PreparedMicrovmApplicationBackend::new(Factory::default());
+        let mut first_admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 14, 9).unwrap();
+        let mut sibling_admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 14, 9).unwrap();
+        let first_route =
+            route_isolation_application(&mut first_admission, &mut first, selected).unwrap();
+        let sibling_route =
+            route_isolation_application(&mut sibling_admission, &mut sibling, selected).unwrap();
+        let first_endpoint = *first_route.endpoint();
+        let sibling_endpoint = *sibling_route.endpoint();
+
+        assert_ne!(first_endpoint, sibling_endpoint);
+        assert_eq!(first.active(), Some(first_endpoint));
+        assert_eq!(sibling.active(), Some(sibling_endpoint));
+        assert!(first_route.is_live_in(&first_admission));
+        assert!(sibling_route.is_live_in(&sibling_admission));
+
+        first_route.retire_in(&mut first_admission).unwrap();
+        assert!(!first_route.is_live_in(&first_admission));
+        assert_eq!(first.active(), Some(first_endpoint));
+        assert_eq!(sibling.active(), Some(sibling_endpoint));
+        let first_retired = first.retire_guest(&first_endpoint).unwrap();
+        assert_eq!(first_retired.endpoint(), first_endpoint);
+        assert_eq!(first.active(), None);
+        assert_eq!(first.factory().destroy_calls, 1);
+        assert!(sibling_route.is_live_in(&sibling_admission));
+
+        sibling_route.retire_in(&mut sibling_admission).unwrap();
+        let sibling_retired = sibling.retire_guest(&sibling_endpoint).unwrap();
+        assert_eq!(sibling_retired.endpoint(), sibling_endpoint);
+        assert_eq!(sibling.active(), None);
+        assert_eq!(sibling.factory().destroy_calls, 1);
+    }
+
+    #[test]
     fn stale_endpoint_and_second_active_launch_fail_closed() {
         let expected = spec(3);
         let mut backend = PreparedMicrovmApplicationBackend::new(Factory::default());

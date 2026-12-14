@@ -737,8 +737,11 @@ impl<const P: usize, const O: usize, const M: usize> MemoryPoolTable<P, O, M> {
         if entry.physical.is_some() {
             return Err(MemoryResourceError::PhysicalBackingActive);
         }
-        capabilities.revoke(capability)?;
+        // Complete every fallible table lookup before revoking authority. A
+        // refused release must leave the original reservation and capability
+        // together with their owner.
         let pool_mut = self.pool_mut(entry.pool)?;
+        capabilities.revoke(capability)?;
         pool_mut.object_pages = next_pages;
         pool_mut.live_objects = next_objects;
         self.objects[object.slot as usize] = ObjectEntry {
