@@ -143,6 +143,8 @@ impl<Factory: ApplicationMicrovmFactory> PreparedMicrovmApplicationBackend<Facto
         &mut self.factory
     }
 
+    /// Observes the retained endpoint, including while failed cleanup keeps it
+    /// retiring. Presence is not permission to access or reuse the guest.
     pub fn active(&self) -> Option<ApplicationMicrovmEndpoint> {
         self.active.as_ref().map(|(endpoint, _)| *endpoint)
     }
@@ -369,6 +371,56 @@ mod tests {
         backend.revoke(&endpoint).unwrap();
         assert_eq!(backend.active(), None);
         assert_eq!(backend.factory().destroy_calls, 2);
+    }
+
+    #[test]
+    fn repeated_hosted_reads_do_not_advance_selection_or_cleanup() {
+        let selected = spec(3);
+        let mut unavailable = PreparedMicrovmApplicationBackend::new(Factory {
+            fail_prepare: true,
+            ..Factory::default()
+        });
+        let mut unavailable_admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 14, 9).unwrap();
+        assert!(matches!(
+            route_isolation_application(&mut unavailable_admission, &mut unavailable, selected),
+            Err(IsolationApplicationRouteError::Backend {
+                reason: IsolationUnavailableReason::VmmResource,
+                error: ApplicationMicrovmError::Backend(FactoryError::Prepare),
+            })
+        ));
+        for _ in 0..2 {
+            assert_eq!(unavailable.active(), None);
+            assert_eq!(unavailable.factory().prepare_calls, 1);
+            assert_eq!(unavailable.factory().destroy_calls, 0);
+        }
+
+        let mut retained = PreparedMicrovmApplicationBackend::new(Factory {
+            fail_destroy: true,
+            ..Factory::default()
+        });
+        let mut admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 14, 9).unwrap();
+        let route = route_isolation_application(&mut admission, &mut retained, selected).unwrap();
+        let endpoint = *route.endpoint();
+        assert_eq!(retained.active_guest(endpoint), Ok(&3));
+        route.retire_in(&mut admission).unwrap();
+        assert!(matches!(
+            retained.retire_guest(&endpoint),
+            Err(ApplicationMicrovmError::Backend(FactoryError::Destroy))
+        ));
+        for _ in 0..2 {
+            assert_eq!(retained.active(), Some(endpoint));
+            assert_eq!(
+                retained.active_guest(endpoint),
+                Err(ApplicationMicrovmAccessError::Retiring)
+            );
+            assert_eq!(retained.factory().destroy_calls, 1);
+        }
+        retained.factory_mut().fail_destroy = false;
+        assert_eq!(retained.retire_guest(&endpoint).unwrap().endpoint(), endpoint);
+        assert_eq!(retained.active(), None);
+        assert_eq!(retained.factory().destroy_calls, 2);
     }
 
     #[test]

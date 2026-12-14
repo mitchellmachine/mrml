@@ -118,3 +118,25 @@ deletion, GPA unmapping, partition deletion and owned allocation release.
 The evidence must show that uncertainty prevents result publication and
 resource reuse, while a complete result belongs to that same launch. The
 hosted models and synthetic retirement token cannot supply these observations.
+
+## Reading hosted owner state during cleanup
+
+The [application backend](../../packages/system/kernel/src/application_microvm.rs)
+has three distinct observations. A failed route selection returns an
+`IsolationApplicationRouteError` and leaves `active()` empty. A retained
+endpoint with `active_guest(endpoint) == Err(Retiring)` means cleanup was
+attempted but the same owner still holds the guest for retry; `active()`
+alone also returns that endpoint and therefore is not an availability check.
+After an ordinary successful `retire_guest`, the hosted owner returns a
+`RetiredApplicationMicrovm` for the exact endpoint. Repeated read-only
+observations do not attempt preparation or cleanup. The
+`repeated_hosted_reads_do_not_advance_selection_or_cleanup` test checks both
+the refused selection and retained-cleanup cases.
+
+`ServiceSupervisor::status_authorized` separately reports a supervisor
+cleanup ticket via `ServiceStatusSnapshot::cleanup_pending`. A cleared
+ticket, an empty application `active()`, or a hosted retirement token does
+not attest that KVM/WHPX projections, private backing, translations, or
+devices were released. The installed owner must provide that same-launch
+release observation before an operator can treat the resources as reusable
+or publish a Doors terminal result.
