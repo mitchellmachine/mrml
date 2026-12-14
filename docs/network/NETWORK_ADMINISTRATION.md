@@ -155,6 +155,41 @@ kernel-owned fixed-peer route, an admitted duplex circuit with its original
 owner-local deadline, and release confirmation from the same activation. The
 hosted report describes local custody and carries no authorization.
 
+## Embedding the portable Tor library
+
+Select the MRML package `org.mrml.library.tor` explicitly or declare it as a
+compile dependency with alias `mrml_tor`. The [Tor manifest](../../packages/libraries/tor/mrml.toml)
+sets `default = false` and declares no feature switches. Each target builds
+the same `#![no_std]` crate. Its sole compile dependency is
+[`mrml-network-lease`](../../packages/libraries/network-lease/mrml.toml), also
+`no_std`, for shared circuit scope types. The Tor unit-test harness alone
+enables `std` within this crate.
+
+| Build | What a consumer can use | Verified scope |
+| --- | --- | --- |
+| x86-64 Windows or Linux | Link `mrml_tor` and exercise the public framing and stream APIs with caller buffers and an in-memory owner. | Hosted fixture use on the pinned Windows and Debian builds. |
+| x86-64 MRML, freestanding `x86_64-unknown-none` | Link the same library and compile a `no_std` consumer of those APIs. | Compile-only. Gigakernel networking requires its own installed owner and runtime evidence. |
+
+For offline framing, call `Negotiated::from_initial` with one complete
+initial VERSIONS cell, then use `CellFeed` with caller-owned bounded storage.
+The [CellFeed example](../../packages/libraries/tor/examples/cell_feed_pull.rs)
+shows how to feed partial reads and visit borrowed cells.
+The [initial VERSIONS example](../../packages/libraries/tor/examples/initial_versions_handoff.rs)
+shows how to handle a split initial offer and preserve any coalesced bytes
+for the negotiated feed.
+
+For an outbound stream, the caller chooses a typed `Destination`, an
+`Isolation` scope and an original deadline in the owner's monotonic clock
+domain. `ConsumerSlot::connect` requires an owner-supplied `CircuitTransport`
+for that exact request. Drive `poll_open` before using `poll_read` or
+`poll_write`. Drive `poll_retire` to confirmed drain before reusing the slot,
+or use `retire_with` to hold an application result until drain. The application
+supplies its polling schedule, buffers, TLS and retry policy. The transport
+owner supplies admission, clock, entropy, authenticated relay I/O, flow
+control, fencing and same-circuit drain. An installed MRML caller still needs
+the exact authenticated Network and Launcher handoff before it can use a
+circuit. [Public library contract](../../packages/libraries/tor/src/lib.rs)
+
 ## Verification and roadmap
 
 The initial typed CLI milestone covers Ethernet enumerate/enable/DHCP/static/DNS/
