@@ -1987,6 +1987,7 @@ mod bridge {
         PacketJoinPaused,
         ReleaseWithoutPacketPort,
         PacketRetiresFirst,
+        ObserveStreamDrain,
     }
 
     #[test]
@@ -2019,10 +2020,15 @@ mod bridge {
         exercise_hosted_kernel_startup(HostedKernelStartup::ReleaseWithoutPacketPort);
     }
 
+    #[test]
+    fn hosted_snapshot_report_updates_after_stream_drain() {
+        exercise_hosted_kernel_startup(HostedKernelStartup::ObserveStreamDrain);
+    }
+
     fn exercise_hosted_kernel_startup(scenario: HostedKernelStartup) {
         use core::cell::RefCell;
 
-        use crate::PacketLifecycleReport;
+        use crate::{PacketLifecycleReport, PacketLifecycleSnapshotReport};
         use crate::guest_dispatch::driver::{DriverError, Progress};
         use crate::guest_dispatch::packet::{
             Delivery as PacketDelivery, InstalledPacketIo, PacketPort, PacketReply, WIRE_VERSION,
@@ -2776,9 +2782,49 @@ mod bridge {
                 service = still_owned;
             }
 
+            let observe_stream_drain = generation == ID.get()
+                && matches!(scenario, HostedKernelStartup::ObserveStreamDrain);
+            let check_drain_report = |owner: &PacketStartup<'_, _, _, _, _, _>, expected| {
+                let counters = owner_counters();
+                let retained = consumed.borrow();
+                let envelope = retained.as_ref().unwrap();
+                for _ in 0..2 {
+                    let report =
+                        PacketLifecycleSnapshotReport::from_observation(Some(
+                            owner.lifecycle_snapshot(),
+                        ));
+                    assert_eq!(report.to_string(), expected);
+                    assert!(matches!(
+                        runtime.borrow().peek_ipc_shape(updater),
+                        Err(TaskRuntimeError::InboxEmpty)
+                    ));
+                }
+                assert_eq!(owner_counters(), counters);
+                assert_eq!(envelope.sequence(), delivery.sequence.get());
+                assert_eq!(envelope.message().payload(), &[b'h', data]);
+            };
+            if observe_stream_drain {
+                check_drain_report(
+                    &service,
+                    concat!(
+                        "phase=stopping pending_delivery=true ",
+                        "transport_drain_pending=true updater_retirement_reply_pending=true"
+                    ),
+                );
+            }
+
             inert.ack.set(true);
             post(launcher, launcher_control, &Control::Drain.encode(binding));
             assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Drained)));
+            if observe_stream_drain {
+                check_drain_report(
+                    &service,
+                    concat!(
+                        "phase=stopping pending_delivery=true ",
+                        "transport_drain_pending=false updater_retirement_reply_pending=true"
+                    ),
+                );
+            }
             let stopping = PacketLifecycle::Stopping {
                 delivery_pending: !packet_retires_first,
             };

@@ -64,7 +64,10 @@ unknown when no current observation is available.
 
 A snapshot copies flags already observed by the owner. It leaves the original
 receipts in their existing custody and performs no clock, IPC or transport
-operation. Packet retirement and transport drain can each finish first.
+operation. Packet retirement and transport drain can each finish first. The
+hosted drain fixture verifies that the report clears only the transport drain
+flag after an acknowledged drain. The retained packet and outstanding updater
+reply stay pending across repeated reads.
 
 ## Launcher handoff
 
