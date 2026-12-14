@@ -171,6 +171,52 @@ mod tests {
     }
 
     #[test]
+    fn multi_selection_keeps_only_exact_displayed_bindings_in_request_order() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([87; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view = model.create(root, name("inbox"), directory).unwrap();
+        let other_view = model.create(root, name("archive"), directory).unwrap();
+        let draft_name = name("Draft");
+        let notes_name = name("Notes");
+        let draft = model.create(view, draft_name, file).unwrap();
+        let notes = model.create(view, notes_name, file).unwrap();
+        let requested = [notes, draft];
+
+        let sentinel = (name("unused"), root, directory);
+        let mut page = [sentinel; 2];
+        assert_eq!(model.enumerate_page_typed(view, None, &mut page), Ok((2, None)));
+        assert_eq!(page, [(draft_name, draft, file), (notes_name, notes, file)]);
+        assert_eq!(
+            selections_in_displayed_page(&model, view, &requested, &page),
+            Ok(Some([Some(notes), Some(draft)]))
+        );
+
+        page.fill(sentinel);
+        let (written, continuation) = model.enumerate_page_typed(view, None, &mut page[..1]).unwrap();
+        assert_eq!(written, 1);
+        assert!(continuation.is_some());
+        assert_eq!(page, [(draft_name, draft, file), sentinel]);
+        assert_eq!(
+            selections_in_displayed_page(&model, view, &requested, &page[..written]),
+            Ok(Some([None, Some(draft)]))
+        );
+        assert_eq!(selections_in_displayed_page(&model, view, &requested, &[]), Ok(None));
+
+        model.move_empty_file(view, draft_name, draft, other_view, draft_name).unwrap();
+        let replacement = model.create(view, draft_name, file).unwrap();
+        assert_ne!(replacement, draft);
+        assert_eq!(model.enumerate_page_typed(view, None, &mut page), Ok((2, None)));
+        assert_eq!(page, [(draft_name, replacement, file), (notes_name, notes, file)]);
+        assert_eq!(
+            selections_in_displayed_page(&model, view, &requested, &page),
+            Ok(Some([Some(notes), None]))
+        );
+        assert_eq!(selections_in_displayed_page(&model, view, &requested, &page[..1]), Ok(None));
+    }
+
+    #[test]
     fn picker_refreshes_multiple_bindings_in_request_order_with_one_view_walk() {
         let mut model = GigaFsNestedModel::<5, 2>::new(VolumeId::new([85; 16]).unwrap()).unwrap();
         let root = model.root();
