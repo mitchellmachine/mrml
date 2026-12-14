@@ -212,6 +212,50 @@ mod tests {
     }
 
     #[test]
+    fn retained_candidate_counts_toward_next_candidates_bytes_and_inodes() {
+        let first = request();
+        let declaration = Declared {
+            format: ObjectFormat::Sha256,
+            pack: 96,
+            decoded: 48,
+            objects: 3,
+            largest: 24,
+            decoder: Bound::Upper(240),
+            index: Bound::Unused,
+            scratch_capacity: Some((51, 3)),
+        };
+        let Outcome::Fit(logical) = assess(&declaration).unwrap().outcome else {
+            panic!("fixture must fit logical limits");
+        };
+        let binding = PublicationBinding {
+            generation: 9,
+            statement_sha256: [43; 32],
+            ..first.binding()
+        };
+        let next = OwnerRequest::new(binding, logical, first.additional_space()).unwrap();
+        let available = Space { bytes: 290, inodes: 11 };
+        let first_record = ResourceRecord { capacity: available, ..record(first) };
+        assert_eq!(compare_record(first, &first_record, 12, 20), Ok(Space { bytes: 258, inodes: 10 }));
+        let next_record = ResourceRecord { request: next, ..first_record };
+        assert_eq!(compare_record(next, &next_record, 12, 20), Ok(available));
+
+        // The caller supplies this already-accounted footprint when the
+        // first candidate remains resident under the same export.
+        let mut extra = next.additional_space();
+        extra.retained = extra.retained.checked_add(Space { bytes: 72, inodes: 4 }).unwrap();
+        let overlapping = OwnerRequest::new(binding, logical, extra).unwrap();
+        let mut overlapping_record = ResourceRecord { request: overlapping, ..next_record };
+        assert_eq!(compare_record(overlapping, &overlapping_record, 12, 20), Err(Refusal::Bytes));
+        overlapping_record.capacity.bytes = 362;
+        assert_eq!(compare_record(overlapping, &overlapping_record, 12, 20), Err(Refusal::Inodes));
+        overlapping_record.capacity.inodes = 15;
+        assert_eq!(
+            compare_record(overlapping, &overlapping_record, 12, 20),
+            Ok(Space { bytes: 362, inodes: 15 }),
+        );
+    }
+
+    #[test]
     fn stale_record_cannot_follow_changed_publication_or_lease_window() {
         let initial = request();
         let observed = record(initial);
