@@ -1,5 +1,5 @@
 //! Exact, read-only inspection of one wide cell after link negotiation.
-//! https://spec.torproject.org/tor-spec/cell-packet-format.html
+//! <https://spec.torproject.org/tor-spec/cell-packet-format.html>
 #![forbid(unsafe_code)]
 
 use super::CELL_BODY_LEN;

@@ -1,5 +1,5 @@
 //! Offline responder CERTS framing for link versions 4 and 5.
-//! https://spec.torproject.org/tor-spec/negotiating-channels.html#certs-cells
+//! <https://spec.torproject.org/tor-spec/negotiating-channels.html#certs-cells>
 #![forbid(unsafe_code)]
 
 #[derive(Debug, PartialEq, Eq)]

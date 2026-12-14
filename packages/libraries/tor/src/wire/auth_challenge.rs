@@ -1,5 +1,5 @@
 //! Read-only AUTH_CHALLENGE framing for link versions 4 and 5.
-//! https://spec.torproject.org/tor-spec/negotiating-channels.html#auth_challenge-cells
+//! <https://spec.torproject.org/tor-spec/negotiating-channels.html#auth_challenge-cells>
 #![forbid(unsafe_code)]
 
 use super::channel_variable_body;

@@ -1,6 +1,6 @@
 //! Offline link-version fixture. The local offer models 4 and 5 only.
-//! https://spec.torproject.org/tor-spec/cell-packet-format.html
-//! https://spec.torproject.org/tor-spec/negotiating-channels.html#negotiating-versions-with-versions-cells
+//! <https://spec.torproject.org/tor-spec/cell-packet-format.html>
+//! <https://spec.torproject.org/tor-spec/negotiating-channels.html#negotiating-versions-with-versions-cells>
 #![forbid(unsafe_code)]
 
 const VERSIONS: u8 = 7;

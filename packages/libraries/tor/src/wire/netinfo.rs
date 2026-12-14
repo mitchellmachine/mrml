@@ -1,5 +1,5 @@
 //! Read-only NETINFO inspection for link versions 4 and 5.
-//! https://spec.torproject.org/tor-spec/negotiating-channels.html#netinfo-cells
+//! <https://spec.torproject.org/tor-spec/negotiating-channels.html#netinfo-cells>
 #![forbid(unsafe_code)]
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};

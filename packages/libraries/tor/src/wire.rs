@@ -1,5 +1,5 @@
 //! Framing for Tor link versions 4 and 5.
-//! https://spec.torproject.org/tor-spec/relay-cells.html
+//! <https://spec.torproject.org/tor-spec/relay-cells.html>
 
 pub mod auth_challenge;
 pub mod cell;

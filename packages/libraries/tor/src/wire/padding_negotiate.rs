@@ -1,5 +1,5 @@
 //! Read-only PADDING_NEGOTIATE body framing for Tor link version 5.
-//! https://spec.torproject.org/tor-spec/channels.html#link-padding
+//! <https://spec.torproject.org/tor-spec/channels.html#link-padding>
 #![forbid(unsafe_code)]
 
 use super::CELL_BODY_LEN;

@@ -1,5 +1,5 @@
 //! Fixed legacy circuit SENDME accounting for one owner-authenticated hop.
-//! https://spec.torproject.org/tor-spec/flow-control.html
+//! <https://spec.torproject.org/tor-spec/flow-control.html>
 //! Stream flow control and negotiated congestion control have separate state.
 
 use crate::Error;
