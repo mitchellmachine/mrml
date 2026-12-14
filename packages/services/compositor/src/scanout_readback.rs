@@ -210,4 +210,61 @@ mod tests {
             Err(BootScanoutError::WrongAuthority)
         ));
     }
+
+    #[test]
+    fn unequal_pitches_compare_only_visible_pixels_in_both_channel_orders() {
+        // Two literal encodings of the same four colors, independent of output_pixel.
+        let formats = [
+            (
+                PixelFormat::RedGreenBlueReserved,
+                [[1, 2, 3, 0, 4, 5, 6, 0], [7, 8, 9, 0, 10, 11, 12, 0]],
+            ),
+            (
+                PixelFormat::BlueGreenRedReserved,
+                [[3, 2, 1, 0, 6, 5, 4, 0], [9, 8, 7, 0, 12, 11, 10, 0]],
+            ),
+        ];
+        let id = DisplayOutputIdentity::new(ObjectId(3), 1).unwrap();
+        for (source_format, source_rows) in formats {
+            let source = FramebufferLayout::new(24, 2, 2, 3, source_format).unwrap();
+            let mut pixels = [0xa5; 24];
+            for (row, colors) in pixels.chunks_exact_mut(12).zip(source_rows) {
+                row[..8].copy_from_slice(&colors);
+            }
+            for (output_format, output_rows) in formats {
+                let output = FramebufferLayout::new(32, 2, 2, 4, output_format).unwrap();
+                let mut observed = [0x5a; 32];
+                for (row, colors) in observed.chunks_exact_mut(16).zip(output_rows) {
+                    row[..8].copy_from_slice(&colors);
+                }
+                let compare = |frame: &[u8], snapshot: &[u8]| {
+                    PreparedScanoutReadback {
+                        frame,
+                        source,
+                        output,
+                        identity: id,
+                    }
+                    .matches(id, output, snapshot)
+                    .unwrap()
+                };
+                assert!(compare(&pixels, &observed));
+
+                let mut changed_padding = pixels;
+                for row in changed_padding.chunks_exact_mut(12) {
+                    row[8..].fill(0xff);
+                }
+                assert!(compare(&changed_padding, &observed));
+                for offset in 0..observed.len() {
+                    let mut changed = observed;
+                    changed[offset] ^= 1;
+                    let is_padding = offset % 16 >= 8;
+                    assert_eq!(
+                        compare(&pixels, &changed),
+                        is_padding,
+                        "{source_format:?} to {output_format:?}, output byte {offset}"
+                    );
+                }
+            }
+        }
+    }
 }

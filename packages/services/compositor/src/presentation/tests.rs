@@ -494,3 +494,136 @@ fn accepted_attachment_rechecks_live_grants_registry_and_application_generation(
         );
     }
 }
+
+#[test]
+fn consecutive_surface_commits_repaint_the_same_private_output() {
+    use crate::{BootProjection, prepare_scanout_readback, publish_total_guest_scanout};
+    use mrml_kernel::{
+        FramebufferLayout, IsolationServiceSpec, PixelFormat, TotalMicrovmClass,
+        prepare_isolation_service_route,
+    };
+
+    let mut table = IsolationAdmissionTable::<2>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+    let client = app(&mut table, 10, [1; 64]);
+    let spec = IsolationServiceSpec::new(
+        ObjectId(20),
+        ObjectId(21),
+        1,
+        1,
+        1,
+        1,
+        TotalMicrovmClass::MicrovmEligible,
+        IsolationPlacement::Microvm,
+    )
+    .unwrap();
+    // Only this hosted fixture associates a commit serial with immutable pixels.
+    const IMAGES: [(u64, [u8; 24]); 2] = [(7, [31; 24]), (8, [82; 24])];
+    let compositor = prepare_isolation_service_route(&mut table, spec)
+        .unwrap()
+        .commit(&mut table, &IMAGES)
+        .unwrap();
+    let mut objects = Objects::new();
+    let mut caller = CapabilitySpace::<1>::new();
+    let signal = caller.insert(CALL, Rights::SIGNAL).unwrap();
+    let selected = DisplayOutputIdentity::new(ObjectId(2), 6).unwrap();
+    let mut owner = CapabilitySpace::<1>::new();
+    let control = owner.insert(selected.object(), Rights::CONTROL).unwrap();
+    let format = PixelFormat::BlueGreenRedReserved;
+    let source = FramebufferLayout::new(24, 2, 2, 3, format).unwrap();
+    let mode = FramebufferLayout::new(16, 2, 2, 2, format).unwrap();
+    let mut private_output = [0; 16];
+    let mut observations = [[0; 16]; 2];
+    let mut comparisons = [None, None];
+
+    for (i, serial) in [7, 8].into_iter().enumerate() {
+        let scope = AttachmentScope {
+            serial,
+            ..objects.handles
+        };
+        let mut presenter = SurfacePresentEndpoint::bind(
+            &client,
+            &table,
+            CALL,
+            signal,
+            &caller,
+            scope,
+            &objects.registry,
+            &objects.private,
+        )
+        .unwrap();
+        let receipt = presenter
+            .commit(
+                &client,
+                signal,
+                &table,
+                &caller,
+                &mut objects.registry,
+                &objects.private,
+                frame(scope, serial).bytes(),
+            )
+            .unwrap();
+        let binding = presenter
+            .current_attachment(&table, &caller, &objects.registry, &objects.private)
+            .unwrap();
+        assert_eq!(
+            binding.surface(),
+            SurfaceIdentity::new(ObjectId(1), 5).unwrap()
+        );
+        assert_eq!(binding.output(), selected);
+        assert_eq!(binding.buffer().object(), ObjectId(3));
+        assert_eq!((receipt, binding.serial()), (serial, serial));
+
+        let capture = |bank: &&'static [(u64, [u8; 24]); 2]| {
+            bank.iter()
+                .find(|(id, _)| *id == receipt)
+                .map(|(_, image)| image.as_slice())
+        };
+        let prepare = || {
+            prepare_scanout_readback(
+                &table,
+                &compositor,
+                spec,
+                &owner,
+                control,
+                selected,
+                selected,
+                source,
+                mode,
+                capture,
+            )
+            .unwrap()
+        };
+        comparisons[i] = Some((prepare(), prepare()));
+        publish_total_guest_scanout(
+            &table,
+            &compositor,
+            spec,
+            &owner,
+            control,
+            selected,
+            selected,
+            source,
+            mode,
+            BootProjection::ExactTopLeft,
+            capture,
+            &mut private_output,
+        )
+        .unwrap();
+        let color = [31, 82][i];
+        for pixel in private_output.chunks_exact(4) {
+            assert_eq!(pixel, [color, color, color, 0]);
+        }
+        observations[i] = private_output;
+    }
+
+    // Check both saved observations after the second repaint. The only writable
+    // destination above is a private array; GOP custody never enters this path.
+    for (i, pair) in comparisons.into_iter().enumerate() {
+        let (own, other) = pair.unwrap();
+        assert_eq!(own.matches(selected, mode, &observations[i]), Ok(true));
+        assert_eq!(
+            other.matches(selected, mode, &observations[1 - i]),
+            Ok(false)
+        );
+    }
+}
