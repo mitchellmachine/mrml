@@ -108,12 +108,48 @@ fn execute(model: &mut Model, op: Op, next_id: u64) -> Outcome {
     }
 }
 
+fn compare_paths(model: &Model, reference: &Namespace, parent: u64, path: &mut Vec<StorageName>) {
+    for (&label, &(local, kind)) in &reference[&parent] {
+        path.push(name(label));
+        assert_eq!(
+            model.resolve_typed(id(1), path),
+            Ok((id(local), kind)),
+            "{path:?}"
+        );
+        if kind == Directory {
+            compare_paths(model, reference, local, path);
+        } else {
+            path.push(name("missing"));
+            let refusal = if path.len() > 4 {
+                Capacity
+            } else {
+                WrongDirectory
+            };
+            assert_eq!(
+                model.resolve_typed(id(1), path),
+                Err(refusal.into()),
+                "{path:?}"
+            );
+            path.pop();
+        }
+        path.pop();
+    }
+}
+
 fn run(trace: &[(Op, Outcome)]) {
     let mut model = Model::new(id(1).volume()).unwrap();
     let mut reference = Reference {
         directories: [(1, Children::new())].into(),
         next_id: 2,
     };
+    assert_eq!(
+        model.resolve_typed(id(1), &[name("absent")]),
+        Err(NotFound.into())
+    );
+    assert_eq!(
+        model.resolve_typed(id(1), &[name("absent"); 5]),
+        Err(Capacity.into())
+    );
     let sentinel = (name("unused"), id(1));
     for &(op, expected) in trace {
         let before = reference.directories.clone();
@@ -151,6 +187,7 @@ fn run(trace: &[(Op, Outcome)]) {
             }
             assert_eq!(page, [sentinel], "{op:?}");
         }
+        compare_paths(&model, &reference.directories, 1, &mut Vec::new());
         for parent in 1..reference.next_id {
             let mut listing = [sentinel; 4];
             let Some(entries) = reference.directories.get(&parent) else {
@@ -160,8 +197,16 @@ fn run(trace: &[(Op, Outcome)]) {
                     "{op:?}"
                 );
                 assert_eq!(listing, [sentinel; 4]);
+                assert_eq!(
+                    model.resolve_typed(id(parent), &[]),
+                    Err(WrongDirectory.into())
+                );
                 continue;
             };
+            assert_eq!(
+                model.resolve_typed(id(parent), &[]),
+                Ok((id(parent), Directory))
+            );
             assert_eq!(
                 model.enumerate(id(parent), &mut listing),
                 Ok(entries.len()),

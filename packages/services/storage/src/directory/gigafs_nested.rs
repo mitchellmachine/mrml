@@ -81,13 +81,28 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         parent: StorageObjectId,
         components: &[StorageName],
     ) -> Result<StorageObjectId, GigaFsModelError> {
+        self.resolve_typed(parent, components).map(|(id, _)| id)
+    }
+
+    /// Resolves a bounded component sequence to the final object's ID and kind.
+    /// An empty sequence returns the starting directory. Components use exact
+    /// native name equality. Only a directory can supply another component.
+    pub fn resolve_typed(
+        &self,
+        parent: StorageObjectId,
+        components: &[StorageName],
+    ) -> Result<(StorageObjectId, StorageObjectKind), GigaFsModelError> {
         if components.len() > D {
             return Err(DirectoryError::Capacity.into());
         }
         self.directory(parent)?;
-        components
-            .iter()
-            .try_fold(parent, |parent, &name| self.lookup(parent, name))
+        components.iter().try_fold(
+            (parent, StorageObjectKind::Directory),
+            |(parent, _), &name| {
+                let entry = self.entry(parent, name)?;
+                Ok((entry.object(), entry.kind()))
+            },
+        )
     }
 
     /// Lists this parent's live children in bytewise UTF-8 order.

@@ -99,6 +99,13 @@ reached directory once and scans at most N entry slots per directory.
 Each directory binding can also require up to D slot probes and D queue
 comparisons. These are logical namespace counts.
 
+Typed resolution returns the final modeled object ID and kind from an
+explicit directory ID and an already validated component slice. The
+length is checked before lookup. An empty slice returns the starting
+directory when it is live. A missing name or an intermediate file refuses
+the walk. The walk uses constant scratch and at most one bounded directory
+and name lookup per component, plus validation of the starting directory.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text
