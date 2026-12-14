@@ -618,7 +618,8 @@ fn help() {
         "[-C PATH] rev-parse [--verify] [--quiet|-q] --abbrev-ref[=strict|loose] HEAD",
         "[-C PATH] rev-parse --verify <full-object-id>^{tree|blob|object}",
         "[-C PATH] rev-parse --verify <full-object-id>^{}",
-        "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
+        "[-C PATH] rev-parse [--path-format=absolute|relative] --git-dir",
+        "[-C PATH] rev-parse --path-format=absolute|relative --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
@@ -3756,6 +3757,19 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             let shallow = Repository::is_shallow_at(repository.unwrap_or(".")).map_err(|error| anyhow!("{}", error))?;
             println!("{}", shallow);
+            Ok(())
+        }
+        "rev-parse" if matches!(tail, [flag] if flag == "--git-dir")
+            || matches!(tail, [format, flag]
+                if (flag == "--git-dir" && matches!(format.as_str(), "--path-format=absolute" | "--path-format=relative"))
+                    || (flag == "--git-common-dir" && format == "--path-format=relative")) =>
+        {
+            check_worktree_query_environment()?;
+            let relative = (tail.len() == 2).then(|| tail[0] == "--path-format=relative");
+            let common = tail.last().is_some_and(|flag| flag == "--git-common-dir");
+            let path = Repository::git_directory_at(repository.unwrap_or("."), common, relative)
+                .map_err(|error| anyhow!("{}", error))?;
+            mrml_runtime::write_stdout(format_args!("{path}\n")).map_err(|error| anyhow!("{}", error))?;
             Ok(())
         }
         "rev-parse" if tail.len() == 1 && tail[0] == "--absolute-git-dir" => {

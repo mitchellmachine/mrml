@@ -515,6 +515,18 @@ The selector uses the ordinary primary and registered linked checkout
 scope. Missing or unsupported objects, ref names, shortened IDs, and
 compound expressions are refused before stdout.
 
+## Reporting the Git directory of an admitted worktree
+
+`rev-parse --git-dir` prints `.git` at the root of an ordinary
+worktree. It prints the absolute private admin path from a nested
+directory or a registered linked worktree. `--path-format=absolute`
+and `--path-format=relative` select the output form explicitly
+for `--git-dir` or `--git-common-dir`. Relative paths are
+formatted from the effective `-C` directory to the already validated
+private or shared directory on the same volume. Output uses slash
+separators. The existing restrictions on direct bare and admin-directory
+discovery and repository environment overrides apply.
+
 ## Querying the layout of an admitted worktree
 
 The single-option `rev-parse --is-bare-repository` and

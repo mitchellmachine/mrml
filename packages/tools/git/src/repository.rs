@@ -845,6 +845,79 @@ impl Repository {
         Ok(repo.git_dir)
     }
 
+    /// Formats an admitted worktree's private or shared metadata directory.
+    pub fn git_directory_at(
+        start: &str,
+        common: bool,
+        relative: Option<bool>,
+    ) -> Result<Text, RepositoryError> {
+        let (repo, directory) = Self::inspect_worktree_at(start, true)?;
+        let target = if common { repo.git_dir.as_str() } else { repo.worktree_admin() };
+        if target.chars().chain(directory.chars()).any(char::is_control) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let use_relative = relative.unwrap_or(repo.linked_admin.is_none() && directory == repo.worktree);
+        #[cfg(windows)]
+        let target = Text::from(target).replace("\\", "/");
+        #[cfg(not(windows))]
+        let target = Text::from(target);
+        if !use_relative {
+            return Ok(target);
+        }
+
+        #[cfg(windows)]
+        let directory = directory.replace("\\", "/");
+        #[cfg(windows)]
+        let (directory, target) = {
+            require_local_worktree_path(&directory)?;
+            require_local_worktree_path(&target)?;
+            if !directory[..2].eq_ignore_ascii_case(&target[..2]) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            (&directory[3..], &target[3..])
+        };
+        #[cfg(not(windows))]
+        let (directory, target) = (
+            directory.strip_prefix('/').ok_or(RepositoryError::UnsupportedLayout)?,
+            target.strip_prefix('/').ok_or(RepositoryError::UnsupportedLayout)?,
+        );
+
+        // The paths have already passed repository admission. Relativization
+        // only formats them, without resolving or reopening a path.
+        let from: Vector<_> = directory.split('/').filter(|part| !part.is_empty()).collect();
+        let to: Vector<_> = target.split('/').filter(|part| !part.is_empty()).collect();
+        if from.iter().chain(to.iter()).any(|part| matches!(*part, "." | "..")) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let mut shared = 0;
+        for (from_part, to_part) in from.iter().zip(to.iter()) {
+            if from_part != to_part {
+                if cfg!(windows) && from_part.eq_ignore_ascii_case(to_part) {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                break;
+            }
+            shared += 1;
+        }
+        let mut path = Text::new();
+        for _ in shared..from.len() {
+            path.push_str("../");
+        }
+        for part in &to[shared..] {
+            if !path.is_empty() && !path.ends_with('/') {
+                path.push('/');
+            }
+            path.push_str(part);
+        }
+        if path.ends_with('/') {
+            path.pop();
+        }
+        if path.is_empty() {
+            path.push('.');
+        }
+        Ok(path)
+    }
+
     /// Returns Git's slash-terminated prefix within an admitted worktree.
     pub fn worktree_prefix_at(start: &str) -> Result<Text, RepositoryError> {
         let (repo, directory) = Self::inspect_worktree_at(start, true)?;
