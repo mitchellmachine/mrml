@@ -96,6 +96,34 @@ impl ApplicationResultCollector {
         sequence: u32,
         event: GuestResultEvent<'_>,
     ) -> Result<(), ResultRefusal> {
+        self.check_record(admission, source, sequence)?;
+
+        match event {
+            GuestResultEvent::Stdout([]) => return self.reject(ResultRefusal::EmptyOutput),
+            GuestResultEvent::Stdout(bytes) => {
+                let Some(end) =
+                    console_bytes::append(&mut self.stdout, self.stdout_len, self.budget.0, bytes)
+                else {
+                    return self.reject(ResultRefusal::OutputLimit);
+                };
+                self.stdout_len = end;
+                // Every preceding record consumed at least one byte of the
+                // bounded console grant. A terminal record ends sequencing.
+                self.next_sequence += 1;
+            }
+            GuestResultEvent::Exit(status) => {
+                self.phase = Phase::Open(Records::Terminated(status));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_record<const N: usize>(
+        &mut self,
+        admission: &IsolationAdmissionTable<N>,
+        source: ApplicationMicrovmEndpoint,
+        sequence: u32,
+    ) -> Result<(), ResultRefusal> {
         match self.phase {
             Phase::Finished => return Err(ResultRefusal::Finished),
             Phase::Closed(_) => return self.reject(ResultRefusal::IngressClosed),
@@ -114,24 +142,6 @@ impl ApplicationResultCollector {
         }
         if sequence != self.next_sequence {
             return self.reject(ResultRefusal::OutOfOrder);
-        }
-
-        match event {
-            GuestResultEvent::Stdout([]) => return self.reject(ResultRefusal::EmptyOutput),
-            GuestResultEvent::Stdout(bytes) => {
-                let Some(end) =
-                    console_bytes::append(&mut self.stdout, self.stdout_len, self.budget.0, bytes)
-                else {
-                    return self.reject(ResultRefusal::OutputLimit);
-                };
-                self.stdout_len = end;
-                // Every preceding record consumed at least one byte of the
-                // bounded console grant. A terminal record ends sequencing.
-                self.next_sequence += 1;
-            }
-            GuestResultEvent::Exit(status) => {
-                self.phase = Phase::Open(Records::Terminated(status));
-            }
         }
         Ok(())
     }

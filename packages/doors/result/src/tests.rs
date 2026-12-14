@@ -430,3 +430,108 @@ fn launch_plan_checks_the_exact_supplied_route_and_generation() {
     );
     backend.retire_guest(&endpoint).unwrap();
 }
+
+mod stderr {
+    use super::*;
+
+    // The caller supplies a separate budget for a dedicated buffer. This
+    // value represents the test grant itself, without a Win32 handle token.
+    struct StderrGrant {
+        endpoint: ApplicationMicrovmEndpoint,
+        budget: ConsoleBudget,
+        bytes: [u8; MAX_CONSOLE_BYTES],
+        len: usize,
+    }
+
+    impl StderrGrant {
+        fn new(endpoint: ApplicationMicrovmEndpoint, budget: ConsoleBudget) -> Self {
+            Self {
+                endpoint,
+                budget,
+                bytes: [0; MAX_CONSOLE_BYTES],
+                len: 0,
+            }
+        }
+
+        fn record(
+            &mut self,
+            instance: &mut Instance,
+            sequence: u32,
+            bytes: &[u8],
+        ) -> Result<usize, ResultRefusal> {
+            let collector = &mut instance.collector;
+            collector.check_record(&instance.admission, self.endpoint, sequence)?;
+
+            if bytes.is_empty() {
+                return collector.reject(ResultRefusal::EmptyOutput);
+            }
+            let Some(end) = console_bytes::append(&mut self.bytes, self.len, self.budget.0, bytes)
+            else {
+                return collector.reject(ResultRefusal::OutputLimit);
+            };
+            self.len = end;
+            collector.next_sequence += 1;
+            Ok(bytes.len())
+        }
+
+        fn validate<'a>(
+            &'a self,
+            instance: &'a mut Instance,
+            retired: &RetiredApplicationMicrovm,
+        ) -> Result<(ValidatedApplicationResult<'a>, &'a [u8]), ResultRefusal> {
+            if self.endpoint != instance.collector.endpoint() {
+                return Err(ResultRefusal::WrongInstance);
+            }
+            let result = instance.collector.validate_after_teardown(retired)?;
+            Ok((result, &self.bytes[..self.len]))
+        }
+    }
+
+    #[test]
+    fn independent_stderr_grant_preserves_interleaved_channels_and_wide_exit() {
+        let mut instance = Instance::new(ORIGINAL_STDOUT.len());
+        let endpoint = instance.collector.endpoint();
+        let mut stderr = StderrGrant::new(endpoint, ConsoleBudget::new(7).unwrap());
+        let mut stdout_backing = [0; 25];
+        let mut console = ConsoleFixture::new(Some(&mut stdout_backing)).unwrap();
+        let handle = console.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+
+        let (first, rest) = ORIGINAL_STDOUT.split_at(8);
+        assert_eq!(console.write_file(handle, first), Ok(8));
+        instance
+            .record(0, GuestResultEvent::Stdout(console.output()))
+            .unwrap();
+        assert_eq!(stderr.record(&mut instance, 1, b"note:"), Ok(5));
+        assert_eq!(console.write_file(handle, rest), Ok(17));
+        instance
+            .record(2, GuestResultEvent::Stdout(&console.output()[8..]))
+            .unwrap();
+        assert_eq!(stderr.record(&mut instance, 3, b"\r\n"), Ok(2));
+        console.exit_process(WIDE_EXIT).unwrap();
+        instance
+            .record(4, GuestResultEvent::Exit(console.exit_status().unwrap()))
+            .unwrap();
+
+        let retired = instance.retire();
+        let (result, stderr_bytes) = stderr.validate(&mut instance, &retired).unwrap();
+        assert_eq!(result.endpoint(), endpoint);
+        assert_eq!(result.stdout(), ORIGINAL_STDOUT);
+        assert_eq!(stderr_bytes, b"note:\r\n");
+        assert_eq!(result.guest_exit_code(), WIDE_EXIT);
+    }
+
+    #[test]
+    fn independent_stderr_grant_works_with_a_zero_stdout_budget() {
+        let mut instance = Instance::new(0);
+        let mut stderr =
+            StderrGrant::new(instance.collector.endpoint(), ConsoleBudget::new(4).unwrap());
+        assert_eq!(stderr.record(&mut instance, 0, b"note"), Ok(4));
+        instance.record(1, GuestResultEvent::Exit(WIDE_EXIT)).unwrap();
+
+        let retired = instance.retire();
+        let (result, stderr_bytes) = stderr.validate(&mut instance, &retired).unwrap();
+        assert_eq!(result.stdout(), b"");
+        assert_eq!(stderr_bytes, b"note");
+        assert_eq!(result.guest_exit_code(), WIDE_EXIT);
+    }
+}

@@ -69,3 +69,25 @@ The replay reads the preserved PE as input data.
 rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_windows_compat_result=ARTIFACTS/libmrml_windows_compat_result.rlib --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_crypto=ARTIFACTS/libmrml_crypto__core.rlib packages/doors/result/fixtures/replay_result.rs -o REPLAY
 REPLAY console.exe stdout.bin 37
 ~~~
+
+## Hosted stderr reference
+
+The result unit tests exercise a separate, bounded stderr grant in the
+hosted test model. Its buffer is bound to the same synthetic application
+endpoint as stdout. Interleaved writes share the existing collector
+sequence, with independent counts and bytes. The second test verifies
+stderr with a zero stdout budget. Both tests obtain their result after
+ingress closure and the existing synthetic guest teardown.
+
+The guest-local Win32 model grants one stdout handle. Its dispatcher emits
+stdout and exit events, and the launch plan requests a stdout budget.
+The hosted stderr grant uses a typed test value with no Win32 handle or
+import. The test module shares the collector's private record checks and
+does not add a variant to its public event type.
+
+An installed stderr channel would need the application owner to authorize
+a separate sink and limit, and the ABI adapter to resolve an independently
+issued stderr handle to that sink. The host ingress owner would then bind
+a distinct stderr event and the shared sequence to the authenticated
+launch endpoint and projection. Publication still depends on the exact
+application image handoff and same-launch projection retirement.
