@@ -56,9 +56,20 @@ The collector returns `Rejected` and exposes neither stdout nor a status.
 ~~~text
 rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_windows_compat=ARTIFACTS/libmrml_windows_compat.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib --extern mrml_windows_compat_result=ARTIFACTS/libmrml_windows_compat_result.rlib --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_crypto=ARTIFACTS/libmrml_crypto__core.rlib packages/doors/core/fixtures/replay_x64_calls.rs -o REPLAY
 REPLAY console.exe
+REPLAY console.exe --console-mode
 REPLAY console.exe --console-text
 REPLAY console.exe --command-line-readout
 ~~~
+
+The console-mode replay uses the original PE's 25-byte payload, the same
+admitted GetStdHandle/WriteFile/ExitProcess imports, and the ordinary
+exit status 37. The harness explicitly grants read-only screen-buffer
+mode and calls GetConsoleMode with the synthetic stdout handle before
+WriteFile. It requires mode 0x00000003 with no output event. The two
+adjacent DWORD destinations start with sentinel bytes. After the calls,
+only those slots may differ from the original stack. The collector uses
+the original 25-byte budget and accepts the same output and exit as
+the ordinary replay.
 
 The optional console-text replay still uses the exact original PE for
 its three admitted imports and checked launch description. A separate

@@ -45,6 +45,7 @@ const READOUT_COMMAND_LINE: &str =
 #[derive(Clone, Copy)]
 enum WriteSample<'a> {
     FixtureBytes(&'a [u8]),
+    FixtureBytesWithMode(&'a [u8]),
     ConsoleText { command_line_readout: bool },
 }
 
@@ -103,9 +104,12 @@ fn replay(
     }
 
     let console_text = matches!(sample, WriteSample::ConsoleText { .. });
+    let byte_mode = matches!(sample, WriteSample::FixtureBytesWithMode(_));
     let mut readonly = [0; CONSOLE_TEXT_UTF16.len() + MAX_COMMAND_LINE_UNITS * 2];
     let (data_address, input, payload, count) = match sample {
-        WriteSample::FixtureBytes(bytes) => (IMAGE_DATA_ADDRESS, bytes, bytes, bytes.len()),
+        WriteSample::FixtureBytes(bytes) | WriteSample::FixtureBytesWithMode(bytes) => {
+            (IMAGE_DATA_ADDRESS, bytes, bytes, bytes.len())
+        }
         WriteSample::ConsoleText { command_line_readout } => {
             let end = CONSOLE_TEXT_UTF16.len() + size_of_val(command_line);
             let input = readonly.get_mut(..end).ok_or("command line exceeds fixture backing")?;
@@ -124,6 +128,10 @@ fn replay(
         }
     };
     let mut stack = [0; 128];
+    if byte_mode {
+        stack[COUNT_OFFSET - 1..MODE_OFFSET + 5].fill(0xa5);
+    }
+    let initial_stack = stack;
     let mut memory =
         ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((data_address, input)))
             .ok_or("invalid fixture windows")?;
@@ -182,6 +190,7 @@ fn replay(
     let code = synthetic_exit_code(&console, expected_program)?;
     let mut abi = match sample {
         WriteSample::FixtureBytes(_) => ConsoleX64::new(console),
+        WriteSample::FixtureBytesWithMode(_) => ConsoleX64::with_readable_screen_buffer(console),
         WriteSample::ConsoleText { .. } => ConsoleX64::with_readable_screen_buffer(
             console.with_output_code_page(ConsoleOutputCodePage::Utf8),
         ),
@@ -256,7 +265,7 @@ fn replay(
     else {
         return Err("GetStdHandle did not produce only the fixture token".into());
     };
-    if console_text {
+    if console_text || byte_mode {
         let query = CallFrame {
             rcx: token,
             rdx: STACK_BASE + MODE_OFFSET as u64,
@@ -283,7 +292,9 @@ fn replay(
         ..base
     };
     let result = match sample {
-        WriteSample::FixtureBytes(_) => abi.dispatch(write.operation, write_frame, &mut memory),
+        WriteSample::FixtureBytes(_) | WriteSample::FixtureBytesWithMode(_) => {
+            abi.dispatch(write.operation, write_frame, &mut memory)
+        }
         WriteSample::ConsoleText { .. } => abi.write_console_w(write_frame, &mut memory),
     }
     .map_err(|error| format!("fixture write call: {error:?}"))?;
@@ -320,10 +331,17 @@ fn replay(
             .try_into()
             .map_err(|_| "invalid fixture count slot")?,
     );
-    if console_text
-        && stack[MODE_OFFSET..MODE_OFFSET + 4] != [3, 0, 0, 0]
-    {
+    if (console_text || byte_mode) && stack[MODE_OFFSET..MODE_OFFSET + 4] != [3, 0, 0, 0] {
         return Err("fixture screen buffer mode differs".into());
+    }
+    if byte_mode {
+        let mut expected_stack = initial_stack;
+        expected_stack[COUNT_OFFSET..COUNT_OFFSET + 4]
+            .copy_from_slice(&(count as u32).to_le_bytes());
+        expected_stack[MODE_OFFSET..MODE_OFFSET + 4].copy_from_slice(&3_u32.to_le_bytes());
+        if stack != expected_stack {
+            return Err("mode and byte replay changed bytes outside the two DWORD slots".into());
+        }
     }
     if written as usize != count || backend.active() != Some(endpoint) {
         return Err("fixture write count or retained guest differs".into());
@@ -357,7 +375,7 @@ fn replay(
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let count_label = match sample {
-        WriteSample::FixtureBytes(_) => "bytes_written",
+        WriteSample::FixtureBytes(_) | WriteSample::FixtureBytesWithMode(_) => "bytes_written",
         WriteSample::ConsoleText { .. } => "utf16_units_written",
     };
     println!(
@@ -365,6 +383,9 @@ fn replay(
         validated.guest_exit_code(),
         validated.stdout().len(),
     );
+    if byte_mode {
+        println!("console_mode=0x00000003 mode_and_count_slots=exact");
+    }
     Ok(())
 }
 
@@ -453,15 +474,18 @@ fn check_startup_queries(plan: &ConsolePePlan<'_>) -> Result<(), String> {
 fn main() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let path = args.next().ok_or("expected the original first-party PE path")?;
-    let sample = match args.next() {
-        None => None,
-        Some(flag) if flag == "--console-text" && args.next().is_none() => {
-            Some(WriteSample::ConsoleText { command_line_readout: false })
-        }
-        Some(flag) if flag == "--command-line-readout" && args.next().is_none() => {
-            Some(WriteSample::ConsoleText { command_line_readout: true })
-        }
-        _ => return Err("expected the original PE path with optional --console-text or --command-line-readout".into()),
+    let (sample, byte_mode) = match args.next() {
+        None => (None, false),
+        Some(flag) if flag == "--console-mode" && args.next().is_none() => (None, true),
+        Some(flag) if flag == "--console-text" && args.next().is_none() => (
+            Some(WriteSample::ConsoleText { command_line_readout: false }),
+            false,
+        ),
+        Some(flag) if flag == "--command-line-readout" && args.next().is_none() => (
+            Some(WriteSample::ConsoleText { command_line_readout: true }),
+            false,
+        ),
+        _ => return Err("expected the original PE path with optional --console-mode, --console-text or --command-line-readout".into()),
     };
     let mut encoded = Vec::new();
     File::open(path)
@@ -494,16 +518,24 @@ fn main() -> Result<(), String> {
         (wide, original, payload.len(), Some(0x0102_0325)),
         (ordinary, original, payload.len() - 1, None),
     ];
-    let text_sample;
-    let samples = if let Some(sample) = sample {
+    let optional_sample;
+    let samples = if byte_mode {
+        optional_sample = (
+            ordinary,
+            WriteSample::FixtureBytesWithMode(payload),
+            payload.len(),
+            Some(37),
+        );
+        std::slice::from_ref(&optional_sample)
+    } else if let Some(sample) = sample {
         let (command, limit) = match sample {
             WriteSample::ConsoleText { command_line_readout: true } => {
                 (READOUT_COMMAND_LINE, READOUT_COMMAND_LINE.len())
             }
             _ => (wide, CONSOLE_TEXT_UTF8.len()),
         };
-        text_sample = (command, sample, limit, Some(0x0102_0325));
-        std::slice::from_ref(&text_sample)
+        optional_sample = (command, sample, limit, Some(0x0102_0325));
+        std::slice::from_ref(&optional_sample)
     } else {
         &byte_samples
     };
