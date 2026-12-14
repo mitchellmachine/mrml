@@ -1985,6 +1985,7 @@ mod bridge {
         ReplyInboxFull,
         LauncherReleaseInboxFull,
         PacketJoinPaused,
+        ReleaseWithoutPacketPort,
         PacketRetiresFirst,
     }
 
@@ -2013,6 +2014,11 @@ mod bridge {
         exercise_hosted_kernel_startup(HostedKernelStartup::PacketJoinPaused);
     }
 
+    #[test]
+    fn hosted_startup_observes_release_without_a_packet_port() {
+        exercise_hosted_kernel_startup(HostedKernelStartup::ReleaseWithoutPacketPort);
+    }
+
     fn exercise_hosted_kernel_startup(scenario: HostedKernelStartup) {
         use core::cell::RefCell;
 
@@ -2025,6 +2031,7 @@ mod bridge {
         use crate::guest_dispatch::startup::{
             BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, PacketLifecycle,
             PacketLifecycleSnapshot, PacketStartup, PacketStartupError, ReleaseCompletion, Startup,
+            StartupReleaseStatus,
         };
         use mrml_kernel::arch::x86_64::UserContext;
         use mrml_kernel::{
@@ -2429,7 +2436,77 @@ mod bridge {
                 assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
                 expect_reply(1, Status::Refused, BINDING);
             }
+            let resume = |task| {
+                for _ in 0..3 {
+                    if runtime.borrow().current() == Some(task) {
+                        return;
+                    }
+                    runtime.borrow_mut().yield_current().unwrap();
+                }
+                assert_eq!(runtime.borrow().current(), Some(task));
+            };
             let acquire = frame_for(ACQUIRE_BOUND, 1, 0, binding);
+            if matches!(scenario, HostedKernelStartup::ReleaseWithoutPacketPort) {
+                let activity = || {
+                    (
+                        clock_reads.get(),
+                        inert.calls.get(),
+                        inert.fences.get(),
+                        inert.drain_polls.get(),
+                        release_publication.get(),
+                        runtime.borrow().peek_ipc_shape(launcher),
+                    )
+                };
+                let observe = |owner: &Startup<'_, _, _, _, _>, expected| {
+                    let before = activity();
+                    assert_eq!(owner.release_status(), expected);
+                    assert_eq!(owner.release_status(), expected);
+                    assert_eq!(activity(), before);
+                };
+
+                post(updater, updater_control, &acquire);
+                assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+                expect_reply(1, Status::Ready, binding);
+                observe(&service, StartupReleaseStatus::NotReleased);
+
+                post(updater, updater_control, &frame_for(RETIRE, 2, 0, binding));
+                assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+                expect_reply(2, Status::Pending, binding);
+                inert.ack.set(true);
+                post(launcher, launcher_control, &Control::Drain.encode(binding));
+                assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Drained)));
+                post(updater, updater_control, &frame_for(RETIRE, 3, 0, binding));
+                assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+                expect_reply(3, Status::Ready, binding);
+
+                post(
+                    launcher,
+                    launcher_control,
+                    &Control::Release.encode(binding),
+                );
+                assert_eq!(service.serve_once(), Ok(Step::Released));
+                observe(&service, StartupReleaseStatus::AwaitingLauncherConfirmation);
+                assert_eq!(release_publication.get(), None);
+                assert!(matches!(
+                    runtime.borrow().peek_ipc_shape(launcher),
+                    Err(TaskRuntimeError::InboxEmpty)
+                ));
+
+                assert!(!service.poll_release_completion());
+                assert!(matches!(release_publication.get(), Some(Ok(_))));
+                assert!(runtime.borrow().peek_ipc_shape(launcher).is_ok());
+                observe(&service, StartupReleaseStatus::AwaitingLauncherConfirmation);
+                resume(launcher);
+                assert!(service.poll_release_completion());
+                observe(&service, StartupReleaseStatus::Confirmed);
+                assert!(matches!(
+                    runtime.borrow().peek_ipc_shape(launcher),
+                    Err(TaskRuntimeError::InboxEmpty)
+                ));
+                assert!(adapter.is_some());
+                assert!(consumed.borrow().is_none());
+                return;
+            }
             if matches!(scenario, HostedKernelStartup::PacketJoinPaused) {
                 let Err((mut startup, error)) = service.with_packet_port(binding, &mut adapter)
                 else {
@@ -2535,15 +2612,6 @@ mod bridge {
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(1, Status::Ready, binding);
 
-            let resume = |task| {
-                for _ in 0..3 {
-                    if runtime.borrow().current() == Some(task) {
-                        return;
-                    }
-                    runtime.borrow_mut().yield_current().unwrap();
-                }
-                assert_eq!(runtime.borrow().current(), Some(task));
-            };
             let mut service = service
                 .with_packet_port(binding, &mut adapter)
                 .ok()

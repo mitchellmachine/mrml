@@ -143,6 +143,17 @@ pub enum PacketStartupError {
     EndpointMismatch,
 }
 
+/// Locally observed release state of the current startup owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupReleaseStatus {
+    /// The owner has not completed local release.
+    NotReleased,
+    /// Local release completed and Launcher confirmation is outstanding.
+    AwaitingLauncherConfirmation,
+    /// The exact Launcher confirmation arrived. Route withdrawal is separate.
+    Confirmed,
+}
+
 /// Retained by the guest event loop across authenticated updater and
 /// launcher deliveries. An error from a delivery does not release custody.
 pub struct Startup<'a, T, D: IsolatedDuplex<T>, C, I> {
@@ -187,6 +198,18 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo>
             packet_taken: false,
             release_confirmed: false,
         })
+    }
+
+    /// Reports recorded release state of this startup, including before a
+    /// packet adapter joins. Reading it does not publish or consume a receipt.
+    pub fn release_status(&self) -> StartupReleaseStatus {
+        if self.release_confirmed {
+            StartupReleaseStatus::Confirmed
+        } else if self.projection.released_binding().is_some() {
+            StartupReleaseStatus::AwaitingLauncherConfirmation
+        } else {
+            StartupReleaseStatus::NotReleased
+        }
     }
 
     /// Retry publication after local release. Keep the old route and its
@@ -327,11 +350,12 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo, P: I
     /// requesting a Launcher receipt. A successful adapter return consumes
     /// this owner, so route withdrawal is observed by the Launcher.
     pub fn lifecycle(&self) -> PacketLifecycle {
-        if self.startup.release_confirmed {
-            return PacketLifecycle::ReadyToReturn;
-        }
-        if self.startup.projection.released_binding().is_some() {
-            return PacketLifecycle::AwaitingReleaseConfirmation;
+        match self.startup.release_status() {
+            StartupReleaseStatus::Confirmed => return PacketLifecycle::ReadyToReturn,
+            StartupReleaseStatus::AwaitingLauncherConfirmation => {
+                return PacketLifecycle::AwaitingReleaseConfirmation;
+            }
+            StartupReleaseStatus::NotReleased => {}
         }
 
         let delivery_pending = self.packet.has_pending_delivery();
