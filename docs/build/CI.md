@@ -62,3 +62,19 @@ inspect any unavailable or ignored cases. In particular,
 `mrml assurance check` remains a blocking check while the unsafe-policy backlog
 is reviewed. `mrml assurance inspect` reports the full file-level backlog and
 recognized unsafe attributes separately without passing or updating the gate.
+
+## Match CI evidence to a release artifact
+
+1. Start with the full source commit in the release record. Check the workflow
+   run's head SHA against it. Record the workflow path at that commit, run ID,
+   attempt, and relevant job IDs. Check the conclusions of the required steps.
+2. Match the component, target, build profile, feature profile, and compiler
+   mode to the [release inputs](BUILD_SYSTEM.md#reproducibility-and-supply-chain).
+   Compare the compiler build identity, effective flags, linker and lockfile
+   with the retained build receipt.
+3. Match the digest of the exact distributed bytes to the build receipt and
+   [authenticated release metadata](REPRODUCIBLE_UPDATE_VERIFICATION.md#local-verification-before-activation).
+   If the digest binding is missing, retain only the workflow result and mark
+   artifact provenance unverified. Record any
+   [compiler profile promotion](BUILD_SYSTEM.md#compiler-modes-and-readiness)
+   separately for the selected profile.
