@@ -93,6 +93,36 @@ Handle stopped and continued observations without completing the process.
 Only the terminal variant supplies a normalized `LinuxTermination`. Terminal
 classification supplies neither authenticated delivery nor retirement evidence.
 
+## Composing a Linux startup description
+
+A future launcher must first bind the selected ABI profile, the admitted
+image generation, and owner-supplied startup data to one launch. Treat the
+argument table and auxiliary vector as descriptions of that data. The
+launcher retains responsibility for the actual entry alignment and the
+bounds of its owned stack window.
+
+1. Validate the argument and environment strings and their counts under the
+   selected profile. Describe the count and both null-terminated tables with
+   `StartupArgumentTable::in_slice`. Its `prefix().end` is the first byte
+   after the environment null word. The 16-byte entry alignment applies to
+   the count word. Keep the following vector adjacent without rounding this
+   end offset up to another 16-byte boundary.
+2. For the scalar subset, validate the supplied entries with
+   `AuxiliaryVector::new`. Its `byte_len()` includes the final `AT_NULL`.
+   Check the sum of the prefix end and that span for overflow and against
+   the same logical extent. A complete startup vector needs its own
+   validated entries and extent, including any entries supplied by the
+   admitted image or loader. The scalar subset grants no backing rights.
+3. Keep process-result delivery separate. A future lifecycle producer must
+   associate each wait observation with the exact admitted child and launch.
+   Stopped or continued observations leave it active. Result publication
+   requires authenticated terminal delivery and owner-confirmed retirement
+   of that launch's projection and backing.
+
+This composition describes relative ranges and ownership prerequisites. It
+does not perform stack placement or establish guest startup, live wait
+delivery, or teardown evidence.
+
 ## Installed owner checklist
 
 1. The application owner must lend the immutable verified image for the
