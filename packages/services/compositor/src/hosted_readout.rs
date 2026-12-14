@@ -368,3 +368,52 @@ fn granted_bgr_rows_publish_and_match_a_shorter_padded_rgb_stride() {
     ).unwrap();
     assert_eq!(prepared.matches(selected, output, &observed), Ok(true));
 }
+
+#[test]
+fn unchanged_selection_reports_a_capture_gap_between_two_local_matches() {
+    use crate::prepare_scanout_readback;
+    use core::cell::Cell;
+    use mrml_kernel::{
+        CapabilitySpace, IsolationAdmissionTable, IsolationMode, IsolationPlacement,
+        IsolationServiceSpec, ObjectId, PixelFormat, Rights, TotalMicrovmClass,
+        prepare_isolation_service_route,
+    };
+
+    let first = [8, 13, 21, 0];
+    let next = [34, 55, 89, 0];
+    let mut admission =
+        IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+    let spec = IsolationServiceSpec::new(
+        ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+        TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+    ).unwrap();
+    let route = prepare_isolation_service_route(&mut admission, spec).unwrap()
+        .commit(&mut admission, Cell::new(Some(first.as_slice()))).unwrap();
+    let selected = Selection {
+        output: DisplayOutputIdentity::new(ObjectId(3), 1).unwrap(),
+        mode: FramebufferLayout::new(4, 1, 1, 1, PixelFormat::RedGreenBlueReserved).unwrap(),
+    };
+    let mut caps = CapabilitySpace::<1>::new();
+    let control = caps.insert(selected.output.object(), Rights::CONTROL).unwrap();
+    let observe = |previous: Option<&HostedReadout>, snapshot: &[u8]| {
+        let prepared = prepare_scanout_readback(
+            &admission, &route, spec, &caps, control, selected.output, selected.output,
+            selected.mode, selected.mode, Cell::get,
+        );
+        HostedReadout::observe(previous, selected, prepared, snapshot)
+    };
+    let before = observe(None, &first);
+    assert!(matches!(before.current, CurrentReadout::Compared(s, Ok(true)) if s == selected));
+
+    route.endpoint().set(None);
+    let gap = observe(Some(&before), &first);
+    assert!(matches!(gap.current,
+        CurrentReadout::Compared(s, Err(BootScanoutError::CaptureUnavailable)) if s == selected
+    ));
+    assert_eq!(gap.last_local_match, Some(selected));
+
+    route.endpoint().set(Some(&next));
+    let repaint = observe(Some(&gap), &next);
+    assert!(matches!(repaint.current, CurrentReadout::Compared(s, Ok(true)) if s == selected));
+    assert_eq!(repaint.last_local_match, Some(selected));
+}
