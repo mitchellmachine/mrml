@@ -84,6 +84,34 @@ fn keyboard_launches_one_application_and_routes_echo_only_when_focused() {
 }
 
 #[test]
+fn reverse_tab_returns_input_to_the_same_terminal() {
+    let mut shell = Desktop::new(960, 520).unwrap();
+    let mut fixture = Fixture::default();
+    shell.event(Event::SuperEnter, &mut fixture).unwrap();
+    let id = fixture.current.as_ref().unwrap().0;
+    for event in [
+        Event::TerminalKey(Key::Text('a')),
+        Event::Enter,
+        Event::Tab,
+    ] {
+        shell.event(event, &mut fixture).unwrap();
+    }
+    let focus = |shell: &Desktop| shell.nodes().find(|node| node.focused).unwrap().control;
+    assert_eq!(focus(&shell), Control::CloseTerminal);
+    let terminal = &fixture.current.as_ref().unwrap().1;
+    assert!(terminal.rows().eq([&['a'][..], &[]]));
+
+    shell.event(Event::Previous, &mut fixture).unwrap();
+    assert_eq!(focus(&shell), Control::Terminal);
+    shell
+        .event(Event::TerminalKey(Key::Text('b')), &mut fixture)
+        .unwrap();
+    let (current_id, terminal) = fixture.current.as_ref().unwrap();
+    assert_eq!(*current_id, id);
+    assert!(terminal.rows().eq([&['a'][..], &['b'][..]]));
+}
+
+#[test]
 fn touch_taps_and_cancellation_never_create_a_mouse_cursor() {
     let mut shell = Desktop::new(480, 280).unwrap();
     let mut fixture = Fixture::default();
