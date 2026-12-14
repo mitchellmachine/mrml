@@ -138,7 +138,9 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         let start = self.directory_index(directory)?;
         let mut queue = [0; D];
         let mut counts = [GigaFsDepthCounts::default(); D];
+        let mut visited = [false; D];
         queue[0] = start;
+        visited[start] = true;
         let (mut scanned, mut queued, mut depth) = (0, 1, 0);
         let mut needed = 0;
         while scanned < queued {
@@ -153,10 +155,11 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
                     match entry.kind() {
                         StorageObjectKind::Directory => {
                             let child = self.directory_index(entry.object())?;
-                            if queue[..queued].contains(&child) {
+                            if visited[child] {
                                 return Err(DirectoryError::InvalidState.into());
                             }
                             *queue.get_mut(queued).ok_or(DirectoryError::InvalidState)? = child;
+                            visited[child] = true;
                             queued += 1;
                             row.directories += 1;
                         }
@@ -1360,5 +1363,91 @@ mod tests {
             Ok(GigaFsInventory::Written(2))
         );
         assert_eq!(rows, [directory, directory, sentinel, sentinel, sentinel]);
+    }
+
+    #[test]
+    fn inventory_visits_full_wide_and_deep_models_and_reused_slots() {
+        let mut wide = GigaFsNestedModel::<8, 7>::new(volume()).unwrap();
+        let root = wide.root();
+        for label in ["a", "b", "c", "d", "e", "f", "g"] {
+            wide.create(root, name(label), StorageObjectKind::Directory)
+                .unwrap();
+        }
+        let sentinel = GigaFsDepthCounts {
+            directories: 99,
+            files: 99,
+        };
+        let mut rows = [sentinel; 8];
+        assert_eq!(
+            wide.inventory(root, &mut []),
+            Ok(GigaFsInventory::Needed(1))
+        );
+        assert_eq!(
+            wide.inventory(root, &mut rows),
+            Ok(GigaFsInventory::Written(1))
+        );
+        assert_eq!(
+            rows[0],
+            GigaFsDepthCounts {
+                directories: 7,
+                files: 0
+            }
+        );
+        assert_eq!(rows[1..], [sentinel; 7]);
+
+        let mut deep = GigaFsNestedModel::<8, 2>::new(VolumeId::new([8; 16]).unwrap()).unwrap();
+        let root = deep.root();
+        let mut parent = root;
+        let mut leaf = root;
+        for _ in 0..7 {
+            parent = leaf;
+            leaf = deep
+                .create(parent, name("child"), StorageObjectKind::Directory)
+                .unwrap();
+        }
+        rows.fill(sentinel);
+        assert_eq!(
+            deep.inventory(root, &mut rows[..6]),
+            Ok(GigaFsInventory::Needed(7))
+        );
+        assert_eq!(rows, [sentinel; 8]);
+        assert_eq!(
+            deep.inventory(root, &mut rows),
+            Ok(GigaFsInventory::Written(7))
+        );
+        let single = GigaFsDepthCounts {
+            directories: 1,
+            files: 0,
+        };
+        assert_eq!(rows[..7], [single; 7]);
+        assert_eq!(rows[7], sentinel);
+
+        let slot = deep.directory_index(leaf).unwrap();
+        deep.retire_empty_directory(parent, name("child"), leaf)
+            .unwrap();
+        let fresh = deep
+            .create(root, name("new"), StorageObjectKind::Directory)
+            .unwrap();
+        assert_ne!(fresh, leaf);
+        assert_eq!(deep.directory_index(fresh), Ok(slot));
+        rows.fill(sentinel);
+        assert_eq!(
+            deep.inventory(leaf, &mut rows),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        assert_eq!(rows, [sentinel; 8]);
+        assert_eq!(
+            deep.inventory(root, &mut rows),
+            Ok(GigaFsInventory::Written(6))
+        );
+        assert_eq!(
+            rows[0],
+            GigaFsDepthCounts {
+                directories: 2,
+                files: 0
+            }
+        );
+        assert_eq!(rows[1..6], [single; 5]);
+        assert_eq!(rows[6..], [sentinel; 2]);
     }
 }

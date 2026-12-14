@@ -94,10 +94,14 @@ file bindings by relative depth. Direct children are at depth one and
 the selected directory is excluded. An empty subtree writes zero rows.
 A short slice reports the required row count, with no output changed.
 Errors also leave the output intact. The iterative traversal uses D slot
-indices and D pairs of counters for D directory slots. It visits each
-reached directory once and scans at most N entry slots per directory.
-Each directory binding can also require up to D slot probes and D queue
-comparisons. These are logical namespace counts.
+indices, D pairs of counters, and D visited flags for D directory slots.
+A slot is marked when enqueued, including the starting directory. Each
+reached directory is scanned once, with at most N entry slots per scan.
+Looking up a directory ID still takes up to D slot probes. Membership
+takes one flag read per child directory. In a full eight-directory chain
+or star, the previous queue scan made 1 + 2 + ... + 7 = 28 membership
+comparisons, while this traversal reads seven flags. The extra scratch
+is one byte per slot. These are logical namespace counts.
 
 Typed resolution returns the final modeled object ID and kind from an
 explicit directory ID and an already validated component slice. The
