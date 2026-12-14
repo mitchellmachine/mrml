@@ -233,19 +233,20 @@ local ID or a foreign ID is refused. This synthetic read scans the live
 directory bindings with constant scratch and preserves continuations.
 
 For example, a caller that already has an authorized view rooted at
-`left` can retain the stable ID of a focused file under `left/branch`.
-After a rename within that view, `locate_binding` can still identify the
-same file and its current parent and native name. The caller uses the ID
-only to match a binding visible in its current view.
+left can retain the stable ID of a focused file below it. Use
+locate_binding_in_view with that root and ID to refresh the current
+parent, native name and kind after an in-view rename or move. If the
+file or its parent moves outside left, the lookup returns None without
+a destination. A same-name replacement has a different ID and is a
+separate binding. The lookup excludes the supplied root itself and
+preserves outstanding continuations.
 
-If `branch` moves under `right`, the IDs are unchanged and `left` still
-exists, but `left` is no longer an ancestor of the file's parent.
-`ancestry_path(left, parent, output)` returns `NotFound` and leaves
-`output` unchanged. The caller treats the item as unavailable in the
-current view and discloses no destination. A same-name replacement has
-a different ID. The model supplies identity and ancestry information, and
-the caller's authorized view is established separately under the
-[Storage authority boundary](BOUNDARIES.md).
+This helper walks only descendants of the supplied root and stops at
+the requested ID. It uses the subtree visitor's fixed queue and
+per-parent ordering scratch. A miss can expand up to D directories
+and scan up to D times N entry slots, with one lookup and sort per
+expanded parent. The caller selects and authorizes the view separately
+under the [Storage authority boundary](BOUNDARIES.md).
 
 For a paged picker, start with the preselected directory of the caller's
 authorized view. Save the focused row's ID and append only the returned

@@ -127,6 +127,29 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         Err(DirectoryError::NotFound.into())
     }
 
+    /// Looks up a stable binding among descendants of the supplied view root.
+    /// Absent and out-of-view IDs, including the view root itself, yield None.
+    /// An invalid view root is refused by the subtree visitor. The caller
+    /// supplies a root it has already selected under its existing policy.
+    ///
+    /// Stops at the first matching ID. Uses the subtree visitor's D queued
+    /// directory IDs/depths and N entry references, with one lookup, scan and
+    /// sort per expanded parent. No entries outside the view are expanded.
+    pub fn locate_binding_in_view(
+        &self,
+        view: StorageObjectId,
+        object: StorageObjectId,
+    ) -> Result<Option<(StorageObjectId, StorageName, StorageObjectKind)>, GigaFsModelError> {
+        let found = self.visit_subtree_until(view, D, |_, parent, name, child, kind| {
+            if child == object {
+                ControlFlow::Break((parent, name, kind))
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        Ok(found.break_value())
+    }
+
     fn entry(
         &self,
         parent: StorageObjectId,

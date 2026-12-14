@@ -82,6 +82,42 @@ mod tests {
     }
 
     #[test]
+    fn picker_refresh_tracks_only_the_stable_binding_inside_its_view() {
+        let mut model = GigaFsNestedModel::<5, 2>::new(VolumeId::new([77; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view = model.create(root, name("view"), directory).unwrap();
+        let outside = model.create(root, name("outside"), directory).unwrap();
+        let inbox = model.create(view, name("inbox"), directory).unwrap();
+        let archive = model.create(view, name("archive"), directory).unwrap();
+        let draft = name("Draft");
+        let revised = name("Revised");
+        let focus = model.create(inbox, draft, file).unwrap();
+        assert_eq!(model.locate_binding_in_view(view, focus), Ok(Some((inbox, draft, file))));
+
+        model.rename(inbox, draft, focus, revised).unwrap();
+        model.move_empty_file(inbox, revised, focus, archive, revised).unwrap();
+        assert_eq!(
+            model.locate_binding_in_view(view, focus),
+            Ok(Some((archive, revised, file)))
+        );
+
+        model.move_empty_file(archive, revised, focus, outside, revised).unwrap();
+        assert_eq!(model.locate_binding_in_view(view, focus), Ok(None));
+        let replacement = model.create(archive, revised, file).unwrap();
+        assert_ne!(replacement, focus);
+        assert_eq!(model.locate_binding_in_view(view, focus), Ok(None));
+        assert_eq!(
+            model.locate_binding_in_view(view, replacement),
+            Ok(Some((archive, revised, file)))
+        );
+        assert_eq!(model.locate_binding_in_view(view, view), Ok(None));
+        let foreign = StorageObjectId::new(VolumeId::new([78; 16]).unwrap(), 2).unwrap();
+        assert_eq!(model.locate_binding_in_view(view, foreign), Ok(None));
+    }
+
+    #[test]
     fn files_only_completion_filters_before_filling_and_checking_the_prefix() {
         let mut namespace = GigaFsNestedModel::<7, 4>::new(VolumeId::new([75; 16]).unwrap()).unwrap();
         let root = namespace.root();
