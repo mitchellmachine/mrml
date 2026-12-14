@@ -317,6 +317,15 @@ remain absent network evidence.
 inline tests, including loopback transport; live remotes and external signing
 remain outside this evidence.
 
+For an ordinary hosted build or test, put the component ID, repository-relative
+path, or manifest package name immediately after `build` or `test`. The selected
+component is the starting point for its active compile dependencies. A dependency's
+Rust crate alias is used in imports.
+
+If `mrml` reports `NoMatchingComponents`, use `mrml list --output structured`
+to find the component ID or path. Check the requested target against the package's
+manifest, including any host build or host test declarations for that action.
+
 Native binary records bind the public output name separately from the Rust crate
 name, source, and optional self-library extern. Build mode emits the real binary;
 test mode also compiles and runs that binary source as a test harness. Explicit
