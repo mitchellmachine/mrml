@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 6a9d9a9d4eef63aebecb839a4b42d0045aae4af6 (committed 2026-12-13T23:06:15-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 2a20b49397122eabe29804635af82398203fb64a (committed 2026-12-13T23:21:46-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 231 | 217706 | 7919046 | 7919050 | 1583810–3959523 | 79.191–197.976 | Uncalibrated |
-| High | 629 | 495243 | 18762136 | 18762237 | 3752428–9381068 | 187.621–469.053 | Uncalibrated |
+| High | 630 | 495656 | 18778519 | 18778620 | 3755704–9389260 | 187.785–469.463 | Uncalibrated |
 | Medium | 211 | 107872 | 3843257 | 3843732 | 768652–1921629 | 38.433–96.081 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 166 | 50993 | 2079828 | 2080097 | 415966–1039914 | 20.798–51.996 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1243 | 873113 | 32646030 | 32646946 | 6529206–16323015 | 326.460–816.151 | Uncalibrated |
+| **Total** | 1244 | 873526 | 32662413 | 32663329 | 6532483–16331207 | 326.624–816.560 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -46,7 +46,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Signing and release authority | 94 | 53857 | 392132–980329 | 19.607–49.016 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164683 | 1374767–3436916 | 68.738–171.846 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 39934 | 282958–707394 | 14.148–35.370 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 178 | 110522 | 824482–2061205 | 41.224–103.060 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Network and repository inputs | 179 | 110935 | 827759–2069397 | 41.388–103.470 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 112 | 46233 | 322738–806844 | 16.137–40.342 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38025 | 288272–720678 | 14.414–36.034 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 158 | 95846 | 659213–1648032 | 32.961–82.402 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
@@ -147,6 +147,7 @@ None.
 - <code>packages/libraries/tor/src/lib.rs</code>
 - <code>packages/libraries/tor/src/sendme.rs</code>
 - <code>packages/libraries/tor/src/stream.rs</code>
+- <code>packages/libraries/tor/src/stream_lifecycle.rs</code>
 - <code>packages/libraries/tor/src/wire.rs</code>
 - <code>packages/libraries/tor/src/wire/auth_challenge.rs</code>
 - <code>packages/libraries/tor/src/wire/cell.rs</code>
