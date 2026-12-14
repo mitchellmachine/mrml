@@ -95,14 +95,51 @@ ingress and observed retirement of that same guest and projection.
 The [Doors lifecycle inventory](../packages/doors/LIFECYCLE.md) tracks
 the separate Gigakernel, KVM and WHPX ownership prerequisites.
 
-For the standard-Rust comparison, the highest-leverage offline startup
-slice is a read-only inventory for the exact declared TLS storage, index
-and callback ranges and their section permissions. That boundary is
-independent of whether any import name has a fixture implementation.
-The current negative test holds the three default imports constant and
-proves that adding the TLS directory alone returns `ImportShape`.
+The [static TLS inventory](#static-tls-inventory) describes the exact
+standard-Rust sample's initialized storage, index slot, and callback-list
+address presence. It checks those declarations against the PE's section
+extents and declared access. The default-profile regression holds the
+three imports constant and proves that adding the TLS directory alone
+returns `ImportShape`.
 Subsequent standard-Rust work also needs CRT startup/exit and the wider
 import contract. `GetStartupInfoW` appears in neither sample.
+
+## Static TLS inventory
+
+The [hosted fixture](../packages/doors/pe/fixtures/inspect_std_tls.rs)
+opens the documented comparison sample at its fixed output path, checks
+the exact length and SHA-256, and uses the checked PE inspection view.
+It uses the preferred image base recorded for that exact digest to
+convert the TLS directory's VAs to image-relative coordinates.
+
+| Declaration | Checked extent or value | Section |
+| --- | --- | --- |
+| PE32+ TLS directory | RVA `[0x40440, 0x40468)`, 40 file-backed bytes | 2, `.rdata`, R |
+| Initialized template | RVA `[0x49000, 0x49060)`, file `[0x44c00, 0x44c60)`, 96 bytes | 6, `.tls`, RW |
+| Declared TLS zero-fill and total | 0 zero-fill bytes, 96 bytes total, 8-byte alignment | TLS directory values |
+| Index slot | RVA `[0x459f0, 0x459f4)`, complete writable DWORD extent | 4, `.data`, RW |
+| Callback-list address | Present, with one aligned address-sized extent in file-backed read-only data | 2, `.rdata`, R |
+
+The report uses file and RVA extents only. Section flags express declared
+access. TLS zero-fill belongs to the TLS template and is counted
+separately from PE section padding. The callback-list check stops at its
+declared address and section membership. It examines no list entries.
+There is no import resolution, image admission, TLS allocation, index
+assignment, or callback execution in this path. The default Doors
+inspection still refuses the same image with `ImportShape`.
+[Microsoft PE/COFF TLS directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)
+
+After the comparison build below, use pinned `mrml build` for
+`org.mrml.library.windows-compat-pe --target PLATFORM --release`.
+Substitute the corresponding `target/mrml-native/PLATFORM/release`
+directory for `ARTIFACTS`, using `windows` or `linux` as appropriate.
+Compile a hosted reporter with the following command and run the reporter
+from the repository root. Use an `.exe` suffix on Windows.
+
+~~~text
+rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib --extern mrml_crypto=ARTIFACTS/libmrml_crypto__core.rlib packages/doors/pe/fixtures/inspect_std_tls.rs -o REPORTER
+REPORTER
+~~~
 
 ## Reproduce the data-only comparison
 
