@@ -2570,7 +2570,7 @@ fn quoted_tree_name_fixture(stock: &Path, native: &Path, root: &Path, format: &s
 fn exact_tree_nul_fixture(
     stock: &Path, native: &Path, root: &Path, format: &str, names_only: bool,
 ) {
-    use std::process::Stdio;
+    use std::{io::Write, process::Stdio};
 
     let scope = root.join(format);
     let primary = scope.join("primary");
@@ -2618,6 +2618,16 @@ fn exact_tree_nul_fixture(
     git(&primary, &["update-index", "--add", "--cacheinfo", &gitlink]);
     let unsupported_tree = git_id(&["write-tree"]);
 
+    // Store the quote in a valid tree without creating an invalid Windows filename.
+    let mut mktree = command(stock, &primary, &scope, &["mktree", "-z"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(mktree.stdin.take().unwrap(), "100644 blob {blob}\tquote\"name.txt\0").unwrap();
+    let quoted_tree = checked(mktree.wait_with_output().unwrap());
+    let quoted_tree = std::str::from_utf8(&quoted_tree).unwrap().trim_end();
+
     let before = ref_inventory_snapshot(&scope);
     let compare = |cwd: &Path, args: &[&str]| {
         let oracle = run(stock, cwd, &scope, args);
@@ -2628,6 +2638,10 @@ fn exact_tree_nul_fixture(
         assert!(actual.stderr.is_empty() && oracle.stderr.is_empty(), "{actual:?} {oracle:?}");
         actual.stdout
     };
+    assert_eq!(
+        compare(&primary, &["ls-tree", "--name-only", "-z", quoted_tree]),
+        b"quote\"name.txt\0",
+    );
     let expected_names = "a space.txt\0café.txt\0dir.txt\0dir\0executable\0".as_bytes();
     assert_eq!(compare(&primary, &["ls-tree", "--name-only", "-z", &tree]), expected_names);
     assert_eq!(compare(&primary, &["ls-tree", "--name-only", "-z", &child]), b"child\0");
@@ -2647,7 +2661,7 @@ fn exact_tree_nul_fixture(
         assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {args:?}: {actual:?}");
     }
     assert_eq!(ref_inventory_snapshot(&scope), before);
-    println!("{format}: 4 names-only NUL stock comparisons; 5 empty-output refusals; metadata unchanged");
+    println!("{format}: 5 names-only NUL stock comparisons; 5 empty-output refusals; metadata unchanged");
     if names_only {
         return;
     }
