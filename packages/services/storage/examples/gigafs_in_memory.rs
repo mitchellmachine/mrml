@@ -3,8 +3,8 @@
 use core::ops::ControlFlow;
 
 use mrml_storage::{
-    GigaFsDepthCounts, GigaFsInventory, GigaFsModelError, GigaFsNestedModel, StorageName,
-    StorageObjectId, StorageObjectKind, VolumeId,
+    GigaFsChildSummary, GigaFsDepthCounts, GigaFsInventory, GigaFsModelError, GigaFsNestedModel,
+    StorageName, StorageObjectId, StorageObjectKind, VolumeId,
 };
 
 /// Returns a focus candidate only if the current binding is in the displayed page.
@@ -74,6 +74,50 @@ fn breadcrumb_in_view<const D: usize, const N: usize>(
     }
     rows[count] = (name, target, kind);
     Ok(Breadcrumb::Written(needed))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NavigationSummary {
+    children: GigaFsChildSummary,
+    written: usize,
+    selected: Option<(StorageObjectId, BreadcrumbRow)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NavigationRead {
+    DirectoryUnavailable,
+    Needed(usize),
+    Ready(NavigationSummary),
+}
+
+/// Reads all immediate rows of an in-view directory and the current binding
+/// of one saved selection anywhere below the same view root.
+fn navigation_summary<const D: usize, const N: usize>(
+    model: &GigaFsNestedModel<D, N>,
+    view: StorageObjectId,
+    directory: StorageObjectId,
+    selected: StorageObjectId,
+    output: &mut [BreadcrumbRow],
+) -> Result<NavigationRead, GigaFsModelError> {
+    if directory != view
+        && !matches!(
+            model.locate_binding_in_view(view, directory)?,
+            Some((_, _, StorageObjectKind::Directory))
+        )
+    {
+        return Ok(NavigationRead::DirectoryUnavailable);
+    }
+
+    let children = model.child_summary(directory)?;
+    let needed = children.directories + children.files;
+    if output.len() < needed {
+        return Ok(NavigationRead::Needed(needed));
+    }
+    let selected = model
+        .locate_binding_in_view(view, selected)?
+        .map(|(parent, name, kind)| (parent, (name, selected, kind)));
+    let written = model.enumerate_typed(directory, output)?;
+    Ok(NavigationRead::Ready(NavigationSummary { children, written, selected }))
 }
 
 fn refresh_multiple_selections() -> Result<(), GigaFsModelError> {
@@ -201,6 +245,15 @@ fn main() {
         breadcrumb_rows[1],
         (label, draft, StorageObjectKind::File)
     );
+
+    let summary = navigation_summary(&namespace, root, inbox, draft, &mut breadcrumb_rows)
+        .unwrap();
+    let NavigationRead::Ready(summary) = summary else {
+        panic!("expected the in-view directory");
+    };
+    assert_eq!(summary.written, 0);
+    assert_eq!(summary.children.remaining_slots, 2);
+    assert_eq!(summary.selected, Some((archive, (label, draft, StorageObjectKind::File))));
 
     refresh_multiple_selections().unwrap();
 }
@@ -491,6 +544,56 @@ mod tests {
         }
         assert_eq!(total, expected.len());
         assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn navigation_summary_refreshes_rows_and_selection_within_the_view() {
+        let mut model = GigaFsNestedModel::<5, 2>::new(VolumeId::new([93; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view = model.create(root, name("View"), directory).unwrap();
+        let outside = model.create(root, name("Outside"), directory).unwrap();
+        let inbox = model.create(view, name("Inbox"), directory).unwrap();
+        let archive = model.create(view, name("Archive"), directory).unwrap();
+        let draft = model.create(inbox, name("Draft"), file).unwrap();
+        let notes = model.create(inbox, name("Notes"), file).unwrap();
+        let sentinel = (name("unused"), root, directory);
+        let mut rows = [sentinel; 3];
+
+        assert_eq!(
+            navigation_summary(&model, view, inbox, draft, &mut rows[..1]),
+            Ok(NavigationRead::Needed(2))
+        );
+        assert_eq!(rows, [sentinel; 3]);
+
+        let read = navigation_summary(&model, view, inbox, draft, &mut rows).unwrap();
+        let NavigationRead::Ready(summary) = read else { panic!("expected a live directory"); };
+        assert_eq!(summary.children.files, 2);
+        assert_eq!(summary.children.remaining_slots, 0);
+        assert_eq!(summary.written, 2);
+        assert_eq!(summary.selected, Some((inbox, (name("Draft"), draft, file))));
+        assert_eq!(rows, [(name("Draft"), draft, file), (name("Notes"), notes, file), sentinel]);
+
+        model.move_empty_file(inbox, name("Draft"), draft, archive, name("Revised")).unwrap();
+        rows.fill(sentinel);
+        let read = navigation_summary(&model, view, inbox, draft, &mut rows).unwrap();
+        let NavigationRead::Ready(summary) = read else { panic!("expected a live directory"); };
+        assert_eq!((summary.written, summary.children.files, summary.children.remaining_slots), (1, 1, 1));
+        assert_eq!(summary.selected, Some((archive, (name("Revised"), draft, file))));
+        assert_eq!(rows, [(name("Notes"), notes, file), sentinel, sentinel]);
+
+        model.move_empty_file(archive, name("Revised"), draft, outside, name("Revised")).unwrap();
+        let read = navigation_summary(&model, view, inbox, draft, &mut rows).unwrap();
+        let NavigationRead::Ready(summary) = read else { panic!("expected a live directory"); };
+        assert_eq!(summary.selected, None);
+        assert_eq!(summary.written, 1);
+        assert_eq!(rows, [(name("Notes"), notes, file), sentinel, sentinel]);
+        assert_eq!(
+            navigation_summary(&model, view, outside, draft, &mut rows),
+            Ok(NavigationRead::DirectoryUnavailable)
+        );
+        assert_eq!(rows, [(name("Notes"), notes, file), sentinel, sentinel]);
     }
 
     #[test]

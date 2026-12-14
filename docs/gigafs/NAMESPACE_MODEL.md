@@ -409,6 +409,25 @@ displayed breadcrumb and leave focus on a current control. When the
 selected root is retired and the read returns an error, have the caller
 choose a live view before trying again.
 
+### Refreshing a directory and a saved selection
+
+The example's navigation summary takes an existing synthetic view root,
+the directory to display, a saved object ID, and a caller-owned row
+buffer. A ready result contains the directory's immediate-child counts,
+the length of the typed row prefix, and the saved object's current
+binding when it is reachable below the view root. Native names and IDs
+stay in the rows. The caller formats labels, and chooses whether to
+navigate to a moved selection's current parent or update its breadcrumb.
+
+For example, after Draft moves from Inbox to Archive inside the view,
+refreshing Inbox still returns Inbox's current rows. The same saved ID
+resolves under Archive. When the item leaves the view, the selection
+result is empty and the Inbox listing remains usable. A requested
+directory outside the view yields DirectoryUnavailable. If the buffer
+cannot hold all immediate rows, Needed reports the required count
+without changing the buffer. Use the existing typed page API when the
+caller wants fewer rows at a time.
+
 The remaining directory slot count covers the entire model, including
 the slot already occupied by the root. A parent can have free entry slots
 while the model has no directory records left. Files use parent entries
