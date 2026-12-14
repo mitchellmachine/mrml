@@ -111,20 +111,19 @@ siblings in exact UTF-8 byte order. Matching uses case-sensitive
 StorageName equality. The caller retains the same child ID after an
 in-view move and receives its current parent ID on the next search.
 
-The caller supplies the depth bound and a result slice. The example fills
-a prefix, preserves the unused suffix, and stops as soon as the slice
-fills. A full prefix does not say whether further matches exist. An
-empty slice returns zero without validating the view or traversing it.
-The filter adds constant scratch beyond the visitor and caller buffer.
-It visits bindings under the selected root and leaves directory
-generations intact. View selection and authorization remain the caller's
-responsibility under the existing Storage boundary.
+The caller supplies the depth bound and a result slice. The prefix-only
+variant stops when the slice fills and preserves its unused suffix.
+An empty slice returns zero without validating the view or traversing it.
+Both variants add constant scratch beyond the visitor and caller buffer,
+and leave directory generations intact. The caller selects a root within
+a view already authorized under the [Storage boundary](BOUNDARIES.md).
+Selecting that authorized view is outside this in-memory model.
 
 When a caller needs to decide whether to offer **More results**, the
 completion variant returns the number written and a has_more flag.
 Offer the control when that flag is true. The visitor stops at the
 first additional exact match and stores only the requested prefix.
-An exact fit and an empty result both have has_more set to false.
+An exact fit and a search with no matches both set has_more to false.
 With a zero-length buffer, the variant checks whether any match
 exists within the supplied depth and view. A same-name sibling outside
 that view does not affect the flag.
