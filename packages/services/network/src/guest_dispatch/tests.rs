@@ -1990,6 +1990,7 @@ mod bridge {
         PacketRetiresFirst,
         ObserveStreamDrain,
         ObserveRetirementOrders,
+        ObserveWithdrawal,
     }
 
     #[test]
@@ -2215,6 +2216,11 @@ mod bridge {
     #[test]
     fn hosted_reports_independent_retirement_steps_across_successor() {
         exercise_hosted_kernel_startup(HostedKernelStartup::ObserveRetirementOrders);
+    }
+
+    #[test]
+    fn hosted_withdrawal_readout_waits_for_the_returned_directions() {
+        exercise_hosted_kernel_startup(HostedKernelStartup::ObserveWithdrawal);
     }
 
     fn exercise_hosted_kernel_startup(scenario: HostedKernelStartup) {
@@ -2460,8 +2466,11 @@ mod bridge {
         let mut old_request = None;
         let mut old_retire: Option<(NonZeroU64, [u8; 18])> = None;
         let mut retired_observation: Option<(_, PacketLifecycleReport)> = None;
+        let mut withdrawal_record: Option<(_, [FixedPeerDirection; 2])> = None;
         let observe_retirement_orders =
             matches!(scenario, HostedKernelStartup::ObserveRetirementOrders);
+        let observe_withdrawal = matches!(scenario, HostedKernelStartup::ObserveWithdrawal);
+        let check_refusals = !observe_retirement_orders && !observe_withdrawal;
         for (generation, data) in [(ID.get(), b'x'), (ID.get() + 1, b'y')] {
             let binding = Binding {
                 operation: StreamOperation {
@@ -2582,7 +2591,7 @@ mod bridge {
                 bootstrap,
             ));
             let mut service = Startup::take_handoff(scope.guest, &mut offer).unwrap();
-            if !observe_retirement_orders {
+            if check_refusals {
                 assert_eq!(
                     service.take_packet_port(binding, &mut adapter).err(),
                     Some(PacketStartupError::Lease(LeaseReadinessError::NotInstalled)),
@@ -2800,7 +2809,7 @@ mod bridge {
                 assert_eq!((inert.calls.get(), inert.fences.get()), (0, 1));
                 return;
             }
-            if !observe_retirement_orders {
+            if check_refusals {
                 // The same live updater can signal the packet endpoint, but that
                 // endpoint cannot carry a control request into Startup.
                 runtime
@@ -2851,6 +2860,7 @@ mod bridge {
                     clock_reads.get(),
                 )
             };
+            let observed_updater = updater;
             let snapshot_activity = || {
                 let retained = consumed.borrow();
                 let packet_identity = retained
@@ -2863,10 +2873,24 @@ mod bridge {
                     release_publication.get(),
                     runtime.current(),
                     runtime.peek_ipc_shape(network),
-                    runtime.peek_ipc_shape(updater),
+                    runtime.peek_ipc_shape(observed_updater),
                     runtime.peek_ipc_shape(launcher),
                 )
             };
+            let check_withdrawal = |record: &Option<(_, [FixedPeerDirection; 2])>, expected| {
+                let before = snapshot_activity();
+                for _ in 0..2 {
+                    let status = match record {
+                        Some((recorded, _)) if *recorded == activation => "Withdrawn",
+                        _ => "Not yet observed",
+                    };
+                    assert_eq!(status, expected);
+                    assert_eq!(snapshot_activity(), before);
+                }
+            };
+            if observe_withdrawal {
+                check_withdrawal(&withdrawal_record, "Not yet observed");
+            }
             let check_snapshot = |expected_activation,
                                   owner: Option<&PacketStartup<'_, _, _, _, _, _>>,
                                   (phase, packet, drain, reply)| {
@@ -2933,7 +2957,7 @@ mod bridge {
                 Some(&service),
                 ("running", "true", "false", "false"),
             );
-            if !observe_retirement_orders {
+            if check_refusals {
                 assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
             }
             let retire_frame = |sequence: u64| {
@@ -2944,11 +2968,11 @@ mod bridge {
                 frame
             };
             let exact = retire_frame(delivery.sequence.get());
-            if !observe_retirement_orders {
+            if check_refusals {
                 assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
             }
             resume(updater);
-            if !observe_retirement_orders {
+            if check_refusals {
                 assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
             }
             let envelope = runtime
@@ -2969,7 +2993,7 @@ mod bridge {
                     Ok(PacketReply::Refused)
                 );
             }
-            if !observe_retirement_orders {
+            if check_refusals {
                 assert_eq!(
                     service.dispatch_packet(&retire_frame(delivery.sequence.get() + 1)),
                     Ok(PacketReply::Refused)
@@ -3005,7 +3029,7 @@ mod bridge {
                 assert_eq!(envelope.message().payload(), &[b'h', data]);
                 assert_eq!(owner_counters(), before);
             }
-            if !observe_retirement_orders {
+            if check_refusals {
                 post(
                     launcher,
                     launcher_control,
@@ -3039,7 +3063,7 @@ mod bridge {
                     ("stopping", "false", "true", "true"),
                 );
                 resume(network);
-                if !observe_retirement_orders {
+                if check_refusals {
                     post(
                         launcher,
                         launcher_control,
@@ -3146,7 +3170,7 @@ mod bridge {
                 }
             );
             if !packet_retires_first {
-                if !observe_retirement_orders {
+                if check_refusals {
                     post(
                         launcher,
                         launcher_control,
@@ -3164,7 +3188,7 @@ mod bridge {
                 }
                 resume(updater);
                 assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Retired));
-                if !observe_retirement_orders {
+                if check_refusals {
                     assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
                 }
             }
@@ -3180,7 +3204,7 @@ mod bridge {
                 }
             );
             resume(network);
-            if !observe_retirement_orders {
+            if check_refusals {
                 assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
             }
 
@@ -3301,6 +3325,9 @@ mod bridge {
                 "phase=awaiting-launcher-confirmation pending_delivery=false"
             );
             assert_eq!(inert.fences.get(), 1);
+            if observe_withdrawal {
+                check_withdrawal(&withdrawal_record, "Not yet observed");
+            }
             let returned = owner.take().unwrap().into_retired_io().ok().unwrap();
             check_snapshot(
                 activation,
@@ -3308,6 +3335,9 @@ mod bridge {
                 ("unavailable", "unknown", "unknown", "unknown"),
             );
             assert!(returned.authorizes(scope.guest, scope.updater));
+            if observe_withdrawal {
+                check_withdrawal(&withdrawal_record, "Not yet observed");
+            }
             for _ in 0..2 {
                 assert_eq!(
                     observe(activation, owner.as_ref()).to_string(),
@@ -3356,7 +3386,7 @@ mod bridge {
                 assert_eq!(replacement.token() as u32, updater.token() as u32);
                 assert_ne!(replacement, updater);
                 drop(active);
-                if !observe_retirement_orders {
+                if check_refusals {
                     let replacement_peer = Peer::from_task_token(replacement.token()).unwrap();
                     let mut stale = Some(packet_offer());
                     assert!(
@@ -3378,12 +3408,24 @@ mod bridge {
             // returned its adapter and the receiver has retired the packet.
             drop(dispatcher);
             let mut packet_slot = Some(pair);
-            let [_, _] = runtime
+            if observe_withdrawal {
+                check_withdrawal(&withdrawal_record, "Not yet observed");
+                assert_eq!(
+                    packet_slot.as_ref().map(FixedPeerBinding::route_id),
+                    Some(packet_route)
+                );
+            }
+            let directions = runtime
                 .borrow()
                 .withdraw_fixed_peer(&mut packet_slot, packet_route)
                 .unwrap();
             assert!(packet_slot.is_none());
-            if !observe_retirement_orders {
+            if observe_withdrawal {
+                withdrawal_record = Some((activation, directions));
+                check_withdrawal(&withdrawal_record, "Withdrawn");
+                assert!(packet_slot.is_none());
+            }
+            if check_refusals {
                 assert!(matches!(
                     runtime
                         .borrow()
