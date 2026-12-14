@@ -1413,6 +1413,34 @@ mod tests {
     }
 
     #[test]
+    fn moving_empty_file_fills_last_destination_slot_and_releases_source_slot() {
+        let mut model = GigaFsNestedModel::<4, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let source = model.create(root, name("source"), directory).unwrap();
+        let destination = model.create(root, name("destination"), directory).unwrap();
+        let child = model.create(source, name("child"), file).unwrap();
+        model.create(destination, name("subdir"), directory).unwrap();
+        let counts = |directories, files, remaining_slots| {
+            Ok(GigaFsChildSummary { directories, files, remaining_slots })
+        };
+
+        assert_eq!(model.child_summary(source), counts(0, 1, 1));
+        assert_eq!(model.child_summary(destination), counts(1, 0, 1));
+        assert_eq!(model.remaining_directory_slots(), 0);
+
+        model
+            .move_empty_file(source, name("child"), child, destination, name("child"))
+            .unwrap();
+
+        assert_eq!(model.child_summary(source), counts(0, 0, 2));
+        assert_eq!(model.child_summary(destination), counts(1, 1, 0));
+        assert_eq!(model.remaining_directory_slots(), 0);
+        assert_eq!(model.resolve_typed(destination, &[name("child")]), Ok((child, file)));
+    }
+
+    #[test]
     fn moving_an_empty_file_preserves_identity_and_scopes_cursor_invalidation() {
         let mut model = GigaFsNestedModel::<4, 3>::new(volume()).unwrap();
         let root = model.root();
