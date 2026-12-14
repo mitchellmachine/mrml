@@ -598,8 +598,26 @@ impl Repository {
     pub fn cached_index_listing_at(
         start: &str, stage: bool, nul: bool,
     ) -> Result<Text, RepositoryError> {
+        Self::cached_index_listing(start, stage, nul, None)
+    }
+
+    /// Report the stage-zero index row for one ordinary primary-checkout path.
+    pub fn exact_staged_index_row_at(start: &str, path: &str) -> Result<Text, RepositoryError> {
+        if path.len() > MAX_LISTING_SELECTOR_BYTES {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        listing_path(path)?;
+        if path.contains(['*', '?', '[', ':']) {
+            return Err(RepositoryError::InvalidWorktreePath);
+        }
+        Self::cached_index_listing(start, true, true, Some(path))
+    }
+
+    fn cached_index_listing(
+        start: &str, stage: bool, nul: bool, exact_path: Option<&str>,
+    ) -> Result<Text, RepositoryError> {
         let (repo, directory) = Self::inspect_worktree_layout_at(start, true)?;
-        if directory != repo.worktree {
+        if directory != repo.worktree || (exact_path.is_some() && repo.linked_admin.is_some()) {
             return Err(RepositoryError::UnsupportedLayout);
         }
         let config = repo.check_worktree_inspection_config()?;
@@ -636,12 +654,23 @@ impl Repository {
             {
                 return Err(RepositoryError::UnsupportedLayout);
             }
+            previous = Some((path, entry.stage));
+            if let Some(selected) = exact_path {
+                if below(path, selected).is_some() {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                if path != selected {
+                    continue;
+                }
+                if entry.stage != 0 {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+            }
             if stage {
                 let prefix = mrml_runtime::mrml_format!("{:06o} {} {}\t", entry.mode, entry.id, entry.stage);
                 output.try_push_str(&prefix).map_err(|_| RepositoryError::FileTooLarge)?;
             }
             append_listed_path(&mut output, path, nul, quote_high)?;
-            previous = Some((path, entry.stage));
         }
         Ok(output)
     }

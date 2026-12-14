@@ -628,6 +628,7 @@ fn help() {
         "[-C PATH] rev-parse --is-shallow-repository",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
         "[-C PATH] ls-files [--cached] [--stage] [-z]",
+        "[-C PATH] ls-files --stage -z -- PATH",
         "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
@@ -3953,6 +3954,23 @@ fn dispatch(cli: &Cli) -> Result<()> {
             || matches!(tail, [flag, sep, _] if flag == "-z" && sep == "--") =>
         {
             eol::list(native_repository(repository)?, tail)
+        }
+        "ls-files" if matches!(tail, [stage, nul, separator, _]
+            if stage == "--stage" && nul == "-z" && separator == "--") =>
+        {
+            check_worktree_query_environment()?;
+            for key in ["GIT_INDEX_FILE", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
+                "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+                if mrml_runtime::environment_variable(key).is_some() {
+                    return Err(anyhow!("unsupported Git index or pathspec override"));
+                }
+            }
+            let output = Repository::exact_staged_index_row_at(repository.unwrap_or("."), &tail[3])
+                .map_err(|error| anyhow!("{}", error))?;
+            if !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("ls-files output incomplete"));
+            }
+            Ok(())
         }
         "ls-files" => {
             let (mut cached, mut stage, mut nul) = (false, false, false);

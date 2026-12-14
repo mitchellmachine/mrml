@@ -1794,6 +1794,13 @@ fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     assert!(compare(&unborn, &["--stage"]).is_empty());
     assert!(compare(&unborn, &["--cached", "-z"]).is_empty());
     compare(&primary, &["-z", "--", "*.txt"]);
+    for path in files {
+        let row = compare(&primary, &["--stage", "-z", "--", path]);
+        assert_eq!(row.iter().filter(|&&byte| byte == 0).count(), 1);
+        assert!(row.ends_with(format!(" 0\t{path}\0").as_bytes()));
+    }
+    assert!(compare(&primary, &["--stage", "-z", "--", "absent.txt"]).is_empty());
+    assert!(compare(&unborn, &["--stage", "-z", "--", files[0]]).is_empty());
     assert_eq!(ref_inventory_snapshot(&scope), before);
 
     for cwd in [&primary, &linked] {
@@ -1840,6 +1847,24 @@ fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     assert!(!override_result.status.success() && override_result.stdout.is_empty(), "{override_result:?}");
     assert_eq!(ref_inventory_snapshot(&scope), before);
 
+    let exact = ["ls-files", "--stage", "-z", "--", files[0]];
+    for args in [
+        &["ls-files", "--stage", "-z", "--", "nested"][..],
+        &["ls-files", "--stage", "-z", "--", "*.txt"],
+        &["ls-files", "--stage", "-z", "--", ":(literal)ascii.txt"],
+        &["ls-files", "--stage", "-z", "--", "ascii.txt", "space name.txt"],
+        &["ls-files", "--stage", "-z", "--", "conflict space.txt"],
+    ] {
+        refuses(&primary, args);
+    }
+    for cwd in [&linked, &primary.join("nested")] {
+        refuses(cwd, &exact);
+    }
+    let override_result = command(native, &primary, &scope, &exact)
+        .env("GIT_INDEX_FILE", primary.join(".git/index")).output().unwrap();
+    assert!(!override_result.status.success() && override_result.stdout.is_empty(), "{override_result:?}");
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+
     git(&primary, &["config", "--local", "core.quotePath", "false"]);
     let before = ref_inventory_snapshot(&scope);
     for cwd in [&primary, &linked] {
@@ -1853,7 +1878,7 @@ fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     assert!(!git(&primary, &["ls-files", "--stage"]).is_empty());
     refuses(&primary, &["ls-files", "--stage"]);
     assert_eq!(ref_inventory_snapshot(&scope), before);
-    println!("{format}: 35 index-listing stock comparisons; 12 empty-output refusals; metadata unchanged");
+    println!("{format}: 40 index-listing stock comparisons; 20 empty-output refusals; metadata unchanged");
 }
 
 enum WorktreeLocationScope {

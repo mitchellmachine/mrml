@@ -438,6 +438,13 @@ suffix-filtered NUL and EOL queries remain separate forms.
 
 ## Reading an exact staged blob
 
+Use `mrml-git ls-files --stage -z -- PATH` at the primary checkout root to
+request one ordinary repository-relative file. A matching stage-zero entry
+prints one NUL-terminated row with its mode, full object ID, stage and exact
+name. An absent path succeeds with empty output. Directory selections, glob
+or magic syntax, linked checkouts and a matching unmerged entry are refused.
+The query reads the index, so unstaged file edits have no effect.
+
 Use `mrml-git ls-files --stage -z` at the checkout root to find the
 full object ID recorded for a staged path, then run
 `mrml-git cat-file -p FULL_BLOB_ID` in the primary checkout to read the
