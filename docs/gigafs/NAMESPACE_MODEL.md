@@ -175,6 +175,22 @@ a different ID. The model supplies identity and ancestry information, and
 the caller's authorized view is established separately under the
 [Storage authority boundary](BOUNDARIES.md).
 
+For a paged picker, start with the preselected directory of the caller's
+authorized view. Save the focused row's ID and append only the returned
+prefix on load-more. A sibling-directory edit leaves that continuation
+usable. If an edit to the selected directory makes the continuation stale,
+leave the displayed rows alone until the user refreshes. Start the refresh
+without a continuation and restore focus only if the saved ID is in the
+new visible rows. Otherwise focus an existing control such as Refresh.
+A same-name row with a fresh ID does not match. The picker need only
+examine its visible rows and can keep the moved item's destination private.
+
+Use typed pages when a caller needs to resume across interactions. Use
+the immutable visitor for a single synchronous pass or to return a value
+from a prefix with early stop. The visitor supplies no continuation between
+interactions. The synthetic picker fixture verifies the page and ID behavior.
+Actual focus and view authorization remain caller responsibilities.
+
 The remaining directory slot count covers the entire model, including
 the slot already occupied by the root. A parent can have free entry slots
 while the model has no directory records left. Files use parent entries

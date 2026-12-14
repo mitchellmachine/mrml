@@ -1325,6 +1325,63 @@ mod tests {
     }
 
     #[test]
+    fn typed_picker_resumes_then_repairs_focus_from_visible_rows() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view = model.create(root, name("picker"), directory).unwrap();
+        let sibling = model.create(root, name("sibling"), directory).unwrap();
+        let draft = model.create(view, name("draft"), file).unwrap();
+        let other = model.create(view, name("notes"), file).unwrap();
+        let sentinel = (name("sentinel"), root, directory);
+        let mut first = [sentinel];
+        let (written, cursor) = model.enumerate_page_typed(view, None, &mut first).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(first, [(name("draft"), draft, file)]);
+        let focus = first[0].1;
+        let cursor = cursor.unwrap();
+
+        model.create(sibling, name("unrelated"), file).unwrap();
+        let mut next = [sentinel];
+        assert_eq!(
+            model.enumerate_page_typed(view, Some(cursor), &mut next),
+            Ok((1, None))
+        );
+        assert_eq!(next, [(name("notes"), other, file)]);
+        assert_eq!(first[0].1, focus);
+
+        model.rename(view, name("draft"), draft, name("essay")).unwrap();
+        next.fill(sentinel);
+        assert_eq!(
+            model.enumerate_page_typed(view, Some(cursor), &mut next),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(next, [sentinel]);
+
+        // This picker uses its existing refresh control when no visible row matches.
+        let restore_focus = |visible: &[(StorageName, StorageObjectId, StorageObjectKind)]| {
+            visible.iter().find(|row| row.1 == focus).map(|row| row.1)
+        };
+        let (written, _) = model.enumerate_page_typed(view, None, &mut first).unwrap();
+        assert_eq!(first, [(name("essay"), draft, file)]);
+        assert_eq!(restore_focus(&first[..written]), Some(draft));
+
+        model
+            .move_empty_file(view, name("essay"), draft, sibling, name("essay"))
+            .unwrap();
+        let replacement = model.create(view, name("essay"), file).unwrap();
+        assert_ne!(replacement, draft);
+        let mut refreshed = [sentinel; 2];
+        assert_eq!(model.enumerate_page_typed(view, None, &mut refreshed), Ok((2, None)));
+        assert_eq!(
+            refreshed,
+            [(name("essay"), replacement, file), (name("notes"), other, file)]
+        );
+        assert_eq!(restore_focus(&refreshed), None);
+    }
+
+    #[test]
     fn capacity_and_foreign_refusals_preserve_slots_and_allocator() {
         assert!(matches!(
             GigaFsNestedModel::<0, 1>::new(volume()),
