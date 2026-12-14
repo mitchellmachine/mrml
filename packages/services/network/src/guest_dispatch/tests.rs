@@ -2242,6 +2242,7 @@ mod bridge {
         runtime.borrow_mut().start();
         let mut old_request = None;
         let mut old_retire: Option<(NonZeroU64, [u8; 18])> = None;
+        let mut retired_observation: Option<(_, PacketLifecycleReport)> = None;
         for (generation, data) in [(ID.get(), b'x'), (ID.get() + 1, b'y')] {
             let binding = Binding {
                 operation: StreamOperation {
@@ -2507,6 +2508,40 @@ mod bridge {
                     delivery_pending: false,
                 }
             );
+            let activation = (scope, packet_route, binding);
+            let observe = |expected, owner: Option<&PacketStartup<'_, _, _, _, _, _>>| {
+                PacketLifecycleReport::from_observation(
+                    owner
+                        .filter(|_| expected == activation)
+                        .map(PacketStartup::lifecycle),
+                )
+            };
+            let owner_counters = || {
+                (
+                    inert.calls.get(),
+                    inert.fences.get(),
+                    inert.drain_polls.get(),
+                    inert.ack.get(),
+                    clock_reads.get(),
+                )
+            };
+            if let Some((retired, previous_report)) = retired_observation {
+                let before = owner_counters();
+                assert_ne!(retired, activation);
+                assert_eq!(
+                    observe(retired, Some(&service)).to_string(),
+                    "phase=unavailable pending_delivery=unknown"
+                );
+                assert_eq!(
+                    observe(activation, Some(&service)).to_string(),
+                    "phase=running pending_delivery=false"
+                );
+                assert_eq!(
+                    previous_report.to_string(),
+                    "phase=ready-to-return pending_delivery=false"
+                );
+                assert_eq!(owner_counters(), before);
+            }
             let send = [WIRE_VERSION, 1, 1, b'h', data];
             let PacketReply::Sent(delivery) = service.dispatch_packet(&send).unwrap() else {
                 panic!("authenticated packet was refused");
@@ -2518,7 +2553,7 @@ mod bridge {
                 }
             );
             assert_eq!(
-                PacketLifecycleReport::from_observation(Some(service.lifecycle())).to_string(),
+                observe(activation, Some(&service)).to_string(),
                 "phase=running pending_delivery=true"
             );
             assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
@@ -2560,15 +2595,6 @@ mod bridge {
             resume(network);
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(2, Status::Pending, binding);
-            let owner_counters = || {
-                (
-                    inert.calls.get(),
-                    inert.fences.get(),
-                    inert.drain_polls.get(),
-                    inert.ack.get(),
-                    clock_reads.get(),
-                )
-            };
             {
                 let before = owner_counters();
                 let retained = consumed.borrow();
@@ -2695,14 +2721,11 @@ mod bridge {
                 &Control::Release.encode(binding),
             );
             assert_eq!(service.serve_once(), Ok(Step::Released));
-            let observe = |owner: Option<&PacketStartup<'_, _, _, _, _, _>>| {
-                PacketLifecycleReport::from_observation(owner.map(PacketStartup::lifecycle))
-            };
             let mut owner = Some(service);
             let before = owner_counters();
-            let awaiting = observe(owner.as_ref());
+            let awaiting = observe(activation, owner.as_ref());
             for _ in 0..2 {
-                assert_eq!(observe(owner.as_ref()), awaiting);
+                assert_eq!(observe(activation, owner.as_ref()), awaiting);
                 assert_eq!(
                     awaiting.to_string(),
                     "phase=awaiting-launcher-confirmation pending_delivery=false"
@@ -2721,7 +2744,7 @@ mod bridge {
                 panic!("an unconfirmed release returned its adapter");
             };
             owner = Some(service);
-            assert_eq!(observe(owner.as_ref()), awaiting);
+            assert_eq!(observe(activation, owner.as_ref()), awaiting);
 
             resume(launcher);
             let service = owner.as_mut().unwrap();
@@ -2729,8 +2752,9 @@ mod bridge {
             assert!(service.poll_release_completion());
             assert_eq!(service.lifecycle(), PacketLifecycle::ReadyToReturn);
             let before = owner_counters();
+            let ready = observe(activation, owner.as_ref());
             assert_eq!(
-                observe(owner.as_ref()).to_string(),
+                ready.to_string(),
                 "phase=ready-to-return pending_delivery=false"
             );
             assert_eq!(
@@ -2742,7 +2766,7 @@ mod bridge {
             assert!(returned.authorizes(scope.guest, scope.updater));
             for _ in 0..2 {
                 assert_eq!(
-                    observe(owner.as_ref()).to_string(),
+                    observe(activation, owner.as_ref()).to_string(),
                     "phase=unavailable pending_delivery=unknown"
                 );
             }
@@ -2818,6 +2842,7 @@ mod bridge {
                     .withdraw_fixed_peer(&mut packet_slot, packet_route),
                 Err(FixedPeerError::StaleDelivery)
             ));
+            retired_observation = Some((activation, ready));
         }
     }
 }
