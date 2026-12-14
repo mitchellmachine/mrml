@@ -1,12 +1,20 @@
 # Certificate migration operator handoff
 
-The current hosted ACME worker and Certd require a migrated RSA-3072 account,
-certificate and owner-approved signing provider for ordinary renewal. Keep the
-signed migration predecessor and the authenticated recovery state available
-through cutover. Public Gitd startup remains gated pending production signer
-qualification.
+The signed source implements the hosted RSA-3072 profile. Its ordinary renewal
+workflow requires an RSA-3072 ACME account key and a distinct RSA-3072 TLS
+certificate key under owner-approved provider bindings. When the last recorded
+account binding is ES256, use it as the recovery reference until a verified
+deployment record confirms rollover. Keep the verified migration predecessor
+and authenticated recovery state available through cutover. Public Gitd startup
+remains gated pending production signer qualification.
 
 ## Existing ES256 accounts
+
+Stop before sending a production `keyChange` or an `onlyReturnExisting`
+recovery lookup to the CA. Obtain explicit owner approval for the original
+production account and the requested operation. While approval is pending,
+retain the verified predecessor, both key bindings and any authenticated
+pending record.
 
 1. In a separately authorized maintenance window, use the verified [migration
    predecessor](ACME.md#rsa-only-https-cutover). Confirm the original account
@@ -27,6 +35,21 @@ qualification.
    maintenance build. The current Certd rejects a legacy configuration
    during parsing. The current acmed stops on absent, pending or mismatched
    account or certificate evidence before contacting the authority.
+
+## Evidence for cutover
+
+The [archived rollover qualification](ACME.md#rsa-only-https-cutover) used
+fresh worker processes and a disposable authority. The dated [Certd enrollment
+record](gitd/operations/CERTD_REAL_ENROLLMENT_2026-09-05.md) used a local CA and
+retains its historical P-256 recipe. These results establish fixture behavior
+on the tested artifacts. The signed source identifies the implementation.
+
+For a verified deployment record, identify the installed build and record the
+approved CA's confirmation of the original account URL and expected contact
+binding under the replacement RSA account key. After restart, verify the
+active certificate and signer against the separate approved RSA-3072 TLS key
+and complete an ordinary authenticated handshake under deployed policy. The
+provider and public startup gates still apply.
 
 ## Peer and build compatibility
 

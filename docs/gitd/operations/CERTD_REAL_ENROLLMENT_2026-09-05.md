@@ -1,5 +1,9 @@
 # Real certd enrollment and recovery — 2026-09-05
 
+This record preserves the local fixture used with the historical P-256
+implementation. Use the [certificate migration operator
+handoff](../../ACME_CUTOVER.md) for current hosted RSA-3072 prerequisites.
+
 This is controlled local Linux/rootless-Podman evidence, supplemental to the
 required Docker Compose acceptance on `mrml.ca`. It runs the production
 `mrml-certd` daemon and production `GitdCertdChannelClient`; the test probe is

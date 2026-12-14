@@ -4,6 +4,10 @@ Evidence date: 2026-09-02
 Target: Linux x86_64, Docker Compose
 Component classification: **production candidate pending external runtime gates**
 
+This is historical evidence from the P-256 implementation. The [certificate
+migration operator handoff](ACME_CUTOVER.md) gives the current hosted RSA-3072
+prerequisites and production approval boundary.
+
 This file records executed evidence, unavailable environments, and remaining
 implementation work. An unavailable gate is not a pass. Unit, deterministic
 local-authority, hosted-process, container, public-CA, combined-stack, and
