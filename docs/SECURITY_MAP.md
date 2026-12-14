@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 3b5caa037c2c0d8d4b82200b20a7e3fc9d0b8a4a (committed 2026-12-14T19:19:33-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 29f1975ea31502eec64d5c37d0acf82ac73dac7d (committed 2026-12-14T19:58:21-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 218934 | 7966522 | 7966526 | 1593305–3983261 | 79.665–199.163 | Uncalibrated |
-| High | 644 | 507671 | 19257560 | 19257742 | 3851512–9628780 | 192.576–481.439 | Uncalibrated |
+| High | 648 | 510091 | 19346163 | 19346345 | 3869233–9673082 | 193.462–483.654 | Uncalibrated |
 | Medium | 213 | 109215 | 3894450 | 3894925 | 778890–1947225 | 38.944–97.361 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 186 | 55949 | 2279681 | 2279977 | 455937–1139841 | 22.797–56.992 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1282 | 893068 | 33439976 | 33441000 | 6687996–16719988 | 334.400–835.999 | Uncalibrated |
+| **Total** | 1286 | 895488 | 33528579 | 33529603 | 6705716–16764290 | 335.286–838.214 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -45,11 +45,11 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Kernel privilege and isolation | 72 | 95118 | 674223–1685556 | 33.711–84.278 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 94 | 54066 | 393681–984201 | 19.684–49.210 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164839 | 1376021–3440052 | 68.801–172.003 | Uncalibrated | Generated code and build inputs shared by trusted software |
-| High | Cryptographic and identity primitives | 82 | 39964 | 283202–708005 | 14.160–35.400 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 184 | 116569 | 874133–2185332 | 43.707–109.267 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 118 | 48489 | 338655–846637 | 16.933–42.332 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
-| High | Session and user input | 66 | 38145 | 289170–722924 | 14.458–36.146 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
-| High | Storage and devices | 161 | 99665 | 690333–1725831 | 34.517–86.292 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
+| High | Cryptographic and identity primitives | 82 | 39989 | 283386–708464 | 14.169–35.423 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
+| High | Network and repository inputs | 186 | 117972 | 884110–2210274 | 44.206–110.514 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Runtime and host adapters | 120 | 49097 | 342961–857401 | 17.148–42.870 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Session and user input | 66 | 38302 | 290449–726123 | 14.522–36.306 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
+| High | Storage and devices | 161 | 99892 | 692308–1730769 | 34.615–86.538 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 14964 | 102933–257332 | 5.147–12.867 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
@@ -148,6 +148,8 @@ None.
 - <code>packages/libraries/gitd-edge/src/lib.rs</code>
 - <code>packages/libraries/http/src/address_selection.rs</code>
 - <code>packages/libraries/http/src/direct_doq_tests.rs</code>
+- <code>packages/libraries/http/src/direct_network_snapshot.rs</code>
+- <code>packages/libraries/http/src/direct_socket.rs</code>
 - <code>packages/libraries/http/src/dns.rs</code>
 - <code>packages/libraries/http/src/dns_discovery.rs</code>
 - <code>packages/libraries/http/src/dns_tests.rs</code>
@@ -157,6 +159,7 @@ None.
 - <code>packages/libraries/http/src/service_binding.rs</code>
 - <code>packages/libraries/http/src/tor_h2.rs</code>
 - <code>packages/libraries/linux/src/ipv6.rs</code>
+- <code>packages/libraries/linux/src/route_change.rs</code>
 - <code>packages/libraries/network-lease/src/circuit.rs</code>
 - <code>packages/libraries/runtime/src/net_address.rs</code>
 - <code>packages/libraries/runtime/src/zeroize.rs</code>
@@ -186,6 +189,7 @@ None.
 - <code>packages/libraries/uefi/src/boot_table_records.rs</code>
 - <code>packages/libraries/vmm-task-package/src/lib.rs</code>
 - <code>packages/libraries/windows/src/ipv6.rs</code>
+- <code>packages/libraries/windows/src/route_change.rs</code>
 - <code>packages/libraries/zstd-core/src/bits.rs</code>
 - <code>packages/libraries/zstd-core/src/fse.rs</code>
 - <code>packages/libraries/zstd-core/src/huffman.rs</code>
