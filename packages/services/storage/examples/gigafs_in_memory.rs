@@ -31,4 +31,13 @@ fn main() {
     assert_eq!(namespace.inventory(archive, &mut rows), Ok(GigaFsInventory::Written(1)));
     assert_eq!(rows[0].files, 1);
     assert_eq!(namespace.lookup(archive, label), Ok(draft));
+    // Visit each typed binding while the namespace is immutably borrowed.
+    let mut visited = 0;
+    namespace
+        .visit_children(archive, |native_name, object, kind| {
+            assert_eq!((native_name, object, kind), (label, draft, StorageObjectKind::File));
+            visited += 1;
+        })
+        .unwrap();
+    assert_eq!(visited, 1);
 }

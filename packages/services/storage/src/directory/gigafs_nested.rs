@@ -213,6 +213,34 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         })
     }
 
+    /// Visits the live immediate children in exact UTF-8 name order.
+    ///
+    /// The visitor runs synchronously under this immutable model borrow.
+    /// A valid empty parent makes no calls. Parent validation precedes visits.
+    /// The walk uses four temporary rows and reuses the paging scratch of up
+    /// to N entry references, scanning and sorting at most N entries per page.
+    pub fn visit_children(
+        &self,
+        parent: StorageObjectId,
+        mut visit: impl FnMut(StorageName, StorageObjectId, StorageObjectKind),
+    ) -> Result<(), GigaFsModelError> {
+        let directory = self.directory(parent)?;
+        let mut page = [None; 4];
+        let mut cursor = None;
+        loop {
+            let (written, next) = directory.enumerate_live_page_as(cursor, &mut page, |entry| {
+                Some((entry.name(), entry.object(), entry.kind()))
+            })?;
+            for &(name, id, kind) in page[..written].iter().flatten() {
+                visit(name, id, kind);
+            }
+            let Some(next) = next else {
+                return Ok(());
+            };
+            cursor = Some(next);
+        }
+    }
+
     /// Writes the current directory bindings from ancestor (excluded) to target
     /// (included). Equal live IDs produce an empty path. A live non-ancestor
     /// returns NotFound. Errors and the unused output tail leave output intact.
@@ -1027,6 +1055,43 @@ mod tests {
         assert_eq!(model.ancestry_path(right, branch, &mut path), Ok(1));
         assert_eq!(path, [(name("moved"), branch)]);
         assert_eq!(model.resolve_typed(right, &[path[0].0, name("leaf")]), Ok((leaf, file)));
+    }
+
+    #[test]
+    fn borrowed_visit_matches_typed_listing_across_pages() {
+        let mut model = GigaFsNestedModel::<2, 6>::new(volume()).unwrap();
+        let root = model.root();
+        for label in ["z", "a", "\u{e9}", "e\u{301}", "a0"] {
+            model.create(root, name(label), StorageObjectKind::File).unwrap();
+        }
+        model.create(root, name("inner"), StorageObjectKind::Directory).unwrap();
+        let sentinel = (name("unused"), root, StorageObjectKind::File);
+        let mut expected = [sentinel; 6];
+        let written = model.enumerate_typed(root, &mut expected).unwrap();
+        let mut visited = 0;
+
+        model
+            .visit_children(root, |label, object, kind| {
+                assert_eq!((label, object, kind), expected[visited]);
+                assert_eq!(model.resolve_typed(root, &[label]), Ok((object, kind)));
+                visited += 1;
+            })
+            .unwrap();
+
+        assert_eq!(visited, written);
+        assert_eq!(visited, 6);
+    }
+
+    #[test]
+    fn borrowed_visit_finishes_an_empty_directory_without_callbacks() {
+        let mut model = GigaFsNestedModel::<2, 1>::new(volume()).unwrap();
+        let root = model.root();
+        let empty = model.create(root, name("empty"), StorageObjectKind::Directory).unwrap();
+        assert_eq!(model.enumerate_typed(empty, &mut []), Ok(0));
+        let mut calls = 0;
+
+        assert_eq!(model.visit_children(empty, |_, _, _| calls += 1), Ok(()));
+        assert_eq!(calls, 0);
     }
 
     fn volume() -> VolumeId {
