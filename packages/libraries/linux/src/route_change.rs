@@ -112,8 +112,8 @@ mod tests {
     #[test]
     fn readable_monitor_latches_invalidation_without_consuming() {
         let mut descriptors = [-1; 2];
-        // SAFETY: pipe2 writes two descriptors to the live pair.
         assert_eq!(
+            // SAFETY: pipe2 writes two descriptors to the live pair.
             unsafe { pipe2(descriptors.as_mut_ptr(), SOCK_NONBLOCK | SOCK_CLOEXEC) },
             0
         );
@@ -127,8 +127,8 @@ mod tests {
         assert_eq!(unsafe { write(descriptors[1], sent.as_ptr().cast(), 1) }, 1);
         assert!(!monitor.is_current());
         let mut received = [0_u8];
-        // SAFETY: the read is bounded by the one-byte output buffer.
         assert_eq!(
+            // SAFETY: the read is bounded by the one-byte output buffer.
             unsafe { read(monitor.descriptor, received.as_mut_ptr().cast(), 1) },
             1
         );

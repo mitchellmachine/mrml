@@ -222,5 +222,7 @@ packages/tools/zipformer-lab/src/recognizer.rs	9	0	0	10	0	0	Opt-in x86-64 Linux 
 packages/tools/git/tests/windows/fixture_handles.rs	7	0	0	2	0	0	Windows-only test owns anonymous pipes, restricted duplicates and bounded cleanup of its exact created child.
 
 packages/libraries/linux/src/ipv6.rs	23	0	0	0	0	0	Linux typed IPv6 sockets and bounded resolver traversal. Nine documented calls add nonblocking direct connect, SO_ERROR, finite poll and connected writes using live typed buffers and owned descriptors.
+packages/libraries/linux/src/route_change.rs	8	0	0	0	0	0	Read-only route-netlink subscription, zero-timeout poll and descriptor cleanup. Four test-only pipe operations check one-shot invalidation without consuming traffic.
 packages/libraries/windows/src/ipv6.rs	21	0	0	1	0	0	Winsock typed IPv6 sockets and bounded resolver traversal. Seven documented calls add nonblocking direct connect, SO_ERROR and finite WSAPoll using live typed buffers and noninheritable owned sockets.
+packages/libraries/windows/src/route_change.rs	7	0	0	5	0	0	Read-only route, interface and address change callbacks signal a private event. Out-of-callback cancellation gates event disposal. Includes one bounded test wait.
 packages/tools/git/src/windows_primary_producer_tests.rs	6	0	0	2	0	0	Windows repository unit fixture uses read-only owned handles for its generated primary root, bounded identity queries, and one relative child cursor.
