@@ -26,3 +26,22 @@ resolution and EOF policy for a live terminal belong to that owner.
 The [sequential fixture](fixtures/read_sequential_hosted.rs) checks partial
 progress, the untouched destination suffix, EOF and an empty request before
 the first byte. It uses synthetic slices only.
+
+## Positional reads from seekable fixture data
+
+[read_at](src/input.rs) takes caller-supplied seekable fixture bytes and an
+explicit signed 64-bit offset. It returns the same count as a sequential
+read of the suffix from that offset, with no sequential cursor in the call.
+An offset at or beyond the end returns zero. An empty destination returns
+zero for a valid offset. A negative offset returns None before any copy,
+which represents offset rejection only. A future ABI adapter would map
+that case to EINVAL after authenticating the descriptor and selecting this
+seekable profile. Nonseekable descriptors require an independent ESPIPE
+decision from their owner and stay with the sequential path. No native
+errno, descriptor lookup, or file operation occurs in these fixtures.
+[POSIX read and pread](https://pubs.opengroup.org/onlinepubs/9799919799/functions/read.html) ·
+[Linux pread](https://man7.org/linux/man-pages/man2/pread.2.html)
+
+The [positional fixture](fixtures/read_positional_hosted.rs) checks a short
+read near the end, subsequent sequential cursor position, zero counts at
+and beyond EOF, and negative-offset rejection with an untouched buffer.

@@ -26,11 +26,26 @@ impl<'a> FiniteInput<'a> {
     /// Copies available bytes into the destination prefix and consumes them.
     /// An empty destination or exhausted input returns zero.
     pub fn read_into(&mut self, destination: &mut [u8]) -> ReadByteCount {
-        let count = self.unread.len().min(destination.len());
-        let (bytes, unread) = self.unread.split_at(count);
-        destination[..count].copy_from_slice(bytes);
+        let (count, unread) = copy_prefix(self.unread, destination);
         self.unread = unread;
-        // A valid x86-64 byte slice occupies at most i64::MAX bytes.
-        ReadByteCount(count as i64)
+        count
     }
+}
+
+/// Reads from an explicit offset in caller-supplied seekable fixture bytes.
+///
+/// A negative offset returns None before writing. At or past the end of
+/// the source, the count is zero. The caller establishes seekability.
+pub fn read_at(source: &[u8], offset: i64, destination: &mut [u8]) -> Option<ReadByteCount> {
+    let offset = usize::try_from(offset).ok()?;
+    let unread = source.get(offset..).unwrap_or(&[]);
+    Some(copy_prefix(unread, destination).0)
+}
+
+fn copy_prefix<'a>(source: &'a [u8], destination: &mut [u8]) -> (ReadByteCount, &'a [u8]) {
+    let count = source.len().min(destination.len());
+    let (bytes, unread) = source.split_at(count);
+    destination[..count].copy_from_slice(bytes);
+    // A valid x86-64 byte slice occupies at most i64::MAX bytes.
+    (ReadByteCount(count as i64), unread)
 }
