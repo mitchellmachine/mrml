@@ -1968,6 +1968,7 @@ enum WorktreeLocationScope {
     Formats,
     Shallow,
     GitPath,
+    PackedRefsPath,
 }
 
 fn worktree_location_fixture(
@@ -2010,7 +2011,9 @@ fn worktree_location_fixture(
         fs::create_dir_all(path).unwrap();
     }
 
-    if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::GitPath) {
+    if matches!(
+        test_scope, WorktreeLocationScope::All | WorktreeLocationScope::GitPath | WorktreeLocationScope::PackedRefsPath
+    ) {
         let unborn = scope.join("unborn");
         fs::create_dir(&unborn).unwrap();
         git(&unborn, &["init", "-q", &object_format]);
@@ -2028,6 +2031,39 @@ fn worktree_location_fixture(
                 assert!(oracle.stderr.is_empty() && actual.stderr.is_empty(), "{oracle:?} {actual:?}");
             }
         };
+        if matches!(test_scope, WorktreeLocationScope::PackedRefsPath) {
+            assert!(!unborn.join(".git/packed-refs").exists());
+            compare(&unborn, &[], "packed-refs");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+
+            git(&primary, &["pack-refs", "--all"]);
+            assert!(primary_git.join("packed-refs").is_file());
+            let before = ref_inventory_snapshot(&scope);
+            for cwd in [&primary, &primary_nested, &linked, &linked_nested] {
+                compare(cwd, &[], "packed-refs");
+            }
+            compare(&primary, &["-C", "nested space/café"], "packed-refs");
+            compare(&primary, &["-C", linked_nested.to_str().unwrap()], "packed-refs");
+
+            let format_args = ["rev-parse", "--show-object-format"];
+            let expected = format!("{format}\n");
+            for cwd in [&primary, &linked] {
+                for exe in [stock, native] {
+                    let result = run(exe, cwd, &scope, &format_args);
+                    assert_eq!(result.status.code(), Some(0), "{format}: {cwd:?}: {result:?}");
+                    assert_eq!(result.stdout, expected.as_bytes(), "{format}: {cwd:?}");
+                    assert!(result.stderr.is_empty(), "{result:?}");
+                }
+            }
+            for cwd in [&bare, &embedded_bare, &primary_git, admin] {
+                let args = ["rev-parse", "--git-path", "packed-refs"];
+                let actual = run(native, cwd, &scope, &args);
+                assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {cwd:?}: {actual:?}");
+            }
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            println!("{format}: 21 packed-refs path and 2 storage-format stock comparisons; 4 empty-output refusals; metadata unchanged");
+            return;
+        }
         for name in ["HEAD", "index", "config", "objects", "refs"] {
             for cwd in [&primary, &primary_nested, &linked, &linked_nested] {
                 compare(cwd, &[], name);
@@ -3500,7 +3536,8 @@ fn main() {
     if let [stock, native, root, mode] = args.as_slice()
         && (mode == "--rev-parse-location" || mode == "--rev-parse-layout-predicates"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
-            || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path")
+            || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
+            || mode == "--rev-parse-packed-refs-path")
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -3516,6 +3553,8 @@ fn main() {
                 WorktreeLocationScope::Shallow
             } else if mode == "--rev-parse-git-path" {
                 WorktreeLocationScope::GitPath
+            } else if mode == "--rev-parse-packed-refs-path" {
+                WorktreeLocationScope::PackedRefsPath
             } else {
                 WorktreeLocationScope::All
             };

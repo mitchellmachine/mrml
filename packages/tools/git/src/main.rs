@@ -620,7 +620,7 @@ fn help() {
         "[-C PATH] rev-parse --verify <full-object-id>^{}",
         "[-C PATH] rev-parse --verify [--quiet|-q] <exact-local-ref>",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-dir",
-        "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|config|objects|refs>",
+        "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|config|objects|refs|packed-refs>",
         "[-C PATH] rev-parse --path-format=absolute|relative --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",

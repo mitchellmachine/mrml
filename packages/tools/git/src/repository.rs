@@ -914,7 +914,7 @@ impl Repository {
     ) -> Result<Text, RepositoryError> {
         let common = match selector {
             "HEAD" | "index" => false,
-            "config" | "objects" | "refs" => true,
+            "config" | "objects" | "refs" | "packed-refs" => true,
             _ => return Err(RepositoryError::UnsupportedLayout),
         };
         let (repo, directory) = Self::inspect_worktree_layout_at(start, true)?;
