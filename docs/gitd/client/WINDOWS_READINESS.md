@@ -505,6 +505,16 @@ scope, full SHA-1 or SHA-256 ID rules and bounded object reader apply.
 Missing objects, shortened or named operands and compound expressions
 are refused before stdout.
 
+## Peeling a full local object ID to a non-tag object
+
+`mrml-git rev-parse --verify FULL-OBJECT-ID^{}` verifies the full
+SHA-1 or SHA-256 ID and returns the same ID for a direct commit, tree,
+or blob. Annotated tags are followed to the first non-tag object using
+their declared target types and the existing 128-object peel bound.
+The selector uses the ordinary primary and registered linked checkout
+scope. Missing or unsupported objects, ref names, shortened IDs, and
+compound expressions are refused before stdout.
+
 ## Finding a unique exact local merge base
 
 Use two full IDs in the repository's SHA-1 or SHA-256 format with

@@ -617,6 +617,7 @@ fn help() {
         "[-C PATH] symbolic-ref [--short] [-q] HEAD",
         "[-C PATH] rev-parse [--verify] [--quiet|-q] --abbrev-ref[=strict|loose] HEAD",
         "[-C PATH] rev-parse --verify <full-object-id>^{tree|blob|object}",
+        "[-C PATH] rev-parse --verify <full-object-id>^{}",
         "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
@@ -3810,11 +3811,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
         "rev-parse" if is_rev_parse_short(tail) => rev_parse_short(repository, tail),
         "rev-parse" if matches!(tail, [flag, selector] if flag == "--verify"
             && (selector.ends_with("^{tree}") || selector.ends_with("^{blob}")
-                || selector.ends_with("^{object}"))) =>
+                || selector.ends_with("^{object}") || selector.ends_with("^{}"))) =>
         {
             check_exact_graph_query_environment()?;
             let start = repository.unwrap_or(".");
-            let id = if let Some(name) = tail[1].strip_suffix("^{object}") {
+            let id = if let Some(name) = tail[1].strip_suffix("^{}") {
+                Repository::verified_exact_nontag_at(start, name)
+            } else if let Some(name) = tail[1].strip_suffix("^{object}") {
                 Repository::verified_exact_object_at(start, name)
             } else if let Some(name) = tail[1].strip_suffix("^{blob}") {
                 Repository::verified_exact_blob_at(start, name)

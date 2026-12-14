@@ -2227,7 +2227,15 @@ fn exact_merge_base_fixture(stock: &Path, native: &Path, root: &Path, format: &s
     println!("{format}: 12 merge-base stock comparisons; 11 refusals; metadata unchanged");
 }
 
-fn exact_object_fixture(stock: &Path, native: &Path, root: &Path, format: &str, focus_object: bool) {
+enum ObjectFixtureScope {
+    All,
+    ExactObject,
+    Nontag,
+}
+
+fn exact_object_fixture(
+    stock: &Path, native: &Path, root: &Path, format: &str, test_scope: &ObjectFixtureScope,
+) {
     let scope = root.join(format);
     let primary = scope.join("primary");
     let linked = scope.join("linked");
@@ -2297,6 +2305,42 @@ fn exact_object_fixture(stock: &Path, native: &Path, root: &Path, format: &str, 
         assert!(actual.stdout.is_empty() && !actual.stderr.is_empty(), "{actual:?}");
     };
     let absent = "0".repeat(commit.len());
+    if !matches!(test_scope, ObjectFixtureScope::ExactObject) {
+        for (id, expected) in [
+            (&commit, &commit), (&tree, &tree), (&blob, &blob),
+            (&commit_tag, &commit), (&tree_tag, &tree), (&blob_tag, &blob),
+            (&nested, &commit), (&nested_blob, &blob),
+        ] {
+            compare(&primary, id, "^{}", expected);
+        }
+        compare(&linked, &nested_blob, "^{}", &blob);
+        refuse(&primary, &absent, "^{}", true);
+        refuse(&incomplete, &nested_blob, "^{}", true);
+        refuse(&incomplete, &blob, "^{}", true);
+        for name in ["HEAD", "refs/tags/blob-tag", &blob[..8], "HEAD:tracked"] {
+            refuse(&primary, name, "^{}", false);
+        }
+        refuse(&primary, &format!("{blob}^{{blob}}"), "^{}", false);
+        refuse(&primary, &"1".repeat(if format == "sha1" { 64 } else { 40 }), "^{}", false);
+        refuse(&bare, &commit, "^{}", false);
+        refuse(&primary.join(".git"), &commit, "^{}", false);
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 9 exact non-tag peel comparisons; 11 refusals; metadata unchanged");
+    }
+
+    if matches!(test_scope, ObjectFixtureScope::Nontag) {
+        compare(&linked, &nested, "^{commit}", &commit);
+        compare(&primary, &nested, "^{tree}", &tree);
+        compare(&linked, &nested_blob, "^{blob}", &blob);
+        compare(&incomplete, &nested_blob, "^{tag}", &nested_blob);
+        compare(&incomplete, &nested_blob, "^{object}", &nested_blob);
+        refuse(&primary, &tree, "^{blob}", true);
+        refuse(&incomplete, &commit, "^{tree}", false);
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 5 adjacent explicit suffix comparisons; 2 refusals; metadata unchanged");
+        return;
+    }
+
     for id in [&commit, &tree, &blob, &commit_tag, &nested_blob] {
         compare(&primary, id, "^{object}", id);
     }
@@ -2315,7 +2359,7 @@ fn exact_object_fixture(stock: &Path, native: &Path, root: &Path, format: &str, 
     assert_eq!(ref_inventory_snapshot(&scope), before);
     println!("{format}: 7 exact object comparisons; 11 refusals; metadata unchanged");
 
-    if focus_object {
+    if matches!(test_scope, ObjectFixtureScope::ExactObject) {
         compare(&primary, &commit, "^{commit}", &commit);
         compare(&primary, &commit, "^{tree}", &tree);
         compare(&linked, &nested_blob, "^{blob}", &blob);
@@ -2371,13 +2415,20 @@ fn exact_object_fixture(stock: &Path, native: &Path, root: &Path, format: &str, 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [stock, native, root, mode] = args.as_slice()
-        && (mode == "--exact-tree-peel" || mode == "--exact-object-verify")
+        && (mode == "--exact-tree-peel" || mode == "--exact-object-verify" || mode == "--exact-nontag-peel")
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            exact_object_fixture(stock, native, root, format, mode == "--exact-object-verify");
+            let test_scope = if mode == "--exact-object-verify" {
+                ObjectFixtureScope::ExactObject
+            } else if mode == "--exact-nontag-peel" {
+                ObjectFixtureScope::Nontag
+            } else {
+                ObjectFixtureScope::All
+            };
+            exact_object_fixture(stock, native, root, format, &test_scope);
         }
         return;
     }

@@ -963,6 +963,12 @@ impl Repository {
         Ok(id)
     }
 
+    /// Verify a full local object ID and follow annotated tags to a non-tag.
+    pub fn verified_exact_nontag_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
+        let (repo, id) = Self::exact_peel_repository(start, revision)?;
+        Ok(repo.peeled_tag_target(id)?.unwrap_or(id))
+    }
+
     fn exact_peel_repository(start: &str, revision: &str) -> Result<(Self, ObjectId), RepositoryError> {
         let (repo, _) = Self::inspect_worktree_at(start, true)?;
         let id = ObjectId::parse_for(repo.object_format, revision)
