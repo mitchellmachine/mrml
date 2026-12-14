@@ -157,6 +157,30 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         Ok(())
     }
 
+    /// Removes only the exact binding of an empty synthetic file.
+    pub fn remove_empty_file(
+        &mut self,
+        parent: StorageObjectId,
+        name: StorageName,
+        expected: StorageObjectId,
+    ) -> Result<(), GigaFsModelError> {
+        let index = self.directory_index(parent)?;
+        if expected.volume() != self.root.volume() {
+            return Err(DirectoryError::WrongVolume.into());
+        }
+        let directory = self.directories[index].as_mut().expect("live parent");
+        let slot = directory.find_name(name).ok_or(DirectoryError::NotFound)?;
+        let entry = directory.entry(slot).ok_or(DirectoryError::InvalidState)?;
+        if entry.object() != expected {
+            return Err(GigaFsModelError::StaleObject);
+        }
+        if entry.kind() != StorageObjectKind::File {
+            return Err(DirectoryError::InvalidKind.into());
+        }
+        directory.remove_and_advance(slot)?;
+        Ok(())
+    }
+
     fn directory(&self, object: StorageObjectId) -> Result<&DirectoryState<N>, DirectoryError> {
         let index = self.directory_index(object)?;
         Ok(self.directories[index].as_ref().expect("live directory"))
@@ -459,5 +483,111 @@ mod tests {
             Ok((1, None))
         );
         assert_eq!(page, [(name("old"), replacement)]);
+    }
+
+    #[test]
+    fn removing_an_empty_file_checks_identity_and_invalidates_only_its_parent() {
+        let mut model = GigaFsNestedModel::<4, 3>::new(volume()).unwrap();
+        let root = model.root();
+        let left = model
+            .create(root, name("left"), StorageObjectKind::Directory)
+            .unwrap();
+        let right = model
+            .create(root, name("right"), StorageObjectKind::Directory)
+            .unwrap();
+        let file = model
+            .create(left, name("same"), StorageObjectKind::File)
+            .unwrap();
+        let other = model
+            .create(right, name("same"), StorageObjectKind::File)
+            .unwrap();
+        let dir = model
+            .create(left, name("dir"), StorageObjectKind::Directory)
+            .unwrap();
+        let tail = model
+            .create(right, name("tail"), StorageObjectKind::File)
+            .unwrap();
+        let sentinel = (name("unused"), root);
+        let mut page = [sentinel];
+        let left_cursor = model
+            .enumerate_page(left, None, &mut page)
+            .unwrap()
+            .1
+            .unwrap();
+        let right_cursor = model
+            .enumerate_page(right, None, &mut page)
+            .unwrap()
+            .1
+            .unwrap();
+        let before = [(name("dir"), dir), (name("same"), file)];
+        let right_before = [(name("same"), other), (name("tail"), tail)];
+        let left_generation = model.directory(left).unwrap().generation();
+        let right_generation = model.directory(right).unwrap().generation();
+        let next_id = model.allocator.peek().unwrap();
+        let foreign = StorageObjectId::new(VolumeId::new([8; 16]).unwrap(), 1).unwrap();
+
+        for (parent, spelling, expected, error) in [
+            (left, "Same", file, DirectoryError::NotFound.into()),
+            (right, "same", file, GigaFsModelError::StaleObject),
+            (left, "same", other, GigaFsModelError::StaleObject),
+            (left, "dir", dir, DirectoryError::InvalidKind.into()),
+            (file, "same", file, DirectoryError::WrongDirectory.into()),
+            (foreign, "same", file, DirectoryError::WrongVolume.into()),
+            (left, "same", foreign, DirectoryError::WrongVolume.into()),
+        ] {
+            assert_eq!(
+                model.remove_empty_file(parent, name(spelling), expected),
+                Err(error)
+            );
+            let mut observed = [sentinel; 2];
+            assert_eq!(model.enumerate(left, &mut observed), Ok(2));
+            assert_eq!(observed, before);
+            assert_eq!(model.enumerate(right, &mut observed), Ok(2));
+            assert_eq!(observed, right_before);
+            assert_eq!(model.directory(left).unwrap().generation(), left_generation);
+            assert_eq!(
+                model.directory(right).unwrap().generation(),
+                right_generation
+            );
+            assert_eq!(model.allocator.peek(), Ok(next_id));
+        }
+        assert_eq!(
+            model.enumerate_page(left, Some(left_cursor), &mut page),
+            Ok((1, None))
+        );
+        assert_eq!(page, [(name("same"), file)]);
+        model.remove_empty_file(left, name("same"), file).unwrap();
+        assert_eq!(
+            model.lookup(left, name("same")),
+            Err(DirectoryError::NotFound.into())
+        );
+        assert_eq!(model.directory(left).unwrap().len(), 1);
+        assert_eq!(
+            model.directory(left).unwrap().generation(),
+            left_generation + 1
+        );
+        assert_eq!(model.allocator.peek(), Ok(next_id));
+        page.fill(sentinel);
+        assert_eq!(
+            model.enumerate_page(left, Some(left_cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(page, [sentinel]);
+        assert_eq!(
+            model.enumerate_page(right, Some(right_cursor), &mut page),
+            Ok((1, None))
+        );
+        assert_eq!(page, [(name("tail"), tail)]);
+
+        let replacement = model
+            .create(left, name("same"), StorageObjectKind::File)
+            .unwrap();
+        assert_eq!(replacement, next_id);
+        assert_ne!(replacement, file);
+        assert_eq!(
+            model.remove_empty_file(left, name("same"), file),
+            Err(GigaFsModelError::StaleObject)
+        );
+        assert_eq!(model.lookup(left, name("same")), Ok(replacement));
     }
 }

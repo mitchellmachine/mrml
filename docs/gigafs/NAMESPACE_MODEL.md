@@ -47,7 +47,10 @@ intact. The nested model lists a supplied parent's children with the same whole
 list and page ordering and buffer rules as the flat model. A continuation
 checks the exact parent ID and that directory's mutation generation. Changes
 to a different parent's children leave the continuation valid. The nested
-model has no cross-parent moves or removal.
+model supports removing an empty synthetic file binding by exact parent,
+name, and expected ID. That frees one entry slot and invalidates only the
+modified parent's continuation. Recreating the name gets a new ID.
+Cross-parent moves and directory removal are outside this checkpoint.
 
 Nested inspection reads a child's native name, kind, and stable ID under
 an explicit parent. An optional expected ID rejects a stale name binding.
