@@ -119,7 +119,35 @@ pub struct PreparedBootPanel<'a> {
     layout: FramebufferLayout,
 }
 
+/// Content validated in the panel reply, independent of the scanout backing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootPanelContent {
+    SemanticPanel,
+    InlineRaster,
+}
+
+/// Snapshot of the selected destination and reply kind at preparation time.
+/// It contains no pixels, output capability, renderer identity or present receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootPanelObservation {
+    pub output: DisplayOutputIdentity,
+    pub layout: FramebufferLayout,
+    pub content: BootPanelContent,
+}
+
 impl PreparedBootPanel<'_> {
+    pub fn observation(&self) -> BootPanelObservation {
+        BootPanelObservation {
+            output: self.identity,
+            layout: self.layout,
+            content: if self.raster.is_some() {
+                BootPanelContent::InlineRaster
+            } else {
+                BootPanelContent::SemanticPanel
+            },
+        }
+    }
+
     pub fn paint(
         self,
         current: DisplayOutputIdentity,
@@ -710,5 +738,51 @@ mod tests {
             Err(BootScanoutError::Framebuffer(FramebufferError::OutOfBounds))
         );
         assert_eq!(sink, [0xa7; 16]);
+    }
+
+    #[test]
+    fn observation_distinguishes_panel_content_on_the_same_selected_output() {
+        use mrml_boot_frame::{BOOT_REPLY_BYTES, BootPanel, HEADER_BYTES, HEIGHT, TAG, WIDTH};
+        use mrml_kernel::{ObjectId, prepare_isolation_service_route};
+
+        let mut admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+            TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+        ).unwrap();
+        let route = prepare_isolation_service_route(&mut admission, spec).unwrap()
+            .commit(&mut admission, ()).unwrap();
+        let output = DisplayOutputIdentity::new(ObjectId(3), 5).unwrap();
+        let layout = FramebufferLayout::new(32, 2, 2, 4, PixelFormat::BlueGreenRedReserved).unwrap();
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(output.object(), Rights::CONTROL).unwrap();
+        let observe = |reply: &[u8; BOOT_REPLY_BYTES]| {
+            prepare_total_guest_panel(&admission, &route, spec, &caps, control, output, output, layout, reply)
+                .map(|panel| panel.observation())
+        };
+        let mut reply = [0; BOOT_REPLY_BYTES];
+        let panel = BootPanel { open: false, keys: 0, input: &[], output: &[] };
+        panel.encode(&mut reply).unwrap();
+        let semantic = BootPanelObservation { output, layout, content: BootPanelContent::SemanticPanel };
+        assert_eq!(observe(&reply), Ok(semantic));
+
+        panel.encode_with_raster(&mut reply, |slot| {
+            // One run per row, alternating two palette entries.
+            let end = HEADER_BYTES + 2 * HEIGHT;
+            slot[..4].copy_from_slice(&TAG);
+            slot[4..6].copy_from_slice(&(end as u16).to_le_bytes());
+            for (y, run) in slot[HEADER_BYTES..end].chunks_exact_mut(2).enumerate() {
+                run.copy_from_slice(&[WIDTH as u8, (y % 2) as u8]);
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(observe(&reply), Ok(BootPanelObservation {
+            content: BootPanelContent::InlineRaster, ..semantic
+        }));
+        // An inline-raster tag with an empty slot cannot yield an observation.
+        let mut empty = [0; BOOT_REPLY_BYTES];
+        empty[..4].copy_from_slice(&reply[..4]);
+        assert_eq!(observe(&empty), Err(BootScanoutError::CaptureUnavailable));
     }
 }
