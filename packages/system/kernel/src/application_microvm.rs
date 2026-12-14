@@ -345,6 +345,75 @@ mod tests {
         }
     }
 
+    // Owns the same hosted launcher, route and admission after the route has
+    // closed. This is a logical phase boundary, not a native projection owner.
+    struct HostedRouteClosedOwner(HostedFinishOwner);
+
+    struct HostedLogicalGuestRetired(RetiredApplicationMicrovm);
+
+    impl HostedFinishOwner {
+        fn close_route(mut self) -> HostedRouteClosedOwner {
+            self.route.retire_in(&mut self.admission).unwrap();
+            HostedRouteClosedOwner(self)
+        }
+    }
+
+    impl HostedRouteClosedOwner {
+        fn finish(
+            self,
+        ) -> Result<
+            HostedLogicalGuestRetired,
+            (Self, ApplicationMicrovmError<FactoryError>),
+        > {
+            self.0
+                .finish_retired_route()
+                .map(HostedLogicalGuestRetired)
+                .map_err(|(owner, error)| (Self(owner), error))
+        }
+    }
+
+    #[test]
+    fn route_closed_owners_keep_custody_through_interleaved_host_cleanup() {
+        let first = HostedFinishOwner::new(true).close_route();
+        let sibling = HostedFinishOwner::new(false).close_route();
+        let first_endpoint = *first.0.route.endpoint();
+        let sibling_endpoint = *sibling.0.route.endpoint();
+        assert_ne!(first_endpoint, sibling_endpoint);
+        assert_eq!(first.0.launcher.active(), Some(first_endpoint));
+        assert_eq!(first.0.launcher.factory().destroy_calls, 0);
+        assert!(!first.0.route.is_live_in(&first.0.admission));
+        assert!(!sibling.0.route.is_live_in(&sibling.0.admission));
+
+        let Ok(sibling_retired) = sibling.finish() else {
+            panic!("sibling hosted cleanup must finish");
+        };
+        assert_eq!(sibling_retired.0.endpoint(), sibling_endpoint);
+        assert_eq!(first.0.launcher.active(), Some(first_endpoint));
+        assert_eq!(first.0.launcher.factory().destroy_calls, 0);
+
+        let Err((mut first, error)) = first.finish() else {
+            panic!("ordinary hosted refusal must return the same owner");
+        };
+        assert_eq!(error, ApplicationMicrovmError::Backend(FactoryError::Destroy));
+        assert_eq!(*first.0.route.endpoint(), first_endpoint);
+        assert_eq!(first.0.launcher.active(), Some(first_endpoint));
+        assert_eq!(
+            first.0.launcher.active_guest(first_endpoint),
+            Err(ApplicationMicrovmAccessError::Retiring)
+        );
+        assert_eq!(first.0.launcher.factory().destroy_calls, 1);
+
+        // Reading the retained state between the sibling's completion and
+        // this owner's retry cannot close it or turn it into release evidence.
+        assert_eq!(first.0.launcher.active(), Some(first_endpoint));
+        assert_eq!(first.0.launcher.factory().destroy_calls, 1);
+        first.0.launcher.factory_mut().fail_destroy = false;
+        let Ok(first_retired) = first.finish() else {
+            panic!("only the returned owner can finish its hosted retry");
+        };
+        assert_eq!(first_retired.0.endpoint(), first_endpoint);
+    }
+
     #[test]
     fn owned_host_finish_returns_the_exact_success_endpoint() {
         let mut owner = HostedFinishOwner::new(false);
