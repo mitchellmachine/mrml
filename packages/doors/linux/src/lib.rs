@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod auxiliary;
 pub mod startup;
 
 /// A nonzero, normalized x86-64 Linux kernel signal number.
