@@ -120,6 +120,11 @@ continuations valid.
 Typed whole and paged listings include each child's kind. They share the
 existing bytewise order, output prefix, refusal and continuation rules.
 
+A child summary counts file and directory bindings directly under one live
+parent and reports its unused modeled entry slots. It uses constant scratch,
+skips descendants, and preserves listing continuations. The slot count
+describes the parent entry array, independently of other model limits.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text

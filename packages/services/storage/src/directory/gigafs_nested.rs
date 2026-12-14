@@ -10,6 +10,14 @@ pub struct GigaFsDepthCounts {
     pub files: usize,
 }
 
+/// Immediate bindings and unused entry slots in one synthetic directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GigaFsChildSummary {
+    pub directories: usize,
+    pub files: usize,
+    pub remaining_slots: usize,
+}
+
 /// Depth rows written, or required when the output is too short.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GigaFsInventory {
@@ -170,6 +178,29 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         self.directory(parent)?.enumerate_live_page_as(cursor, output, |entry| {
             (entry.name(), entry.object(), entry.kind())
         })
+    }
+
+    /// Counts direct children and unused entry slots under a live parent.
+    /// Uses constant scratch and probes at most D directory slots and N entries.
+    pub fn child_summary(
+        &self,
+        parent: StorageObjectId,
+    ) -> Result<GigaFsChildSummary, GigaFsModelError> {
+        let directory = self.directory(parent)?;
+        let mut summary = GigaFsChildSummary {
+            directories: 0,
+            files: 0,
+            remaining_slots: N - directory.len(),
+        };
+        for index in 0..directory.len() {
+            let entry = directory.entry(index).ok_or(DirectoryError::InvalidState)?;
+            match entry.kind() {
+                StorageObjectKind::Directory => summary.directories += 1,
+                StorageObjectKind::File => summary.files += 1,
+                StorageObjectKind::Volume => return Err(DirectoryError::InvalidState.into()),
+            }
+        }
+        Ok(summary)
     }
 
     /// Counts descendant bindings by depth, starting at one for direct children.
@@ -641,6 +672,55 @@ mod tests {
             Err(GigaFsModelError::StaleCursor)
         );
         assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn child_summary_tracks_immediate_slots_and_preserves_pages() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let counts = |directories, files, remaining_slots| {
+            Ok(GigaFsChildSummary { directories, files, remaining_slots })
+        };
+        assert_eq!(model.child_summary(root), counts(0, 0, 2));
+        let dir = model.create(root, name("dir"), StorageObjectKind::Directory).unwrap();
+        assert_eq!(model.child_summary(root), counts(1, 0, 1));
+        let leaf = model.create(dir, name("leaf"), StorageObjectKind::File).unwrap();
+        let file = model.create(root, name("file"), StorageObjectKind::File).unwrap();
+
+        let sentinel = (name("unused"), root, StorageObjectKind::File);
+        let mut rows = [sentinel; 2];
+        let (_, cursor) = model.enumerate_page_typed(root, None, &mut rows[..1]).unwrap();
+        assert!(cursor.is_some());
+        assert_eq!(model.child_summary(root), counts(1, 1, 0));
+        assert_eq!(model.child_summary(dir), counts(0, 1, 1));
+        assert_eq!(
+            model.enumerate_page_typed(root, cursor, &mut rows[1..]),
+            Ok((1, None))
+        );
+        assert_eq!(
+            rows,
+            [
+                (name("dir"), dir, StorageObjectKind::Directory),
+                (name("file"), file, StorageObjectKind::File),
+            ]
+        );
+
+        model.rename(root, name("file"), file, name("new")).unwrap();
+        assert_eq!(model.child_summary(root), counts(1, 1, 0));
+        model.remove_empty_file(dir, name("leaf"), leaf).unwrap();
+        model.retire_empty_directory(root, name("dir"), dir).unwrap();
+        assert_eq!(model.child_summary(root), counts(0, 1, 1));
+        let replacement = model
+            .create(root, name("dir"), StorageObjectKind::Directory)
+            .unwrap();
+        assert_eq!(model.child_summary(root), counts(1, 1, 0));
+        assert_eq!(model.child_summary(replacement), counts(0, 0, 2));
+        assert_eq!(model.child_summary(dir), Err(DirectoryError::WrongDirectory.into()));
+        let foreign = GigaFsNestedModel::<1, 1>::new(VolumeId::new([9; 16]).unwrap()).unwrap();
+        assert_eq!(
+            model.child_summary(foreign.root()),
+            Err(DirectoryError::WrongVolume.into())
+        );
     }
 
     fn volume() -> VolumeId {
