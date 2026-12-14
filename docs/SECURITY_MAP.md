@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 2a20b49397122eabe29804635af82398203fb64a (committed 2026-12-13T23:21:46-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision fe34858897fd80d30dcbbacb6cc471e223f1e433 (committed 2026-12-13T23:29:02-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,19 +28,19 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 231 | 217706 | 7919046 | 7919050 | 1583810–3959523 | 79.191–197.976 | Uncalibrated |
+| Critical | 232 | 217912 | 7926289 | 7926293 | 1585258–3963145 | 79.263–198.157 | Uncalibrated |
 | High | 630 | 495656 | 18778519 | 18778620 | 3755704–9389260 | 187.785–469.463 | Uncalibrated |
 | Medium | 211 | 107872 | 3843257 | 3843732 | 768652–1921629 | 38.433–96.081 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 166 | 50993 | 2079828 | 2080097 | 415966–1039914 | 20.798–51.996 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1244 | 873526 | 32662413 | 32663329 | 6532483–16331207 | 326.624–816.560 | Uncalibrated |
+| **Total** | 1245 | 873732 | 32669656 | 32670572 | 6533932–16334828 | 326.697–816.741 | Uncalibrated |
 
 ## Trust boundaries
 
 | Impact | Area | Rust files | Physical LOC | One-read tokens | Purchased credits | Pro 500 weekly pp | Impact rationale |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Critical | Boot trust and recovery | 29 | 32714 | 246619–616547 | 12.331–30.827 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
+| Critical | Boot trust and recovery | 30 | 32920 | 248068–620168 | 12.403–31.008 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
 | Critical | Hypervisor and platform execution | 36 | 36601 | 275549–688872 | 13.777–34.444 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 72 | 94534 | 669511–1673776 | 33.476–83.689 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 94 | 53857 | 392132–980329 | 19.607–49.016 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
@@ -158,6 +158,7 @@ None.
 - <code>packages/libraries/tor/src/wire/padding_negotiate.rs</code>
 - <code>packages/libraries/tor/src/wire/padding_negotiate_frame.rs</code>
 - <code>packages/libraries/tor/src/wire/versions.rs</code>
+- <code>packages/libraries/uefi/src/boot_table_records.rs</code>
 - <code>packages/libraries/vmm-task-package/src/lib.rs</code>
 - <code>packages/libraries/windows/src/ipv6.rs</code>
 - <code>packages/libraries/zstd-core/src/bits.rs</code>
