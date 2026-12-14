@@ -1693,6 +1693,50 @@ fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     println!("{format}: 20 ref inventory, recovery and exact-ref comparisons; 8 empty-output refusals; metadata unchanged");
 }
 
+fn ref_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    const FORMAT: &str = "--format=%(refname)";
+    let scope = root.join(format);
+    fs::create_dir(&scope).unwrap();
+    let git = |args: &[&str]| {
+        checked(command(stock, &scope, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    let compare = |args: &[&str], expected: &[u8]| {
+        let before = ref_inventory_snapshot(&scope);
+        for exe in [stock, native] {
+            let observed = run(exe, &scope, &scope, args);
+            assert_eq!(observed.status.code(), Some(0), "{format}: {exe:?}: {args:?}: {observed:?}");
+            assert_eq!(observed.stdout, expected, "{format}: {exe:?}: {args:?}");
+            assert!(observed.stderr.is_empty(), "{format}: {exe:?}: {args:?}: {observed:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        }
+    };
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    compare(&["for-each-ref", FORMAT], b"");
+    git(&["commit", "--allow-empty", "-qm", "Fixture"]);
+    git(&["branch", "topic/one"]);
+    git(&["branch", "topic-extra"]);
+    git(&["tag", "-a", "-m", "Fixture tag", "release"]);
+    compare(&["for-each-ref", FORMAT],
+        b"refs/heads/main\nrefs/heads/topic-extra\nrefs/heads/topic/one\nrefs/tags/release\n");
+    compare(&["for-each-ref", FORMAT, "refs/heads/topic", "refs/heads/topic/one"],
+        b"refs/heads/topic/one\n");
+    compare(&["for-each-ref", FORMAT, "refs/tags/missing"], b"");
+    git(&["pack-refs", "--all", "--prune"]);
+    compare(&["for-each-ref", FORMAT, "refs/tags/"], b"refs/tags/release\n");
+
+    let before = ref_inventory_snapshot(&scope);
+    let invalid = run(native, &scope, &scope,
+        &["for-each-ref", FORMAT, "refs/heads/main", "--sort=-refname"]);
+    assert!(!invalid.status.success() && invalid.stdout.is_empty() && !invalid.stderr.is_empty(), "{invalid:?}");
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 5 names-only stock comparisons; 1 empty-output refusal; metadata unchanged");
+}
+
 fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let primary = scope.join("main checkout");
@@ -3339,6 +3383,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             ref_inventory_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--ref-names" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            ref_names_fixture(stock, native, root, format);
         }
         return;
     }

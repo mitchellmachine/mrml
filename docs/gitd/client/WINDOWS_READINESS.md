@@ -357,7 +357,10 @@ The offline fetch fixture consumes the fixed inventory form
 It emits one ref name, one space and one full SHA-1 or SHA-256 object ID per
 line, sorted by ref name. The optional selectors match literal ref paths or
 namespace prefixes. Overlapping selectors emit each ref once. An empty
-selection succeeds with empty output.
+selection succeeds with empty output. For a names-only list, use
+`mrml-git for-each-ref "--format=%(refname)" refs/heads/ refs/tags/`.
+It emits one full ref name per line and applies the same selectors and
+object validation.
 
 This read-only profile uses the existing ref and object checks for ordinary
 primary and registered linked checkouts. It accepts up to 64 selectors,

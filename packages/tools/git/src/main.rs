@@ -631,6 +631,7 @@ fn help() {
         "[-C PATH] ls-files [--cached] [--stage] [-z]",
         "[-C PATH] ls-files --stage -z -- PATH",
         "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
+        "[-C PATH] for-each-ref --format=%(refname) [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
@@ -4191,14 +4192,25 @@ fn dispatch(cli: &Cli) -> Result<()> {
         "show-ref" if is_show_ref_verification(tail) => show_ref_verify(repository, tail),
         "show-ref" => show_ref_listing(repository, tail),
         "for-each-ref" => {
-            let [format, patterns @ ..] = tail else {
-                return Err(anyhow!("for-each-ref requires the refname/objectname format"));
+            let (names_only, patterns) = match tail {
+                [format, patterns @ ..] if format == "--format=%(refname)" => (true, patterns),
+                [format, patterns @ ..] if format == "--format=%(refname) %(objectname)" => (false, patterns),
+                _ => return Err(anyhow!("for-each-ref requires a supported ref inventory format")),
             };
-            if format != "--format=%(refname) %(objectname)" {
-                return Err(anyhow!("for-each-ref requires the refname/objectname format"));
-            }
-            let output = Repository::ref_inventory_at(repository.unwrap_or("."), patterns)
+            let inventory = Repository::ref_inventory_at(repository.unwrap_or("."), patterns)
                 .map_err(|error| anyhow!("{}", error))?;
+            let output = if names_only {
+                let mut names = Text::new();
+                // The checked inventory frames each verified ref as "name id\n".
+                for row in inventory.lines() {
+                    let (name, _) = row.split_once(' ').ok_or_else(|| anyhow!("invalid ref inventory row"))?;
+                    names.try_push_str(name).and_then(|_| names.try_push('\n'))
+                        .map_err(|_| anyhow!("ref inventory output exceeds available memory"))?;
+                }
+                names
+            } else {
+                inventory
+            };
             if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
                 return Err(anyhow!("incomplete ref inventory output"));
             }
