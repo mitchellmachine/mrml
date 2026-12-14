@@ -936,6 +936,39 @@ mod tests {
         assert_eq!(model.remaining_directory_slots(), 0);
     }
 
+    #[test]
+    fn ancestry_components_round_trip_to_a_file_at_the_depth_bound() {
+        let mut model = GigaFsNestedModel::<3, 1>::new(volume()).unwrap();
+        let root = model.root();
+        let first = model
+            .create(root, name("first"), StorageObjectKind::Directory)
+            .unwrap();
+        let last = model
+            .create(first, name("old"), StorageObjectKind::Directory)
+            .unwrap();
+        let file = model
+            .create(last, name("leaf"), StorageObjectKind::File)
+            .unwrap();
+
+        let mut bindings = [(name("unused"), root); 2];
+        assert_eq!(model.ancestry_path(root, last, &mut bindings), Ok(2));
+        let old_path = [bindings[0].0, bindings[1].0, name("leaf")];
+
+        model.rename(first, name("old"), last, name("\u{e9}")).unwrap();
+        assert_eq!(model.ancestry_path(root, last, &mut bindings), Ok(2));
+        let (parent, leaf, kind) = model.locate_binding(file).unwrap().unwrap();
+        assert_eq!((parent, kind), (last, StorageObjectKind::File));
+        let current_path = [bindings[0].0, bindings[1].0, leaf];
+        assert_eq!(
+            model.resolve_typed(root, &current_path),
+            Ok((file, StorageObjectKind::File))
+        );
+        assert_eq!(
+            model.resolve_typed(root, &old_path),
+            Err(DirectoryError::NotFound.into())
+        );
+    }
+
     fn volume() -> VolumeId {
         VolumeId::new([7; 16]).unwrap()
     }

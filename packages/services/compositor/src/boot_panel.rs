@@ -34,7 +34,14 @@ pub(crate) fn paint(
     for (i, label) in [b"1", b"2", b"3"].into_iter().enumerate() {
         let x = (2 + i as u32 * 11) * s;
         if x + 10 * s <= w && 12 * s <= h {
-            out.fill_rectangle(x, s, 10 * s, 12 * s, if i == 0 { SELECTED } else { BAR })?;
+            let tile_height = (12 * s).min(bar - s);
+            out.fill_rectangle(
+                x,
+                s,
+                10 * s,
+                tile_height,
+                if i == 0 { SELECTED } else { BAR },
+            )?;
         }
         text(&mut out, layout, x + 2 * s, 4 * s, s, w, label, TEXT)?;
     }
@@ -248,6 +255,116 @@ mod tests {
                 assert_eq!(px(0, 760), &[30, 34, 41, 0]);
                 assert_eq!(px(50, 750), &[20, 24, 30, 0]);
                 assert_eq!(px(950, 750), &[20, 24, 30, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn opening_the_scaled_sidebar_preserves_the_bottom_gutters_and_pitch() {
+        const HEIGHT: usize = 612;
+        const GUARD: u8 = 0xa5;
+        const PANEL: BootPanel<'static> = BootPanel {
+            open: true,
+            keys: 1,
+            input: b"",
+            output: b"",
+        };
+        // At scale two the sidebar first appears at 720 pixels.
+        for width in [719, 720] {
+            let stride = width + 7;
+            let len = stride * HEIGHT * 4;
+            let layout = FramebufferLayout::new(
+                len as u64,
+                width as u32,
+                HEIGHT as u32,
+                stride as u32,
+                PixelFormat::BlueGreenRedReserved,
+            )
+            .unwrap();
+            let mut pixels = std::vec![GUARD; len];
+            paint(PANEL, layout, &mut pixels).unwrap();
+
+            for (y, row) in pixels.chunks_exact(stride * 4).enumerate() {
+                assert_eq!(&row[width * 4..], &[GUARD; 28], "padding {width}x{y}");
+                // Row 599 is the final pane row. The last twelve rows are background.
+                if y >= 599 {
+                    for (x, pixel) in row[..width * 4].chunks_exact(4).enumerate() {
+                        let expected = match (y, x) {
+                            (599, 12..14) => [119, 85, 40, 0], // accent
+                            (599, 552..564) if width == 720 => [41, 34, 30, 0], // gap
+                            (599, 14..) if x < width - 12 => [30, 24, 20, 0], // pane
+                            _ => [41, 34, 30, 0],
+                        };
+                        assert_eq!(pixel, expected, "width {width}, pixel ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_workspace_tile_and_label_fit_the_visible_area() {
+        const STRIDE: usize = 20;
+        const GUARD: u8 = 0xa5;
+        const PANEL: BootPanel<'static> = BootPanel {
+            open: false,
+            keys: 0,
+            input: &[],
+            output: &[],
+        };
+        for (format, bar, tile, ink) in [
+            (
+                PixelFormat::RedGreenBlueReserved,
+                [19, 22, 27, 0],
+                [40, 85, 119, 0],
+                [232, 237, 245, 0],
+            ),
+            (
+                PixelFormat::BlueGreenRedReserved,
+                [27, 22, 19, 0],
+                [119, 85, 40, 0],
+                [245, 237, 232, 0],
+            ),
+        ] {
+            // Widths straddle the digit's and tile's right edges; heights
+            // straddle the digit's bottom edge and the tile's clipping point.
+            for w in [8, 9, 11, 12, 13] {
+                for h in [10, 11, 12, 13, 14] {
+                    let end = STRIDE * h * 4;
+                    let layout = FramebufferLayout::new(
+                        (end + 4) as u64,
+                        w as u32,
+                        h as u32,
+                        STRIDE as u32,
+                        format,
+                    )
+                    .unwrap();
+                    let mut pixels = [GUARD; STRIDE * 14 * 4 + 8];
+                    paint(PANEL, layout, &mut pixels).unwrap();
+
+                    let mut expected = [GUARD; STRIDE * 14 * 4 + 8];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let in_digit = w >= 9
+                                && h >= 11
+                                && (4..9).contains(&x)
+                                && (4..11).contains(&y)
+                                && glyph('1')[y - 4] & (16 >> (x - 4)) != 0;
+                            let in_tile =
+                                w >= 12 && h >= 12 && (2..12).contains(&x) && (1..13).contains(&y);
+                            let color = if in_digit {
+                                ink
+                            } else if in_tile {
+                                tile
+                            } else {
+                                bar
+                            };
+                            let offset = 4 * (y * STRIDE + x);
+                            expected[offset..offset + 4].copy_from_slice(&color);
+                        }
+                    }
+                    assert_eq!(pixels, expected, "{w}x{h} {format:?}");
+                }
             }
         }
     }
