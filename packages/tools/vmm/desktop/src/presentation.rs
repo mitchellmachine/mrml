@@ -56,21 +56,21 @@ mod tests {
     use mrml_desktop::semantics::{Reader, event_batch, read_events};
     use mrml_desktop::{Desktop, Event, Key, RouteError, TerminalRoute};
 
+    struct Dummy;
+    impl TerminalRoute for Dummy {
+        fn launch_terminal(&mut self) -> std::result::Result<NonZeroU64, RouteError> {
+            Ok(NonZeroU64::MIN)
+        }
+        fn send_key(&mut self, _: NonZeroU64, _: Key) -> std::result::Result<(), RouteError> {
+            unreachable!()
+        }
+        fn retire_terminal(&mut self, _: NonZeroU64) -> std::result::Result<(), RouteError> {
+            unreachable!()
+        }
+    }
+
     #[test]
     fn terminal_focus_is_announced_once_across_retained_cell_queries() {
-        struct Dummy;
-        impl TerminalRoute for Dummy {
-            fn launch_terminal(&mut self) -> std::result::Result<NonZeroU64, RouteError> {
-                Ok(NonZeroU64::MIN)
-            }
-            fn send_key(&mut self, _: NonZeroU64, _: Key) -> std::result::Result<(), RouteError> {
-                unreachable!()
-            }
-            fn retire_terminal(&mut self, _: NonZeroU64) -> std::result::Result<(), RouteError> {
-                unreachable!()
-            }
-        }
-
         let mut desktop = Desktop::new(960, 520).unwrap();
         let mut reader = Reader::default();
         event_batch(&mut reader, desktop.public_snapshot(None), 1);
@@ -117,5 +117,43 @@ mod tests {
         }
         assert_eq!(presentations, 2);
         assert_eq!(requests, [("CLISHELL terminal".to_owned(), true)]);
+    }
+
+    #[test]
+    fn terminal_second_page_survives_an_unchanged_public_revision() {
+        use mrml_desktop::Control;
+
+        let mut desktop = Desktop::new(960, 520).unwrap();
+        let mut reader = Reader::default();
+        event_batch(&mut reader, desktop.public_snapshot(None), 1);
+        desktop.event(Event::SuperEnter, &mut Dummy).unwrap();
+        let view = desktop.public_snapshot(None);
+        let mut events = Vec::new();
+        let batch = event_batch(&mut reader, view, 2);
+        assert_eq!(read_events(&batch, 2, |e| events.push(e)), Some(true));
+        assert_eq!(events, [Announcement::Focus(Control::Terminal, false)]);
+
+        let mut display = Braille::new(20).unwrap();
+        display.update(view, 2);
+        display.pan(view, 2, true).unwrap();
+        let epoch = display.epoch();
+        let page = [9, 37, 14, 17, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(display.description(view), "cused");
+        assert_eq!(display.cells(), page);
+
+        // Focusing the visible terminal again is an accepted desktop action.
+        assert!(desktop.focus_node(Control::Terminal, view.instance()));
+        let next = desktop.public_snapshot(None);
+        assert_eq!(next, view);
+        let batch = event_batch(&mut reader, next, 3);
+        events.clear();
+        assert_eq!(read_events(&batch, 3, |e| events.push(e)), Some(false));
+        assert!(events.is_empty());
+        display.update(next, 3);
+        assert_eq!(display.description(next), "cused");
+        assert_eq!(display.cells(), page);
+        assert!(display.epoch() > epoch);
+        assert!(display.route(3, epoch, 0).is_err());
+        assert_eq!(display.route(3, display.epoch(), 0).unwrap(), [4, 7, 0, 0]);
     }
 }

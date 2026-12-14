@@ -7,6 +7,7 @@ pub struct Braille {
     width: usize,
     revision: u32,
     epoch: u64,
+    drawn_view: Option<Snapshot>,
     review: Control,
     offset: usize,
     cells: Vec<u8>,
@@ -21,6 +22,7 @@ impl Braille {
             width,
             revision: 0,
             epoch: 0,
+            drawn_view: None,
             review: Control::OpenTerminal,
             offset: 0,
             cells: vec![0; width],
@@ -28,8 +30,12 @@ impl Braille {
         })
     }
     pub fn update(&mut self, view: Snapshot, revision: u32) {
-        self.review = view.focus();
-        self.offset = 0;
+        // Only carry the review position across identical public snapshots.
+        // Redraw even then so routing belongs to the new revision and epoch.
+        if self.drawn_view != Some(view) || self.revision.checked_add(1) != Some(revision) {
+            self.review = view.focus();
+            self.offset = 0;
+        }
         self.draw(view, revision);
     }
     fn label(&self, view: Snapshot) -> String {
@@ -65,6 +71,7 @@ impl Braille {
             *cell = dots(*byte);
         }
         self.revision = revision;
+        self.drawn_view = Some(view);
         self.epoch = self.epoch.saturating_add(1);
     }
     pub fn pan(&mut self, view: Snapshot, revision: u32, forward: bool) -> Result<()> {
