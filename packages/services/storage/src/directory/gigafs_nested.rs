@@ -272,28 +272,53 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
     fn check_move_ancestry(
         &self,
         moved: StorageObjectId,
-        mut ancestor: StorageObjectId,
+        destination: StorageObjectId,
     ) -> Result<(), DirectoryError> {
-        // The model has one incoming directory binding per non-root slot.
-        // Walk at most D slots, following the live parent bindings.
+        self.scan_move_ancestry(moved, destination, |_| {})
+    }
+
+    fn scan_move_ancestry(
+        &self,
+        moved: StorageObjectId,
+        mut ancestor: StorageObjectId,
+        mut visit: impl FnMut(bool),
+    ) -> Result<(), DirectoryError> {
+        if ancestor == moved {
+            return Err(DirectoryError::InvalidState);
+        }
+        if ancestor == self.root {
+            return Ok(());
+        }
+
+        // Collect live edges once. IDs can outgrow their directory slot indices.
+        let mut edges = [(self.root, self.root); D];
+        let mut count = 0;
+        for slot in &self.directories {
+            visit(false);
+            if let Some(parent) = slot {
+                for entry in parent.entries.iter().flatten() {
+                    visit(true);
+                    if entry.kind() == StorageObjectKind::Directory {
+                        *edges.get_mut(count).ok_or(DirectoryError::InvalidState)? =
+                            (entry.object(), parent.object());
+                        count += 1;
+                    }
+                }
+            }
+        }
+        let edges = &mut edges[..count];
+        edges.sort_unstable_by_key(|&(child, _)| child);
         for _ in 0..D {
+            let index = edges
+                .binary_search_by_key(&ancestor, |&(child, _)| child)
+                .map_err(|_| DirectoryError::InvalidState)?;
+            ancestor = edges[index].1;
             if ancestor == moved {
                 return Err(DirectoryError::InvalidState);
             }
             if ancestor == self.root {
                 return Ok(());
             }
-            ancestor = self
-                .directories
-                .iter()
-                .flatten()
-                .find(|parent| {
-                    parent.entries.iter().flatten().any(|entry| {
-                        entry.kind() == StorageObjectKind::Directory && entry.object() == ancestor
-                    })
-                })
-                .ok_or(DirectoryError::InvalidState)?
-                .object();
         }
         Err(DirectoryError::InvalidState)
     }
@@ -1057,5 +1082,112 @@ mod tests {
             Err(DirectoryError::WrongDirectory.into())
         );
         assert_eq!(model.enumerate(replacement, &mut page), Ok(0));
+    }
+
+    #[test]
+    fn ancestry_probe_counts_and_results_match_the_previous_walk() {
+        fn previous<const N: usize>(
+            model: &GigaFsNestedModel<16, N>,
+            moved: StorageObjectId,
+            mut ancestor: StorageObjectId,
+        ) -> (Result<(), DirectoryError>, (usize, usize)) {
+            let mut counts = (0, 0);
+            for _ in 0..16 {
+                if ancestor == moved {
+                    return (Err(DirectoryError::InvalidState), counts);
+                }
+                if ancestor == model.root() {
+                    return (Ok(()), counts);
+                }
+                let parent = model.directories.iter().find_map(|slot| {
+                    counts.0 += 1;
+                    let directory = slot.as_ref()?;
+                    directory
+                        .entries
+                        .iter()
+                        .flatten()
+                        .any(|entry| {
+                            counts.1 += 1;
+                            entry.kind() == StorageObjectKind::Directory
+                                && entry.object() == ancestor
+                        })
+                        .then(|| directory.object())
+                });
+                let Some(parent) = parent else {
+                    break;
+                };
+                ancestor = parent;
+            }
+            (Err(DirectoryError::InvalidState), counts)
+        }
+
+        fn compare<const N: usize>(
+            model: &GigaFsNestedModel<16, N>,
+            moved: StorageObjectId,
+            target: StorageObjectId,
+        ) -> ((usize, usize), (usize, usize)) {
+            let (expected, former) = previous(model, moved, target);
+            let mut current = (0, 0);
+            let result = model.scan_move_ancestry(moved, target, |entry| {
+                if entry {
+                    current.1 += 1;
+                } else {
+                    current.0 += 1;
+                }
+            });
+            assert_eq!(result, expected);
+            (former, current)
+        }
+
+        let mut deep = GigaFsNestedModel::<16, 4>::new(volume()).unwrap();
+        let root = deep.root();
+        let sibling = deep
+            .create(root, name("sibling"), StorageObjectKind::Directory)
+            .unwrap();
+        let mut branch = deep
+            .create(root, name("branch"), StorageObjectKind::Directory)
+            .unwrap();
+        let head = branch;
+        for _ in 0..13 {
+            branch = deep
+                .create(branch, name("child"), StorageObjectKind::Directory)
+                .unwrap();
+        }
+        assert_eq!(compare(&deep, sibling, root), ((0, 0), (0, 0)));
+        assert_eq!(compare(&deep, sibling, branch), ((118, 119), (16, 15)));
+        assert_eq!(compare(&deep, head, branch), ((117, 117), (16, 15)));
+        for local in 1..=16 {
+            let parent = StorageObjectId::new(volume(), local).unwrap();
+            for label in ["a", "b", "c", "d"] {
+                if deep.directory(parent).unwrap().len() < 4 {
+                    deep.create(parent, name(label), StorageObjectKind::File)
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(compare(&deep, sibling, branch), ((118, 431), (16, 64)));
+        for moved in 1..=16 {
+            for target in 1..=16 {
+                compare(
+                    &deep,
+                    StorageObjectId::new(volume(), moved).unwrap(),
+                    StorageObjectId::new(volume(), target).unwrap(),
+                );
+            }
+        }
+
+        let mut wide = GigaFsNestedModel::<16, 16>::new(volume()).unwrap();
+        let root = wide.root();
+        let labels = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+        ];
+        for label in labels {
+            wide.create(root, name(label), StorageObjectKind::Directory)
+                .unwrap();
+        }
+        let first = wide.lookup(root, name("a")).unwrap();
+        let last = wide.lookup(root, name("o")).unwrap();
+        assert_eq!(compare(&wide, first, last), ((1, 15), (16, 15)));
+        assert_eq!(compare(&wide, first, first), ((0, 0), (0, 0)));
     }
 }

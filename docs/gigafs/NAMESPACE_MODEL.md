@@ -69,6 +69,26 @@ existing parent chain for cycles before changing either parent. Only the
 two changed parent listings are invalidated. The moved directory's own
 content cursor remains valid.
 
+The subtree move checks ancestry using a temporary array of directory edges
+and releases it after the check. The existing directory slots and entries
+remain the source of truth. At most one scan collects edges, followed by
+an in-place sort and binary searches along the proposed parent's ancestry.
+
+The synthetic 16-directory fixture measures slot and live-entry visits in
+the ancestry check. Sorting and search comparisons are outside these counts.
+
+| Fixture | Prior slots / entries | Current slots / entries |
+| --- | ---: | ---: |
+| Root destination or self rejection | 0 / 0 | 0 / 0 |
+| Wide tree, cross-parent check | 1 / 15 | 16 / 15 |
+| Deep tree, cross-parent check | 118 / 119 | 16 / 15 |
+| Deep tree, cycle refusal | 117 / 117 | 16 / 15 |
+| Deep tree, all entry slots full | 118 / 431 | 16 / 64 |
+
+The temporary array trades bounded scratch and extra shallow-tree work for
+fewer repeated scans in deep trees. These are deterministic probe counts
+for the model, with no latency claim.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text
