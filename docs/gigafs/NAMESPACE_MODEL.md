@@ -101,10 +101,12 @@ compares logical entry probes and excludes lookups and sort comparisons.
 The compile-only Storage example finds an existing file ID and reports
 its relative depth and current parent ID after a move within the view.
 
-The Storage caller example also shows how to collect exact native-name
-matches from a preselected synthetic subtree. A parent-local lookup needs
-the parent ID, and component resolution needs a known sequence of names.
-For repeated basenames inside a view, filter the typed subtree visitor.
+The nested model exposes find_name_matches and
+find_name_matches_with_completion for exact native-name matches in a
+preselected synthetic subtree. The Storage caller example uses both.
+A parent-local lookup needs the parent ID, and component resolution
+needs a known sequence of names. The match queries filter the typed
+subtree visitor to find repeated basenames inside a view.
 Each result contains its parent ID, child ID and kind. Distinct parents
 produce distinct bindings in the visitor's breadth-first order, with
 siblings in exact UTF-8 byte order. Matching uses case-sensitive

@@ -319,6 +319,67 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// Writes the first case-sensitive native-name matches in subtree visit order.
+    /// Each row contains parent ID, child ID, and kind. The unwritten suffix
+    /// is preserved. An empty output returns zero without validating the root.
+    pub fn find_name_matches(
+        &self,
+        view: StorageObjectId,
+        max_depth: usize,
+        wanted: StorageName,
+        output: &mut [Option<(StorageObjectId, StorageObjectId, StorageObjectKind)>],
+    ) -> Result<usize, GigaFsModelError> {
+        self.scan_name_matches(view, max_depth, wanted, None, output, false)
+            .map(|(written, _)| written)
+    }
+
+    /// Writes exact native-name and optional kind matches in subtree visit order.
+    /// Returns the number written and whether an additional match exists. The
+    /// unwritten suffix is preserved. An empty output checks existence.
+    /// Depth and root validation follow [Self::visit_subtree_until]. The caller
+    /// supplies a root from its existing view. This read grants no access rights.
+    pub fn find_name_matches_with_completion(
+        &self,
+        view: StorageObjectId,
+        max_depth: usize,
+        wanted: StorageName,
+        kind_filter: Option<StorageObjectKind>,
+        output: &mut [Option<(StorageObjectId, StorageObjectId, StorageObjectKind)>],
+    ) -> Result<(usize, bool), GigaFsModelError> {
+        self.scan_name_matches(view, max_depth, wanted, kind_filter, output, true)
+    }
+
+    fn scan_name_matches(
+        &self,
+        view: StorageObjectId,
+        max_depth: usize,
+        wanted: StorageName,
+        kind_filter: Option<StorageObjectKind>,
+        output: &mut [Option<(StorageObjectId, StorageObjectId, StorageObjectKind)>],
+        check_for_more: bool,
+    ) -> Result<(usize, bool), GigaFsModelError> {
+        if output.is_empty() && !check_for_more {
+            return Ok((0, false));
+        }
+
+        let mut written = 0;
+        let completion = self.visit_subtree_until(view, max_depth, |_, parent, name, child, kind| {
+            if name != wanted || kind_filter.is_some_and(|required| kind != required) {
+                return ControlFlow::Continue(());
+            }
+            let Some(slot) = output.get_mut(written) else {
+                return ControlFlow::Break(true);
+            };
+            *slot = Some((parent, child, kind));
+            written += 1;
+            if written == output.len() && !check_for_more {
+                return ControlFlow::Break(false);
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok((written, completion == ControlFlow::Break(true)))
+    }
+
     /// Writes the current directory bindings from ancestor (excluded) to target
     /// (included). Equal live IDs produce an empty path. A live non-ancestor
     /// returns NotFound. Errors and the unused output tail leave output intact.
