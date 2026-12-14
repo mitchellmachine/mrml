@@ -240,6 +240,44 @@ mod tests {
     }
 
     #[test]
+    fn drained_feed_reuses_storage_for_padding_and_client_netinfo() {
+        use crate::wire::{cell::Framing, cell_feed::CellFeed, versions::Negotiated};
+
+        const VPADDING: [u8; 9] = [0, 0, 0, 0, 128, 0, 2, 0, 0];
+        let netinfo = client_fixture(FixturePeer::V4(7));
+        let mut read = [0; VPADDING.len() + 5 + CELL_BODY_LEN];
+        read[..VPADDING.len()].copy_from_slice(&VPADDING);
+        read[VPADDING.len()..].copy_from_slice(&netinfo);
+
+        for version in [4, 5] {
+            let link = Negotiated::from_initial(&[0, 0, 7, 0, 2, 0, version]).unwrap();
+            let mut storage = [0; VPADDING.len() + 5 + CELL_BODY_LEN];
+            let mut feed = CellFeed::new(&link, &mut storage);
+            feed.append(&VPADDING).unwrap();
+            assert_eq!(feed.next_cell().unwrap().unwrap().encoded, &VPADDING);
+            assert!(feed.unread().is_empty());
+            assert_eq!(feed.remaining_capacity(), read.len());
+
+            // A full read must reclaim any space left behind by the drained cell.
+            feed.append(&read).unwrap();
+            let padding = feed.next_cell().unwrap().unwrap();
+            assert_eq!(padding.frame.framing, Framing::Variable);
+            assert_eq!(padding.encoded, &VPADDING);
+            assert_eq!(feed.unread(), &netinfo);
+
+            let next = feed.next_cell().unwrap().unwrap();
+            assert_eq!(next.frame.framing, Framing::Fixed);
+            assert_eq!(next.encoded, &netinfo);
+            assert_eq!(
+                inspect(next.encoded).unwrap().other_address,
+                Some(Ipv4Addr::new(192, 0, 2, 7).into())
+            );
+            assert!(feed.next_cell().unwrap().is_none());
+            assert_eq!(feed.remaining_capacity(), read.len());
+        }
+    }
+
+    #[test]
     fn client_fixture_ipv4_round_trip() {
         assert_client_round_trip(
             &client_fixture(FixturePeer::V4(7)),
