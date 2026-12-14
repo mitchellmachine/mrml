@@ -188,6 +188,30 @@ retirement evidence. The default PE resolver refuses the import.
 [Microsoft GetExitCodeProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess) ·
 [Windows process access rights](https://learn.microsoft.com/en-us/windows/win32/procthread/process-security-and-access-rights)
 
+## Synthetic process identity
+
+Win32's `GetCurrentProcessId()` returns the calling process identifier as a
+`DWORD`. `GetProcessId(HANDLE)` returns a process identifier on success or zero
+on failure and requires process-query access on the handle.
+
+The offline fixture accepts a caller-supplied nonzero `u32` at construction.
+`GetCurrentProcessId` ignores all argument registers and reads the configured
+value while the fixture is running. A fixture without configured identity
+has no modeled return for that call. `GetProcessId` requires the separately
+issued current-instance query token in RCX. It returns zero for absent identity
+metadata or an invalid token. The retained fixture observer can use the same
+token after the fixture exits, as with the exit-status query.
+
+Both calls return the identifier in EAX, write no guest memory, and emit no
+result event. The fixture token allocator stays above the full `DWORD` range.
+Numeric fixture identifiers may repeat in independent fixtures and carry no
+query rights. Scope follows the issued token. There is no host PID lookup or
+last-error store. Only the test resolver selects these imports. The default
+PE resolver refuses both.
+
+[Microsoft GetCurrentProcessId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocessid) ·
+[Microsoft GetProcessId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessid)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.

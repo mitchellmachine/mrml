@@ -1,6 +1,7 @@
 //! Test-only import selection for the synthetic console screen buffer.
 
 use super::*;
+use core::num::NonZeroU32;
 use mrml_windows_compat::command_line::ProcessAnsiCodePage;
 use mrml_windows_compat::x64::{CallFrame, CallOutcome, ConsoleGuestBytes, ConsoleX64};
 use mrml_windows_compat::{ConsoleFixture, ConsoleOutputCodePage, GuestResultEvent, STD_OUTPUT_HANDLE};
@@ -12,6 +13,8 @@ const CONSOLE_OUTPUT_CP: &[u8] = b"GetConsoleOutputCP";
 const COMMAND_LINE: &[u8] = b"GetCommandLineW";
 const ANSI_COMMAND_LINE: &[u8] = b"GetCommandLineA";
 const PROCESS_EXIT_CODE: &[u8] = b"GetExitCodeProcess";
+const CURRENT_PROCESS_ID: &[u8] = b"GetCurrentProcessId";
+const PROCESS_ID: &[u8] = b"GetProcessId";
 const IAT: u32 = DATA_RVA + 0x60;
 const TEXT_RVA: u32 = DATA_RVA + 0x140;
 const UTF16_TEXT: &[u8] = &[0x41, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde];
@@ -28,6 +31,8 @@ enum SyntheticConsoleCall {
     CommandLine,
     AnsiCommandLine,
     ProcessExitCode,
+    CurrentProcessId,
+    ProcessId,
 }
 
 impl SyntheticConsoleCall {
@@ -39,6 +44,8 @@ impl SyntheticConsoleCall {
             Self::CommandLine => COMMAND_LINE,
             Self::AnsiCommandLine => ANSI_COMMAND_LINE,
             Self::ProcessExitCode => PROCESS_EXIT_CODE,
+            Self::CurrentProcessId => CURRENT_PROCESS_ID,
+            Self::ProcessId => PROCESS_ID,
         }
     }
 }
@@ -54,7 +61,7 @@ fn bind_console_fixture(
     operation: SyntheticConsoleCall,
 ) -> Result<[(u32, FixtureImport); IMPORT_COUNT], ConsolePeError> {
     let mut bindings = [None; IMPORT_COUNT];
-    inspect_named_imports::<{ PROCESS_EXIT_CODE.len() }>(image, |module, name, slot| {
+    inspect_named_imports::<{ CURRENT_PROCESS_ID.len() }>(image, |module, name, slot| {
         let (index, import) = match resolve_named_import(module, name) {
             Some(import @ ConsoleImport::GetStdHandle) => (0, FixtureImport::Standard(import)),
             Some(import @ ConsoleImport::ExitProcess) => (2, FixtureImport::Standard(import)),
@@ -97,6 +104,12 @@ fn dispatch_slot<'a>(
         }
         FixtureImport::Synthetic(SyntheticConsoleCall::ProcessExitCode) => {
             abi.get_exit_code_process(frame, memory)
+        }
+        FixtureImport::Synthetic(SyntheticConsoleCall::CurrentProcessId) => {
+            abi.get_current_process_id(frame, memory)
+        }
+        FixtureImport::Synthetic(SyntheticConsoleCall::ProcessId) => {
+            abi.get_process_id(frame, memory)
         }
     }
     .unwrap()
@@ -382,4 +395,49 @@ fn fixture_selects_process_exit_query_from_its_checked_import_slot() {
     assert_eq!(outcome.event(), None);
     expected[COUNT_OFFSET..COUNT_OFFSET + 4].copy_from_slice(&code.to_le_bytes());
     assert_eq!(stack, expected);
+}
+
+#[test]
+fn fixture_selects_process_identity_queries_only_through_test_imports() {
+    let pid = NonZeroU32::new(0xf123_4567).unwrap();
+    for (operation, needs_token) in [
+        (SyntheticConsoleCall::CurrentProcessId, false),
+        (SyntheticConsoleCall::ProcessId, true),
+    ] {
+        let mut bytes = console_image(MODULE, [b"ExitProcess", operation.name(), b"GetStdHandle"]);
+        bytes[TEXT_RAW..TEXT_RAW + 0x200].fill(0);
+        assert_eq!(
+            ConsolePePlan::from_bytes(&bytes).err(),
+            Some(ConsolePeError::UnsupportedImport),
+        );
+        let image = PeFileInspection::parse(&bytes, MAX_CONSOLE_PE_BYTES).unwrap();
+        let bindings = bind_console_fixture(&image, operation).unwrap();
+        assert_eq!(bindings.map(|(rva, _)| rva), [IAT + 16, IAT + 8, IAT]);
+        let mut stack = [0xa5; 128];
+        let before = stack;
+        let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+        let mut abi = ConsoleX64::with_process_id(ConsoleFixture::new(None).unwrap(), pid);
+        let token = if needs_token {
+            abi.grant_current_process_query().unwrap()
+        } else {
+            u64::MAX
+        };
+        let frame = CallFrame {
+            rcx: token,
+            rdx: u64::MAX,
+            r8: u64::MAX,
+            r9: u64::MAX,
+            rsp: STACK_BASE + 8,
+        };
+        let outcome = dispatch_slot(&bindings, IAT + 8, &mut abi, frame, &mut view);
+        assert_eq!(
+            outcome,
+            CallOutcome::Returned {
+                rax: u64::from(pid.get()),
+                stdout: None
+            }
+        );
+        assert_eq!(outcome.event(), None);
+        assert_eq!(stack, before);
+    }
 }

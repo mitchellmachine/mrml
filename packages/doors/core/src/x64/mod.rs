@@ -1,6 +1,6 @@
 //! Checked dispatch for the three Windows x64 console fixture imports.
 
-use core::ops::Range;
+use core::{num::NonZeroU32, ops::Range};
 
 use crate::command_line::ProcessAnsiCodePage;
 
@@ -62,6 +62,7 @@ pub enum RefusalReason {
     InvalidCommandLineWindow,
     InvalidModeOutput,
     InvalidExitCodeOutput,
+    ProcessIdUnavailable,
     ReservedConsoleParameter,
     InvalidUtf16,
     Fixture(FixtureError),
@@ -272,6 +273,7 @@ pub struct ConsoleX64<'a> {
     command_line: Option<(GuestSpan, &'a [u8])>,
     ansi_command_line: Option<(GuestSpan, &'a [u8])>,
     stdout: Option<StdoutHandle>,
+    process_id: Option<NonZeroU32>,
     process_query: Option<ProcessQueryHandle>,
     output: ConsoleOutput,
 }
@@ -283,8 +285,17 @@ impl<'a> ConsoleX64<'a> {
             command_line: None,
             ansi_command_line: None,
             stdout: None,
+            process_id: None,
             process_query: None,
             output: ConsoleOutput::Stream,
+        }
+    }
+
+    /// Starts a synthetic fixture with caller-supplied process identity metadata.
+    pub const fn with_process_id(console: ConsoleFixture<'a>, process_id: NonZeroU32) -> Self {
+        Self {
+            process_id: Some(process_id),
+            ..Self::new(console)
         }
     }
 
@@ -551,6 +562,47 @@ impl<'a> ConsoleX64<'a> {
         })
     }
 
+    /// Returns the current synthetic process identifier as a DWORD in EAX.
+    pub fn get_current_process_id(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.require_running()?;
+        memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        let id = self.process_id.ok_or(CallRefusal {
+            reason: RefusalReason::ProcessIdUnavailable,
+            rax: None,
+        })?;
+        Ok(CallOutcome::Returned {
+            rax: u64::from(id.get()),
+            stdout: None,
+        })
+    }
+
+    /// Reads the identifier through an issued query token, including for a
+    /// terminated fixture retained by the harness.
+    pub fn get_process_id(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        self.require_process_query(frame.rcx)
+            .map_err(CallRefusal::fixture_write_failed)?;
+        let id = self
+            .process_id
+            .ok_or_else(|| CallRefusal::write_failed(RefusalReason::ProcessIdUnavailable))?;
+        Ok(CallOutcome::Returned {
+            rax: u64::from(id.get()),
+            stdout: None,
+        })
+    }
+
     /// Observes one synthetic process through the existing local query token.
     /// A retained fixture may be inspected after ExitProcess by the harness.
     pub fn get_exit_code_process(
@@ -570,9 +622,14 @@ impl<'a> ConsoleX64<'a> {
     }
 
     fn process_exit_status(&self, token: u64) -> Result<Option<u32>, FixtureError> {
+        self.require_process_query(token)?;
+        Ok(self.console.exit_status())
+    }
+
+    fn require_process_query(&self, token: u64) -> Result<(), FixtureError> {
         self.process_query
             .filter(|handle| handle.0 == token)
-            .map(|_| self.console.exit_status())
+            .map(|_| ())
             .ok_or(FixtureError::InvalidHandle)
     }
 

@@ -912,3 +912,121 @@ fn process_query_refuses_unauthorized_tokens_and_invalid_dword_destinations_atom
     assert_eq!(stack, before);
     assert_eq!(out, [0; 8]);
 }
+
+#[test]
+fn current_process_id_reads_only_the_configured_fixture_identity() {
+    let pid = NonZeroU32::new(0xf123_4567).unwrap();
+    let mut abi = ConsoleX64::with_process_id(ConsoleFixture::new(None).unwrap(), pid);
+    let unconfigured = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let call = CallFrame {
+        rcx: u64::MAX,
+        rdx: u64::MAX,
+        r8: u64::MAX,
+        r9: u64::MAX,
+        ..frame()
+    };
+    let observed = abi.get_current_process_id(call, &view).unwrap();
+    assert_eq!(
+        observed,
+        CallOutcome::Returned {
+            rax: u64::from(pid.get()),
+            stdout: None
+        }
+    );
+    assert_eq!(observed.event(), None);
+    assert_eq!(
+        unconfigured.get_current_process_id(call, &view),
+        Err(CallRefusal {
+            reason: RefusalReason::ProcessIdUnavailable,
+            rax: None
+        }),
+    );
+    assert_eq!(
+        abi.get_current_process_id(CallFrame { rsp: 0, ..call }, &view),
+        Err(CallRefusal::invalid_stack()),
+    );
+    let exit = abi
+        .dispatch(ConsoleImport::ExitProcess, frame(), &mut view)
+        .unwrap();
+    assert_eq!(exit.event(), Some(GuestResultEvent::Exit(0)));
+    assert_eq!(
+        abi.get_current_process_id(call, &view),
+        Err(CallRefusal {
+            reason: RefusalReason::Fixture(FixtureError::Exited),
+            rax: None
+        }),
+    );
+    assert_eq!(view.writable, &before);
+}
+
+#[test]
+fn process_id_query_requires_its_own_token_even_when_fixture_ids_match() {
+    let pid = NonZeroU32::new(1).unwrap();
+    let mut out = [0; 8];
+    let mut abi = ConsoleX64::with_process_id(ConsoleFixture::new(Some(&mut out)).unwrap(), pid);
+    let mut sibling = ConsoleX64::with_process_id(ConsoleFixture::new(None).unwrap(), pid);
+    let mut unconfigured = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let stdout_token = stdout(&mut abi, &mut stack);
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let invalid = CallRefusal::fixture_write_failed(FixtureError::InvalidHandle);
+    assert_eq!(abi.get_process_id(frame(), &view), Err(invalid));
+    let token = abi.grant_current_process_query().unwrap();
+    let sibling_token = sibling.grant_current_process_query().unwrap();
+    assert!(token > u64::from(u32::MAX));
+    for foreign in [
+        u64::from(pid.get()),
+        stdout_token,
+        sibling_token,
+        0,
+        INVALID_HANDLE_VALUE,
+    ] {
+        assert_eq!(
+            abi.get_process_id(
+                CallFrame {
+                    rcx: foreign,
+                    ..frame()
+                },
+                &view
+            ),
+            Err(invalid),
+        );
+    }
+    let unconfigured_token = unconfigured.grant_current_process_query().unwrap();
+    assert_eq!(
+        unconfigured.get_process_id(
+            CallFrame {
+                rcx: unconfigured_token,
+                ..frame()
+            },
+            &view
+        ),
+        Err(CallRefusal::write_failed(
+            RefusalReason::ProcessIdUnavailable
+        )),
+    );
+    let query = CallFrame {
+        rcx: token,
+        rdx: u64::MAX,
+        ..frame()
+    };
+    let expected = Ok(CallOutcome::Returned {
+        rax: u64::from(pid.get()),
+        stdout: None,
+    });
+    assert_eq!(abi.get_process_id(query, &view), expected);
+    assert_eq!(
+        abi.get_process_id(CallFrame { rsp: 0, ..query }, &view),
+        Err(CallRefusal::invalid_stack()),
+    );
+    let exit = abi
+        .dispatch(ConsoleImport::ExitProcess, frame(), &mut view)
+        .unwrap();
+    assert_eq!(exit.event(), Some(GuestResultEvent::Exit(0)));
+    assert_eq!(abi.get_process_id(query, &view), expected);
+    assert_eq!(view.writable, &before);
+}

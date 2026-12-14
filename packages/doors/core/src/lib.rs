@@ -61,9 +61,9 @@ pub enum FixtureStartError {
     Fixture(FixtureError),
 }
 
-// Console and process-query tokens share one namespace so they cannot alias.
-// These tokens carry no host authority.
-static NEXT_FIXTURE_HANDLE: AtomicU64 = AtomicU64::new(1);
+// Console and process-query tokens share one namespace above the DWORD range.
+// A process identifier can never select a handle.
+static NEXT_FIXTURE_HANDLE: AtomicU64 = AtomicU64::new(u32::MAX as u64 + 1);
 
 fn allocate_fixture_handle() -> Result<u64, FixtureError> {
     NEXT_FIXTURE_HANDLE
