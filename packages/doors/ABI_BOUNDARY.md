@@ -106,6 +106,7 @@ The standard compiler sysroot supplies core.
 | --- | --- |
 | Common-only consumer | Compile Common's src/lib.rs with no project externs. Compile a small no_std consumer with only mrml_doors_common as an external crate. Construct or receive an ApplicationLaunchLayout and use console_bytes::append on caller-supplied storage. The consumer can borrow just the resulting prefix. |
 | Linux descriptor number | Compile [the fixture](linux/fixtures/descriptor_number.rs) against Doors Linux metadata. It checks the four-byte size and alignment, the stdout number and exact scalar round trips. |
+| Linux write result | Compile [the fixture](linux/fixtures/write_byte_count.rs) against Doors Linux metadata. It checks the eight-byte size and alignment and exact count round trips. |
 | Linux terminal values | Compile linux/src/lib.rs as mrml_doors_linux with no project externs. Compile [the fixture](linux/fixtures/termination.rs) with --extern mrml_doors_linux pointing to that metadata. Its compile-time assertions keep a normal exit of 143 distinct from termination by signal 15 and check the signal-number bounds. Additional assertions decode ordinary exit, signal, stop, and continuation words. |
 | Windows startup and bounded stdout | Compile Windows Core with Common and build a consumer using those two metadata files. Accept an existing ConsoleCommandLine and ApplicationLaunchLayout alongside a separate optional plan budget and lent buffer. Check both capacity limits, absent grants, zero capacity, and the documented stdout selector. A Windows exit value retains every bit independently of the Linux model. |
 | Linux timespec values | Compile [the fixture](linux/fixtures/timespec.rs) against Doors Linux metadata. It checks zero, a positive fractional duration, and the normalized signed value boundary. |
@@ -212,6 +213,15 @@ that profile has distinct owners.
 
 The descriptor type has the size and alignment of a signed 32-bit integer
 on AMD64. It carries no host handle, guest address, or syscall execution.
+
+The Linux write result is the count for one operation, expressed as a
+nonnegative signed 64-bit byte count on x86-64 Linux LP64.
+[WriteByteCount](linux/src/descriptor.rs) preserves zero and short successful
+counts. The output owner still checks the count against the requested bytes
+and the bound sink. Common's append helper reports the new occupied prefix
+length, which can include bytes from previous operations. Normal process
+exit remains a separate eight-bit status carried by LinuxTermination.
+[POSIX write](https://pubs.opengroup.org/onlinepubs/9799919799/functions/write.html) · [Linux v6.12 ssize_t definition](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/posix_types.h)
 
 ## Installed owner checklist
 
