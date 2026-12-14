@@ -102,6 +102,92 @@ fn exact_fixture_bytes_and_unsigned_exit_are_committed_only_once() {
 }
 
 #[test]
+fn mixed_console_writes_preserve_units_and_collector_order() {
+    use mrml_windows_compat::ConsoleImport;
+    use mrml_windows_compat::x64::{CallFrame, CallOutcome, ConsoleGuestBytes, ConsoleX64};
+
+    const STACK_BASE: u64 = 0x7000;
+    const DATA_BASE: u64 = 0x1_4000_2000;
+    const WIDE_COUNT_OFFSET: usize = 64;
+    const BYTE_COUNT_OFFSET: usize = 68;
+    const INPUT: &[u8] = b"\xe9\x00\x3d\xd8\x42\xdeok!\n";
+    const WIDE_TEXT: &[u8] = "é🙂".as_bytes();
+    const BYTE_LINE: &[u8] = b"ok!\n";
+    const EXPECTED: &[u8] = "é🙂ok!\n".as_bytes();
+
+    let mut instance = Instance::new(EXPECTED.len());
+    let endpoint = instance.collector.endpoint();
+    let mut output = [0; EXPECTED.len()];
+    let mut abi = ConsoleX64::with_screen_buffer(ConsoleFixture::new(Some(&mut output)).unwrap());
+    let mut stack = [0xa5; 128];
+    stack[48..56].fill(0);
+    let initial_stack = stack;
+    let mut memory =
+        ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, INPUT))).unwrap();
+    let frame = CallFrame {
+        rcx: u64::from(STD_OUTPUT_HANDLE),
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        rsp: STACK_BASE + 8,
+    };
+    let handle = abi.dispatch(ConsoleImport::GetStdHandle, frame, &mut memory).unwrap();
+    let CallOutcome::Returned { rax: token, stdout: None } = handle else {
+        panic!("expected a synthetic stdout handle");
+    };
+
+    let write = CallFrame {
+        rcx: token,
+        rdx: DATA_BASE,
+        r8: 3,
+        r9: STACK_BASE + WIDE_COUNT_OFFSET as u64,
+        ..frame
+    };
+    let wide = abi.write_console_w(write, &mut memory).unwrap();
+    assert_eq!(wide, CallOutcome::Returned { rax: 1, stdout: Some(WIDE_TEXT) });
+    instance.record(0, wide.event().unwrap()).unwrap();
+
+    let bytes = abi
+        .dispatch(
+            ConsoleImport::WriteFile,
+            CallFrame {
+                rdx: DATA_BASE + 6,
+                r8: BYTE_LINE.len() as u64,
+                r9: STACK_BASE + BYTE_COUNT_OFFSET as u64,
+                ..write
+            },
+            &mut memory,
+        )
+        .unwrap();
+    assert_eq!(bytes, CallOutcome::Returned { rax: 1, stdout: Some(BYTE_LINE) });
+    instance.record(1, bytes.event().unwrap()).unwrap();
+    assert_eq!(instance.collector.state(), ResultState::Receiving);
+
+    let exit = abi
+        .dispatch(
+            ConsoleImport::ExitProcess,
+            CallFrame { rcx: u64::from(WIDE_EXIT), ..frame },
+            &mut memory,
+        )
+        .unwrap();
+    assert_eq!(exit, CallOutcome::Terminated(WIDE_EXIT));
+    instance.record(2, exit.event().unwrap()).unwrap();
+    assert_eq!(instance.collector.state(), ResultState::AwaitingValidation);
+
+    let mut expected_stack = initial_stack;
+    expected_stack[WIDE_COUNT_OFFSET..WIDE_COUNT_OFFSET + 4].copy_from_slice(&3_u32.to_le_bytes());
+    expected_stack[BYTE_COUNT_OFFSET..BYTE_COUNT_OFFSET + 4].copy_from_slice(&4_u32.to_le_bytes());
+    assert_eq!(stack, expected_stack);
+
+    let retired = instance.retire();
+    let result = instance.collector.validate_after_teardown(&retired).unwrap();
+    assert_eq!(result.endpoint(), endpoint);
+    assert_eq!(result.stdout(), EXPECTED);
+    assert_eq!(result.guest_exit_code(), WIDE_EXIT);
+    assert_eq!(instance.collector.state(), ResultState::Validated);
+}
+
+#[test]
 fn state_tracks_collection_and_exact_retirement_without_consuming_the_result() {
     let mut instance = Instance::new(8);
     let endpoint = instance.collector.endpoint();
