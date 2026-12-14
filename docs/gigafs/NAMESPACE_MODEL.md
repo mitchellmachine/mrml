@@ -68,6 +68,9 @@ callbacks. The former four-row traversal scanned 30 positions for ten live
 entries over three pages. The single-pass traversal scans ten. Callback work
 has its own resource cost. The method returns when the traversal completes
 and exposes no snapshot or suspended cursor.
+Use visit_children_until when only a prefix is needed. A ControlFlow break
+returns the supplied value and prevents further callbacks. Early stop
+does not shorten the scan or sort required for canonical name order.
 
 Nested inspection reads a child's native name, kind, and stable ID under
 an explicit parent. An optional expected ID rejects a stale name binding.

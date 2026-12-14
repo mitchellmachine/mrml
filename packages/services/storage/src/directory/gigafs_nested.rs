@@ -2,6 +2,7 @@ use super::{
     DirectoryError, DirectoryState, GigaFsModelError, GigaFsPageCursor, StorageObjectAllocator,
 };
 use crate::{DirectoryEntry, StorageName, StorageObjectId, StorageObjectKind, VolumeId};
+use core::ops::ControlFlow;
 
 /// Counts of child bindings at one relative depth in the synthetic namespace.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -222,24 +223,42 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
     pub fn visit_children(
         &self,
         parent: StorageObjectId,
-        visit: impl FnMut(StorageName, StorageObjectId, StorageObjectKind),
+        mut visit: impl FnMut(StorageName, StorageObjectId, StorageObjectKind),
     ) -> Result<(), GigaFsModelError> {
+        self.visit_children_until(parent, |name, id, kind| {
+            visit(name, id, kind);
+            ControlFlow::<()>::Continue(())
+        })
+        .map(|_| ())
+    }
+
+    /// Visits the parent's children in exact UTF-8 name order until the
+    /// callback returns a break value. Completion, including an empty
+    /// directory, returns Continue. The immutable borrow lasts through the
+    /// callbacks, and the entire live prefix is scanned and sorted first.
+    pub fn visit_children_until<B>(
+        &self,
+        parent: StorageObjectId,
+        visit: impl FnMut(StorageName, StorageObjectId, StorageObjectKind) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, GigaFsModelError> {
         self.visit_children_with_probe(parent, visit, || {})
     }
 
-    fn visit_children_with_probe(
+    fn visit_children_with_probe<B>(
         &self,
         parent: StorageObjectId,
-        mut visit: impl FnMut(StorageName, StorageObjectId, StorageObjectKind),
+        mut visit: impl FnMut(StorageName, StorageObjectId, StorageObjectKind) -> ControlFlow<B>,
         probe: impl FnMut(),
-    ) -> Result<(), GigaFsModelError> {
+    ) -> Result<ControlFlow<B>, GigaFsModelError> {
         let directory = self.directory(parent)?;
         let mut entries = [None; N];
         let count = directory.collect_page_candidates(None, &mut entries, probe);
         for entry in entries[..count].iter().flatten() {
-            visit(entry.name(), entry.object(), entry.kind());
+            if let ControlFlow::Break(value) = visit(entry.name(), entry.object(), entry.kind()) {
+                return Ok(ControlFlow::Break(value));
+            }
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 
     /// Writes the current directory bindings from ancestor (excluded) to target
@@ -1084,12 +1103,14 @@ mod tests {
             assert_eq!(visited, size);
 
             let mut visited = 0;
-            model
+            let outcome = model
                 .visit_children_with_probe(root, |label, object, kind| {
                     assert_eq!((label, object, kind), expected[visited]);
                     visited += 1;
+                    ControlFlow::<()>::Continue(())
                 }, || probes += 1)
                 .unwrap();
+            assert_eq!(outcome, ControlFlow::Continue(()));
             assert_eq!(visited, size);
             assert_eq!(probes, size);
         }
@@ -1104,7 +1125,35 @@ mod tests {
         let mut calls = 0;
 
         assert_eq!(model.visit_children(empty, |_, _, _| calls += 1), Ok(()));
+        assert_eq!(
+            model.visit_children_until(empty, |_, _, _| ControlFlow::Break(())),
+            Ok(ControlFlow::Continue(()))
+        );
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn borrowed_visit_can_break_on_the_third_ordered_child() {
+        let mut model = GigaFsNestedModel::<1, 6>::new(volume()).unwrap();
+        let root = model.root();
+        for label in ["z", "\u{e9}", "b", "A", "a", "e\u{301}"] {
+            model.create(root, name(label), StorageObjectKind::File).unwrap();
+        }
+        let expected = [name("A"), name("a"), name("b")];
+        let third = model.lookup(root, expected[2]).unwrap();
+        let mut calls = 0;
+        let result = model.visit_children_until(root, |label, object, kind| {
+            assert_eq!(label, expected[calls]);
+            assert_eq!(model.resolve_typed(root, &[label]), Ok((object, kind)));
+            calls += 1;
+            if calls == expected.len() {
+                ControlFlow::Break(object)
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert_eq!(result, Ok(ControlFlow::Break(third)));
+        assert_eq!(calls, expected.len());
     }
 
     fn volume() -> VolumeId {
