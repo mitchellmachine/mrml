@@ -473,9 +473,17 @@ pub enum RepositoryError {
     NoChanges,
     MergeRequired,
     MultipleMergeBases,
+    BatchObjectLimit,
+    BatchOutputLimit,
     GraphByteBudgetExceeded,
     Signing,
     UnsupportedObjectFormat,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+struct VerifiedObjectBatch<T> {
+    objects: Vector<(ObjectId, Option<T>)>,
+    order: Vector<usize>,
 }
 
 impl Repository {
@@ -1158,7 +1166,7 @@ impl Repository {
         Ok(id)
     }
 
-    /// Maximum number of requested rows in an exact object metadata batch.
+    /// Maximum number of requested rows in an exact object batch.
     pub const EXACT_OBJECT_BATCH_LIMIT: usize = 64;
 
     /// Verify objects by full ID in request order. Only absence from the complete
@@ -1168,6 +1176,56 @@ impl Repository {
         start: &str,
         revisions: &[&str],
     ) -> Result<Vector<(ObjectId, Option<(ObjectKind, usize)>)>, RepositoryError> {
+        let batch = Self::verified_object_batch(start, revisions, |kind, bytes| Ok((kind, bytes.len())))?;
+        Ok(batch.order.into_iter().map(|slot| batch.objects[slot]).collect())
+    }
+
+    /// Return the default Git framing for verified object payloads without text decoding.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn exact_object_batch_bytes_at(start: &str, revisions: &[&str]) -> Result<Vector<u8>, RepositoryError> {
+        const MAX_OBJECT_OUTPUT: usize = 1 << 20;
+        const MAX_BATCH_OUTPUT: usize = 4 << 20;
+        let mut payload_budget = MAX_BATCH_OUTPUT;
+        let batch = Self::verified_object_batch(start, revisions, |kind, bytes| {
+            if bytes.len() > MAX_OBJECT_OUTPUT {
+                return Err(RepositoryError::BatchObjectLimit);
+            }
+            payload_budget = payload_budget.checked_sub(bytes.len())
+                .ok_or(RepositoryError::BatchOutputLimit)?;
+            let mut payload = Vector::new();
+            payload.try_extend_from_slice(bytes).map_err(|_| RepositoryError::FileTooLarge)?;
+            Ok((kind, payload))
+        })?;
+
+        let mut output = Vector::new();
+        for (selector, slot) in revisions.iter().zip(batch.order) {
+            let (id, object) = &batch.objects[slot];
+            let (header, payload) = match object {
+                Some((kind, bytes)) => (
+                    mrml_runtime::mrml_format!("{id} {} {}\n", kind.name(), bytes.len()),
+                    Some(&bytes[..]),
+                ),
+                None => (mrml_runtime::mrml_format!("{selector} missing\n"), None),
+            };
+            let record_len = header.len() + payload.map_or(0, |bytes| bytes.len() + 1);
+            if record_len > MAX_BATCH_OUTPUT.saturating_sub(output.len()) {
+                return Err(RepositoryError::BatchOutputLimit);
+            }
+            output.try_extend_from_slice(header.as_bytes()).map_err(|_| RepositoryError::FileTooLarge)?;
+            if let Some(bytes) = payload {
+                output.try_extend_from_slice(bytes).map_err(|_| RepositoryError::FileTooLarge)?;
+                output.try_extend_from_slice(b"\n").map_err(|_| RepositoryError::FileTooLarge)?;
+            }
+        }
+        Ok(output)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn verified_object_batch<T>(
+        start: &str,
+        revisions: &[&str],
+        mut select: impl FnMut(ObjectKind, &[u8]) -> Result<T, RepositoryError>,
+    ) -> Result<VerifiedObjectBatch<T>, RepositoryError> {
         if revisions.len() > Self::EXACT_OBJECT_BATCH_LIMIT {
             return Err(RepositoryError::TooManyFiles);
         }
@@ -1178,7 +1236,7 @@ impl Repository {
             return Err(RepositoryError::UnsupportedLayout);
         }
         // Both vectors are bounded by EXACT_OBJECT_BATCH_LIMIT. The requested
-        // order is separate from the metadata slot for each verified full ID.
+        // order is separate from the result slot for each verified full ID.
         let mut rows = Vector::new();
         let mut order = Vector::new();
         for revision in revisions {
@@ -1201,7 +1259,7 @@ impl Repository {
         for (id, metadata) in &mut rows {
             if names.0.binary_search_by(|entry| entry.as_bytes().cmp(id.as_bytes())).is_ok() {
                 let object = repo.read_verified_loose_bounded(&root, *id, &mut remaining)?;
-                *metadata = Some((object.kind, object.contents.len()));
+                *metadata = Some(select(object.kind, &object.contents)?);
             }
         }
         // Require complete pack verification even if all requested IDs were
@@ -1210,15 +1268,16 @@ impl Repository {
             let (objects, _) = repo.verified_named_pack_contents(checksum, &mut remaining)?;
             for (id, metadata) in &mut rows {
                 if metadata.is_none() {
-                    *metadata = objects.iter().find(|object| object.id == *id)
-                        .map(|object| (object.kind, object.contents.len()));
+                    if let Some(object) = objects.iter().find(|object| object.id == *id) {
+                        *metadata = Some(select(object.kind, &object.contents)?);
+                    }
                 }
             }
         }
         if repo.storage_names_with_reader(true, true, read_complete)? != names {
             return Err(RepositoryError::CheckpointChanged);
         }
-        Ok(order.into_iter().map(|slot| rows[slot]).collect())
+        Ok(VerifiedObjectBatch { objects: rows, order })
     }
 
     /// Verify a full local object ID and follow annotated tags to a non-tag.
@@ -6980,6 +7039,8 @@ impl fmt::Display for RepositoryError {
                 formatter.write_str("non-fast-forward merge requires native three-way merge")
             }
             Self::MultipleMergeBases => formatter.write_str("multiple best common ancestors"),
+            Self::BatchObjectLimit => formatter.write_str("object payload exceeds the 1 MiB batch limit"),
+            Self::BatchOutputLimit => formatter.write_str("framed output exceeds the 4 MiB batch limit"),
             Self::GraphByteBudgetExceeded => formatter.write_str("commit graph exceeds the decoded byte budget"),
             Self::Signing => formatter.write_str("Git signature is missing or invalid"),
             Self::UnsupportedObjectFormat => {

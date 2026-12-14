@@ -504,6 +504,21 @@ objects per call. Bare and linked repositories, alternate object stores,
 revision and ref expressions, batch format strings, filters and mailmap
 are outside this profile.
 
+Use `mrml-git cat-file --batch` for the same full-ID selections when
+you also need the stored bytes. The default header is
+`<object-id> <type> <size>` followed by LF, exactly `<size>` raw
+payload bytes, and one framing LF. The size excludes the framing LF.
+For a missing ID, stdout contains only `<input> missing` and LF.
+Request order and duplicate rows are preserved. Binary blobs,
+commits, trees and annotated tags are returned as verified bytes,
+with no tag peeling or text conversion.
+
+The same local storage, input, record and decoding limits apply. The
+payload limit is 1 MiB per object, and total framed output is capped
+at 4 MiB. The full batch is validated before stdout. The command
+accepts no extra arguments and provides no custom formats, filters,
+mailmap, ref or revision resolution, or follow-on batch commands.
+
 ## Listing direct entries of a single tree
 
 From an ordinary primary checkout root, use

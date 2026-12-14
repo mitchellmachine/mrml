@@ -2833,6 +2833,93 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
     println!("{format}: one {storage} batch-check stock comparison, {} ordered rows; repository contents unchanged", rows.len());
 }
 
+fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    use std::{io::Write, process::Stdio};
+
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    fs::create_dir_all(&primary).unwrap();
+    let git = |args: &[&str]| {
+        checked(command(stock, &primary, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Binary Batch Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Binary Batch Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2001-02-03T04:05:06Z")
+            .env("GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z")
+            .output().unwrap())
+    };
+    let id = |args: &[&str]| String::from_utf8(git(args)).unwrap().trim_end().to_owned();
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    let binary = b"local\0binary\xff\r\nlast\n";
+    fs::write(primary.join("binary.bin"), binary).unwrap();
+    fs::write(primary.join("empty.txt"), b"").unwrap();
+    fs::write(primary.join("unstored.txt"), b"ordinary unstored fixture\n").unwrap();
+    git(&["add", "--", "binary.bin", "empty.txt"]);
+    git(&["commit", "-qm", "Binary batch fixture"]);
+    git(&["tag", "-a", "fixture-tag", "-m", "Batch tag"]);
+
+    let blob = id(&["rev-parse", "HEAD:binary.bin"]);
+    let empty = id(&["rev-parse", "HEAD:empty.txt"]);
+    let tree = id(&["rev-parse", "HEAD^{tree}"]);
+    let commit = id(&["rev-parse", "HEAD"]);
+    let tag = id(&["rev-parse", "fixture-tag"]);
+    let missing = id(&["hash-object", "unstored.txt"]).to_ascii_uppercase();
+    let requests = format!("{blob}\n{tree}\n{commit}\n{tag}\n{empty}\n{missing}\n{}\n", blob.to_ascii_uppercase());
+
+    let mut framed = Vec::new();
+    let mut metadata = Vec::new();
+    for (selector, kind) in [
+        (&blob, Some("blob")), (&tree, Some("tree")), (&commit, Some("commit")),
+        (&tag, Some("tag")), (&empty, Some("blob")), (&missing, None), (&blob, Some("blob")),
+    ] {
+        if let Some(kind) = kind {
+            let body = git(&["cat-file", kind, selector]);
+            if selector == &blob {
+                assert_eq!(body, binary);
+            }
+            if selector == &empty {
+                assert!(body.is_empty());
+            }
+            let header = format!("{selector} {kind} {}\n", body.len());
+            metadata.extend_from_slice(header.as_bytes());
+            framed.extend_from_slice(header.as_bytes());
+            framed.extend_from_slice(&body);
+            framed.push(b'\n');
+        } else {
+            let header = format!("{selector} missing\n");
+            metadata.extend_from_slice(header.as_bytes());
+            framed.extend_from_slice(header.as_bytes());
+        }
+    }
+
+    for storage in ["loose", "packed"] {
+        if storage == "packed" {
+            git(&["repack", "-ad"]);
+        }
+        for object in [&blob, &empty, &tree, &commit, &tag] {
+            let (prefix, suffix) = object.split_at(2);
+            let loose_file = primary.join(".git/objects").join(prefix).join(suffix);
+            assert_eq!(loose_file.is_file(), storage == "loose");
+        }
+        let before = ref_inventory_snapshot(&scope);
+        for (flag, expected) in [("--batch", &framed), ("--batch-check", &metadata)] {
+            for binary in [stock, native] {
+                let mut child = command(binary, &primary, &scope, &["cat-file", flag])
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                    .spawn().unwrap();
+                child.stdin.take().unwrap().write_all(requests.as_bytes()).unwrap();
+                let result = child.wait_with_output().unwrap();
+                assert_eq!(result.status.code(), Some(0), "{format} {storage} {flag}: {result:?}");
+                assert!(result.stderr.is_empty(), "{format} {storage} {flag}: {result:?}");
+                assert_eq!(result.stdout, *expected, "{format} {storage} {flag}: exact bytes");
+                assert_eq!(ref_inventory_snapshot(&scope), before);
+            }
+        }
+        println!("{format}: {storage} --batch and --batch-check matched stock Git; seven rows each, contents unchanged");
+    }
+}
+
 fn exact_tree_nul_fixture(
     stock: &Path, native: &Path, root: &Path, format: &str, mode: &str,
 ) {
@@ -3710,7 +3797,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-binary-batch"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -3718,6 +3805,8 @@ fn main() {
         for format in ["sha1", "sha256"] {
             if mode == "--ls-tree-quoted-text" {
                 quoted_tree_name_fixture(stock, native, root, format);
+            } else if mode == "--cat-file-binary-batch" {
+                cat_file_binary_batch_fixture(stock, native, root, format);
             } else if matches!(mode.to_str(), Some("--cat-file-batch-check" | "--cat-file-batch-check-packed")) {
                 cat_file_batch_check_fixture(stock, native, root, format, mode == "--cat-file-batch-check-packed");
             } else {
