@@ -670,6 +670,42 @@ fn command_line_returns_one_stable_address_for_the_exact_raw_utf16() {
 }
 
 #[test]
+fn command_line_keeps_two_fixtures_distinct_at_the_same_guest_address() {
+    let first_raw = [b'p', 0, b' ', 0, 0xa9, 0x03, 0, 0];
+    let second_raw = [b'p', 0, b' ', 0, 0xbb, 0x03, 0, 0];
+    let mut first_stack = [0xa5; 128];
+    let mut second_stack = [0x5a; 128];
+    let first_memory =
+        ConsoleGuestBytes::new(STACK_BASE, &mut first_stack, Some((DATA_BASE, &first_raw))).unwrap();
+    let second_memory =
+        ConsoleGuestBytes::new(STACK_BASE, &mut second_stack, Some((DATA_BASE, &second_raw)))
+            .unwrap();
+    let mut first =
+        ConsoleX64::new(ConsoleFixture::with_command_line(None, &[0x70, 0x20, 0x03a9, 0]).unwrap());
+    let mut second =
+        ConsoleX64::new(ConsoleFixture::with_command_line(None, &[0x70, 0x20, 0x03bb, 0]).unwrap());
+    first.bind_process_command_line(&first_memory, DATA_BASE).unwrap();
+    second.bind_process_command_line(&second_memory, DATA_BASE).unwrap();
+
+    for _ in 0..2 {
+        for (abi, memory, expected) in [
+            (&first, &first_memory, first_raw.as_slice()),
+            (&second, &second_memory, second_raw.as_slice()),
+        ] {
+            let outcome = abi.get_command_line_w(frame(), memory).unwrap();
+            let CallOutcome::Returned { rax, stdout: None } = outcome else {
+                panic!("expected a command-line address");
+            };
+            assert_eq!(rax, DATA_BASE);
+            assert_eq!(memory.read(GuestSpan::new(rax, expected.len()).unwrap()), Some(expected));
+        }
+    }
+
+    assert_eq!(first_stack, [0xa5; 128]);
+    assert_eq!(second_stack, [0x5a; 128]);
+}
+
+#[test]
 fn command_line_refuses_missing_and_mismatched_memory_without_rebinding() {
     let raw = [b'p', 0, 0, 0];
     let copied = raw;
