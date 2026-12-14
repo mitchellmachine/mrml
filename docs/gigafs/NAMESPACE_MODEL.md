@@ -289,6 +289,33 @@ or replaced by a different ID. An empty display or a page with no
 matching selection yields no focus candidate. The caller can keep focus
 on Refresh. The example returns only IDs from matching displayed rows.
 
+### Labels and focus in a picker adapter
+
+A typed page supplies the native name, stable object ID, and kind for each
+row under the supplied parent. A subtree match supplies the parent ID as
+well as the child ID and kind. Use the exact native name for model lookup.
+Use the stable ID to remember the selection through a rename or a refresh.
+The adapter chooses the human-readable label and the context that makes it
+distinguishable in keyboard navigation, text output, or speech.
+
+For example, an already selected synthetic view can contain a file named
+`Draft` under `Inbox` and another named `Draft` under `Archive`. A
+subtree search can return both. An adapter can show or announce
+“Draft, file in Inbox” and “Draft, file in Archive” using context from the
+displayed view. Each row carries its own stable ID. If the Inbox row had
+focus, a refresh may restore focus only to that ID on a current displayed
+row. If only the Archive row is displayed, keep focus on an existing
+control such as Refresh. The shared label does not select the Archive row.
+
+The [synthetic example](../../packages/services/storage/examples/gigafs_in_memory.rs)
+checks exact-name matches under distinct parents in
+`exact_subtree_matches_preserve_distinct_bindings_and_page_state`.
+Its `multi_selection_keeps_only_exact_displayed_bindings_in_request_order`
+fixture checks the direct-page filter and same-name replacement, while
+`picker_rejects_cached_selection_after_view_retirement` checks the retired
+view. These cases exercise model rows and focus candidates. The adapter
+decides how to expose labels, keyboard order and focus, and announcements.
+
 For M saved IDs and P displayed rows, the post-filter adds at most
 M times P row comparisons and uses two fixed arrays of M slots.
 The batch adds its existing bounded walk for a nonempty display.
