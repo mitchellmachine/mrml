@@ -2523,8 +2523,34 @@ fn worktree_location_fixture(
             .env("GIT_COMMON_DIR", &primary_git).output().unwrap();
         assert!(!override_result.status.success() && override_result.stdout.is_empty());
     }
+    let paired_flags = [
+        ["--is-inside-work-tree", "--show-prefix"],
+        ["--show-prefix", "--is-inside-work-tree"],
+    ];
+    let nested = primary.join("nested space");
+    for (cwd, expected) in [
+        (&primary, [b"true\n\n".as_slice(), b"\ntrue\n".as_slice()]),
+        (&nested, [b"true\nnested space/\n".as_slice(), b"nested space/\ntrue\n".as_slice()]),
+    ] {
+        for ([first, second], bytes) in paired_flags.into_iter().zip(expected) {
+            let args = ["rev-parse", first, second];
+            for exe in [stock, native] {
+                let result = run(exe, cwd, &scope, &args);
+                assert_eq!(result.status.code(), Some(0), "{format} {args:?}: {result:?}");
+                assert_eq!(result.stdout, bytes, "{format} {args:?}");
+                assert!(result.stderr.is_empty(), "{format} {args:?}: {result:?}");
+            }
+        }
+    }
+    let args = ["rev-parse", "--is-inside-work-tree", "--show-prefix"];
+    let result = run(native, &bare, &scope, &args);
+    assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+    let result = command(native, &primary, &scope, &args)
+        .env("GIT_COMMON_DIR", &primary_git).output().unwrap();
+    assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+
     assert_eq!(snapshot(), before);
-    println!("{format}: 21 worktree-location byte comparisons; 12 empty-output refusals; metadata unchanged");
+    println!("{format}: 25 worktree-location byte comparisons; 14 empty-output refusals; metadata unchanged");
 }
 
 

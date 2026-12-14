@@ -431,10 +431,15 @@ and includes a trailing slash below the checkout root. The upward path
 contains one `../` per directory level. Both path queries emit an empty
 line at the root. The worktree check emits `true` after admission.
 
+Use `mrml-git rev-parse --is-inside-work-tree --show-prefix` to report both
+values from one checkout lookup. Either order is accepted, and the two
+LF-terminated lines follow the requested order. At the root, the prefix
+line is empty.
+
 The profile refuses bare stores, private Git metadata directories,
 unsupported registrations and repository environment overrides before
 printing a line. Stock Git's `false` result outside an ordinary worktree
-and multi-query invocations are outside this profile.
+and other multi-query invocations are outside this profile.
 
 ## Listing cached index entries
 

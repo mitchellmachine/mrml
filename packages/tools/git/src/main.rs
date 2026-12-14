@@ -623,6 +623,7 @@ fn help() {
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|logs/HEAD|ORIG_HEAD|config|objects|refs|packed-refs>",
         "[-C PATH] rev-parse --path-format=absolute|relative --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
+        "[-C PATH] rev-parse --is-inside-work-tree --show-prefix (either order)",
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
         "[-C PATH] rev-parse --show-object-format[=storage|input|output]",
         "[-C PATH] rev-parse --show-ref-format",
@@ -3988,6 +3989,21 @@ fn dispatch(cli: &Cli) -> Result<()> {
             mrml_runtime::write_stdout(format_args!("{format}\n"))
                 .map_err(|error| anyhow!("{}", error))?;
             Ok(())
+        }
+        "rev-parse" if matches!(tail, [first, second] if matches!(
+            (first.as_str(), second.as_str()),
+            ("--is-inside-work-tree", "--show-prefix") | ("--show-prefix", "--is-inside-work-tree")
+        )) => {
+            check_worktree_query_environment()?;
+            let prefix = Repository::worktree_prefix_at(repository.unwrap_or("."))
+                .map_err(|error| anyhow!("{}", error))?;
+            let output = if tail[0] == "--is-inside-work-tree" {
+                mrml_runtime::mrml_format!("true\n{prefix}\n")
+            } else {
+                mrml_runtime::mrml_format!("{prefix}\ntrue\n")
+            };
+            mrml_runtime::write_stdout(format_args!("{output}"))
+                .map_err(|error| anyhow!("{}", error))
         }
         "rev-parse" if matches!(tail, [flag] if matches!(
             flag.as_str(),
