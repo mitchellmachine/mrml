@@ -433,6 +433,8 @@ fn launch_plan_checks_the_exact_supplied_route_and_generation() {
 
 mod stderr {
     use super::*;
+    use mrml_windows_compat::ConsoleImport;
+    use mrml_windows_compat::x64::{CallFrame, CallOutcome, ConsoleGuestBytes, ConsoleX64};
 
     // The caller supplies a separate budget for a dedicated buffer. This
     // value represents the test grant itself, without a Win32 handle token.
@@ -487,30 +489,142 @@ mod stderr {
         }
     }
 
+    enum FixtureRecord<'a> {
+        X64(CallOutcome<'a>),
+        Stderr {
+            grant: &'a mut StderrGrant,
+            bytes: &'a [u8],
+        },
+    }
+
+    fn record_fixture(
+        instance: &mut Instance,
+        sequence: u32,
+        record: FixtureRecord<'_>,
+    ) -> Result<(), ResultRefusal> {
+        match record {
+            FixtureRecord::X64(outcome) => instance.record(
+                sequence,
+                outcome.event().expect("expected an x64 result event"),
+            ),
+            FixtureRecord::Stderr { grant, bytes } => {
+                grant.record(instance, sequence, bytes).map(|_| ())
+            }
+        }
+    }
+
     #[test]
-    fn independent_stderr_grant_preserves_interleaved_channels_and_wide_exit() {
+    fn x64_stdout_and_modeled_stderr_share_the_collector_sequence() {
+        const STACK_BASE: u64 = 0x5000;
+        const DATA_BASE: u64 = 0x8000;
+        const FIRST_COUNT: usize = 64;
+        const SECOND_COUNT: usize = 68;
+
         let mut instance = Instance::new(ORIGINAL_STDOUT.len());
         let endpoint = instance.collector.endpoint();
         let mut stderr = StderrGrant::new(endpoint, ConsoleBudget::new(7).unwrap());
         let mut stdout_backing = [0; 25];
-        let mut console = ConsoleFixture::new(Some(&mut stdout_backing)).unwrap();
-        let handle = console.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+        let mut abi = ConsoleX64::new(ConsoleFixture::new(Some(&mut stdout_backing)).unwrap());
+        let mut stack = [0xa5; 128];
+        stack[48..56].fill(0); // Fifth WriteFile argument: no overlapped I/O.
+        let initial_stack = stack;
+        let mut memory =
+            ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, ORIGINAL_STDOUT)))
+                .unwrap();
+
+        let base = CallFrame {
+            rcx: 0,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            rsp: STACK_BASE + 8,
+        };
+        let handle = abi
+            .dispatch(
+                ConsoleImport::GetStdHandle,
+                CallFrame {
+                    rcx: u64::from(STD_OUTPUT_HANDLE),
+                    ..base
+                },
+                &mut memory,
+            )
+            .unwrap();
+        let CallOutcome::Returned { rax: token, stdout: None } = handle else {
+            panic!("expected only the stdout handle");
+        };
 
         let (first, rest) = ORIGINAL_STDOUT.split_at(8);
-        assert_eq!(console.write_file(handle, first), Ok(8));
-        instance
-            .record(0, GuestResultEvent::Stdout(console.output()))
+        let write = CallFrame {
+            rcx: token,
+            rdx: DATA_BASE,
+            r8: first.len() as u64,
+            r9: STACK_BASE + FIRST_COUNT as u64,
+            ..base
+        };
+        let outcome = abi
+            .dispatch(ConsoleImport::WriteFile, write, &mut memory)
             .unwrap();
-        assert_eq!(stderr.record(&mut instance, 1, b"note:"), Ok(5));
-        assert_eq!(console.write_file(handle, rest), Ok(17));
-        instance
-            .record(2, GuestResultEvent::Stdout(&console.output()[8..]))
+        assert_eq!(
+            outcome,
+            CallOutcome::Returned { rax: 1, stdout: Some(first) }
+        );
+        record_fixture(&mut instance, 0, FixtureRecord::X64(outcome)).unwrap();
+        record_fixture(
+            &mut instance,
+            1,
+            FixtureRecord::Stderr {
+                grant: &mut stderr,
+                bytes: b"note:",
+            },
+        )
+        .unwrap();
+        assert_eq!(stderr.len, 5);
+
+        let outcome = abi
+            .dispatch(
+                ConsoleImport::WriteFile,
+                CallFrame {
+                    rdx: DATA_BASE + first.len() as u64,
+                    r8: rest.len() as u64,
+                    r9: STACK_BASE + SECOND_COUNT as u64,
+                    ..write
+                },
+                &mut memory,
+            )
             .unwrap();
-        assert_eq!(stderr.record(&mut instance, 3, b"\r\n"), Ok(2));
-        console.exit_process(WIDE_EXIT).unwrap();
-        instance
-            .record(4, GuestResultEvent::Exit(console.exit_status().unwrap()))
+        assert_eq!(
+            outcome,
+            CallOutcome::Returned { rax: 1, stdout: Some(rest) }
+        );
+        record_fixture(&mut instance, 2, FixtureRecord::X64(outcome)).unwrap();
+        record_fixture(
+            &mut instance,
+            3,
+            FixtureRecord::Stderr {
+                grant: &mut stderr,
+                bytes: b"\r\n",
+            },
+        )
+        .unwrap();
+        assert_eq!(stderr.len, 7);
+
+        let outcome = abi
+            .dispatch(
+                ConsoleImport::ExitProcess,
+                CallFrame {
+                    rcx: u64::from(WIDE_EXIT),
+                    ..base
+                },
+                &mut memory,
+            )
             .unwrap();
+        assert_eq!(outcome, CallOutcome::Terminated(WIDE_EXIT));
+        record_fixture(&mut instance, 4, FixtureRecord::X64(outcome)).unwrap();
+
+        let mut expected_stack = initial_stack;
+        expected_stack[FIRST_COUNT..FIRST_COUNT + 4].copy_from_slice(&8_u32.to_le_bytes());
+        expected_stack[SECOND_COUNT..SECOND_COUNT + 4].copy_from_slice(&17_u32.to_le_bytes());
+        assert_eq!(stack, expected_stack);
 
         let retired = instance.retire();
         let (result, stderr_bytes) = stderr.validate(&mut instance, &retired).unwrap();
