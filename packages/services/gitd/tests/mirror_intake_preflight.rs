@@ -12,6 +12,28 @@ fn decimal(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
+struct DeclaredTransition {
+    expected_active: Option<u64>,
+    proposed: u64,
+}
+
+impl DeclaredTransition {
+    fn parse(expected_active: &str, proposed: &str) -> Option<Self> {
+        let generation = |value: &str| {
+            decimal(value).filter(|number| *number != 0 && number.to_string() == value)
+        };
+        let expected_active = match expected_active {
+            "none" => None,
+            value => Some(generation(value)?),
+        };
+        let proposed = generation(proposed)?;
+        if expected_active.is_some_and(|previous| proposed <= previous) {
+            return None;
+        }
+        Some(Self { expected_active, proposed })
+    }
+}
+
 fn bound(value: &str) -> Option<Bound> {
     match value {
         "unused" => Some(Bound::Unused),
@@ -50,7 +72,7 @@ fn parse(args: &[String]) -> Option<Declared> {
     })
 }
 
-fn report(input: Declared) -> Option<ExitCode> {
+fn report(input: Declared, transition: Option<DeclaredTransition>) -> Option<ExitCode> {
     let computed = assess(&input)?;
     let limits = computed.limits;
     let scratch_bytes = computed.scratch_bytes;
@@ -91,11 +113,27 @@ fn report(input: Declared) -> Option<ExitCode> {
         input.index,
     );
     if let Some((budget, required, limit)) = over {
-        println!(" exceeded={budget} required={required} limit={limit}");
-    } else {
-        println!();
+        print!(" exceeded={budget} required={required} limit={limit}");
     }
+    if let Some(DeclaredTransition { expected_active, proposed }) = transition {
+        let expected = expected_active.map_or_else(|| "none".to_owned(), |value| value.to_string());
+        print!(
+            " generations=declared expected_active_generation={expected} \
+             proposed_generation={proposed}"
+        );
+    }
+    println!();
     Some(status)
+}
+
+fn run(args: &[String]) -> Option<ExitCode> {
+    let (transition, budgets) = match args {
+        [flag, expected, proposed, budgets @ ..] if flag == "--generations" => {
+            (Some(DeclaredTransition::parse(expected, proposed)?), budgets)
+        }
+        _ => (None, args),
+    };
+    report(parse(budgets)?, transition)
 }
 
 fn main() -> ExitCode {
@@ -103,7 +141,7 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.into_string().ok())
         .collect::<Option<Vec<_>>>();
-    if let Some(exit) = args.as_deref().and_then(parse).and_then(report) {
+    if let Some(exit) = args.as_deref().and_then(run) {
         return exit;
     }
     println!("mirror-intake-preflight-v1 result=usage backing=unverified");

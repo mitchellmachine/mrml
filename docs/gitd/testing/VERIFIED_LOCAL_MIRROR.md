@@ -212,7 +212,8 @@ Keep both artifacts outside the Gitd release bundle.
 
 Run the CLI with:
 
-    mirror-intake-preflight FORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT \
+    mirror-intake-preflight [--generations EXPECTED_ACTIVE PROPOSED] \
+      FORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT \
       DECODER_WORK_UPPER STATIC_INDEX_EXPANDED_UPPER [SCRATCH_BYTES SCRATCH_FILE_SLOTS]
 
 Use `sha1` or `sha256` and decimal byte and object counts. Use `unknown` when
@@ -231,6 +232,14 @@ Exit 0 means within the logical limits. Exit 2 reports the first exceeded
 budget, exit 3 means an applicable bound is unknown, and exit 64 means the
 declarations could not be evaluated. Every record reports `backing=unverified`.
 The command consumes no pack, configuration, repository path, or credentials.
+
+Use the optional leading generation pair to label the estimate with the
+expected active generation and the proposed generation. Use canonical nonzero
+decimal generations with PROPOSED greater than EXPECTED_ACTIVE, or none
+for an expected initial publication. The report adds generations=declared,
+expected_active_generation, and proposed_generation when the pair is
+supplied. These labels come from the caller. The command reads no export
+metadata, verifies no active generation, and acquires no storage reservation.
 
 ### Storage-owner handoff
 
