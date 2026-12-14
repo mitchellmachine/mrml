@@ -140,12 +140,21 @@ impl<const N: usize> DirectoryState<N> {
         &self,
         output: &mut [(StorageName, StorageObjectId)],
     ) -> Result<usize, GigaFsModelError> {
+        self.enumerate_live_as(output, |entry| (entry.name(), entry.object()), |row| row.0)
+    }
+
+    pub(super) fn enumerate_live_as<T>(
+        &self,
+        output: &mut [T],
+        project: impl Fn(&DirectoryEntry) -> T,
+        name: impl Fn(&T) -> StorageName,
+    ) -> Result<usize, GigaFsModelError> {
         let count = self.len();
         let entries = output.get_mut(..count).ok_or(DirectoryError::Capacity)?;
         for (slot, entry) in entries.iter_mut().zip(self.entries.iter().flatten()) {
-            *slot = (entry.name(), entry.object());
+            *slot = project(entry);
         }
-        entries.sort_unstable_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+        entries.sort_unstable_by(|left, right| name(left).as_str().cmp(name(right).as_str()));
         Ok(count)
     }
     /// Copies the next page in ascending, bytewise UTF-8 name order.
@@ -158,6 +167,15 @@ impl<const N: usize> DirectoryState<N> {
         &self,
         cursor: Option<GigaFsPageCursor>,
         output: &mut [(StorageName, StorageObjectId)],
+    ) -> Result<(usize, Option<GigaFsPageCursor>), GigaFsModelError> {
+        self.enumerate_live_page_as(cursor, output, |entry| (entry.name(), entry.object()))
+    }
+
+    pub(super) fn enumerate_live_page_as<T>(
+        &self,
+        cursor: Option<GigaFsPageCursor>,
+        output: &mut [T],
+        project: impl Fn(&DirectoryEntry) -> T,
     ) -> Result<(usize, Option<GigaFsPageCursor>), GigaFsModelError> {
         let parent = self.object();
         let generation = self.generation();
@@ -197,7 +215,7 @@ impl<const N: usize> DirectoryState<N> {
                 return Ok((written, continuation));
             };
             let name = entry.name();
-            *slot = (name, entry.object());
+            *slot = project(entry);
             last_name = Some(name);
             written += 1;
         }

@@ -117,6 +117,9 @@ missing. A foreign ID is refused. The operation uses constant scratch,
 probes at most D directory slots and N child entries, and leaves listing
 continuations valid.
 
+Typed whole and paged listings include each child's kind. They share the
+existing bytewise order, output prefix, refusal and continuation rules.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text

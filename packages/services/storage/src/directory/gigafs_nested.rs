@@ -146,6 +146,32 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         self.directory(parent)?.enumerate_live_page(cursor, output)
     }
 
+    /// Lists native name, stable ID and kind with the same prefix and capacity
+    /// contract as [Self::enumerate].
+    pub fn enumerate_typed(
+        &self,
+        parent: StorageObjectId,
+        output: &mut [(StorageName, StorageObjectId, StorageObjectKind)],
+    ) -> Result<usize, GigaFsModelError> {
+        self.directory(parent)?.enumerate_live_as(
+            output,
+            |entry| (entry.name(), entry.object(), entry.kind()),
+            |row| row.0,
+        )
+    }
+
+    /// Lists a typed page using the same continuations as [Self::enumerate_page].
+    pub fn enumerate_page_typed(
+        &self,
+        parent: StorageObjectId,
+        cursor: Option<GigaFsPageCursor>,
+        output: &mut [(StorageName, StorageObjectId, StorageObjectKind)],
+    ) -> Result<(usize, Option<GigaFsPageCursor>), GigaFsModelError> {
+        self.directory(parent)?.enumerate_live_page_as(cursor, output, |entry| {
+            (entry.name(), entry.object(), entry.kind())
+        })
+    }
+
     /// Counts descendant bindings by depth, starting at one for direct children.
     /// The selected directory itself is excluded. A short buffer reports the
     /// required depth rows. Neither a short buffer nor an error changes output.
@@ -569,6 +595,52 @@ mod tests {
                 Err(DirectoryError::WrongVolume.into())
             );
         }
+    }
+
+    #[test]
+    fn typed_listings_share_order_cursor_and_buffer_contracts() {
+        let mut model = GigaFsNestedModel::<2, 3>::new(volume()).unwrap();
+        let root = model.root();
+        let directory = model
+            .create(root, name("\u{e9}"), StorageObjectKind::Directory)
+            .unwrap();
+        let file = model.create(root, name("Z"), StorageObjectKind::File).unwrap();
+        let sentinel = (name("unused"), root, StorageObjectKind::Directory);
+        let mut rows = [sentinel; 3];
+        assert_eq!(
+            model.enumerate_typed(root, &mut rows[..1]),
+            Err(DirectoryError::Capacity.into())
+        );
+        assert_eq!(rows, [sentinel; 3]);
+        assert_eq!(model.enumerate_typed(root, &mut rows), Ok(2));
+        let expected = [
+            (name("Z"), file, StorageObjectKind::File),
+            (name("\u{e9}"), directory, StorageObjectKind::Directory),
+            sentinel,
+        ];
+        assert_eq!(rows, expected);
+
+        rows.fill(sentinel);
+        let (1, Some(cursor)) = model.enumerate_page_typed(root, None, &mut rows[..1]).unwrap()
+        else {
+            panic!("expected a continuation");
+        };
+        assert_eq!(rows, [expected[0], sentinel, sentinel]);
+        assert_eq!(
+            model.enumerate_page_typed(root, Some(cursor), &mut rows[1..]),
+            Ok((1, None))
+        );
+        assert_eq!(rows, expected);
+        let mut untyped = [(name("unused"), root); 1];
+        assert_eq!(model.enumerate_page(root, None, &mut untyped), Ok((1, Some(cursor))));
+        assert_eq!(untyped, [(name("Z"), file)]);
+
+        model.rename(root, name("Z"), file, name("A")).unwrap();
+        assert_eq!(
+            model.enumerate_page_typed(root, Some(cursor), &mut rows),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(rows, expected);
     }
 
     fn volume() -> VolumeId {
