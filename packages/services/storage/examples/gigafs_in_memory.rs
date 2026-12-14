@@ -20,6 +20,72 @@ fn focus_in_displayed_page<const D: usize, const N: usize>(
     Ok((parent == view && displayed.contains(&(name, focus, kind))).then_some(focus))
 }
 
+/// Keeps stable IDs in request order when their current rows are displayed.
+/// None lets the caller keep focus on its existing Refresh control.
+fn selections_in_displayed_page<const D: usize, const N: usize, const M: usize>(
+    model: &GigaFsNestedModel<D, N>,
+    view: StorageObjectId,
+    requested: &[StorageObjectId; M],
+    displayed: &[(StorageName, StorageObjectId, StorageObjectKind)],
+) -> Result<Option<[Option<StorageObjectId>; M]>, GigaFsModelError> {
+    if displayed.is_empty() {
+        return Ok(None);
+    }
+
+    let mut bindings = [None; M];
+    model.locate_bindings_in_view(view, requested, &mut bindings)?;
+    let retained = core::array::from_fn(|index| {
+        let (parent, name, kind) = bindings[index]?;
+        let id = requested[index];
+        (parent == view && displayed.contains(&(name, id, kind))).then_some(id)
+    });
+    Ok(retained.iter().any(Option::is_some).then_some(retained))
+}
+
+fn refresh_multiple_selections() -> Result<(), GigaFsModelError> {
+    let volume = VolumeId::new([86; 16]).expect("a synthetic volume ID");
+    let mut model = GigaFsNestedModel::<3, 2>::new(volume)?;
+    let root = model.root();
+    let directory = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let view = model.create(root, StorageName::new("inbox").unwrap(), directory)?;
+    let archive = model.create(root, StorageName::new("archive").unwrap(), directory)?;
+    let draft_name = StorageName::new("Draft").unwrap();
+    let notes_name = StorageName::new("Notes").unwrap();
+    let draft = model.create(view, draft_name, file)?;
+    let notes = model.create(view, notes_name, file)?;
+    let requested = [notes, draft];
+    let mut page = [(draft_name, root, directory); 2];
+
+    let (written, _) = model.enumerate_page_typed(view, None, &mut page)?;
+    assert_eq!(
+        selections_in_displayed_page(&model, view, &requested, &page[..written])?,
+        Some([Some(notes), Some(draft)])
+    );
+    let (written, _) = model.enumerate_page_typed(view, None, &mut page[..1])?;
+    assert_eq!(
+        selections_in_displayed_page(&model, view, &requested, &page[..written])?,
+        Some([None, Some(draft)])
+    );
+    assert_eq!(selections_in_displayed_page(&model, view, &requested, &[])?, None);
+
+    // Recreate the old label with a distinct binding, then refresh the page.
+    model.move_empty_file(view, draft_name, draft, archive, draft_name)?;
+    let replacement = model.create(view, draft_name, file)?;
+    assert_ne!(replacement, draft);
+    let (written, _) = model.enumerate_page_typed(view, None, &mut page)?;
+    assert_eq!(
+        selections_in_displayed_page(&model, view, &requested, &page[..written])?,
+        Some([Some(notes), None])
+    );
+    // A single displayed replacement yields no retained selection.
+    assert_eq!(
+        selections_in_displayed_page(&model, view, &requested, &page[..1])?,
+        None
+    );
+    Ok(())
+}
+
 fn main() {
     let volume = VolumeId::new([42; 16]).expect("a synthetic volume ID");
     let mut namespace = GigaFsNestedModel::<3, 2>::new(volume).expect("room for the root");
@@ -91,6 +157,7 @@ fn main() {
     // The selected directory itself has no row in this page. On None, the
     // caller may leave focus on its existing Refresh control.
     assert_eq!(focus_in_displayed_page(&namespace, archive, archive, displayed), Ok(None));
+    refresh_multiple_selections().unwrap();
 }
 
 #[cfg(test)]

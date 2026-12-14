@@ -275,6 +275,20 @@ focus on an existing control such as Refresh when there is no candidate.
 The selected directory and stored ID describe the synthetic view and
 focus preference. Authorization remains with the caller.
 
+The example also refreshes multiple selections against the displayed
+page. It batches the saved IDs, then retains each only when the current
+direct binding matches a displayed name, ID and kind. Retained IDs stay
+in request order, with an empty slot for an item scrolled off the page
+or replaced by a different ID. An empty display or a page with no
+matching selection yields no focus candidate. The caller can keep focus
+on Refresh. The example returns only IDs from matching displayed rows.
+
+For M saved IDs and P displayed rows, the post-filter adds at most
+M times P row comparisons and uses two fixed arrays of M slots.
+The batch adds its existing bounded walk for a nonempty display.
+An empty display returns before that walk. The example contains
+two saved IDs and at most two displayed rows.
+
 The remaining directory slot count covers the entire model, including
 the slot already occupied by the root. A parent can have free entry slots
 while the model has no directory records left. Files use parent entries
