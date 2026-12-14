@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision dd977bd73ddcefe92c3e72e8f418a787f0806672 (committed 2026-12-14T14:03:20-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 6984b897036721713a7172f91a33304d0c7a0673 (committed 2026-12-14T14:15:32-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 218664 | 7954171 | 7954175 | 1590835–3977086 | 79.542–198.854 | Uncalibrated |
-| High | 634 | 502448 | 19052287 | 19052465 | 3810458–9526144 | 190.523–476.307 | Uncalibrated |
+| High | 635 | 502454 | 19052448 | 19052626 | 3810490–9526224 | 190.525–476.311 | Uncalibrated |
 | Medium | 212 | 108581 | 3870738 | 3871213 | 774148–1935369 | 38.707–96.768 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 173 | 54437 | 2218540 | 2218834 | 443708–1109270 | 22.185–55.463 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1258 | 885429 | 33137499 | 33138517 | 6627500–16568750 | 331.375–828.438 | Uncalibrated |
+| **Total** | 1259 | 885435 | 33137660 | 33138678 | 6627532–16568830 | 331.377–828.441 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -47,7 +47,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Compiler and build integrity | 33 | 164839 | 1376021–3440052 | 68.801–172.003 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 39934 | 282958–707394 | 14.148–35.370 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 180 | 113256 | 848402–2121005 | 42.420–106.050 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 112 | 47547 | 332168–830420 | 16.608–41.521 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Runtime and host adapters | 113 | 47553 | 332201–830501 | 16.610–41.525 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38145 | 289170–722924 | 14.458–36.146 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 161 | 98727 | 681740–1704350 | 34.087–85.218 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 68 | 14330 | 98191–245476 | 4.910–12.274 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
@@ -76,11 +76,12 @@ None.
 ## Rust paths added since the classification baseline
 
 - <code>packages/compiler/core/src/linker/archive.rs</code>
+- <code>packages/doors/common/src/console_bytes.rs</code>
+- <code>packages/doors/common/src/launch_layout.rs</code>
+- <code>packages/doors/common/src/lib.rs</code>
 - <code>packages/doors/core/fixtures/console.rs</code>
 - <code>packages/doors/core/fixtures/replay_x64_calls.rs</code>
 - <code>packages/doors/core/src/command_line.rs</code>
-- <code>packages/doors/core/src/console_bytes.rs</code>
-- <code>packages/doors/core/src/launch_layout.rs</code>
 - <code>packages/doors/core/src/lib.rs</code>
 - <code>packages/doors/core/src/tests.rs</code>
 - <code>packages/doors/core/src/x64/mod.rs</code>
