@@ -27,13 +27,25 @@ impl fmt::Display for Selection {
     }
 }
 
+enum CurrentReadout {
+    NoSelection,
+    Awaiting(Selection),
+    Compared(Selection, Result<bool, BootScanoutError>),
+}
+
 struct HostedReadout {
-    selected: Selection,
+    current: CurrentReadout,
     last_local_match: Option<Selection>,
-    comparison: Result<bool, BootScanoutError>,
 }
 
 impl HostedReadout {
+    // The caller supplies a selection snapshot. Reading it cannot request a capture.
+    fn selection_changed(&self, selected: Option<Selection>) -> Self {
+        Self {
+            current: selected.map_or(CurrentReadout::NoSelection, CurrentReadout::Awaiting),
+            last_local_match: self.last_local_match,
+        }
+    }
     fn observe(
         previous: Option<&Self>,
         selected: Selection,
@@ -48,24 +60,31 @@ impl HostedReadout {
             previous.and_then(|record| record.last_local_match)
         };
         Self {
-            selected,
+            current: CurrentReadout::Compared(selected, comparison),
             last_local_match,
-            comparison,
         }
     }
 }
 
 impl fmt::Display for HostedReadout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "selected {} | last local match ", self.selected)?;
+        match self.current {
+            CurrentReadout::NoSelection => f.write_str("selected none")?,
+            CurrentReadout::Awaiting(s) | CurrentReadout::Compared(s, _) => {
+                write!(f, "selected {s}")?
+            }
+        }
+        f.write_str(" | last local match ")?;
         match self.last_local_match {
             Some(selection) => write!(f, "{selection}")?,
             None => f.write_str("none")?,
         }
-        match self.comparison {
-            Ok(true) => f.write_str(" | pixels match")?,
-            Ok(false) => f.write_str(" | pixels differ")?,
-            Err(reason) => write!(f, " | {reason:?}")?,
+        match self.current {
+            CurrentReadout::NoSelection => f.write_str(" | no current comparison")?,
+            CurrentReadout::Awaiting(_) => f.write_str(" | awaiting comparison")?,
+            CurrentReadout::Compared(_, Ok(true)) => f.write_str(" | pixels match")?,
+            CurrentReadout::Compared(_, Ok(false)) => f.write_str(" | pixels differ")?,
+            CurrentReadout::Compared(_, Err(reason)) => write!(f, " | {reason:?}")?,
         }
         // Readback has no installed completion input.
         f.write_str(" | installed submission unobserved")
@@ -210,7 +229,96 @@ fn readout_describes_both_layouts_while_the_new_capture_is_pending() {
     route.endpoint().set(Some(&rgb));
     let bgr = [7, 5, 3, 0, 0, 0, 0, 0, 17, 13, 11, 0, 0, 0, 0, 0];
     let matched = HostedReadout::observe(Some(&pending), padded, prepare(padded), &bgr);
-    assert_eq!(matched.comparison, Ok(true));
+    assert!(matches!(
+        matched.current,
+        CurrentReadout::Compared(_, Ok(true))
+    ));
     assert_eq!(matched.last_local_match, Some(padded));
     assert_eq!(pending.last_local_match, Some(packed));
+}
+
+#[test]
+fn absent_then_reselected_output_retains_only_the_historical_match() {
+    use crate::prepare_scanout_readback;
+    use core::cell::Cell;
+    use mrml_kernel::{
+        CapabilitySpace, IsolationAdmissionTable, IsolationMode, IsolationPlacement,
+        IsolationServiceSpec, ObjectId, PixelFormat, Rights, TotalMicrovmClass,
+        prepare_isolation_service_route,
+    };
+
+    let pixels = [4, 5, 6, 0];
+    let calls = Cell::new(0);
+    let mut admission =
+        IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+    let spec = IsolationServiceSpec::new(
+        ObjectId(1),
+        ObjectId(2),
+        1,
+        1,
+        1,
+        1,
+        TotalMicrovmClass::MicrovmEligible,
+        IsolationPlacement::Microvm,
+    )
+    .unwrap();
+    let route = prepare_isolation_service_route(&mut admission, spec)
+        .unwrap()
+        .commit(&mut admission, &pixels)
+        .unwrap();
+    let object = ObjectId(3);
+    let mut caps = CapabilitySpace::<1>::new();
+    let control = caps.insert(object, Rights::CONTROL).unwrap();
+    let old = Selection {
+        output: DisplayOutputIdentity::new(object, 7).unwrap(),
+        mode: FramebufferLayout::new(4, 1, 1, 1, PixelFormat::RedGreenBlueReserved).unwrap(),
+    };
+    let next = Selection {
+        output: DisplayOutputIdentity::new(object, 8).unwrap(),
+        ..old
+    };
+    let prepare = |selected: Selection| {
+        prepare_scanout_readback(
+            &admission,
+            &route,
+            spec,
+            &caps,
+            control,
+            selected.output,
+            selected.output,
+            selected.mode,
+            selected.mode,
+            |endpoint| {
+                calls.set(calls.get() + 1);
+                Some(endpoint.as_slice())
+            },
+        )
+    };
+
+    let matched = HostedReadout::observe(None, old, prepare(old), &pixels);
+    let absent = matched.selection_changed(None);
+    let awaiting = absent.selection_changed(Some(next));
+    for _ in 0..2 {
+        assert_eq!(
+            std::format!("{absent}"),
+            concat!(
+                "selected none | last local match 3@7 (1x1, stride 1 px, RedGreenBlueReserved, 4 B)",
+                " | no current comparison | installed submission unobserved"
+            )
+        );
+        assert_eq!(
+            std::format!("{awaiting}"),
+            concat!(
+                "selected 3@8 (1x1, stride 1 px, RedGreenBlueReserved, 4 B)",
+                " | last local match 3@7 (1x1, stride 1 px, RedGreenBlueReserved, 4 B)",
+                " | awaiting comparison | installed submission unobserved"
+            )
+        );
+    }
+    assert_eq!(calls.get(), 1);
+    assert!(route.is_live_in(&admission));
+    let compared = HostedReadout::observe(Some(&awaiting), next, prepare(next), &pixels);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(compared.last_local_match, Some(next));
+    assert_eq!(awaiting.last_local_match, Some(old));
 }
