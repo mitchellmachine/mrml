@@ -104,6 +104,68 @@ mod tests {
     }
 
     #[test]
+    fn picker_refreshes_multiple_bindings_in_request_order_with_one_view_walk() {
+        let mut model = GigaFsNestedModel::<5, 2>::new(VolumeId::new([85; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view = model.create(root, name("view"), directory).unwrap();
+        let outside = model.create(root, name("outside"), directory).unwrap();
+        let left = model.create(view, name("left"), directory).unwrap();
+        let right = model.create(view, name("right"), directory).unwrap();
+        let renamed = model.create(left, name("Draft"), file).unwrap();
+        let moved = model.create(right, name("Zulu"), file).unwrap();
+        let removed = model.create(right, name("Notes"), file).unwrap();
+
+        model.rename(left, name("Draft"), renamed, name("Alpha")).unwrap();
+        model.move_empty_file(right, name("Zulu"), moved, left, name("Zulu")).unwrap();
+        model.move_empty_file(right, name("Notes"), removed, outside, name("Notes")).unwrap();
+
+        let targets = [moved, removed, renamed];
+        let sentinel = Some((root, name("sentinel"), directory));
+        let mut output = [sentinel; 3];
+        assert!(model.locate_bindings_in_view(view, &targets, &mut output[..2]).is_err());
+        assert_eq!(output, [sentinel; 3]);
+        assert!(model.locate_bindings_in_view(moved, &targets, &mut output).is_err());
+        assert_eq!(output, [sentinel; 3]);
+        model.locate_bindings_in_view(view, &targets, &mut output).unwrap();
+        assert_eq!(
+            output,
+            [Some((left, name("Zulu"), file)), None, Some((left, name("Alpha"), file))]
+        );
+
+        // Count emitted bindings from the same visitor the two lookup paths
+        // use. The batch needs the complete walk because Notes moved outside.
+        let mut per_id_rows = 0;
+        for (target, expected) in targets.into_iter().zip(output) {
+            let found = model
+                .visit_subtree_until(view, 5, |_, parent, label, child, kind| {
+                    per_id_rows += 1;
+                    if child == target {
+                        ControlFlow::Break((parent, label, kind))
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .unwrap();
+            assert_eq!(found.break_value(), expected);
+            assert_eq!(model.locate_binding_in_view(view, target), Ok(expected));
+        }
+        let mut full_walk_rows = 0;
+        assert_eq!(
+            model.visit_subtree_until(view, 5, |_, _, _, _, _| {
+                full_walk_rows += 1;
+                ControlFlow::<()>::Continue(())
+            }),
+            Ok(ControlFlow::Continue(()))
+        );
+        assert_eq!((per_id_rows, full_walk_rows), (11, 4));
+
+        model.locate_bindings_in_view(view, &[renamed, view, renamed], &mut output).unwrap();
+        assert_eq!(output, [Some((left, name("Alpha"), file)), None, Some((left, name("Alpha"), file))]);
+    }
+
+    #[test]
     fn picker_focus_requires_a_current_row_in_the_displayed_page() {
         let mut model = GigaFsNestedModel::<2, 2>::new(VolumeId::new([79; 16]).unwrap()).unwrap();
         let root = model.root();

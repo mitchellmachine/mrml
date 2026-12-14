@@ -248,6 +248,18 @@ and scan up to D times N entry slots, with one lookup and sort per
 expanded parent. The caller selects and authorizes the view separately
 under the [Storage authority boundary](BOUNDARIES.md).
 
+For a multi-selection refresh, locate_bindings_in_view accepts at most
+D times N requested IDs and exactly one writable result slot per ID.
+The results follow request order, including duplicate requests.
+Unreachable IDs yield None without a destination. Shape and invalid
+root errors preserve the supplied buffer. The batch does one bounded
+walk and compares each emitted binding against at most the request
+count. It needs only the visitor scratch and constant additional
+scratch beyond caller output. The example fixture compares three
+individual walks emitting eleven rows with one complete walk emitting
+four rows. The extra per-row ID comparisons mean the batch can trade
+comparison work for fewer parent scans and sorts.
+
 For a paged picker, start with the preselected directory of the caller's
 authorized view. Save the focused row's ID and append only the returned
 prefix on load-more. A sibling-directory edit leaves that continuation

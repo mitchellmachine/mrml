@@ -150,6 +150,47 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         Ok(found.break_value())
     }
 
+    /// Looks up a bounded set of stable IDs in the caller's selected subtree.
+    ///
+    /// Output must have exactly one slot per target, up to D times N targets.
+    /// Results follow request order, including repeated IDs. Absent IDs and
+    /// the selected root itself yield None. Shape and root errors leave output
+    /// untouched. The supplied root identifies a view the caller has selected.
+    ///
+    /// Uses one subtree walk with its D queue slots and N ordering references.
+    /// Each emitted binding compares against at most targets.len() IDs, with
+    /// constant extra scratch beyond caller output. Stops when all slots match.
+    pub fn locate_bindings_in_view(
+        &self,
+        view: StorageObjectId,
+        targets: &[StorageObjectId],
+        output: &mut [Option<(StorageObjectId, StorageName, StorageObjectKind)>],
+    ) -> Result<(), GigaFsModelError> {
+        if targets.len() != output.len() || targets.len() > D.saturating_mul(N) {
+            return Err(DirectoryError::Capacity.into());
+        }
+        self.directory(view)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        output.fill(None);
+        let mut remaining = targets.len();
+        let _ = self.visit_subtree_until(view, D, |_, parent, name, child, kind| {
+            for (&target, slot) in targets.iter().zip(output.iter_mut()) {
+                if target == child && slot.is_none() {
+                    *slot = Some((parent, name, kind));
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(())
+    }
+
     fn entry(
         &self,
         parent: StorageObjectId,
