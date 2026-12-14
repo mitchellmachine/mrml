@@ -558,6 +558,7 @@ mod tests {
         let archive = model.create(view, name("Archive"), directory).unwrap();
         let draft = model.create(inbox, name("Draft"), file).unwrap();
         let notes = model.create(inbox, name("Notes"), file).unwrap();
+        let archive_draft = model.create(archive, name("Draft"), file).unwrap();
         let sentinel = (name("unused"), root, directory);
         let mut rows = [sentinel; 3];
 
@@ -575,7 +576,36 @@ mod tests {
         assert_eq!(summary.selected, Some((inbox, (name("Draft"), draft, file))));
         assert_eq!(rows, [(name("Draft"), draft, file), (name("Notes"), notes, file), sentinel]);
 
-        model.move_empty_file(inbox, name("Draft"), draft, archive, name("Revised")).unwrap();
+        // An adapter can announce each Draft with its parent, while keeping
+        // the native row ID as the selection and focus key.
+        let mut scratch = [(name("unused"), root); 5];
+        let mut crumbs = [sentinel; 2];
+        for (id, parent_name, parent_id) in [
+            (draft, name("Inbox"), inbox),
+            (archive_draft, name("Archive"), archive),
+        ] {
+            assert_eq!(
+                breadcrumb_in_view(&model, view, id, &mut scratch, &mut crumbs),
+                Ok(Breadcrumb::Written(2))
+            );
+            assert_eq!(crumbs, [(parent_name, parent_id, directory), (name("Draft"), id, file)]);
+        }
+
+        model.rename(inbox, name("Draft"), draft, name("Revised")).unwrap();
+        let read = navigation_summary(&model, view, inbox, draft, &mut rows).unwrap();
+        let NavigationRead::Ready(summary) = read else { panic!("expected a live directory"); };
+        assert_eq!(summary.selected, Some((inbox, (name("Revised"), draft, file))));
+        assert_eq!(
+            focus_in_displayed_page(&model, inbox, draft, &rows[..summary.written]),
+            Ok(Some(draft))
+        );
+        assert_eq!(
+            breadcrumb_in_view(&model, view, draft, &mut scratch, &mut crumbs),
+            Ok(Breadcrumb::Written(2))
+        );
+        assert_eq!(crumbs, [(name("Inbox"), inbox, directory), (name("Revised"), draft, file)]);
+
+        model.move_empty_file(inbox, name("Revised"), draft, archive, name("Revised")).unwrap();
         rows.fill(sentinel);
         let read = navigation_summary(&model, view, inbox, draft, &mut rows).unwrap();
         let NavigationRead::Ready(summary) = read else { panic!("expected a live directory"); };
@@ -587,6 +617,14 @@ mod tests {
         let read = navigation_summary(&model, view, inbox, draft, &mut rows).unwrap();
         let NavigationRead::Ready(summary) = read else { panic!("expected a live directory"); };
         assert_eq!(summary.selected, None);
+        assert_eq!(
+            breadcrumb_in_view(&model, view, draft, &mut scratch, &mut crumbs),
+            Ok(Breadcrumb::Unavailable)
+        );
+        assert_eq!(
+            focus_in_displayed_page(&model, inbox, draft, &rows[..summary.written]),
+            Ok(None)
+        );
         assert_eq!(summary.written, 1);
         assert_eq!(rows, [(name("Notes"), notes, file), sentinel, sentinel]);
         assert_eq!(
