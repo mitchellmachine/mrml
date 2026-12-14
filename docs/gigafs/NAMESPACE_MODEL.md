@@ -266,6 +266,31 @@ lookups emit eleven rows in total and a complete batch walk emits four.
 This counts rows visited. The batch trades per-row comparisons for
 shared parent scans and sorts.
 
+A successful batch lookup answers the requested IDs. For example, when
+both requested files are direct children, the walk can finish after
+their rows and leave queued subdirectories unvisited. If a file's ID
+is no longer in the selected view, the walk reaches the end of that
+view and leaves its result slot empty. The
+[hosted picker example](../../packages/services/storage/examples/gigafs_in_memory.rs)
+shows a batch with an ID that moved out of view.
+
+The [batch and subtree APIs](../../packages/services/storage/src/directory/gigafs_nested.rs)
+use D queued directory IDs with depths and N entry references for one
+parent at a time. Each expanded parent requires a directory lookup of
+at most D slots and an entry scan of at most N slots, followed by a sort
+of its live entries before any callback. An early finish avoids expanding
+later parents. It establishes the requested bindings without validating
+the entire view.
+
+To read every descendant binding in the selected view, call
+`visit_subtree_until` with the model's directory capacity D as the depth
+bound and return `ControlFlow::Continue(())` from each callback. A successful
+completion supplies every row with its depth, parent, native name, ID,
+and kind. If only file and directory counts by depth are needed, use
+`inventory` instead. It traverses the subtree without sorting names,
+uses three D-sized scratch arrays, and reports the required depth rows
+if the caller's output is short.
+
 For a paged picker, start with the preselected directory of the caller's
 authorized view. Save the focused row's ID and append only the returned
 prefix on load-more. A sibling-directory edit leaves that continuation
