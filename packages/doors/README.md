@@ -29,6 +29,7 @@ between writable and executable memory.
 | Component | Source home |
 | --- | --- |
 | Shared Doors values | [common](common/mrml.toml) provides bounded console byte storage and value-only entry and stack ranges. |
+| Linux personality values | [linux](linux/mrml.toml) owns completed process termination metadata. The Linux loader and guest runtime remain planned. |
 | Portable Windows-facing core | [core](core/mrml.toml) owns named imports, guest-local console state and exit semantics. Its Rust tests and reference fixture live beside the core. |
 | Offline PE inspection and import planning | [pe](pe/mrml.toml) owns the console profile and import rules. [Inspect the fixture](../../docs/WINE_PE_INSPECTION.md). |
 | Windows ABI and API families | The [x64 console adapter](core/src/x64/mod.rs) translates checked callee frames into guest-local typed operations. [ABI and replay](../../docs/WINE_X64_CALL_ADAPTER.md). |

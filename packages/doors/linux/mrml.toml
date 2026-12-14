@@ -1,0 +1,31 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.library.doors-linux"
+kind = "library"
+name = "mrml-doors-linux"
+profile = "library"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_doors_linux"
+
+[rust]
+crate_name = "mrml_doors_linux"
+crate_type = "lib"
+source = "packages/doors/linux/src/lib.rs"

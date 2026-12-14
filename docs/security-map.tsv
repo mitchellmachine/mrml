@@ -30,6 +30,8 @@ folder	+	packages/doors/common/src
 folder	+	packages/doors/core/src
 folder	+	packages/doors/core/src/x64
 folder	+	packages/doors/core/fixtures
+folder	+	packages/doors/linux/src
+folder	+	packages/doors/linux/fixtures
 folder	+	packages/doors/pe/src
 folder	+	packages/doors/pe/src/tests
 folder	+	packages/doors/pe/fixtures
@@ -93,6 +95,7 @@ path	packages/libraries/linux	Runtime and host adapters
 path	packages/libraries/windows	Runtime and host adapters
 path	packages/doors/common/src	Runtime and host adapters
 path	packages/doors/core/src	Runtime and host adapters
+path	packages/doors/linux/src	Runtime and host adapters
 path	packages/doors/pe/src	Runtime and host adapters
 path	packages/doors/result/src	Runtime and host adapters
 path	packages/libraries/task-ipc	Runtime and host adapters
@@ -180,6 +183,7 @@ path	packages/system/kernel/src/microvm_projection/tests	Test fixtures
 path	packages/system/vmm/kvm/src/native/tests	Test fixtures
 path	packages/system/vmm/whp/src/native/tests	Test fixtures
 path	packages/doors/core/fixtures	Test fixtures
+path	packages/doors/linux/fixtures	Test fixtures
 path	packages/doors/pe/fixtures	Test fixtures
 path	packages/doors/pe/src/tests	Test fixtures
 path	packages/doors/result/fixtures	Test fixtures
