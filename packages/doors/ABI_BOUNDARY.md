@@ -223,6 +223,21 @@ length, which can include bytes from previous operations. Normal process
 exit remains a separate eight-bit status carried by LinuxTermination.
 [POSIX write](https://pubs.opengroup.org/onlinepubs/9799919799/functions/write.html) · [Linux v6.12 ssize_t definition](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/posix_types.h)
 
+### First-console admission evidence
+
+For the single-write fixture, record the exact expected output bytes and
+normal exit code alongside the chosen immutable image. The rows below
+distinguish source evidence from what an installed owner must establish
+for that same launch.
+
+| Boundary | Reviewed evidence | Required owner evidence |
+| --- | --- | --- |
+| Image | The compiler's [ELF image type](../compiler/core/src/linker.rs#L8349) exposes emitted bytes. The existing [kernel executable verifier](../system/kernel/src/artifact.rs#L181) validates PE. The [auxiliary fixture](linux/fixtures/auxiliary_vector.rs) statically checks the optional 56-byte program-header entry width and ordinary count as a pair. | An ELF admission owner must verify the selected image's identity and generation, validate its file and loadable segment extents and permissions, and lend those exact immutable bytes. |
+| Entry and stack | [Common layout](common/src/launch_layout.rs) describes image, entry, and stack ranges. The hosted [launch plan](result/src/launch_plan.rs) checks containment, nonoverlap, and proposed permissions. The [startup layout](linux/fixtures/startup_layout.rs) and [borrowed view](linux/fixtures/startup_view.rs) statically check the aligned relative entry prefix and contiguous blocks. | The launcher must bind the entry, installed permissions, actual stack and startup backing, and complete auxiliary data to the admitted image and endpoint. |
+| Stdout | The [descriptor fixture](linux/fixtures/descriptor_number.rs) statically checks the four-byte selector and stdout value 1. | The launch owner must bind descriptor 1 to the same launch's bounded sink and retain that binding with the active endpoint. |
+| Write result | The optional [write-count fixture](linux/fixtures/write_byte_count.rs) statically checks the eight-byte count and exact scalar values. [Common's append helper](common/src/console_bytes.rs) returns the occupied prefix after appending. | Before ingress closes, the output owner must authenticate the delivery and verify the expected bytes and that the reported count agrees with the bytes accepted for this write, within the request and sink limits. |
+| Exit and release | The [termination fixture](linux/fixtures/termination.rs) statically distinguishes an eight-bit normal status from signal, stop, and continuation. | Authenticate the expected terminal event before closing ingress. Publish the bytes and status only after the backend owner confirms teardown and retirement of the exact launch's projection and private backing. [Launcher retirement evidence](../../docs/platform/LAUNCHER_APPLICATION_RESULT_OWNER.md) |
+
 ## Installed owner checklist
 
 1. The application owner must lend the immutable verified image for the
