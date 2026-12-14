@@ -112,6 +112,51 @@ fn reverse_tab_returns_input_to_the_same_terminal() {
 }
 
 #[test]
+fn reader_announces_focus_return_without_replaying_a_line() {
+    use crate::semantics::{Announcement, Reader, event_batch, read_events};
+    use mrml_terminal_probe::{CliShell, PublicLine};
+
+    let mut desktop = Desktop::new(960, 520).unwrap();
+    let mut route = Fixture::default();
+    let mut shell = CliShell::new();
+    let mut reader = Reader::default();
+    let mut check = |revision, view, expected: Option<Announcement>| {
+        let batch = event_batch(&mut reader, view, revision);
+        let mut observed = None;
+        let changed = read_events(&batch, revision, |event| {
+            assert!(observed.replace(event).is_none(), "extra event at {revision}");
+        });
+        assert_eq!(changed, Some(expected.is_some()));
+        assert_eq!(observed, expected);
+    };
+
+    desktop.event(Event::SuperEnter, &mut route).unwrap();
+    let terminal = Some(Announcement::Focus(Control::Terminal, false));
+    check(1, desktop.public_snapshot(Some(&shell)), terminal);
+    for ch in "status".chars() {
+        shell.key(Key::Text(ch));
+    }
+    shell.key(Key::Enter);
+    check(
+        2,
+        desktop.public_snapshot(Some(&shell)),
+        Some(Announcement::Line(PublicLine::Ready)),
+    );
+
+    desktop.event(Event::Tab, &mut route).unwrap();
+    check(
+        3,
+        desktop.public_snapshot(Some(&shell)),
+        Some(Announcement::Focus(Control::CloseTerminal, false)),
+    );
+    desktop.event(Event::Previous, &mut route).unwrap();
+    let returned = desktop.public_snapshot(Some(&shell));
+    assert!(returned.history().eq([PublicLine::Ready]));
+    check(4, returned, terminal);
+    check(5, returned, None);
+}
+
+#[test]
 fn touch_taps_and_cancellation_never_create_a_mouse_cursor() {
     let mut shell = Desktop::new(480, 280).unwrap();
     let mut fixture = Fixture::default();
