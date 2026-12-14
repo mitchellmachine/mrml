@@ -69,6 +69,26 @@ hosted drain fixture verifies that the report clears only the transport drain
 flag after an acknowledged drain. The retained packet and outstanding updater
 reply stay pending across repeated reads.
 
+### Reused operator configuration
+
+Keep the selected activation in the collector even when successive
+activations have identical visible configuration. The hosted presentation
+fixture `packet_readout_uses_current_activation_with_identical_visible_configuration`
+shows an old `ready-to-return` line retained as history. When the old
+observation is the only one available for the successor's selection, the
+current report is `unavailable`. Once the successor has its own observation,
+the report uses that snapshot. Its final updater reply can already be
+published while its packet phase is still `awaiting-launcher-confirmation`.
+Only the successor's own matching confirmation permits its owner to record
+`ready-to-return`.
+
+After both activations have confirmed, the two lines can be identical. The
+collector keeps their provenance before formatting and never reuses
+display text as a selection key. A displayed phase is observational.
+Returning the adapter and confirming withdrawal remain separate operations
+of the owning components.
+
+
 ## Launcher handoff
 
 Expose one scoped read from the supervisor's current installed activation

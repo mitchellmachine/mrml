@@ -395,6 +395,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packet_readout_uses_current_activation_with_identical_visible_configuration() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Activation {
+            Earlier,
+            Successor,
+        }
+
+        struct Observation {
+            configuration: &'static str,
+            activation: Activation,
+            snapshot: PacketLifecycleSnapshot,
+        }
+
+        // The hosted collector already knows which activation it selected.
+        // Only the matched snapshot reaches the formatter.
+        let report = |selected, owner: Option<&Observation>| {
+            PacketLifecycleSnapshotReport::from_observation(
+                owner
+                    .filter(|owner| owner.activation == selected)
+                    .map(|owner| owner.snapshot),
+            )
+        };
+
+        let earlier = Observation {
+            configuration: "packet route",
+            activation: Activation::Earlier,
+            snapshot: PacketLifecycleSnapshot {
+                lifecycle: PacketLifecycle::ReadyToReturn,
+                transport_drain_pending: false,
+                updater_retirement_reply_pending: false,
+            },
+        };
+        let mut successor = Observation {
+            configuration: "packet route",
+            activation: Activation::Successor,
+            snapshot: PacketLifecycleSnapshot {
+                lifecycle: PacketLifecycle::AwaitingReleaseConfirmation,
+                transport_drain_pending: false,
+                updater_retirement_reply_pending: false,
+            },
+        };
+        assert_eq!(earlier.configuration, successor.configuration);
+
+        let historical = report(Activation::Earlier, Some(&earlier));
+        assert_eq!(
+            report(Activation::Successor, Some(&earlier)).to_string(),
+            "phase=unavailable pending_delivery=unknown transport_drain_pending=unknown updater_retirement_reply_pending=unknown",
+        );
+        assert_eq!(
+            report(Activation::Successor, Some(&successor)).to_string(),
+            "phase=awaiting-launcher-confirmation pending_delivery=false transport_drain_pending=false updater_retirement_reply_pending=false",
+        );
+        assert_eq!(
+            historical.to_string(),
+            "phase=ready-to-return pending_delivery=false transport_drain_pending=false updater_retirement_reply_pending=false",
+        );
+
+        // The successor's own confirmation changes its recorded phase.
+        successor.snapshot.lifecycle = PacketLifecycle::ReadyToReturn;
+        assert_eq!(report(Activation::Successor, Some(&successor)), historical);
+        assert_eq!(
+            report(Activation::Earlier, Some(&successor)),
+            report(Activation::Earlier, None),
+        );
+    }
+
     fn id(n: u64) -> NonZeroU64 {
         NonZeroU64::new(n).unwrap()
     }
