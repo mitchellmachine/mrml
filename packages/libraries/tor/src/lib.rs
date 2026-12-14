@@ -14,9 +14,10 @@
 //! and the stream into [OutboundStream::retire_with], then poll
 //! [RetiringStream::poll_complete]. Peer EOF can end reads before retirement.
 //! Report confirmed close only after retirement is ready, even if the original
-//! request deadline elapsed during teardown. An unavailable Tor owner means
-//! the connection is unavailable. The Network update lease remains specific to
-//! the updater.
+//! request deadline elapsed during teardown. [OutboundStream::status] reports
+//! the last observed stream phase without driving I/O or retirement. Before a
+//! stream exists, allocation reports owner availability. The Network update
+//! lease remains specific to the updater.
 //!
 //! Build the destination with [Destination::with_exit_address_family] to opt
 //! into a DNS address-family policy. Use that same destination for the slot
@@ -40,5 +41,5 @@ pub use admission::{OwnerAdmission, OwnerCircuit, ScopedCircuitTransport};
 pub use consumer::{ConsumerSlot, OwnedCircuit};
 pub use stream::{
     CircuitTransport, Connect, Destination, Error, ExitAddressFamily, Isolation, OutboundStream,
-    RetiringStream,
+    RetiringStream, StreamStatus,
 };

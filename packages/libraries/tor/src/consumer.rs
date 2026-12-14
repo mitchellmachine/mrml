@@ -339,6 +339,70 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn stream_status_observes_lifecycle_without_driving_the_owner() {
+        use crate::StreamStatus;
+        use core::num::NonZeroU16;
+
+        let request = Connect {
+            destination: Destination::new("offline.example", NonZeroU16::MIN).unwrap(),
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 5,
+        };
+        for fail_drain in [false, true] {
+            let slot = ConsumerSlot::new(request.destination, request.isolation);
+            assert!(matches!(
+                slot.connect(request, |_| Err::<FixtureOwner<'_>, _>(Error::Unavailable)),
+                Err(Error::Unavailable)
+            ));
+
+            let now = Cell::new(1);
+            let fence_calls = Cell::new(0);
+            let drain_calls = Cell::new(0);
+            let drain_error = Cell::new(fail_drain);
+            let mut stream = slot
+                .connect(request, |request| {
+                    Ok(FixtureOwner {
+                        owner_scope: None,
+                        request,
+                        now: &now,
+                        connected: false,
+                        fenced: false,
+                        reply: Reply::Pending,
+                        fence_calls: &fence_calls,
+                        drain_error: &drain_error,
+                        drain_calls: &drain_calls,
+                    })
+                })
+                .unwrap();
+            assert_eq!(stream.status(), StreamStatus::Opening);
+            assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+            assert_eq!(stream.status(), StreamStatus::Opening);
+            assert_eq!(stream.status(), StreamStatus::Opening);
+            assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+            assert_eq!(stream.status(), StreamStatus::Open);
+            assert_eq!(fence_calls.get(), 0);
+
+            stream.cancel();
+            assert_eq!(stream.status(), StreamStatus::Draining);
+            assert_eq!(drain_calls.get(), 0);
+            assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+            assert_eq!(stream.status(), StreamStatus::Draining);
+            assert_eq!(stream.status(), StreamStatus::Draining);
+            assert_eq!(drain_calls.get(), 1);
+            let (result, status) = if fail_drain {
+                (Err(Error::Transport), StreamStatus::DrainFailed)
+            } else {
+                (Ok(Poll::Ready(())), StreamStatus::Retired)
+            };
+            assert_eq!(stream.poll_retire(), result);
+            assert_eq!(stream.status(), status);
+            assert_eq!(stream.status(), status);
+            assert_eq!(fence_calls.get(), 1);
+            assert_eq!(drain_calls.get(), 2);
+        }
+    }
+
+    #[test]
     fn pending_reply_keeps_the_slot_until_authenticated_close() {
         use core::num::{NonZeroU16, NonZeroU64};
 

@@ -230,6 +230,21 @@ enum Phase {
     Lost,
 }
 
+/// A snapshot of a stream after the caller has obtained a circuit owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamStatus {
+    /// The caller still has to drive the opening exchange.
+    Opening,
+    /// The opening exchange succeeded and stream I/O can be polled.
+    Open,
+    /// Application I/O is fenced and owner drain has yet to be confirmed.
+    Draining,
+    /// The owner confirmed drain.
+    Retired,
+    /// The owner failed to confirm drain and its consumer slot cannot be reused.
+    DrainFailed,
+}
+
 /// One outbound stream consumes one admitted circuit. The application owns
 /// TLS, HTTP and retry policy. The core has no dial or fallback path.
 pub struct OutboundStream<'a, T: CircuitTransport> {
@@ -284,6 +299,19 @@ impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
             body: [0; RELAY_BODY_LEN],
             unread: 0..0,
             eof: false,
+        }
+    }
+
+    /// Observe the last locally established state without polling the owner,
+    /// checking the clock, or consuming an event. The caller handles owner
+    /// availability before it has a stream to observe.
+    pub fn status(&self) -> StreamStatus {
+        match self.phase {
+            Phase::Fresh | Phase::SendBegin | Phase::WaitConnected => StreamStatus::Opening,
+            Phase::Open => StreamStatus::Open,
+            Phase::Fenced => StreamStatus::Draining,
+            Phase::Retired => StreamStatus::Retired,
+            Phase::Lost => StreamStatus::DrainFailed,
         }
     }
 
