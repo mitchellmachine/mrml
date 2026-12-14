@@ -205,6 +205,12 @@ impl DnsReply {
         self.discovery_expires_at
     }
 
+    pub(crate) fn stamp_discovery_receipt(&mut self, received: core::time::Duration) {
+        self.discovery_expires_at = self.minimum_positive_ttl.map(|ttl| {
+            received.saturating_add(core::time::Duration::from_secs(u64::from(ttl)))
+        });
+    }
+
     fn limit_ttl(&mut self, ttl: Option<u32>) {
         self.minimum_ttl = min_ttl(self.minimum_ttl, ttl);
     }

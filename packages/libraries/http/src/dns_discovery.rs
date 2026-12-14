@@ -247,14 +247,16 @@ where
             return Err(DnsError::DiscoveryCancelled);
         }
         let mut reply = query(question)?;
+        if let Some(received) = elapsed() {
+            reply.stamp_discovery_receipt(received);
+        }
         if question.record_type != RecordType::Https {
             return Ok(DiscoveryAnswer::Reply(reply));
         }
         // All observations are on this request's owner-local clock. A
         // zero-TTL answer can be used in this one call, without extending
         // a positive lifetime already observed for another hop.
-        if let Some((received, ttl)) = elapsed().zip(reply.minimum_positive_ttl) {
-            let expiry = received.saturating_add(Duration::from_secs(u64::from(ttl)));
+        if let Some(expiry) = reply.discovery_expires_at() {
             expires_at = Some(expires_at.map_or(expiry, |previous| previous.min(expiry)));
         }
 
@@ -392,6 +394,22 @@ mod tests {
         };
         assert_eq!(reply.discovery_expires_at(), Some(Duration::from_secs(5)));
         assert_eq!(reply.canonical_name(), &DnsName::parse("final.example").unwrap());
+    }
+
+    #[test]
+    fn address_reply_uses_the_bounded_worker_receipt_time() {
+        let mut question = DnsQuestion::new("edge.example", RecordType::A).unwrap();
+        let observation = find_answer(
+            &mut question,
+            &AtomicBool::new(false),
+            || Some(Duration::from_secs(2)),
+            &|q| Ok(answer_with_ttl(q, &[&[192, 0, 2, 9]], 1)),
+        )
+        .unwrap();
+        let DiscoveryAnswer::Reply(reply) = observation else {
+            panic!("expected address reply");
+        };
+        assert_eq!(reply.discovery_expires_at(), Some(Duration::from_secs(3)));
     }
 
     #[test]

@@ -368,12 +368,6 @@ struct AddressAnswer {
     expires: Option<Duration>,
 }
 
-/// DNS TTL zero permits use within the current transaction and no reuse.
-fn single_operation_expiry(now: Duration, ttl: Option<u32>) -> Option<Duration> {
-    ttl.filter(|ttl| *ttl > 0)
-        .map(|ttl| now.saturating_add(Duration::from_secs(u64::from(ttl))))
-}
-
 struct Target {
     name: DnsName,
     answers: [Option<AddressAnswer>; 2],
@@ -396,6 +390,13 @@ struct Candidate {
     endpoint: SocketAddr,
     transport: DirectTransport,
     require_alpn: bool,
+    address_expires: Option<Duration>,
+}
+
+impl Candidate {
+    fn address_is_current(self, now: Duration) -> bool {
+        self.address_expires.is_none_or(|expiry| now < expiry)
+    }
 }
 
 struct Plan {
@@ -474,7 +475,7 @@ impl Plan {
         self.targets[target].answered[family] = true;
         let Ok(reply) = result else { return Ok(()) };
         let mut addresses = Vector::new();
-        let expires = single_operation_expiry(now, reply.minimum_ttl());
+        let expires = reply.discovery_expires_at();
         for record in reply.records() {
             match record {
                 DnsRecord::A(ip) => push_address(&mut addresses, ip.into())?,
@@ -482,7 +483,7 @@ impl Plan {
                 DnsRecord::Https(_) => return Err(HappyEyeballsError::Discovery),
             }
         }
-        if !addresses.is_empty() {
+        if !addresses.is_empty() && expires.is_none_or(|expiry| now < expiry) {
             self.first_address.get_or_insert(now);
         }
         self.targets[target].answers[family] = Some(AddressAnswer { addresses, expires });
@@ -659,7 +660,11 @@ impl Plan {
                 // eligible candidate lacks that information. This keeps the order
                 // transitive and avoids promoting a partially observed path.
                 let mut sources_complete = true;
-                for ip in addresses(0).iter().chain(addresses(1).iter()).copied() {
+                let addresses_with_expiry = (0..2).flat_map(|family| {
+                    let expiry = target.answers[family].as_ref().and_then(|answer| answer.expires);
+                    addresses(family).iter().copied().map(move |ip| (ip, expiry))
+                });
+                for (ip, address_expires) in addresses_with_expiry {
                     if !ready(ip) {
                         continue;
                     }
@@ -682,6 +687,7 @@ impl Plan {
                             endpoint,
                             transport,
                             require_alpn: service.require_alpn,
+                            address_expires,
                         };
                         let source =
                             selected_source(candidate).and_then(|source| source.for_family(ip));
@@ -1021,7 +1027,10 @@ fn connect<R: DirectRoutePolicy>(
                                     let budget = budget.capped(Duration::from_secs(3));
                                     let output = answer_tx.clone();
                                     let worker = spawn_joinable(move || {
-                                        let answer = resolver.query_bounded(&question, budget);
+                                        let answer = resolver.query_bounded(&question, budget.clone()).map(|mut reply| {
+                                            reply.stamp_discovery_receipt(budget.elapsed());
+                                            reply
+                                        });
                                         let _ = output.try_send((index, family, answer));
                                     })
                                     .map_err(|_| HappyEyeballsError::Worker)?;
@@ -1136,6 +1145,10 @@ fn connect<R: DirectRoutePolicy>(
                 if !plan.https_current(started_at) {
                     break;
                 }
+                if !candidate.address_is_current(started_at) {
+                    next = next_ready(&plan, route);
+                    continue;
+                }
                 let serial = plan.attempts_started;
                 let tx = attempt_tx.clone();
                 let host =
@@ -1186,6 +1199,32 @@ fn connect<R: DirectRoutePolicy>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn elapsed_address_ttl_retires_only_unstarted_candidates() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), false, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        plan.targets[0].answers[1] = Some(AddressAnswer {
+            addresses: [Ipv4Addr::new(192, 0, 2, 1).into(), Ipv4Addr::new(192, 0, 2, 2).into()]
+                .into(),
+            expires: Some(Duration::from_secs(3)),
+        });
+        let mut service = without_https(1, 443, 0);
+        service.hints[1].push(Ipv4Addr::new(192, 0, 2, 3).into());
+        plan.services.push(service);
+
+        let before = Duration::from_millis(2999);
+        let expiry = Duration::from_secs(3);
+        let first = plan.next(before, |_| None, |_| true).unwrap();
+        plan.examine(first).unwrap();
+        plan.record_start(first, 1);
+        let waiting = plan.next(before, |_| None, |_| true).unwrap();
+        assert!(waiting.address_is_current(before));
+        assert!(!waiting.address_is_current(expiry));
+        assert!(plan.next(expiry, |_| None, |_| true).is_none());
+        assert_eq!(plan.attempts_started, 1);
+    }
+
     #[test]
     fn skipped_candidates_leave_the_admitted_start_budget_available() {
         let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
