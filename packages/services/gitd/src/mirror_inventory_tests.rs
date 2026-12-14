@@ -1,4 +1,5 @@
-use super::{parse_snapshot_inventory, snapshot_statement_for_digest};
+use super::snapshot_statement_for_digest;
+use crate::parse_snapshot_inventory;
 use mrml_git_core::{ObjectFormat, ObjectId};
 
 #[test]

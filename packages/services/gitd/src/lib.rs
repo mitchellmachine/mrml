@@ -16,9 +16,14 @@ mod http3_workers;
 mod identity;
 mod listener;
 mod mirror_commit_policy;
+mod mirror_inventory;
+pub use mirror_inventory::{
+    ExpectedSnapshotTransition, RefChange, RefCounts, RefDelta, SnapshotComparison,
+    SnapshotComparisonError, SnapshotInventory, compare_snapshot_inventories, parse_snapshot_inventory,
+};
 mod mirror_read;
 pub use mirror_commit_policy::{MIRROR_FRONTIER_FILE, verify_mirror_commit_transition};
-pub use mirror_read::{check_configured_mirror, check_snapshot_ref_inventory, mirror_status, parse_snapshot_inventory, snapshot_statement_for_digest, validate_configured_mirror, verify_snapshot_statement};
+pub use mirror_read::{check_configured_mirror, check_snapshot_ref_inventory, mirror_status, snapshot_statement_for_digest, validate_configured_mirror, verify_snapshot_statement};
 mod production_receive;
 mod startup;
 mod tcp_admission;

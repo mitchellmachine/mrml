@@ -121,6 +121,25 @@ snapshot and its existing publisher signature. Empty input or a filter that
 drops HEAD cannot describe an admissible mirror. A ref report supplies no
 evidence about storage ownership or capacity.
 
+### Comparing two supplied inventories
+
+The read-only Rust API `compare_snapshot_inventories` accepts two canonical
+snapshot inventories and the exact expected repository, object format and
+ordered, nonzero generations. Each inventory includes its own symbolic HEAD.
+The report counts added, moved, removed and unchanged refs. Changed rows are
+ordered by literal ref name. A move means the exact object ID changed. The two
+symbolic HEADs are reported separately, so a HEAD-only change can have no
+changed ref rows. The parser limits each input to 1 MiB of ref rows. The
+combined input row count bounds both the counts and the output.
+
+An unchanged inventory gives an empty change list. An empty inventory or an
+inventory missing its symbolic HEAD branch fails validation. Empty and
+unchanged results do not supply object reachability or pack work estimates.
+The comparison uses only supplied identities and bytes. Publication still
+requires the authenticated publisher statement, the existing commit policy
+where configured, and independent storage-owner evidence for the exact
+export, generation and reservation.
+
 Mirror ingestion takes local signed snapshot artifacts. A scoped HTTPS
 credential authenticates to a Git server. Network authorization and snapshot
 provenance are independent. Keep any future Tor-scoped acquisition outside

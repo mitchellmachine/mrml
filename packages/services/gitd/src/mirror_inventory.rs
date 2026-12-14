@@ -1,0 +1,293 @@
+//! Read-only comparison of supplied snapshot inventories.
+
+use mrml_git::FullRefName;
+use mrml_git_core::{ObjectFormat, ObjectId};
+use mrml_gitd_edge::RepositoryIdentity;
+use std::cmp::Ordering;
+
+const MAX_INVENTORY_BYTES: usize = 1024 * 1024;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Inventory bytes and the snapshot identity supplied with them.
+#[derive(Clone, Copy)]
+pub struct SnapshotInventory<'a> {
+    pub repository: &'a RepositoryIdentity,
+    pub format: ObjectFormat,
+    pub generation: u64,
+    pub refs: &'a str,
+    pub head: &'a str,
+}
+
+/// The exact repository, format and generations the caller expects to compare.
+#[derive(Clone, Copy)]
+pub struct ExpectedSnapshotTransition<'a> {
+    pub repository: &'a RepositoryIdentity,
+    pub format: ObjectFormat,
+    pub previous: u64,
+    pub candidate: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SnapshotComparisonError {
+    ScopeMismatch,
+    GenerationMismatch,
+    InvalidPreviousInventory,
+    InvalidCandidateInventory,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RefChange {
+    Added(ObjectId),
+    Moved { previous: ObjectId, candidate: ObjectId },
+    Removed(ObjectId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RefDelta {
+    pub name: FullRefName,
+    pub change: RefChange,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RefCounts {
+    pub added: usize,
+    pub moved: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SnapshotComparison {
+    pub previous_head: FullRefName,
+    pub candidate_head: FullRefName,
+    pub counts: RefCounts,
+    /// Changed refs in ascending literal name order.
+    pub changes: Vec<RefDelta>,
+}
+
+/// Describes two caller-supplied inventories without authenticating them or opening a repository.
+///
+/// Counts and rows are bounded by the sum of the two parser-bounded inventories.
+/// Ref moves mean a different exact object ID, regardless of object reachability.
+pub fn compare_snapshot_inventories(
+    expected: ExpectedSnapshotTransition<'_>,
+    previous: SnapshotInventory<'_>,
+    candidate: SnapshotInventory<'_>,
+) -> std::result::Result<SnapshotComparison, SnapshotComparisonError> {
+    for snapshot in [previous, candidate] {
+        if snapshot.repository != expected.repository || snapshot.format != expected.format {
+            return Err(SnapshotComparisonError::ScopeMismatch);
+        }
+    }
+    if expected.previous == 0 || expected.previous >= expected.candidate
+        || previous.generation != expected.previous || candidate.generation != expected.candidate
+    {
+        return Err(SnapshotComparisonError::GenerationMismatch);
+    }
+
+    let (previous_head, previous_refs) =
+        parse_snapshot_inventory(expected.format, previous.refs, previous.head)
+            .map_err(|_| SnapshotComparisonError::InvalidPreviousInventory)?;
+    let (candidate_head, candidate_refs) =
+        parse_snapshot_inventory(expected.format, candidate.refs, candidate.head)
+            .map_err(|_| SnapshotComparisonError::InvalidCandidateInventory)?;
+
+    let mut previous = previous_refs.into_iter().peekable();
+    let mut candidate = candidate_refs.into_iter().peekable();
+    let mut counts = RefCounts::default();
+    let mut changes = Vec::new();
+    loop {
+        let order = match (previous.peek(), candidate.peek()) {
+            (Some((old, _)), Some((new, _))) => old.as_str().cmp(new.as_str()),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+        let (name, change) = match order {
+            Ordering::Less => {
+                let (name, id) = previous.next().expect("previous ref was present");
+                counts.removed += 1;
+                (name, RefChange::Removed(id))
+            }
+            Ordering::Greater => {
+                let (name, id) = candidate.next().expect("candidate ref was present");
+                counts.added += 1;
+                (name, RefChange::Added(id))
+            }
+            Ordering::Equal => {
+                let (name, previous) = previous.next().expect("previous ref was present");
+                let (_, candidate) = candidate.next().expect("candidate ref was present");
+                if previous == candidate {
+                    counts.unchanged += 1;
+                    continue;
+                }
+                counts.moved += 1;
+                (name, RefChange::Moved { previous, candidate })
+            }
+        };
+        changes.push(RefDelta { name, change });
+    }
+    Ok(SnapshotComparison { previous_head, candidate_head, counts, changes })
+}
+
+/// Parses the canonical source inventory carried by a snapshot statement.
+pub fn parse_snapshot_inventory(
+    format: ObjectFormat,
+    refs: &str,
+    head: &str,
+) -> Result<(FullRefName, Vec<(FullRefName, ObjectId)>)> {
+    let head = head.strip_suffix('\n').ok_or("missing HEAD line ending")?;
+    let head = FullRefName::parse(head).map_err(|_| "invalid symbolic HEAD")?;
+    if !head.as_str().starts_with("refs/heads/") {
+        return Err("HEAD must name a branch".into());
+    }
+    if refs.len() > MAX_INVENTORY_BYTES || !refs.ends_with('\n') || refs.contains('\r') {
+        return Err("mirror refs must have bounded canonical LF rows".into());
+    }
+    let mut inventory = Vec::new();
+    let mut previous = "";
+    for line in refs.lines() {
+        let (name, hex) = line.split_once(' ').ok_or("invalid ref row")?;
+        let reference = FullRefName::parse(name).map_err(|_| "invalid ref name")?;
+        if name <= previous || name.starts_with("refs/replace/") {
+            return Err("refs must be sorted, distinct and exclude replacements".into());
+        }
+        previous = name;
+        let id = ObjectId::parse_for(format, hex)
+            .filter(|id| !id.is_zero())
+            .ok_or("invalid mirror ref object ID")?;
+        if id.to_hex().as_str() != hex {
+            return Err("noncanonical mirror ref object ID".into());
+        }
+        inventory.push((reference, id));
+    }
+    if !inventory.iter().any(|(reference, _)| *reference == head) {
+        return Err("invalid snapshot branch inventory".into());
+    }
+    Ok((head, inventory))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAIN: &str = "refs/heads/main\n";
+
+    fn object(format: ObjectFormat, byte: u8) -> ObjectId {
+        ObjectId::from_bytes(format, &[byte; 32][..format.hash_len()]).unwrap()
+    }
+
+    fn expected(repository: &RepositoryIdentity, format: ObjectFormat) -> ExpectedSnapshotTransition<'_> {
+        ExpectedSnapshotTransition { repository, format, previous: 7, candidate: 9 }
+    }
+
+    fn inventory<'a>(
+        transition: ExpectedSnapshotTransition<'a>, generation: u64, refs: &'a str, head: &'a str,
+    ) -> SnapshotInventory<'a> {
+        SnapshotInventory { repository: transition.repository, format: transition.format, generation, refs, head }
+    }
+
+    #[test]
+    fn reports_exact_changes_in_ref_name_order_in_both_formats() {
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let transition = expected(&repository, format);
+            let next = object(format, 0x11);
+            let main = object(format, 0x22);
+            let old = object(format, 0x33);
+            let tag = object(format, 0x44);
+            let newer_tag = object(format, 0x55);
+            let previous = format!("refs/heads/main {main}\nrefs/heads/old {old}\nrefs/tags/release {tag}\n");
+            let candidate = format!("refs/heads/early {next}\nrefs/heads/main {main}\nrefs/tags/release {newer_tag}\n");
+            let delta = compare_snapshot_inventories(
+                transition,
+                inventory(transition, 7, &previous, MAIN),
+                inventory(transition, 9, &candidate, "refs/heads/early\n"),
+            ).unwrap();
+            assert_eq!(delta.previous_head.as_str(), "refs/heads/main");
+            assert_eq!(delta.candidate_head.as_str(), "refs/heads/early");
+            assert_eq!(delta.counts, RefCounts { added: 1, moved: 1, removed: 1, unchanged: 1 });
+            assert_eq!(
+                delta.changes.iter().map(|row| (row.name.as_str(), &row.change)).collect::<Vec<_>>(),
+                [
+                    ("refs/heads/early", &RefChange::Added(next)),
+                    ("refs/heads/old", &RefChange::Removed(old)),
+                    ("refs/tags/release", &RefChange::Moved { previous: tag, candidate: newer_tag }),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn reports_no_ref_changes_and_keeps_head_observable() {
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        let transition = expected(&repository, ObjectFormat::Sha256);
+        let main = object(transition.format, 0x11);
+        let refs = format!("refs/heads/main {main}\nrefs/heads/other {main}\n");
+        for candidate_head in [MAIN, "refs/heads/other\n"] {
+            let delta = compare_snapshot_inventories(
+                transition,
+                inventory(transition, 7, &refs, MAIN),
+                inventory(transition, 9, &refs, candidate_head),
+            ).unwrap();
+            assert!(delta.changes.is_empty());
+            assert_eq!(delta.counts, RefCounts { unchanged: 2, ..RefCounts::default() });
+            assert_eq!(delta.previous_head.as_str(), "refs/heads/main");
+            assert_eq!(delta.candidate_head.as_str(), candidate_head.trim_end_matches('\n'));
+        }
+    }
+
+    #[test]
+    fn refuses_unexpected_repository_format_and_generations() {
+        use SnapshotComparisonError::{GenerationMismatch, ScopeMismatch};
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        let other = RepositoryIdentity::parse("owner/other").unwrap();
+        let transition = expected(&repository, ObjectFormat::Sha1);
+        let main = object(transition.format, 0x11);
+        let refs = format!("refs/heads/main {main}\n");
+        let previous = inventory(transition, 7, &refs, MAIN);
+        let candidate = inventory(transition, 9, &refs, MAIN);
+        for wrong in [
+            SnapshotInventory { repository: &other, ..candidate },
+            SnapshotInventory { format: ObjectFormat::Sha256, ..candidate },
+        ] {
+            assert_eq!(compare_snapshot_inventories(transition, previous, wrong), Err(ScopeMismatch));
+        }
+        for wrong in [
+            ExpectedSnapshotTransition { previous: 0, ..transition },
+            ExpectedSnapshotTransition { candidate: 7, ..transition },
+            ExpectedSnapshotTransition { previous: 8, ..transition },
+            ExpectedSnapshotTransition { candidate: 10, ..transition },
+        ] {
+            assert_eq!(compare_snapshot_inventories(wrong, previous, candidate), Err(GenerationMismatch));
+        }
+        assert_eq!(compare_snapshot_inventories(transition, candidate, previous), Err(GenerationMismatch));
+    }
+
+    #[test]
+    fn refuses_empty_noncanonical_or_oversized_inventories() {
+        use SnapshotComparisonError::{InvalidCandidateInventory, InvalidPreviousInventory};
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        for (format, other_format) in [(ObjectFormat::Sha1, ObjectFormat::Sha256), (ObjectFormat::Sha256, ObjectFormat::Sha1)] {
+            let transition = expected(&repository, format);
+            let main = object(format, 0x11);
+            let foreign = object(other_format, 0x22);
+            let refs = format!("refs/heads/main {main}\n");
+            let duplicate = format!("{refs}{refs}");
+            let foreign = format!("refs/heads/main {foreign}\n");
+            let oversized = " ".repeat(MAX_INVENTORY_BYTES + 1);
+            let previous = inventory(transition, 7, &refs, MAIN);
+            let candidate = inventory(transition, 9, &refs, MAIN);
+            for invalid in ["", duplicate.as_str(), foreign.as_str(), oversized.as_str()] {
+                assert_eq!(
+                    compare_snapshot_inventories(transition, inventory(transition, 7, invalid, MAIN), candidate),
+                    Err(InvalidPreviousInventory),
+                );
+            }
+            assert_eq!(
+                compare_snapshot_inventories(transition, previous, inventory(transition, 9, &refs, "refs/heads/missing\n")),
+                Err(InvalidCandidateInventory),
+            );
+        }
+    }
+}
