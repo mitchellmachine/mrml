@@ -1858,21 +1858,32 @@ mod bridge {
         assert_eq!(runtime.construction_pending(network), Ok(true));
     }
 
+    enum HostedKernelStartup {
+        Restart,
+        ReplyInboxFull,
+        PacketRetiresFirst,
+    }
+
     #[test]
     fn hosted_kernel_inbox_retires_and_restarts_with_fresh_authority() {
-        exercise_hosted_kernel_startup(false);
+        exercise_hosted_kernel_startup(HostedKernelStartup::Restart);
     }
 
     #[test]
     fn hosted_startup_refuses_packet_port_if_ready_reply_is_not_delivered() {
-        exercise_hosted_kernel_startup(true);
+        exercise_hosted_kernel_startup(HostedKernelStartup::ReplyInboxFull);
     }
 
-    fn exercise_hosted_kernel_startup(fill_reply_inbox: bool) {
+    #[test]
+    fn hosted_kernel_inbox_keeps_adapter_after_packet_retires_before_drain() {
+        exercise_hosted_kernel_startup(HostedKernelStartup::PacketRetiresFirst);
+    }
+
+    fn exercise_hosted_kernel_startup(scenario: HostedKernelStartup) {
         use core::cell::RefCell;
 
         use crate::PacketLifecycleReport;
-        use crate::guest_dispatch::driver::Progress;
+        use crate::guest_dispatch::driver::{DriverError, Progress};
         use crate::guest_dispatch::packet::{
             Delivery as PacketDelivery, InstalledPacketIo, PacketPort, PacketReply, WIRE_VERSION,
         };
@@ -2278,7 +2289,7 @@ mod bridge {
                 expect_reply(1, Status::Refused, BINDING);
             }
             let acquire = frame_for(ACQUIRE_BOUND, 1, 0, binding);
-            if fill_reply_inbox {
+            if matches!(scenario, HostedKernelStartup::ReplyInboxFull) {
                 // Reuse the installed reply capability. Only the real kernel
                 // inbox capacity prevents delivery of the acquire response.
                 let filler = [0xa5];
@@ -2438,28 +2449,65 @@ mod bridge {
                 service.serve_once(),
                 Err(ProjectionError::PacketRetirementPending)
             );
+
+            let packet_retires_first = matches!(scenario, HostedKernelStartup::PacketRetiresFirst);
+            if packet_retires_first {
+                resume(updater);
+                assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Retired));
+                assert!(consumed.borrow().is_none());
+                assert_eq!(
+                    service.lifecycle(),
+                    PacketLifecycle::Stopping {
+                        delivery_pending: false,
+                    }
+                );
+
+                resume(network);
+                post(
+                    launcher,
+                    launcher_control,
+                    &Control::Release.encode(binding),
+                );
+                assert_eq!(
+                    service.serve_once(),
+                    Err(ProjectionError::Driver(DriverError::DrainPending))
+                );
+                assert!(!service.poll_release_completion());
+                assert!(matches!(
+                    runtime.borrow().peek_ipc_shape(launcher),
+                    Err(TaskRuntimeError::InboxEmpty)
+                ));
+                let Err(still_owned) = service.into_retired_io() else {
+                    panic!("packet retirement returned the adapter before stream drain");
+                };
+                service = still_owned;
+            }
+
             inert.ack.set(true);
             post(launcher, launcher_control, &Control::Drain.encode(binding));
             assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Drained)));
             post(updater, updater_control, &frame_for(RETIRE, 3, 0, binding));
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(3, Status::Ready, binding);
-            post(
-                launcher,
-                launcher_control,
-                &Control::Release.encode(binding),
-            );
-            assert_eq!(
-                service.serve_once(),
-                Err(ProjectionError::PacketRetirementPending)
-            );
-            assert!(!service.poll_release_completion());
-            let Err(mut service) = service.into_retired_io() else {
-                panic!("a pending packet released its adapter");
-            };
-            resume(updater);
-            assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Retired));
-            assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+            if !packet_retires_first {
+                post(
+                    launcher,
+                    launcher_control,
+                    &Control::Release.encode(binding),
+                );
+                assert_eq!(
+                    service.serve_once(),
+                    Err(ProjectionError::PacketRetirementPending)
+                );
+                assert!(!service.poll_release_completion());
+                let Err(still_owned) = service.into_retired_io() else {
+                    panic!("a pending packet released its adapter");
+                };
+                service = still_owned;
+                resume(updater);
+                assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Retired));
+                assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+            }
             assert_eq!(
                 service.lifecycle(),
                 PacketLifecycle::Stopping {
