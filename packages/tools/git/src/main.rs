@@ -624,6 +624,7 @@ fn help() {
         "[-C PATH] rev-parse --path-format=absolute|relative --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse --is-inside-work-tree --show-prefix (either order)",
+        "[-C PATH] rev-parse --show-toplevel --show-prefix (either order)",
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
         "[-C PATH] rev-parse --show-object-format[=storage|input|output]",
         "[-C PATH] rev-parse --show-ref-format",
@@ -4049,6 +4050,24 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 println!("{}", format);
             }
             Ok(())
+        }
+        "rev-parse" if matches!(tail, [first, second] if matches!(
+            (first.as_str(), second.as_str()),
+            ("--show-toplevel", "--show-prefix") | ("--show-prefix", "--show-toplevel")
+        )) => {
+            check_worktree_query_environment()?;
+            let (root, prefix) = Repository::worktree_root_and_prefix_at(repository.unwrap_or("."))
+                .map_err(|error| anyhow!("{}", error))?;
+            #[cfg(windows)]
+            let root = root.replace("\\", "/");
+            let (first, second) = if tail[0] == "--show-toplevel" {
+                (&root, &prefix)
+            } else {
+                (&prefix, &root)
+            };
+            let output = mrml_runtime::mrml_format!("{first}\n{second}\n");
+            mrml_runtime::write_stdout(format_args!("{output}"))
+                .map_err(|error| anyhow!("{}", error))
         }
         "rev-parse" if tail.iter().any(|arg| arg == "--abbrev-ref" || arg.starts_with("--abbrev-ref=")) => {
             rev_parse_abbreviated_head(repository, tail)

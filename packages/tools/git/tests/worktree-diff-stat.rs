@@ -2040,6 +2040,7 @@ fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str
 
 enum WorktreeLocationScope {
     All,
+    RootPrefix,
     Predicates,
     GitDir,
     Formats,
@@ -2088,6 +2089,48 @@ fn worktree_location_fixture(
     let linked_nested = linked.join("nested space/café");
     for path in [&primary_nested, &linked_nested] {
         fs::create_dir_all(path).unwrap();
+    }
+
+    if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::RootPrefix) {
+        let before = ref_inventory_snapshot(&scope);
+        for (checkout, nested) in [(&primary, &primary_nested), (&linked, &linked_nested)] {
+            let root = git(checkout, &["rev-parse", "--show-toplevel"]);
+            for (cwd, prefix) in [
+                (checkout, b"\n".as_slice()),
+                (nested, "nested space/café/\n".as_bytes()),
+            ] {
+                for (first, second, expected) in [
+                    ("--show-toplevel", "--show-prefix", [root.as_slice(), prefix].concat()),
+                    ("--show-prefix", "--show-toplevel", [prefix, root.as_slice()].concat()),
+                ] {
+                    let args = ["rev-parse", first, second];
+                    for exe in [stock, native] {
+                        let result = run(exe, cwd, &scope, &args);
+                        assert_eq!(result.status.code(), Some(0), "{format} {args:?}: {result:?}");
+                        assert_eq!(result.stdout, expected, "{format} {args:?} at {cwd:?}");
+                        assert!(result.stderr.is_empty(), "{format} {args:?}: {result:?}");
+                    }
+                }
+            }
+        }
+        for (first, second) in [
+            ("--show-toplevel", "--show-prefix"),
+            ("--show-prefix", "--show-toplevel"),
+        ] {
+            let args = ["rev-parse", first, second];
+            for cwd in [&bare, &primary_git] {
+                let result = run(native, cwd, &scope, &args);
+                assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+            }
+            let result = command(native, &primary, &scope, &args)
+                .env("GIT_COMMON_DIR", &primary_git).output().unwrap();
+            assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 8 root/prefix stock comparisons; 6 empty-output refusals; metadata unchanged");
+        if matches!(test_scope, WorktreeLocationScope::RootPrefix) {
+            return;
+        }
     }
 
     if matches!(
@@ -4003,6 +4046,7 @@ fn main() {
     }
     if let [stock, native, root, mode] = args.as_slice()
         && (mode == "--rev-parse-location" || mode == "--rev-parse-layout-predicates"
+            || mode == "--rev-parse-root-prefix"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
             || mode == "--rev-parse-packed-refs-path"
@@ -4012,7 +4056,9 @@ fn main() {
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            let test_scope = if mode == "--rev-parse-git-dir" {
+            let test_scope = if mode == "--rev-parse-root-prefix" {
+                WorktreeLocationScope::RootPrefix
+            } else if mode == "--rev-parse-git-dir" {
                 WorktreeLocationScope::GitDir
             } else if mode == "--rev-parse-layout-predicates" {
                 WorktreeLocationScope::Predicates

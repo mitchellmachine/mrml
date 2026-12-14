@@ -1008,14 +1008,28 @@ impl Repository {
         Ok(path)
     }
 
+    /// Reports the checkout root and prefix from one admitted worktree.
+    pub fn worktree_root_and_prefix_at(start: &str) -> Result<(Text, Text), RepositoryError> {
+        let (repo, directory) = Self::inspect_worktree_at(start, true)?;
+        if repo.worktree.chars().any(char::is_control) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let prefix = repo.worktree_prefix(&directory)?;
+        Ok((repo.worktree, prefix))
+    }
+
     /// Returns Git's slash-terminated prefix within an admitted worktree.
     pub fn worktree_prefix_at(start: &str) -> Result<Text, RepositoryError> {
         let (repo, directory) = Self::inspect_worktree_at(start, true)?;
-        if directory == repo.worktree {
+        repo.worktree_prefix(&directory)
+    }
+
+    fn worktree_prefix(&self, directory: &str) -> Result<Text, RepositoryError> {
+        if directory == self.worktree.as_str() {
             return Ok(Text::new());
         }
         let separator = |ch| ch == '/' || (cfg!(windows) && ch == '\\');
-        let root = repo.worktree.as_str().trim_end_matches(separator);
+        let root = self.worktree.as_str().trim_end_matches(separator);
         let relative = directory.strip_prefix(root)
             .and_then(|suffix| suffix.strip_prefix(separator))
             .filter(|suffix| !suffix.is_empty() && !suffix.chars().any(char::is_control))

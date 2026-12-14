@@ -441,6 +441,15 @@ unsupported registrations and repository environment overrides before
 printing a line. Stock Git's `false` result outside an ordinary worktree
 and other multi-query invocations are outside this profile.
 
+### Reporting the checkout root and prefix together
+
+Use `mrml-git rev-parse --show-toplevel --show-prefix` to get the absolute
+root and slash-terminated prefix from one lookup of an admitted primary
+or registered linked checkout. Either order is accepted. The two
+LF-terminated lines follow the requested order, and the prefix line is
+empty at the root. The pair follows the same checkout and configuration
+restrictions as the prefix query.
+
 ## Listing cached index entries
 
 From the root of an ordinary primary or registered linked checkout,
