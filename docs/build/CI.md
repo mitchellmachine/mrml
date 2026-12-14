@@ -1,8 +1,11 @@
 # Build and test coverage in CI
 
-The GitHub Actions workflows in `.github/workflows/` use the oracle in
-`rust-toolchain.toml` and check the recorded compiler commit. A workflow in the
-tree is configuration, not evidence that GitHub ran it or that it passed.
+The GitHub Actions workflows in `.github/workflows/` use
+[Oracle 6 r2](../compiler/oracles/ORACLE-0006.md) from the `rustc-cet` fork.
+The installer verifies the r2 manifest and the selected host archive. Setup
+checks the compiler build commit and host triple. The pin in
+`rust-toolchain.toml` serves local Oracle 4 comparisons. The workflow files
+describe the intended jobs. Run results belong to the exact tested revision.
 Jobs use `ubuntu-latest` and `windows-latest`. The Set up job log records
 the actual image and runner software versions.
 
@@ -28,6 +31,12 @@ external oracles and hardware-specific features are not automatically exercised.
 macOS host support remains planned and is not covered by CI.
 The matrix does not build every experimental feature combination and does not
 prove hardware support, native guest userspace test coverage or release readiness.
+
+A compile-only receipt applies to the recorded inputs, target and flags at the
+completed stage. Metadata emission checks compiler acceptance. Object emission
+covers the stated object, and a recorded link covers its stated link inputs.
+Runtime behavior, boot, hardware support and artifact-profile promotion each
+require their own evidence.
 
 ## Optional hosted supervisor probe
 

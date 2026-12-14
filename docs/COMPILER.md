@@ -1,10 +1,11 @@
 # MRML Rust compiler direction
 
-Production build-tool transition is governed by
-[build/BUILD_SYSTEM.md](build/BUILD_SYSTEM.md). Until an exact artifact profile
-satisfies its readiness gate, production artifacts use pinned upstream Rust.
-Experimental `mrml-rustc` is explicit, never silently falls back, and does not
-alter this document's compiler-core priorities.
+Ordinary `mrml build` actions use the pinned `rustc` toolchain. Hosted Windows
+and Linux CI selects [Oracle 6 r2](compiler/oracles/ORACLE-0006.md) from the
+`rustc-cet` fork. Experimental `mrml-rustc` requires explicit selection and
+fails without fallback. Its production mode remains unavailable pending the
+[readiness gate](build/BUILD_SYSTEM.md#compiler-modes-and-readiness) for each
+artifact profile.
 
 This document records the durable architectural direction for `mrml-rustc`.
 Implementation status remains grounded in current source, tests, and native

@@ -7,7 +7,7 @@ This document defines architecture and policy rather than duplicating counts.
 
 **Status: PARTIALLY IMPLEMENTED.** `packages/tools/mrml` parses versioned root
 and package-local manifests, validates the declared graph, audits exact unusual
-build inputs, invokes the pinned upstream compiler through native actions,
+build inputs, invokes the pinned `rustc` toolchain through native actions,
 selects host VMM adapters, supports UEFI and CUDA build routing, and creates and
 verifies the canonical signed package and fixed boot `SystemRelease` formats.
 General Store publication, complete image/install workflows, sandboxed build
@@ -15,7 +15,7 @@ workers, and production deployment remain incomplete. See the historical
 [MIGRATION_INVENTORY.md](MIGRATION_INVENTORY.md) for dated migration evidence.
 
 > Until `mrml-rustc` satisfies the defined production-readiness gate, the MRML
-> build tool MUST use upstream Rust tooling for production MRML artifacts.
+> build tool MUST use the pinned `rustc` toolchain for production MRML artifacts.
 
 > Cargo is used only to bootstrap the first-party `mrml` build tool. Once
 > `mrml` exists, every normal repository component is built through `mrml`.
@@ -43,7 +43,7 @@ key paths. Publisher, Store-metadata, release, and OS-root key roles remain
 separate.
 
 ```text
-source -> mrml build -> pinned upstream rustc -> linked artifact
+source -> mrml build -> pinned rustc -> linked artifact
   -> ABI/security/build metadata -> mrml package -> exact package digest
   -> isolated mrml sign -> PackageStore / mrml release
   -> mrml image -> SystemImage / installation media
@@ -94,11 +94,14 @@ runtime/package edge the same relationship.
 
 ## Compiler modes and readiness
 
-Compiler selection is explicit: `UpstreamRustc`, `MrmlRustcExperimental`, or
-`MrmlRustcProduction`. Initially production defaults to a pinned upstream
-rustc/Cargo. Experimental `mrml-rustc` remains concurrent for differential,
-oracle, conformance, probe, and explicit development builds. Production mode is
-unavailable until the exact artifact-profile gate passes.
+The compiler modes are `UpstreamRustc`, `MrmlRustcExperimental`, and
+`MrmlRustcProduction`. `UpstreamRustc` names the ordinary `rustc` build lane.
+Hosted CI selects [Oracle 6 r2](../compiler/oracles/ORACLE-0006.md), a pinned
+distribution from the `rustc-cet` fork. Its Cargo bootstraps the build frontend,
+and its `rustc` handles ordinary component compilation. Experimental
+`mrml-rustc` is available for explicit development builds, differential
+checks, and conformance probes. Its production mode is unavailable until
+the exact artifact-profile gate passes.
 
 There is no silent fallback. A requested `mrml-rustc` build fails explicitly on
 unsupported semantics instead of rebuilding with rustc. Every artifact/package
@@ -116,11 +119,10 @@ custom compiler and MRML-owned ELF64 or PE32+ serializer.
 NAME -o OUTPUT [--release]` arguments and emit relocatable objects that can be
 passed to the corresponding link command. All build the declared
 compiler driver through the native dependency graph; Linux child execution
-receives the driver's explicit bounded 32 MiB stack requirement. The mode name is mandatory,
-`MrmlRustcProduction` fails as unavailable, and upstream rustc remains the
-production compiler/linker for ordinary `mrml build` actions. This is explicit
-development-tool integration, not satisfaction of the production profile gate
-or permission to fall back. A source parser or module semantic error with
+receives the driver's explicit bounded 32 MiB stack requirement. The mode name
+is mandatory, and `MrmlRustcProduction` fails as unavailable. The experimental
+route remains a development tool. Ordinary `mrml build` actions use
+pinned `rustc` and the target's link tools. A source parser or module semantic error with
 a span reports its input path, line, and character column. The diagnostic
 also includes the original byte offsets.
 
@@ -152,7 +154,7 @@ allows. Self-hosting is evidence, not correctness proof. A compare-compilers mod
 may compare acceptance, behavior, ABI/object/package metadata, boot result, and
 intentional divergence without changing production output.
 
-Production upstream tools are exactly pinned: rustc/Cargo version, target,
+Production Rust tools are pinned by rustc/Cargo version, target,
 LLVM/backend, linker/object tools, and flags. Prefer stable when sufficient;
 otherwise pin one exact dated nightly. Never auto-upgrade release toolchains.
 Upstream rustc does not make its native/unsafe toolchain memory-safe.
@@ -432,7 +434,7 @@ early-boot/TCB graphs.
 
 ```text
 source -> mrml build --profile uefi-bootloader --target x86_64-uefi
-  -> pinned upstream rustc/linker -> PE/COFF BOOTX64.EFI
+  -> pinned rustc/linker -> PE/COFF BOOTX64.EFI
   -> mrml package -> org.mrml.system.bootloader package
   -> EFI/x86_64/BOOTX64.EFI + META manifest/digests/security metadata/signatures
 ```
