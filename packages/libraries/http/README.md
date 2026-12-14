@@ -247,7 +247,11 @@ Changes outside those notifications, including resolver and admission changes,
 remain the owner's responsibility.
 
 The monitor neither selects a source address nor binds sockets to a route or
-resolver. Those bindings still need an existing platform owner. A returned
+resolver. Those bindings still need an existing platform owner. An owner can
+read an existing TCP stream's source and peer or an explicitly bound UDP
+socket's local endpoint through `observe_endpoints`. A wildcard bind leaves
+the concrete source unavailable. Socket readback supplies neither preferred
+routes nor prefix, deprecation, or path type for source ranking. A returned
 response uses the existing transport's application I/O lifetime.
 
 | Area | Hosted behavior |

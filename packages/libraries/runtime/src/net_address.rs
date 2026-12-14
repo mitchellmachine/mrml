@@ -58,6 +58,44 @@ fn literal(address: SocketAddr) -> Result<ResolvedEndpoints, NetError> {
     })
 }
 
+/// A read-only endpoint observation from one live caller-owned socket.
+/// This carries no route or interface binding authority. Prefix length,
+/// deprecation and path type are unavailable from the socket name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SocketEndpointObservation {
+    local: SocketAddr,
+    peer: Option<SocketAddr>,
+}
+
+impl SocketEndpointObservation {
+    pub fn local(self) -> SocketAddr {
+        self.local
+    }
+
+    /// TCP supplies a connected peer. An unconnected UDP bind does not.
+    pub fn peer(self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    /// A concrete local endpoint. A wildcard UDP bind leaves selection to
+    /// the host and cannot provide a datagram source through this API.
+    pub fn concrete_local(self) -> Option<SocketAddr> {
+        let usable = match self.local {
+            SocketAddr::V4(local) => {
+                !local.ip().is_unspecified()
+                    && !local.ip().is_multicast()
+                    && !local.ip().is_broadcast()
+            }
+            SocketAddr::V6(local) => {
+                !local.ip().is_unspecified()
+                    && !local.ip().is_multicast()
+                    && (!local.ip().is_unicast_link_local() || local.scope_id() != 0)
+            }
+        };
+        (usable && self.local.port() != 0).then_some(self.local)
+    }
+}
+
 impl TcpListener {
     pub fn bind_address(address: SocketAddr) -> Result<Self, NetError> {
         match address {
@@ -100,6 +138,18 @@ impl TcpStream {
         Ok(())
     }
 
+    /// Read the local source and peer of this established stream. This does
+    /// not open a probe connection or choose a source for a future attempt.
+    pub fn observe_endpoints(&self) -> Result<SocketEndpointObservation, NetError> {
+        Ok(SocketEndpointObservation {
+            local: self
+                .native
+                .local_ip_address()
+                .ok_or(NetError::InvalidAddress)?,
+            peer: Some(self.peer_ip_address()?),
+        })
+    }
+
     pub fn peer_ip_address(&self) -> Result<SocketAddr, NetError> {
         if let Some(address) = self.native.peer_ipv6() {
             return Ok(SocketAddr::V6(address));
@@ -117,6 +167,17 @@ impl UdpSocket {
                 ipv6: true,
             }),
         }
+    }
+
+    /// Read the exact local bind from this existing unconnected socket.
+    pub fn observe_endpoints(&self) -> Result<SocketEndpointObservation, NetError> {
+        Ok(SocketEndpointObservation {
+            local: self
+                .native
+                .local_ip_address()
+                .ok_or(NetError::InvalidAddress)?,
+            peer: None,
+        })
     }
 
     pub fn receive_address_bounded(
@@ -188,6 +249,73 @@ mod tests {
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn tcp_observation_matches_loopback_source_and_peer() {
+        for bind in [addr("127.0.0.1:0"), addr("[::1]:0")] {
+            let listener = TcpListener::bind_address(bind).unwrap();
+            let mut destination = bind;
+            destination.set_port(listener.local_port().unwrap());
+            let client = TcpStream::connect_address_bounded(
+                destination,
+                IoBudget::new(core::time::Duration::from_secs(2)),
+            )
+            .unwrap();
+            let observation = client.observe_endpoints().unwrap();
+            assert_eq!(observation.peer(), Some(destination));
+            let source = observation.concrete_local().unwrap();
+            assert_eq!(source.ip(), bind.ip());
+            assert_ne!(source.port(), 0);
+            assert_eq!(source, observation.local());
+            let accepted = listener.accept().unwrap();
+            let receipt = accepted.observe_endpoints().unwrap();
+            assert_eq!(receipt.local(), destination);
+            assert_eq!(receipt.peer(), Some(source));
+        }
+    }
+
+    #[test]
+    fn udp_observation_matches_explicit_loopback_bind_seen_by_receiver() {
+        for bind in [addr("127.0.0.1:0"), addr("[::1]:0")] {
+            let sender = UdpSocket::bind_address(bind).unwrap();
+            let receiver = UdpSocket::bind_address(bind).unwrap();
+            let send_bind = sender.observe_endpoints().unwrap();
+            let receive_bind = receiver.observe_endpoints().unwrap();
+            assert_eq!(send_bind.peer(), None);
+            let source = send_bind.concrete_local().unwrap();
+            assert_eq!(source.ip(), bind.ip());
+            assert_eq!(source.port(), sender.local_port().unwrap());
+            let destination = receive_bind.concrete_local().unwrap();
+            assert_eq!(destination.ip(), bind.ip());
+            let budget = IoBudget::new(core::time::Duration::from_secs(2));
+            assert_eq!(
+                sender.send_address_bounded(b"loopback", destination, &budget),
+                Ok(8)
+            );
+            let mut payload = [0; 8];
+            assert_eq!(
+                receiver.receive_address_bounded(&mut payload, &budget),
+                Ok((8, source))
+            );
+            assert_eq!(&payload, b"loopback");
+        }
+    }
+
+    #[test]
+    fn socket_observation_leaves_wildcard_and_unscoped_sources_unavailable() {
+        for local in [
+            addr("0.0.0.0:12345"),
+            addr("[::]:12345"),
+            addr("[fe80::1]:12345"),
+        ] {
+            let observation = SocketEndpointObservation { local, peer: None };
+            assert_eq!(observation.local(), local);
+            assert_eq!(observation.concrete_local(), None);
+        }
+        let local = addr("[fe80::1%17]:12345");
+        let observation = SocketEndpointObservation { local, peer: None };
+        assert_eq!(observation.concrete_local(), Some(local));
     }
 
     #[test]

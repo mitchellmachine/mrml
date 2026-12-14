@@ -228,6 +228,10 @@ impl NativeTcpStream {
             .then_some(stream)
     }
 
+    pub fn local_ip_address(&self) -> Option<SocketAddr> {
+        local_ip_address(self.0)
+    }
+
     pub fn peer_ipv6(&self) -> Option<SocketAddrV6> {
         let mut address = SockAddr6::empty();
         let mut length = size_of::<SockAddr6>() as u32;
@@ -279,6 +283,10 @@ impl NativeUdpSocket {
         local_ipv6(self.0)
     }
 
+    pub fn local_ip_address(&self) -> Option<SocketAddr> {
+        local_ip_address(self.0)
+    }
+
     pub fn receive_from_ipv6(&self, buffer: &mut [u8]) -> Option<(usize, SocketAddrV6)> {
         let mut address = SockAddr6::empty();
         let mut length = size_of::<SockAddr6>() as u32;
@@ -315,13 +323,29 @@ impl NativeUdpSocket {
 }
 
 fn local_ipv6(handle: c_int) -> Option<SocketAddrV6> {
+    match local_ip_address(handle)? {
+        SocketAddr::V6(address) => Some(address),
+        SocketAddr::V4(_) => None,
+    }
+}
+
+fn local_ip_address(handle: c_int) -> Option<SocketAddr> {
     let mut address = SockAddr6::empty();
     let mut length = size_of::<SockAddr6>() as u32;
-    // SAFETY: the caller owns the socket and both output buffers are writable.
+    // SAFETY: the caller owns the socket. The initialized sockaddr storage
+    // and its length stay writable for the native IPv4 or IPv6 output.
     if unsafe { getsockname(handle, address.native_mut(), &mut length) } != 0 {
         return None;
     }
-    address.decode(length as usize)
+    if address.family == AF_INET && length as usize == size_of::<SockAddr>() {
+        // The IPv4 address occupies bytes 4-7, the same offset as flowinfo
+        // in sockaddr_in6. Reading the stored bytes preserves network order.
+        return Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(address.flowinfo.to_ne_bytes()),
+            u16::from_be_bytes(address.port),
+        )));
+    }
+    address.decode(length as usize).map(SocketAddr::V6)
 }
 
 struct Resolved(*mut AddrInfo);
