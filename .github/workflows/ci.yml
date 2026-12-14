@@ -78,6 +78,8 @@ jobs:
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/count-repos" --limited-history-count
           "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/merge-base-repos" --exact-merge-base
+          "$scope/fixture" "$(command -v git)" \
+            "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/tree-peel-repos" --exact-tree-peel
       - if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         run: ./target/debug/mrml test --all --target linux --release --output structured --keep-going
       - run: ./target/debug/mrml build org.mrml.library.tensor --target linux --feature-profile cuda
@@ -134,6 +136,8 @@ jobs:
           & $fixture $stock $native (Join-Path $scope "count-repos") --limited-history-count
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fixture $stock $native (Join-Path $scope "merge-base-repos") --exact-merge-base
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fixture $stock $native (Join-Path $scope "tree-peel-repos") --exact-tree-peel
           exit $LASTEXITCODE
       - if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         env:

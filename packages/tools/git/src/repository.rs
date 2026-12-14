@@ -924,6 +924,38 @@ impl Repository {
         Self::discover_layout(start, true)?.verified_revision(revision)
     }
 
+    /// Resolve a full local object ID to an existing tree, without ref resolution.
+    pub fn verified_exact_tree_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        let id = ObjectId::parse_for(repo.object_format, revision)
+            .ok_or(RepositoryError::InvalidReference)?;
+        repo.storage_names_with_pack_metadata(true, true)?;
+        if repo.physical_ref_records(true)?.iter()
+            .any(|(name, _)| name.starts_with("refs/replace/"))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        repo.fsck_remaining.set(Some(64 * 1024 * 1024));
+
+        // The shared walker verifies each tag's declared target type and
+        // bounds the entire tag chain to 128 object reads.
+        let id = repo.peeled_tag_target(id)?.unwrap_or(id);
+        let object = repo.read_object(id)?;
+        let (id, object) = match object.kind {
+            ObjectKind::Tree => (id, object),
+            ObjectKind::Commit => {
+                let commit = Commit::parse_with_format(&object.contents, repo.object_format)?;
+                (commit.tree, repo.read_object(commit.tree)?)
+            }
+            _ => return Err(RepositoryError::InvalidReference),
+        };
+        if object.kind != ObjectKind::Tree {
+            return Err(RepositoryError::InvalidReference);
+        }
+        parse_tree_with_format(&object.contents, repo.object_format)?;
+        Ok(id)
+    }
+
     /// Resolve and verify the complete object ID before choosing its display prefix.
     pub fn verified_short_revision_at(
         start: &str, revision: &str, minimum: Option<usize>,

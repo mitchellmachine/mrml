@@ -2227,8 +2227,105 @@ fn exact_merge_base_fixture(stock: &Path, native: &Path, root: &Path, format: &s
     println!("{format}: 12 merge-base stock comparisons; 11 refusals; metadata unchanged");
 }
 
+fn exact_tree_peel_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    let linked = scope.join("linked");
+    let incomplete = scope.join("incomplete");
+    let bare = scope.join("bare");
+    for directory in [&primary, &incomplete, &bare] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let git = |cwd: &Path, args: &[&str]| {
+        checked(command(stock, cwd, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    let revision = |name: &str| {
+        String::from_utf8(git(&primary, &["rev-parse", name])).unwrap().trim_end().to_owned()
+    };
+    let object_format = format!("--object-format={format}");
+    for directory in [&primary, &incomplete] {
+        git(directory, &["init", "-q", "-b", "main", &object_format]);
+    }
+    git(&bare, &["init", "-q", "--bare", &object_format]);
+    fs::write(primary.join("tracked"), b"fixture\n").unwrap();
+    git(&primary, &["add", "--", "tracked"]);
+    git(&primary, &["commit", "-qm", "root"]);
+    let commit = revision("HEAD");
+    let tree = revision("HEAD^{tree}");
+    let blob = revision("HEAD:tracked");
+    git(&primary, &["tag", "-a", "-m", "commit tag", "commit-tag", &commit]);
+    git(&primary, &["tag", "-a", "-m", "tree tag", "tree-tag", &tree]);
+    git(&primary, &["tag", "-a", "-m", "blob tag", "blob-tag", &blob]);
+    let commit_tag = revision("refs/tags/commit-tag");
+    let tree_tag = revision("refs/tags/tree-tag");
+    let blob_tag = revision("refs/tags/blob-tag");
+    git(&primary, &["tag", "-a", "-m", "nested tag", "nested-tag", &commit_tag]);
+    let nested = revision("refs/tags/nested-tag");
+    for id in [&commit, &nested] {
+        let object = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+        let path = incomplete.join(&object);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(primary.join(object), path).unwrap();
+    }
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    let before = ref_inventory_snapshot(&scope);
+    let compare = |cwd: &Path, name: &str, suffix: &str, expected: &str| {
+        let selector = format!("{name}{suffix}");
+        let args = ["rev-parse", "--verify", &selector];
+        let reference = run(stock, cwd, &scope, &args);
+        let actual = run(native, cwd, &scope, &args);
+        assert!(reference.status.success() && reference.stderr.is_empty(), "{reference:?}");
+        assert_eq!(reference.stdout, format!("{expected}\n").into_bytes());
+        assert!(actual.status.success() && actual.stderr.is_empty(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, reference.stdout);
+    };
+    for id in [&commit, &tree, &commit_tag, &tree_tag, &nested] {
+        compare(&primary, id, "^{tree}", &tree);
+    }
+    compare(&linked, &nested, "^{tree}", &tree);
+    compare(&primary, &commit, "^{commit}", &commit);
+    compare(&linked, &nested, "^{commit}", &commit);
+
+    let refuse = |cwd: &Path, name: &str, check_stock: bool| {
+        let selector = format!("{name}^{{tree}}");
+        let args = ["rev-parse", "--verify", &selector];
+        if check_stock {
+            let reference = run(stock, cwd, &scope, &args);
+            assert_eq!(reference.status.code(), Some(128), "{reference:?}");
+            assert!(reference.stdout.is_empty() && !reference.stderr.is_empty(), "{reference:?}");
+        }
+        let actual = run(native, cwd, &scope, &args);
+        assert_eq!(actual.status.code(), Some(128), "{format}: {args:?}: {actual:?}");
+        assert!(actual.stdout.is_empty() && !actual.stderr.is_empty(), "{actual:?}");
+    };
+    let absent = "0".repeat(commit.len());
+    for id in [&blob, &blob_tag, &absent] {
+        refuse(&primary, id, true);
+    }
+    for name in ["HEAD", "refs/tags/tree-tag", &commit[..8], "HEAD@{0}", "HEAD:tracked"] {
+        refuse(&primary, name, false);
+    }
+    refuse(&incomplete, &commit, false);
+    refuse(&incomplete, &nested, true);
+    refuse(&bare, &commit, false);
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 8 full-ID peel stock comparisons; 11 refusals; metadata unchanged");
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--exact-tree-peel" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            exact_tree_peel_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--exact-merge-base" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

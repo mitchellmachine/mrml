@@ -468,6 +468,21 @@ The walk uses the existing local object decoder and a cumulative
 relationship. Publication and signer verification require separate
 evidence.
 
+## Verifying a tree from a full local object ID
+
+Use `mrml-git rev-parse --verify FULL-OBJECT-ID^{tree}` in an ordinary
+primary or registered linked checkout. The operand must be a full ID
+in the repository's SHA-1 or SHA-256 format. A tree selects itself, a
+commit selects its root tree, and an annotated tag can lead to either
+through its declared target types. Peeling uses at most 128 object reads
+for the tag chain. The command verifies the selected tree object without
+walking its entries' objects.
+
+On success the command writes the full tree ID followed by LF. Missing
+or wrong-kind objects, incomplete tag chains, abbreviations, ref names
+and longer expressions are refused before stdout. The existing
+`^{commit}` behavior remains available.
+
 ## Finding a unique exact local merge base
 
 Use two full IDs in the repository's SHA-1 or SHA-256 format with
