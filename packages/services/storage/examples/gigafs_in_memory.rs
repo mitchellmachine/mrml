@@ -1,5 +1,7 @@
 //! Uses the exported GigaFS namespace model in memory only.
 
+use core::ops::ControlFlow;
+
 use mrml_storage::{
     GigaFsDepthCounts, GigaFsInventory, GigaFsNestedModel, StorageName, StorageObjectKind, VolumeId,
 };
@@ -31,13 +33,13 @@ fn main() {
     assert_eq!(namespace.inventory(archive, &mut rows), Ok(GigaFsInventory::Written(1)));
     assert_eq!(rows[0].files, 1);
     assert_eq!(namespace.lookup(archive, label), Ok(draft));
-    // Visit each typed binding while the namespace is immutably borrowed.
-    let mut visited = 0;
-    namespace
-        .visit_children(archive, |native_name, object, kind| {
-            assert_eq!((native_name, object, kind), (label, draft, StorageObjectKind::File));
-            visited += 1;
+    // Return the first file ID in name order. Early stop limits callbacks;
+    // the model still scans and sorts the directory before the first callback.
+    let first_file = namespace
+        .visit_children_until(archive, |_, object, kind| match kind {
+            StorageObjectKind::File => ControlFlow::Break(object),
+            _ => ControlFlow::Continue(()),
         })
         .unwrap();
-    assert_eq!(visited, 1);
+    assert_eq!(first_file, ControlFlow::Break(draft));
 }
