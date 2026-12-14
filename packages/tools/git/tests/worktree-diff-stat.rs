@@ -2520,6 +2520,53 @@ fn staged_blob_bytes_fixture(stock: &Path, native: &Path, root: &Path, format: &
     println!("{format}: 4 staged blob stock comparisons; 5 empty-output refusals; metadata unchanged");
 }
 
+fn quoted_tree_name_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    use std::{io::Write, process::Stdio};
+
+    let scope = root.join(format);
+    fs::create_dir(&scope).unwrap();
+    let git = |args: &[&str]| checked(run(stock, &scope, &scope, args));
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    fs::write(scope.join("fixture.txt"), b"ordinary text\n").unwrap();
+    let blob = git(&["hash-object", "-w", "fixture.txt"]);
+    let blob = std::str::from_utf8(&blob).unwrap().trim_end();
+    // Form an ordinary Git tree without checking out a name that Windows cannot store.
+    let mut mktree = command(stock, &scope, &scope, &["mktree", "-z"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(
+        mktree.stdin.take().unwrap(),
+        "100644 blob {blob}\tplain name.txt\0         100644 blob {blob}\tquote\"name.txt\0"
+    )
+    .unwrap();
+    let tree = checked(mktree.wait_with_output().unwrap());
+    let tree = std::str::from_utf8(&tree).unwrap().trim_end();
+
+    let before = ref_inventory_snapshot(&scope);
+    for (args, expected) in [
+        (
+            &["ls-tree", tree][..],
+            format!("100644 blob {blob}\tplain name.txt\n100644 blob {blob}\t\"quote\\\"name.txt\"\n"),
+        ),
+        (
+            &["ls-tree", "-z", tree][..],
+            format!("100644 blob {blob}\tplain name.txt\0100644 blob {blob}\tquote\"name.txt\0"),
+        ),
+    ] {
+        for (client, exe) in [("stock", stock), ("native", native)] {
+            let result = run(exe, &scope, &scope, args);
+            assert_eq!(result.status.code(), Some(0), "{format}: {client}: {args:?}: {result:?}");
+            assert!(result.stderr.is_empty(), "{format}: {client}: {result:?}");
+            assert_eq!(result.stdout, expected.as_bytes(), "{format}: {client}: {args:?}");
+        }
+    }
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: quoted text and literal NUL tree listings match stock; metadata unchanged");
+}
+
 fn exact_tree_nul_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     use std::process::Stdio;
 
@@ -3244,12 +3291,18 @@ fn main() {
         return;
     }
 
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--ls-tree-exact-nul" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-quoted-text"))
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            exact_tree_nul_fixture(stock, native, root, format);
+            if mode == "--ls-tree-quoted-text" {
+                quoted_tree_name_fixture(stock, native, root, format);
+            } else {
+                exact_tree_nul_fixture(stock, native, root, format);
+            }
         }
         return;
     }

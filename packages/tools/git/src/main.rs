@@ -4078,12 +4078,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     .read_object(entry.id)
                     .map_err(|error| anyhow!("{}", error))?
                     .kind;
+                let quoted_name = (entry.name.is_ascii() && entry.name.contains('"'))
+                    .then(|| format!("\"{}\"", entry.name.replace("\"", "\\\"")));
                 println!(
                     "{:06o} {} {}\t{}",
                     entry.mode,
                     kind.name(),
                     entry.id,
-                    entry.name
+                    quoted_name.as_deref().unwrap_or(&entry.name)
                 );
             }
             Ok(())
