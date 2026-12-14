@@ -418,6 +418,24 @@ unsupported registrations and repository environment overrides before
 printing a line. Stock Git's `false` result outside an ordinary worktree
 and multi-query invocations are outside this profile.
 
+## Listing cached index entries
+
+From the root of an ordinary primary or registered linked checkout,
+use `mrml-git ls-files [--cached] [--stage] [-z]`. The default and
+`--cached` (or `-c`) list recorded paths. `--stage` (or `-s`) prefixes
+each path with its mode, full object ID and stage number. This includes
+ordinary regular-file entries at stages 1 through 3. Names are quoted
+in text output according to the checked local `core.quotePath` setting,
+which defaults to enabled. With `-z`, names are literal UTF-8 and each
+record ends with NUL.
+
+The listing reads the validated private index and does not open the
+listed objects or files. This profile supports index versions 2 and 3,
+regular file modes, ordinary checked paths, and the optional TREE
+extension. It refuses index overrides, other index layouts, pathspecs,
+and direct bare or administrative paths before output. The existing CI
+suffix-filtered NUL and EOL queries remain separate forms.
+
 ## Reporting fixed Git metadata paths
 
 Use `mrml-git rev-parse --git-path` with one of `HEAD`, `index`,

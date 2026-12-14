@@ -1730,6 +1730,132 @@ fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     println!("{format}: 4 absolute common-directory byte comparisons; 6 refusals; metadata unchanged");
 }
 
+fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    use std::{io::Write, process::Stdio};
+
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    let linked = scope.join("linked");
+    let unborn = scope.join("unborn");
+    let bare = scope.join("bare");
+    for cwd in [&primary, &unborn, &bare] {
+        fs::create_dir_all(cwd).unwrap();
+    }
+    let git = |cwd: &Path, args: &[&str]| {
+        checked(command(stock, cwd, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    let object_format = format!("--object-format={format}");
+    git(&primary, &["init", "-q", "-b", "main", &object_format]);
+    git(&unborn, &["init", "-q", &object_format]);
+    git(&bare, &["init", "-q", "--bare", &object_format]);
+    let files = ["ascii.txt", "space name.txt", "nested/café.txt"];
+    fs::create_dir(primary.join("nested")).unwrap();
+    for path in files {
+        fs::write(primary.join(path), path.as_bytes()).unwrap();
+    }
+    git(&primary, &["add", "--", "."]);
+    git(&primary, &["update-index", "--chmod=+x", "--", files[1]]);
+    git(&primary, &["commit", "-qm", "Fixture"]);
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    fs::write(linked.join("linked only.txt"), b"linked index only").unwrap();
+    git(&linked, &["add", "--", "linked only.txt"]);
+    let admin_bytes = git(&linked, &["rev-parse", "--absolute-git-dir"]);
+    let admin = Path::new(std::str::from_utf8(&admin_bytes).unwrap().trim_end());
+
+    let forms: &[&[&str]] = &[
+        &[], &["--cached"], &["-c", "-z"], &["-z"], &["--stage"],
+        &["-s", "-z"], &["--cached", "--stage", "-z"],
+    ];
+    let compare = |cwd: &Path, flags: &[&str]| {
+        let args = [&["ls-files"][..], flags].concat();
+        let oracle = run(stock, cwd, &scope, &args);
+        let actual = run(native, cwd, &scope, &args);
+        assert_eq!(oracle.status.code(), Some(0), "{format}: {cwd:?}: {args:?}: {oracle:?}");
+        assert_eq!(actual.status.code(), oracle.status.code(), "{format}: {cwd:?}: {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, oracle.stdout, "{format}: {cwd:?}: {args:?}");
+        assert!(oracle.stderr.is_empty() && actual.stderr.is_empty(), "{oracle:?} {actual:?}");
+        actual.stdout
+    };
+    let refuses = |cwd: &Path, args: &[&str]| {
+        let actual = run(native, cwd, &scope, args);
+        assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {cwd:?}: {args:?}: {actual:?}");
+    };
+    let before = ref_inventory_snapshot(&scope);
+    for cwd in [&primary, &linked] {
+        for flags in forms {
+            compare(cwd, flags);
+        }
+    }
+    assert!(compare(&unborn, &["--stage"]).is_empty());
+    assert!(compare(&unborn, &["--cached", "-z"]).is_empty());
+    compare(&primary, &["-z", "--", "*.txt"]);
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+
+    for cwd in [&primary, &linked] {
+        let mut record = String::new();
+        for (stage, path) in (1..=3).zip(files) {
+            let revision = format!(":{path}");
+            let id = git(cwd, &["rev-parse", &revision]);
+            let id = std::str::from_utf8(&id).unwrap().trim_end();
+            record.push_str(&format!("100644 {id} {stage}\tconflict space.txt\n"));
+        }
+        let mut update = command(stock, cwd, &scope, &["update-index", "--index-info"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        update.stdin.take().unwrap().write_all(record.as_bytes()).unwrap();
+        checked(update.wait_with_output().unwrap());
+    }
+    let before = ref_inventory_snapshot(&scope);
+    for cwd in [&primary, &linked] {
+        for flags in forms {
+            let output = compare(cwd, flags);
+            if *flags == ["--stage"] {
+                let text = std::str::from_utf8(&output).unwrap();
+                for stage in 1..=3 {
+                    assert!(text.contains(&format!(" {stage}\tconflict space.txt\n")), "{text}");
+                }
+            }
+        }
+    }
+    for args in [
+        &["ls-files", "--deleted"][..],
+        &["ls-files", "--stage", "--eol"],
+        &["ls-files", "--stage", "--", "ascii.txt"],
+        &["ls-files", "--stage", "-s"],
+        &["ls-files", "--cached", "-c"],
+        &["ls-files", "--stage=full"],
+    ] {
+        refuses(&primary, args);
+    }
+    for cwd in [&primary.join("nested"), &primary.join(".git"), admin, &bare] {
+        refuses(cwd, &["ls-files", "--stage"]);
+    }
+    let override_result = command(native, &linked, &scope, &["ls-files", "--stage"])
+        .env("GIT_INDEX_FILE", primary.join(".git/index")).output().unwrap();
+    assert!(!override_result.status.success() && override_result.stdout.is_empty(), "{override_result:?}");
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+
+    git(&primary, &["config", "--local", "core.quotePath", "false"]);
+    let before = ref_inventory_snapshot(&scope);
+    for cwd in [&primary, &linked] {
+        compare(cwd, &["--cached"]);
+        compare(cwd, &["--stage"]);
+    }
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+
+    git(&primary, &["update-index", "--index-version", "4"]);
+    let before = ref_inventory_snapshot(&scope);
+    assert!(!git(&primary, &["ls-files", "--stage"]).is_empty());
+    refuses(&primary, &["ls-files", "--stage"]);
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 35 index-listing stock comparisons; 12 empty-output refusals; metadata unchanged");
+}
+
 enum WorktreeLocationScope {
     All,
     Predicates,
@@ -2789,6 +2915,16 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             symbolic_head_fixture(stock, native, root, format, abbrev);
+        }
+        return;
+    }
+
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--ls-files-index" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            ls_files_index_fixture(stock, native, root, format);
         }
         return;
     }

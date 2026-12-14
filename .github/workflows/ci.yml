@@ -69,6 +69,8 @@ jobs:
           "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/location-repos" --rev-parse-location
           "$scope/fixture" "$(command -v git)" \
+            "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/index-repos" --ls-files-index
+          "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/symbolic-repos" --symbolic-head
           "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/abbreviated-repos" --abbreviated-head
@@ -126,6 +128,8 @@ jobs:
           & $fixture $stock $native (Join-Path $scope "common-dir-repos") --git-common-dir
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fixture $stock $native (Join-Path $scope "location-repos") --rev-parse-location
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fixture $stock $native (Join-Path $scope "index-repos") --ls-files-index
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fixture $stock $native (Join-Path $scope "symbolic-repos") --symbolic-head
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

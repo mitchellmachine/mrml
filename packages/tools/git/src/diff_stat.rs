@@ -594,6 +594,58 @@ impl Repository {
         }
     }
 
+    /// Lists validated index records without resolving their objects or worktree paths.
+    pub fn cached_index_listing_at(
+        start: &str, stage: bool, nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        let (repo, directory) = Self::inspect_worktree_layout_at(start, true)?;
+        if directory != repo.worktree {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let config = repo.check_worktree_inspection_config()?;
+        if config.starts_with(b"\xef\xbb\xbf") || config.contains(&0) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let config = core::str::from_utf8(&config).map_err(|_| RepositoryError::UnsupportedLayout)?;
+        config_profile(config)?;
+        let quote_high = config_text_value(config, "core", "quotepath")
+            .as_deref().map(diff_quote_high).transpose()?.unwrap_or(true);
+
+        #[cfg(windows)]
+        let mut pins = Vector::new();
+        #[cfg(windows)]
+        linked_write::pin(repo.worktree_admin(), &mut pins)?;
+        let admin = StatDirectory::open(repo.worktree_admin())?;
+        let Some(bytes) = admin.read_optional("index", MAX_INDEX_BYTES)? else {
+            return Ok(Text::new());
+        };
+        let index = Index::parse_for_update(&bytes, repo.object_format, true)?;
+        if index.entries.len() > MAX_INDEX_ENTRIES {
+            return Err(RepositoryError::FileTooLarge);
+        }
+
+        let mut output = Text::new();
+        let mut previous: Option<(&str, u8)> = None;
+        for entry in &index.entries {
+            let path = entry.path.as_str();
+            listing_path(path)?;
+            if !matches!(entry.mode, 0o100644 | 0o100755) || entry.id.is_zero()
+                || previous.is_some_and(|(name, number)| {
+                    name > path || (name == path && (number == 0 || number >= entry.stage))
+                })
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            if stage {
+                let prefix = mrml_runtime::mrml_format!("{:06o} {} {}\t", entry.mode, entry.id, entry.stage);
+                output.try_push_str(&prefix).map_err(|_| RepositoryError::FileTooLarge)?;
+            }
+            append_listed_path(&mut output, path, nul, quote_high)?;
+            previous = Some((path, entry.stage));
+        }
+        Ok(output)
+    }
+
     pub fn staged_diff_raw_at(
         start: &str, paths: &[Text], nul: bool, exact_renames: bool,
     ) -> Result<Text, RepositoryError> {

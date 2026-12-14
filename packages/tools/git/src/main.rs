@@ -627,6 +627,7 @@ fn help() {
         "[-C PATH] rev-parse --show-ref-format",
         "[-C PATH] rev-parse --is-shallow-repository",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
+        "[-C PATH] ls-files [--cached] [--stage] [-z]",
         "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
@@ -3899,7 +3900,36 @@ fn dispatch(cli: &Cli) -> Result<()> {
             println!("{}", id);
             Ok(())
         }
-        "ls-files" => eol::list(native_repository(repository)?, tail),
+        "ls-files" if tail.first().is_some_and(|flag| flag == "--eol")
+            || matches!(tail, [flag, sep, _] if flag == "-z" && sep == "--") =>
+        {
+            eol::list(native_repository(repository)?, tail)
+        }
+        "ls-files" => {
+            let (mut cached, mut stage, mut nul) = (false, false, false);
+            for flag in tail {
+                let enabled = match flag.as_str() {
+                    "--cached" | "-c" => &mut cached,
+                    "--stage" | "-s" => &mut stage,
+                    "-z" => &mut nul,
+                    _ => return Err(anyhow!("unsupported ls-files option or pathspec")),
+                };
+                if *enabled {
+                    return Err(anyhow!("duplicate ls-files option"));
+                }
+                *enabled = true;
+            }
+            check_worktree_query_environment()?;
+            if mrml_runtime::environment_variable("GIT_INDEX_FILE").is_some() {
+                return Err(anyhow!("unsupported Git index override"));
+            }
+            let output = Repository::cached_index_listing_at(repository.unwrap_or("."), stage, nul)
+                .map_err(|error| anyhow!("{}", error))?;
+            if !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("ls-files output incomplete"));
+            }
+            Ok(())
+        }
         "archive" if tail.len() >= 3 && tail[0] == "--format=tar" => {
             let prefix = tail[1].strip_prefix("--prefix=").ok_or_else(|| anyhow!("expected review archive prefix"))?;
             let bytes = Repository::review_tar_at(repository.unwrap_or("."), prefix, &tail[2], &tail[3..])
