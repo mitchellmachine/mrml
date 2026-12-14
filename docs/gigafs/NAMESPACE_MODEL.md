@@ -1,0 +1,34 @@
+# Native namespace checkpoint
+
+[Design index](README.md) · [Offline acceptance](ACCEPTANCE.md)
+
+The Rust model owns a single empty root and a fixed number of live file
+entries. It uses Storage's name, identity, directory and allocation
+primitives. Names compare as exact UTF-8 bytes. The caller supplies a unique
+volume identity for each model lifetime. The root uses local ID 1 and file
+IDs begin at 2. Rename preserves the file ID, including at full capacity.
+Removal frees an entry slot, and a later create gets a fresh ID.
+
+The synthetic checkpoint uses two entry slots and a fabricated volume.
+Create `a` and `b` to obtain IDs 2 and 3. A third create must fail, and
+renaming `a` over `b` must leave both entries intact. An ID with the same
+local number from another volume must fail. Remove `a` and recreate it.
+The new ID is 4, and a rename or remove using ID 2 must leave the replacement
+and the other entry intact. Separately, a successful rename at capacity
+preserves the original ID and uses exact case-sensitive lookup.
+
+Run the synthetic cases through the Storage host suite:
+
+```text
+mrml test org.mrml.service.storage --target windows --release --output structured
+mrml test org.mrml.service.storage --target linux --release --output structured
+```
+
+The model supports flat namespace operations on empty file entries. Nested
+directories, file contents, payload budgets, quotas, mounted providers,
+guest transport, and on-disk behavior are outside this checkpoint. Its
+typed operations give a future admitted provider a narrow call surface.
+Storage retains all authority and provider admission decisions.
+
+This checkpoint implements no on-disk mechanism. The design decisions are
+tracked separately in the [review log](../patents/REVIEW_LOG.md).

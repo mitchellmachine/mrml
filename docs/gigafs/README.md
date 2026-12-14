@@ -1,8 +1,8 @@
 # GigaFS
 
-**PLANNED · design review only.** GigaFS is the proposed first-party native
-filesystem for MRML. A file keeps its identity across a rename. A caller
-still needs a live capability for the operation, even if the Windows ACL or
+**PLANNED · native namespace model available.** GigaFS is the proposed
+first-party native filesystem for MRML. A file keeps its identity across a
+rename. A caller still needs a live capability for the operation, even if the Windows ACL or
 Linux mode would allow it. Descriptors, ACLs and security contexts travel
 with the object in the same durable change as its contents.
 
@@ -20,6 +20,9 @@ numbers, feature bits, disk layout or release milestone.
 | What does a stolen disk reveal? How are keys changed? | [Native encryption and compression profiles](PROTECTION.md) |
 | How would we know a design is ready? | [Offline acceptance cases](ACCEPTANCE.md) |
 | What may proceed to implementation? | [Provenance and Canadian review holds](REVIEW.md) |
+
+The [native namespace checkpoint](NAMESPACE_MODEL.md) exercises bounded file
+entries and stable identity in a single synthetic volume.
 
 ## Scope and sequencing
 
@@ -43,8 +46,8 @@ Compatibility covers authorization and future Doors ABI behavior. Reading
 or producing APFS, NTFS and ext4 volumes, importing their structures, host
 path passthrough, transparent guest kernel support, deduplication and
 replication are outside this design. Existing deployment, boot and optical
-formats keep their own contracts. No GigaFS implementation, mounted guest,
-hardware durability, cryptographic validation or patent clearance is claimed.
+formats keep their own contracts. Mounted guest support,
+hardware durability, cryptographic validation and patent clearance remain separate gates.
 
 ## Complexity budget
 

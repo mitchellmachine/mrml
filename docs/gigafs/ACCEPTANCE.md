@@ -1,13 +1,16 @@
 # Offline acceptance plan
 
 [Design index](README.md) · **PLANNED**. The rows below are proposed
-oracles for future synthetic tests. No GigaFS tests have run. Use fabricated
+oracles for future synthetic tests. Use fabricated
 principals, inert in-memory block arrays, public vectors, disposable test
 keys and a deterministic scheduler. Exclude live volumes, privileged
 operations, real credentials, exploit reproduction, guest deployment and
 physical-device claims.
 
 ## Existing evidence
+
+The [native namespace checkpoint](NAMESPACE_MODEL.md) covers the first
+slice of Gate 1 using bounded in-memory entries and fabricated identities.
 
 At [the original source revision reviewed](BOUNDARIES.md), the existing
 MRML Windows release suites passed with [Oracle 6](../compiler/oracles/ORACLE-0006.md).

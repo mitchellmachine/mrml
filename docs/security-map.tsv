@@ -38,6 +38,7 @@ folder	+	packages/system/kernel/src/pe
 folder	+	packages/system/kernel/src/microvm_projection/tests
 folder	+	packages/system/vmm/kvm/src/native/tests
 folder	+	packages/system/vmm/whp/src/native/tests
+folder	+	packages/services/storage/src/directory
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
 path	packages/system/bootloader	Boot trust and recovery
@@ -117,6 +118,7 @@ path	packages/libraries/storage-ide	Storage and devices
 path	packages/libraries/storage-nvme	Storage and devices
 path	packages/libraries/storage-usb	Storage and devices
 path	packages/services/storage	Storage and devices
+path	packages/services/storage/src/directory	Storage and devices
 path	packages/services/fat32	Storage and devices
 path	packages/services/usb-storage	Storage and devices
 path	packages/services/hardware-supervisor	Storage and devices

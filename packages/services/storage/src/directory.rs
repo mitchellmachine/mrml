@@ -8,6 +8,9 @@ use crate::{
     TransactionError, TransactionParticipant, TransactionReceipt, VolumeHeader, VolumeId,
 };
 
+mod gigafs_model;
+pub use gigafs_model::{GigaFsModel, GigaFsModelError};
+
 pub const DIRECTORY_IMAGE_HEADER_BYTES: usize = 96;
 
 const DIRECTORY_IMAGE_MAGIC: [u8; 8] = *b"MRDEI001";
@@ -1386,10 +1389,14 @@ impl<const N: usize> DirectoryState<N> {
             .map_err(DirectoryError::Authority)?;
         let consumed = allocator.consume()?;
         debug_assert_eq!(consumed, object);
+        self.insert_preflighted(slot, entry);
+        Ok((entry, child))
+    }
+
+    fn insert_preflighted(&mut self, slot: usize, entry: DirectoryEntry) {
         self.entries[slot] = Some(entry);
         self.count += 1;
         self.generation += 1;
-        Ok((entry, child))
     }
 
     pub fn remove<const A: usize>(
@@ -1401,6 +1408,10 @@ impl<const N: usize> DirectoryState<N> {
     ) -> Result<DirectoryEntry, DirectoryError> {
         self.authorize(authority, directory, principal, StorageRights::REMOVE_CHILD)?;
         let index = self.find_name(name).ok_or(DirectoryError::NotFound)?;
+        self.remove_and_advance(index)
+    }
+
+    fn remove_and_advance(&mut self, index: usize) -> Result<DirectoryEntry, DirectoryError> {
         self.next_generation()?;
         let removed = self.remove_at(index)?;
         self.generation += 1;
@@ -1417,6 +1428,14 @@ impl<const N: usize> DirectoryState<N> {
     ) -> Result<DirectoryEntry, DirectoryError> {
         self.authorize(authority, directory, principal, StorageRights::RENAME_CHILD)?;
         let index = self.find_name(old_name).ok_or(DirectoryError::NotFound)?;
+        self.rename_at(index, new_name)
+    }
+
+    fn rename_at(
+        &mut self,
+        index: usize,
+        new_name: StorageName,
+    ) -> Result<DirectoryEntry, DirectoryError> {
         if self.find_name(new_name).is_some() {
             return Err(DirectoryError::AlreadyExists);
         }
