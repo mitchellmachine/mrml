@@ -2042,6 +2042,7 @@ enum WorktreeLocationScope {
     All,
     RootPrefix,
     LinkedRootPrefixAt,
+    BareWorktreePair,
     Predicates,
     GitDir,
     Formats,
@@ -2090,6 +2091,36 @@ fn worktree_location_fixture(
     let linked_nested = linked.join("nested space/café");
     for path in [&primary_nested, &linked_nested] {
         fs::create_dir_all(path).unwrap();
+    }
+
+    if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::BareWorktreePair) {
+        let before = ref_inventory_snapshot(&scope);
+        for (flags, worktree_bytes, bare_bytes) in [
+            (&["--is-bare-repository"][..], b"false\n".as_slice(), b"true\n".as_slice()),
+            (&["--is-bare-repository", "--is-inside-work-tree"][..], b"false\ntrue\n".as_slice(), b"true\nfalse\n".as_slice()),
+            (&["--is-inside-work-tree", "--is-bare-repository"][..], b"true\nfalse\n".as_slice(), b"false\ntrue\n".as_slice()),
+        ] {
+            let args = [&["rev-parse"][..], flags].concat();
+            for cwd in [&primary, &linked] {
+                for exe in [stock, native] {
+                    let result = run(exe, cwd, &scope, &args);
+                    assert_eq!(result.status.code(), Some(0), "{format} {args:?}: {result:?}");
+                    assert_eq!(result.stdout, worktree_bytes, "{format} {args:?} at {cwd:?}");
+                    assert!(result.stderr.is_empty(), "{format} {args:?}: {result:?}");
+                }
+            }
+            let oracle = run(stock, &bare, &scope, &args);
+            assert_eq!(oracle.status.code(), Some(0), "{oracle:?}");
+            assert_eq!(oracle.stdout, bare_bytes);
+            assert!(oracle.stderr.is_empty(), "{oracle:?}");
+            let result = run(native, &bare, &scope, &args);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 6 bare/worktree stock comparisons; 3 ordinary bare refusals; metadata unchanged");
+        if matches!(test_scope, WorktreeLocationScope::BareWorktreePair) {
+            return;
+        }
     }
 
     if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::RootPrefix) {
@@ -4075,6 +4106,7 @@ fn main() {
     if let [stock, native, root, mode] = args.as_slice()
         && (mode == "--rev-parse-location" || mode == "--rev-parse-layout-predicates"
             || mode == "--rev-parse-root-prefix" || mode == "--rev-parse-linked-root-prefix-at"
+            || mode == "--rev-parse-bare-worktree-pair"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
             || mode == "--rev-parse-packed-refs-path"
@@ -4084,7 +4116,9 @@ fn main() {
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            let test_scope = if mode == "--rev-parse-linked-root-prefix-at" {
+            let test_scope = if mode == "--rev-parse-bare-worktree-pair" {
+                WorktreeLocationScope::BareWorktreePair
+            } else if mode == "--rev-parse-linked-root-prefix-at" {
                 WorktreeLocationScope::LinkedRootPrefixAt
             } else if mode == "--rev-parse-root-prefix" {
                 WorktreeLocationScope::RootPrefix

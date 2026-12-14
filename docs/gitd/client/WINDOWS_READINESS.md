@@ -760,7 +760,12 @@ The single-option `rev-parse --is-bare-repository` and
 `rev-parse --is-inside-git-dir` forms print `false` followed by LF
 from an admitted primary or registered linked worktree, including nested
 directories. They use the same discovery and configuration checks as
-`rev-parse --show-prefix`.
+`rev-parse --show-prefix`. A detached HEAD in an admitted checkout does
+not change the bare predicate.
+
+Within those checkouts, `rev-parse --is-bare-repository --is-inside-work-tree`
+prints `false` then `true`, each followed by LF. Reversing the options
+reverses the two lines. Both use the same checkout admission check.
 
 Bare repositories and direct metadata-directory queries, including
 linked worktree admin directories, remain outside the ordinary worktree

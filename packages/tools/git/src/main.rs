@@ -626,6 +626,7 @@ fn help() {
         "[-C PATH] rev-parse --is-inside-work-tree --show-prefix (either order)",
         "[-C PATH] rev-parse --show-toplevel --show-prefix (either order)",
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
+        "[-C PATH] rev-parse --is-bare-repository --is-inside-work-tree (either order, worktrees only)",
         "[-C PATH] rev-parse --show-object-format[=storage|input|output]",
         "[-C PATH] rev-parse --show-ref-format",
         "[-C PATH] rev-parse --is-shallow-repository",
@@ -4066,6 +4067,21 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 (&prefix, &root)
             };
             let output = mrml_runtime::mrml_format!("{first}\n{second}\n");
+            mrml_runtime::write_stdout(format_args!("{output}"))
+                .map_err(|error| anyhow!("{}", error))
+        }
+        "rev-parse" if matches!(tail, [first, second] if matches!(
+            (first.as_str(), second.as_str()),
+            ("--is-bare-repository", "--is-inside-work-tree") | ("--is-inside-work-tree", "--is-bare-repository")
+        )) => {
+            check_worktree_query_environment()?;
+            Repository::worktree_prefix_at(repository.unwrap_or("."))
+                .map_err(|error| anyhow!("{}", error))?;
+            let output = if tail[0] == "--is-bare-repository" {
+                "false\ntrue\n"
+            } else {
+                "true\nfalse\n"
+            };
             mrml_runtime::write_stdout(format_args!("{output}"))
                 .map_err(|error| anyhow!("{}", error))
         }
