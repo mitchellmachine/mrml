@@ -673,6 +673,69 @@ mod tests {
     }
 
     #[test]
+    fn prepared_raster_reframes_when_the_selected_geometry_changes() {
+        use mrml_boot_frame::{BOOT_REPLY_BYTES, BootPanel, HEADER_BYTES, HEIGHT, TAG, WIDTH};
+        use mrml_kernel::{ObjectId, prepare_isolation_service_route};
+
+        let mut admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+            TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+        ).unwrap();
+        let route = prepare_isolation_service_route(&mut admission, spec).unwrap()
+            .commit(&mut admission, ()).unwrap();
+        let output = ObjectId(3);
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(output, Rights::CONTROL).unwrap();
+        let mut reply = [0; BOOT_REPLY_BYTES];
+        BootPanel { open: false, keys: 0, input: &[], output: &[] }
+            .encode_with_raster(&mut reply, |slot| {
+                let pixels = WIDTH * HEIGHT;
+                let max_run = usize::from(u8::MAX);
+                let end = HEADER_BYTES + 2 * pixels.div_ceil(max_run);
+                slot[..4].copy_from_slice(&TAG);
+                slot[4..6].copy_from_slice(&(end as u16).to_le_bytes());
+                for (run, start) in slot[HEADER_BYTES..end].chunks_exact_mut(2)
+                    .zip((0..pixels).step_by(max_run))
+                {
+                    run.copy_from_slice(&[(pixels - start).min(max_run) as u8, 0]);
+                }
+                Ok(())
+            }).unwrap();
+
+        // The two modes reuse the same private bytes. The second paint must
+        // replace the old image even where the new viewport shows background.
+        let mut pixels = [0xa5; 128];
+        for (generation, width, height, columns, rows) in [
+            (1, 8, 4, 1..7, 0..4),
+            (2, 4, 8, 0..4, 3..5),
+        ] {
+            let identity = DisplayOutputIdentity::new(output, generation).unwrap();
+            let layout = FramebufferLayout::new(
+                128, width, height, width, PixelFormat::BlueGreenRedReserved,
+            ).unwrap();
+            let panel = prepare_total_guest_panel(
+                &admission, &route, spec, &caps, control, identity, identity, layout, &reply,
+            ).unwrap();
+            assert_eq!(panel.observation(), BootPanelObservation {
+                output: identity, layout, content: BootPanelContent::InlineRaster,
+            });
+            panel.paint(identity, layout, &mut pixels).unwrap();
+            for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                let x = i as u32 % width;
+                let y = i as u32 / width;
+                let expected = if columns.contains(&x) && rows.contains(&y) {
+                    mrml_boot_frame::COLORS[0]
+                } else {
+                    [0x5a, 0x3b, 0x0b, 0]
+                };
+                assert_eq!(pixel, expected, "generation {generation} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
     fn viewport_fits_standard_hidpi_portrait_and_small_modes() {
         for (w, h, expected) in [
             (1024, 768, (32, 104, 960, 560)),
