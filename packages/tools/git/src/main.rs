@@ -640,6 +640,7 @@ fn help() {
         "[-C PATH] ls-tree --name-only -z <full-tree-id>",
         "[-C PATH] ls-tree --object-only <full-tree-id>",
         "[-C PATH] ls-tree {--long|-l} [-z] <full-tree-id>",
+        "[-C PATH] cat-file -e <full-object-id>",
         "[-C PATH] cat-file blob <full-blob-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
@@ -4182,6 +4183,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "ls-tree" if matches!(tail, [flag, _] if flag == "--object-only") => {
             list_exact_tree(repository.unwrap_or("."), &tail[1], ExactTreeOutput::ObjectIds, &[])
+        }
+        "cat-file" if matches!(tail, [flag, _] if flag == "-e") => {
+            check_exact_graph_query_environment()?;
+            Repository::verified_exact_object_at(repository.unwrap_or("."), &tail[1])
+                .map_err(|error| anyhow!("{}", error))?;
+            Ok(())
         }
         "cat-file" if tail.len() == 2 && tail[0] == "-t" => {
             let kind = Repository::object_kind_at(repository.unwrap_or("."), &tail[1])

@@ -2829,6 +2829,24 @@ fn exact_tree_nul_fixture(
     }
     let commit = git_id(&["rev-parse", "HEAD"]);
     let tag = git_id(&["rev-parse", "fixture-tag"]);
+    if mode == "--cat-file-exists" {
+        let before = ref_inventory_snapshot(&scope);
+        for (id, kind) in [(&blob, "blob"), (&tree, "tree"), (&commit, "commit"), (&tag, "tag")] {
+            let type_line = format!("{kind}\n");
+            let size = git(&primary, &["cat-file", "-s", id]);
+            for (flag, expected) in [("-e", &b""[..]), ("-t", type_line.as_bytes()), ("-s", &size)] {
+                for binary in [stock, native] {
+                    let result = run(binary, &primary, &scope, &["cat-file", flag, id]);
+                    assert_eq!(result.status.code(), Some(0), "{format}: {flag} {id}: {result:?}");
+                    assert_eq!(result.stdout, expected, "{format}: {flag} {id}");
+                    assert!(result.stderr.is_empty(), "{result:?}");
+                }
+            }
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 4 quiet existence and 8 type/size stock comparisons; metadata unchanged");
+        return;
+    }
     let empty = checked(command(stock, &primary, &scope, &["mktree"])
         .stdin(Stdio::null()).output().unwrap());
     let empty = std::str::from_utf8(&empty).unwrap().trim_end();
@@ -3603,7 +3621,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

@@ -476,6 +476,12 @@ Use `mrml-git cat-file blob FULL_BLOB_ID` to emit the verified blob's
 exact bytes without adding a newline. This form uses the same primary
 checkout, exact-ID, object-type and 16 MiB limits as the opt-in size query.
 
+Use `mrml-git cat-file -e FULL_OBJECT_ID` to verify that a full local
+SHA-1 or SHA-256 ID names a readable blob, tree, commit or annotated
+tag. Success returns status 0 with empty stdout. The command verifies
+the object itself, including an annotated tag's own ID. Branch names,
+abbreviations and revision expressions are outside this form.
+
 ## Listing direct entries of a single tree
 
 From an ordinary primary checkout root, use
