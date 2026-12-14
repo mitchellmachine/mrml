@@ -74,6 +74,8 @@ jobs:
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/abbreviated-repos" --abbreviated-head
           "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/ancestry-repos" --exact-ancestry
+          "$scope/fixture" "$(command -v git)" \
+            "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/count-repos" --limited-history-count
       - if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         run: ./target/debug/mrml test --all --target linux --release --output structured --keep-going
       - run: ./target/debug/mrml build org.mrml.library.tensor --target linux --feature-profile cuda
@@ -126,6 +128,8 @@ jobs:
           & $fixture $stock $native (Join-Path $scope "abbreviated-repos") --abbreviated-head
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fixture $stock $native (Join-Path $scope "ancestry-repos") --exact-ancestry
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fixture $stock $native (Join-Path $scope "count-repos") --limited-history-count
           exit $LASTEXITCODE
       - if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         env:

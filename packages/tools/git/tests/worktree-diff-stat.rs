@@ -2022,8 +2022,100 @@ fn exact_ancestry_fixture(stock: &Path, native: &Path, root: &Path, format: &str
 }
 
 
+fn limited_history_count_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    let linked = scope.join("linked");
+    let incomplete = scope.join("incomplete");
+    for directory in [&primary, &incomplete] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let object_format = format!("--object-format={format}");
+    let git = |cwd: &Path, args: &[&str]| {
+        checked(command(stock, cwd, &scope, args)
+            .env("TEMP", &scope).env("TMP", &scope).env("TMPDIR", &scope)
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    let head = || String::from_utf8(git(&primary, &["rev-parse", "HEAD"]))
+        .unwrap().trim_end().to_owned();
+    for directory in [&primary, &incomplete] {
+        git(directory, &["init", "-q", "-b", "main", &object_format]);
+    }
+    git(&primary, &["commit", "--allow-empty", "-qm", "root"]);
+    let initial = head();
+    git(&primary, &["branch", "side"]);
+    git(&primary, &["commit", "--allow-empty", "-qm", "main"]);
+    let linear = head();
+    git(&primary, &["checkout", "-q", "side"]);
+    git(&primary, &["commit", "--allow-empty", "-qm", "side"]);
+    git(&primary, &["checkout", "-q", "main"]);
+    git(&primary, &["merge", "--no-ff", "-qm", "merge", "side"]);
+    let merged = head();
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+
+    let filename = format!(".git/objects/{}/{}", &merged[..2], &merged[2..]);
+    let target = incomplete.join(&filename);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::copy(primary.join(filename), target).unwrap();
+
+    for (cwd, id, limit, expected) in [
+        (&primary, &initial, "0", "0\n"),
+        (&primary, &initial, "8", "1\n"),
+        (&primary, &linear, "1", "1\n"),
+        (&primary, &linear, "2", "2\n"),
+        (&primary, &merged, "2", "2\n"),
+        (&primary, &merged, "9", "4\n"),
+        (&linked, &merged, "3", "3\n"),
+        (&linked, &merged, "4", "4\n"),
+    ] {
+        let option = format!("--max-count={limit}");
+        let args = if cwd == &linked {
+            ["rev-list", option.as_str(), "--count", id.as_str()]
+        } else {
+            ["rev-list", "--count", option.as_str(), id.as_str()]
+        };
+        let before = ref_inventory_snapshot(&scope);
+        for exe in [stock, native] {
+            let actual = run(exe, cwd, &scope, &args);
+            assert_eq!(actual.status.code(), Some(0), "{format}: {actual:?}");
+            assert_eq!(actual.stdout, expected.as_bytes());
+            assert!(actual.stderr.is_empty(), "{actual:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+    }
+    let refuse = |cwd: &Path, limit: &str, rev: &str| {
+        let before = ref_inventory_snapshot(&scope);
+        let actual = run(native, cwd, &scope, &["rev-list", "--count", limit, rev]);
+        assert!(!actual.status.success() && actual.stdout.is_empty() && !actual.stderr.is_empty(), "{actual:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+    };
+    for limit in ["--max-count=", "--max-count=-1", "--max-count=1000001"] {
+        refuse(&primary, limit, &merged);
+    }
+    for rev in ["HEAD", &merged[..8], &"0".repeat(merged.len())] {
+        refuse(&primary, "--max-count=2", rev);
+    }
+    refuse(&incomplete, "--max-count=0", &merged);
+    refuse(&primary.join(".git"), "--max-count=2", &merged);
+    fs::write(primary.join(".git/shallow"), format!("{linear}\n")).unwrap();
+    refuse(&primary, "--max-count=2", &merged);
+    println!("{format}: 8 capped history count comparisons; 9 refusals; metadata unchanged");
+}
+
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--limited-history-count" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            limited_history_count_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--exact-ancestry" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

@@ -4764,6 +4764,43 @@ impl Repository {
         repo.reachable_commit_count(id).map(Some)
     }
 
+    /// Count up to an explicit output limit from a full commit ID.
+    pub fn limited_exact_commit_count_at(
+        start: &str,
+        revision: &str,
+        limit: usize,
+    ) -> Result<usize, RepositoryError> {
+        if limit > MAX_WORKTREE_ENTRIES {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        let id = ObjectId::parse_for(repo.object_format, revision)
+            .ok_or(RepositoryError::InvalidReference)?;
+        if repo.is_shallow()? {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let admin = read_directory(&repo.git_dir)?;
+        if let Some(info) = admin.iter().find(|entry| entry.name.eq_ignore_ascii_case("info")) {
+            if info.name != "info" || info.is_symlink || !info.is_directory
+                || read_directory(&join_path(&repo.git_dir, "info"))?
+                    .iter().any(|entry| entry.name.eq_ignore_ascii_case("grafts"))
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        repo.storage_names_with_pack_metadata(true, true)?;
+        repo.fsck_remaining.set(Some(64 * 1024 * 1024));
+        if repo.physical_ref_records(true)?.iter()
+            .any(|(name, _)| name.starts_with("refs/replace/"))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+
+        // A display cap is not permission to stop before proving completeness.
+        let count = repo.reachable_commits_bounded(id, MAX_WORKTREE_ENTRIES)?.len();
+        Ok(count.min(limit))
+    }
+
     pub fn reachable_commit_count(&self, start: ObjectId) -> Result<usize, RepositoryError> {
         Ok(self.reachable_commits(start)?.len())
     }

@@ -468,6 +468,21 @@ The walk uses the existing local object decoder and a cumulative
 relationship. Publication and signer verification require separate
 evidence.
 
+## Counting exact local history up to a limit
+
+Use `mrml-git rev-list --count --max-count=N FULL-COMMIT-ID` from a
+primary or registered linked checkout. The flags can be given in either
+order. The command prints the smaller of the number of distinct reachable
+commits and `N`. It accepts decimal limits from 0 through 1,000,000 and
+a full commit ID in the repository's SHA-1 or SHA-256 format.
+
+The limit caps output. The command still verifies the complete local walk,
+including merge parents, within the existing 1,000,000-commit and 64 MiB
+object expansion limits. A shallow or incomplete walk, alternate storage,
+grafts, replacement refs, or unsupported operands are refused before
+printing a count. This bounded form leaves the existing uncapped count
+interface in place.
+
 ## Read-only checkpoint preparation
 
 The Rust `Repository::prepare_checkpoint` API builds prospective blob and

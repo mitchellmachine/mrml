@@ -612,6 +612,7 @@ fn help() {
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
         "[-C PATH] merge-base --is-ancestor <full-commit-id> <full-commit-id>",
+        "[-C PATH] rev-list --count --max-count=N <full-commit-id>",
         "[-C PATH] symbolic-ref [--short] [-q] HEAD",
         "[-C PATH] rev-parse [--verify] [--quiet|-q] --abbrev-ref[=strict|loose] HEAD",
         "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
@@ -2773,6 +2774,28 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     mrml_runtime::exit_process(128);
                 }
             }
+        }
+        "rev-list" if matches!(tail, [first, second, _]
+            if (first == "--count" && second.starts_with("--max-count="))
+                || (second == "--count" && first.starts_with("--max-count="))) =>
+        {
+            check_worktree_query_environment()?;
+            for key in ["GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"] {
+                if mrml_runtime::environment_variable(key).is_some() {
+                    return Err(anyhow!("unsupported Git history environment override"));
+                }
+            }
+            let cap = tail[..2].iter().find_map(|arg| arg.strip_prefix("--max-count="))
+                .ok_or_else(|| anyhow!("missing count limit"))?;
+            if cap.is_empty() || !cap.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(anyhow!("--max-count requires a nonnegative decimal integer"));
+            }
+            let limit = cap.parse::<usize>().map_err(|_| anyhow!("invalid count limit"))?;
+            let count = Repository::limited_exact_commit_count_at(
+                repository.unwrap_or("."), &tail[2], limit,
+            ).map_err(|error| anyhow!("history count refused: {}", error))?;
+            println!("{count}");
+            Ok(())
         }
         "rev-list" if tail.len() == 2 && tail[0] == "--count" => {
             checked_positionals(&tail[1..])?;
