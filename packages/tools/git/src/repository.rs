@@ -956,6 +956,13 @@ impl Repository {
         Ok(id)
     }
 
+    /// Verify one full local object ID without following an annotated tag.
+    pub fn verified_exact_object_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
+        let (repo, id) = Self::exact_peel_repository(start, revision)?;
+        repo.read_object(id)?;
+        Ok(id)
+    }
+
     fn exact_peel_repository(start: &str, revision: &str) -> Result<(Self, ObjectId), RepositoryError> {
         let (repo, _) = Self::inspect_worktree_at(start, true)?;
         let id = ObjectId::parse_for(repo.object_format, revision)

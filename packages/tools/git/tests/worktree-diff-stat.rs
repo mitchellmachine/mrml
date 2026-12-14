@@ -2227,7 +2227,7 @@ fn exact_merge_base_fixture(stock: &Path, native: &Path, root: &Path, format: &s
     println!("{format}: 12 merge-base stock comparisons; 11 refusals; metadata unchanged");
 }
 
-fn exact_tree_peel_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn exact_object_fixture(stock: &Path, native: &Path, root: &Path, format: &str, focus_object: bool) {
     let scope = root.join(format);
     let primary = scope.join("primary");
     let linked = scope.join("linked");
@@ -2284,13 +2284,6 @@ fn exact_tree_peel_fixture(stock: &Path, native: &Path, root: &Path, format: &st
         assert!(actual.status.success() && actual.stderr.is_empty(), "{format}: {args:?}: {actual:?}");
         assert_eq!(actual.stdout, reference.stdout);
     };
-    for id in [&commit, &tree, &commit_tag, &tree_tag, &nested] {
-        compare(&primary, id, "^{tree}", &tree);
-    }
-    compare(&linked, &nested, "^{tree}", &tree);
-    compare(&primary, &commit, "^{commit}", &commit);
-    compare(&linked, &nested, "^{commit}", &commit);
-
     let refuse = |cwd: &Path, name: &str, suffix: &str, check_stock: bool| {
         let selector = format!("{name}{suffix}");
         let args = ["rev-parse", "--verify", &selector];
@@ -2304,6 +2297,43 @@ fn exact_tree_peel_fixture(stock: &Path, native: &Path, root: &Path, format: &st
         assert!(actual.stdout.is_empty() && !actual.stderr.is_empty(), "{actual:?}");
     };
     let absent = "0".repeat(commit.len());
+    for id in [&commit, &tree, &blob, &commit_tag, &nested_blob] {
+        compare(&primary, id, "^{object}", id);
+    }
+    compare(&linked, &nested_blob, "^{object}", &nested_blob);
+    // Only the outer tag is present in this repository.
+    compare(&incomplete, &nested_blob, "^{object}", &nested_blob);
+    refuse(&primary, &absent, "^{object}", true);
+    refuse(&incomplete, &blob, "^{object}", true);
+    for name in ["HEAD", "refs/tags/blob-tag", &blob[..8], "HEAD:tracked", "HEAD@{0}"] {
+        refuse(&primary, name, "^{object}", false);
+    }
+    refuse(&primary, &format!("{blob}^{{blob}}"), "^{object}", false);
+    refuse(&primary, &"1".repeat(if format == "sha1" { 64 } else { 40 }), "^{object}", false);
+    refuse(&bare, &commit, "^{object}", false);
+    refuse(&primary.join(".git"), &commit, "^{object}", false);
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 7 exact object comparisons; 11 refusals; metadata unchanged");
+
+    if focus_object {
+        compare(&primary, &commit, "^{commit}", &commit);
+        compare(&primary, &commit, "^{tree}", &tree);
+        compare(&linked, &nested_blob, "^{blob}", &blob);
+        compare(&incomplete, &nested_blob, "^{tag}", &nested_blob);
+        refuse(&primary, &tree, "^{blob}", true);
+        refuse(&incomplete, &commit, "^{tree}", false);
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 4 adjacent peel comparisons; 2 refusals; metadata unchanged");
+        return;
+    }
+
+    for id in [&commit, &tree, &commit_tag, &tree_tag, &nested] {
+        compare(&primary, id, "^{tree}", &tree);
+    }
+    compare(&linked, &nested, "^{tree}", &tree);
+    compare(&primary, &commit, "^{commit}", &commit);
+    compare(&linked, &nested, "^{commit}", &commit);
+
     for id in [&blob, &blob_tag, &absent] {
         refuse(&primary, id, "^{tree}", true);
     }
@@ -2340,12 +2370,14 @@ fn exact_tree_peel_fixture(stock: &Path, native: &Path, root: &Path, format: &st
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--exact-tree-peel" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && (mode == "--exact-tree-peel" || mode == "--exact-object-verify")
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            exact_tree_peel_fixture(stock, native, root, format);
+            exact_object_fixture(stock, native, root, format, mode == "--exact-object-verify");
         }
         return;
     }

@@ -495,6 +495,16 @@ The existing `FULL-OBJECT-ID^{tag}` query returns the exact annotated
 tag object ID, including the outer ID of a nested tag, without reading its
 target. A full commit, tree or blob ID is refused for that suffix.
 
+## Verifying the existence of a full local object ID
+
+`mrml-git rev-parse --verify FULL-OBJECT-ID^{object}` verifies the named
+local commit, tree, blob or annotated tag and prints that same full ID
+followed by LF. An annotated tag returns its own ID even when its target
+is absent. The same ordinary primary and registered linked checkout
+scope, full SHA-1 or SHA-256 ID rules and bounded object reader apply.
+Missing objects, shortened or named operands and compound expressions
+are refused before stdout.
+
 ## Finding a unique exact local merge base
 
 Use two full IDs in the repository's SHA-1 or SHA-256 format with
