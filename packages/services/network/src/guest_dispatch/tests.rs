@@ -1989,6 +1989,7 @@ mod bridge {
         ReleaseWithoutPacketPort,
         PacketRetiresFirst,
         ObserveStreamDrain,
+        ObserveRetirementOrders,
     }
 
     #[test]
@@ -2209,6 +2210,11 @@ mod bridge {
     #[test]
     fn hosted_snapshot_report_updates_after_stream_drain() {
         exercise_hosted_kernel_startup(HostedKernelStartup::ObserveStreamDrain);
+    }
+
+    #[test]
+    fn hosted_reports_independent_retirement_steps_across_successor() {
+        exercise_hosted_kernel_startup(HostedKernelStartup::ObserveRetirementOrders);
     }
 
     fn exercise_hosted_kernel_startup(scenario: HostedKernelStartup) {
@@ -2454,6 +2460,8 @@ mod bridge {
         let mut old_request = None;
         let mut old_retire: Option<(NonZeroU64, [u8; 18])> = None;
         let mut retired_observation: Option<(_, PacketLifecycleReport)> = None;
+        let observe_retirement_orders =
+            matches!(scenario, HostedKernelStartup::ObserveRetirementOrders);
         for (generation, data) in [(ID.get(), b'x'), (ID.get() + 1, b'y')] {
             let binding = Binding {
                 operation: StreamOperation {
@@ -2574,10 +2582,12 @@ mod bridge {
                 bootstrap,
             ));
             let mut service = Startup::take_handoff(scope.guest, &mut offer).unwrap();
-            assert_eq!(
-                service.take_packet_port(binding, &mut adapter).err(),
-                Some(PacketStartupError::Lease(LeaseReadinessError::NotInstalled)),
-            );
+            if !observe_retirement_orders {
+                assert_eq!(
+                    service.take_packet_port(binding, &mut adapter).err(),
+                    Some(PacketStartupError::Lease(LeaseReadinessError::NotInstalled)),
+                );
+            }
 
             let mut control = Endpoint::new(control_object);
             let mut post = |sender, handle, bytes: &[u8]| {
@@ -2743,9 +2753,14 @@ mod bridge {
                         .unwrap();
                 }
                 assert!(matches!(
-                    runtime
-                        .borrow_mut()
-                        .deliver_ipc(network, updater, &mut endpoint, reply, &filler, &[]),
+                    runtime.borrow_mut().deliver_ipc(
+                        network,
+                        updater,
+                        &mut endpoint,
+                        reply,
+                        &filler,
+                        &[]
+                    ),
                     Err(TaskRuntimeError::InboxFull)
                 ));
                 post(updater, updater_control, &acquire);
@@ -2764,7 +2779,10 @@ mod bridge {
                         .borrow_mut()
                         .receive_ipc_envelope_bounded(updater, FRAME_BYTES, 0)
                         .unwrap();
-                    assert_eq!((queued.sender(), queued.endpoint()), (network, reply_object));
+                    assert_eq!(
+                        (queued.sender(), queued.endpoint()),
+                        (network, reply_object)
+                    );
                     assert_eq!(queued.message().payload(), &filler);
                 }
                 assert!(matches!(
@@ -2782,24 +2800,26 @@ mod bridge {
                 assert_eq!((inert.calls.get(), inert.fences.get()), (0, 1));
                 return;
             }
-            // The same live updater can signal the packet endpoint, but that
-            // endpoint cannot carry a control request into Startup.
-            runtime
-                .borrow_mut()
-                .deliver_ipc(
-                    updater,
-                    network,
-                    &mut Endpoint::new(reverse_object),
-                    reverse_signal,
-                    &acquire,
-                    &[],
-                )
-                .unwrap();
-            assert_eq!(service.serve_once(), Err(ProjectionError::Receive));
-            assert!(matches!(
-                runtime.borrow().peek_ipc_shape(updater),
-                Err(mrml_kernel::TaskRuntimeError::InboxEmpty)
-            ));
+            if !observe_retirement_orders {
+                // The same live updater can signal the packet endpoint, but that
+                // endpoint cannot carry a control request into Startup.
+                runtime
+                    .borrow_mut()
+                    .deliver_ipc(
+                        updater,
+                        network,
+                        &mut Endpoint::new(reverse_object),
+                        reverse_signal,
+                        &acquire,
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(service.serve_once(), Err(ProjectionError::Receive));
+                assert!(matches!(
+                    runtime.borrow().peek_ipc_shape(updater),
+                    Err(mrml_kernel::TaskRuntimeError::InboxEmpty)
+                ));
+            }
             post(updater, updater_control, &acquire);
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(1, Status::Ready, binding);
@@ -2831,6 +2851,47 @@ mod bridge {
                     clock_reads.get(),
                 )
             };
+            let snapshot_activity = || {
+                let retained = consumed.borrow();
+                let packet_identity = retained
+                    .as_ref()
+                    .map(|envelope| (envelope.sender(), envelope.endpoint(), envelope.sequence()));
+                let runtime = runtime.borrow();
+                (
+                    owner_counters(),
+                    packet_identity,
+                    release_publication.get(),
+                    runtime.current(),
+                    runtime.peek_ipc_shape(network),
+                    runtime.peek_ipc_shape(updater),
+                    runtime.peek_ipc_shape(launcher),
+                )
+            };
+            let check_snapshot = |expected_activation,
+                                  owner: Option<&PacketStartup<'_, _, _, _, _, _>>,
+                                  (phase, packet, drain, reply)| {
+                if observe_retirement_orders {
+                    let before = snapshot_activity();
+                    for _ in 0..2 {
+                        let snapshot = owner
+                            .filter(|_| expected_activation == activation)
+                            .map(PacketStartup::lifecycle_snapshot);
+                        let report = PacketLifecycleSnapshotReport::from_observation(snapshot);
+                        assert_eq!(
+                            report.to_string(),
+                            format!(
+                                "phase={phase} pending_delivery={packet} transport_drain_pending={drain} updater_retirement_reply_pending={reply}"
+                            ),
+                        );
+                        assert_eq!(snapshot_activity(), before);
+                    }
+                }
+            };
+            check_snapshot(
+                activation,
+                Some(&service),
+                ("running", "false", "false", "false"),
+            );
             if let Some((retired, previous_report)) = retired_observation {
                 let before = owner_counters();
                 assert_ne!(retired, activation);
@@ -2845,6 +2906,11 @@ mod bridge {
                 assert_eq!(
                     previous_report.to_string(),
                     "phase=ready-to-return pending_delivery=false"
+                );
+                check_snapshot(
+                    retired,
+                    Some(&service),
+                    ("unavailable", "unknown", "unknown", "unknown"),
                 );
                 assert_eq!(owner_counters(), before);
             }
@@ -2862,7 +2928,14 @@ mod bridge {
                 observe(activation, Some(&service)).to_string(),
                 "phase=running pending_delivery=true"
             );
-            assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
+            check_snapshot(
+                activation,
+                Some(&service),
+                ("running", "true", "false", "false"),
+            );
+            if !observe_retirement_orders {
+                assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
+            }
             let retire_frame = |sequence: u64| {
                 let mut frame = [0; 18];
                 frame[..2].copy_from_slice(&[WIRE_VERSION, 2]);
@@ -2871,9 +2944,13 @@ mod bridge {
                 frame
             };
             let exact = retire_frame(delivery.sequence.get());
-            assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+            if !observe_retirement_orders {
+                assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+            }
             resume(updater);
-            assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+            if !observe_retirement_orders {
+                assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+            }
             let envelope = runtime
                 .borrow_mut()
                 .receive_ipc_envelope_bounded(updater, 2, 0)
@@ -2892,14 +2969,21 @@ mod bridge {
                     Ok(PacketReply::Refused)
                 );
             }
-            assert_eq!(
-                service.dispatch_packet(&retire_frame(delivery.sequence.get() + 1)),
-                Ok(PacketReply::Refused)
-            );
+            if !observe_retirement_orders {
+                assert_eq!(
+                    service.dispatch_packet(&retire_frame(delivery.sequence.get() + 1)),
+                    Ok(PacketReply::Refused)
+                );
+            }
 
             post(updater, updater_control, &frame_for(RETIRE, 2, 0, binding));
             resume(network);
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+            check_snapshot(
+                activation,
+                Some(&service),
+                ("stopping", "true", "true", "true"),
+            );
             expect_reply(2, Status::Pending, binding);
             {
                 let before = owner_counters();
@@ -2921,17 +3005,20 @@ mod bridge {
                 assert_eq!(envelope.message().payload(), &[b'h', data]);
                 assert_eq!(owner_counters(), before);
             }
-            post(
-                launcher,
-                launcher_control,
-                &Control::Release.encode(binding),
-            );
-            assert_eq!(
-                service.serve_once(),
-                Err(ProjectionError::PacketRetirementPending)
-            );
+            if !observe_retirement_orders {
+                post(
+                    launcher,
+                    launcher_control,
+                    &Control::Release.encode(binding),
+                );
+                assert_eq!(
+                    service.serve_once(),
+                    Err(ProjectionError::PacketRetirementPending)
+                );
+            }
 
-            let packet_retires_first = matches!(scenario, HostedKernelStartup::PacketRetiresFirst);
+            let packet_retires_first = matches!(scenario, HostedKernelStartup::PacketRetiresFirst)
+                || (observe_retirement_orders && generation == ID.get());
             if packet_retires_first {
                 resume(updater);
                 assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Retired));
@@ -2946,27 +3033,34 @@ mod bridge {
                         updater_retirement_reply_pending: true,
                     }
                 );
-
+                check_snapshot(
+                    activation,
+                    Some(&service),
+                    ("stopping", "false", "true", "true"),
+                );
                 resume(network);
-                post(
-                    launcher,
-                    launcher_control,
-                    &Control::Release.encode(binding),
-                );
-                assert_eq!(
-                    service.serve_once(),
-                    Err(ProjectionError::Driver(DriverError::DrainPending))
-                );
-                assert!(!service.poll_release_completion());
-                assert!(matches!(
-                    runtime.borrow().peek_ipc_shape(launcher),
-                    Err(TaskRuntimeError::InboxEmpty)
-                ));
-                let Err(still_owned) = service.into_retired_io() else {
-                    panic!("packet retirement returned the adapter before stream drain");
-                };
-                service = still_owned;
+                if !observe_retirement_orders {
+                    post(
+                        launcher,
+                        launcher_control,
+                        &Control::Release.encode(binding),
+                    );
+                    assert_eq!(
+                        service.serve_once(),
+                        Err(ProjectionError::Driver(DriverError::DrainPending))
+                    );
+                    assert!(!service.poll_release_completion());
+                    assert!(matches!(
+                        runtime.borrow().peek_ipc_shape(launcher),
+                        Err(TaskRuntimeError::InboxEmpty)
+                    ));
+                    let Err(still_owned) = service.into_retired_io() else {
+                        panic!("packet retirement returned the adapter before stream drain");
+                    };
+                    service = still_owned;
+                }
             }
+
 
             let observe_stream_drain = generation == ID.get()
                 && matches!(scenario, HostedKernelStartup::ObserveStreamDrain);
@@ -3011,6 +3105,16 @@ mod bridge {
                     ),
                 );
             }
+            let pending_packet = if packet_retires_first {
+                "false"
+            } else {
+                "true"
+            };
+            check_snapshot(
+                activation,
+                Some(&service),
+                ("stopping", pending_packet, "false", "true"),
+            );
             let stopping = PacketLifecycle::Stopping {
                 delivery_pending: !packet_retires_first,
             };
@@ -3024,6 +3128,14 @@ mod bridge {
             );
             post(updater, updater_control, &frame_for(RETIRE, 3, 0, binding));
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+            if observe_retirement_orders {
+                assert!(runtime.borrow().peek_ipc_shape(updater).is_ok());
+                check_snapshot(
+                    activation,
+                    Some(&service),
+                    ("stopping", pending_packet, "false", "false"),
+                );
+            }
             expect_reply(3, Status::Ready, binding);
             assert_eq!(
                 service.lifecycle_snapshot(),
@@ -3034,24 +3146,33 @@ mod bridge {
                 }
             );
             if !packet_retires_first {
-                post(
-                    launcher,
-                    launcher_control,
-                    &Control::Release.encode(binding),
-                );
-                assert_eq!(
-                    service.serve_once(),
-                    Err(ProjectionError::PacketRetirementPending)
-                );
-                assert!(!service.poll_release_completion());
-                let Err(still_owned) = service.into_retired_io() else {
-                    panic!("a pending packet released its adapter");
-                };
-                service = still_owned;
+                if !observe_retirement_orders {
+                    post(
+                        launcher,
+                        launcher_control,
+                        &Control::Release.encode(binding),
+                    );
+                    assert_eq!(
+                        service.serve_once(),
+                        Err(ProjectionError::PacketRetirementPending)
+                    );
+                    assert!(!service.poll_release_completion());
+                    let Err(still_owned) = service.into_retired_io() else {
+                        panic!("a pending packet released its adapter");
+                    };
+                    service = still_owned;
+                }
                 resume(updater);
                 assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Retired));
-                assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+                if !observe_retirement_orders {
+                    assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+                }
             }
+            check_snapshot(
+                activation,
+                Some(&service),
+                ("stopping", "false", "false", "false"),
+            );
             assert_eq!(
                 service.lifecycle(),
                 PacketLifecycle::Stopping {
@@ -3059,7 +3180,9 @@ mod bridge {
                 }
             );
             resume(network);
-            assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
+            if !observe_retirement_orders {
+                assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
+            }
 
             post(
                 launcher,
@@ -3068,6 +3191,11 @@ mod bridge {
             );
             assert_eq!(service.serve_once(), Ok(Step::Released));
             let mut owner = Some(service);
+            check_snapshot(
+                activation,
+                owner.as_ref(),
+                ("awaiting-launcher-confirmation", "false", "false", "false"),
+            );
             let before = owner_counters();
             let awaiting = observe(activation, owner.as_ref());
             for _ in 0..2 {
@@ -3111,7 +3239,10 @@ mod bridge {
                         .borrow_mut()
                         .receive_ipc_envelope_bounded(launcher, filler.len(), 0)
                         .unwrap();
-                    assert_eq!((queued.sender(), queued.endpoint()), (network, reply_object));
+                    assert_eq!(
+                        (queued.sender(), queued.endpoint()),
+                        (network, reply_object)
+                    );
                     assert_eq!(queued.message().payload(), &filler);
                 }
                 assert!(matches!(
@@ -3125,8 +3256,16 @@ mod bridge {
             assert!(!service.poll_release_completion());
             assert!(!service.poll_release_completion());
             let publication = release_publication.get();
-            if release_backpressure {
+            if release_backpressure || observe_retirement_orders {
                 assert!(matches!(publication, Some(Ok(_))));
+            }
+            if observe_retirement_orders {
+                assert!(runtime.borrow().peek_ipc_shape(launcher).is_ok());
+                check_snapshot(
+                    activation,
+                    Some(service),
+                    ("awaiting-launcher-confirmation", "false", "false", "false"),
+                );
             }
             let Err(service) = owner.take().unwrap().into_retired_io() else {
                 panic!("an unconfirmed release returned its adapter");
@@ -3138,7 +3277,7 @@ mod bridge {
             let service = owner.as_mut().unwrap();
             assert!(service.poll_release_completion());
             assert!(service.poll_release_completion());
-            if release_backpressure {
+            if release_backpressure || observe_retirement_orders {
                 assert_eq!(release_publication.get(), publication);
                 assert!(matches!(
                     runtime.borrow().peek_ipc_shape(launcher),
@@ -3147,6 +3286,11 @@ mod bridge {
             }
             assert_eq!(service.lifecycle(), PacketLifecycle::ReadyToReturn);
             let before = owner_counters();
+            check_snapshot(
+                activation,
+                owner.as_ref(),
+                ("ready-to-return", "false", "false", "false"),
+            );
             let ready = observe(activation, owner.as_ref());
             assert_eq!(
                 ready.to_string(),
@@ -3158,6 +3302,11 @@ mod bridge {
             );
             assert_eq!(inert.fences.get(), 1);
             let returned = owner.take().unwrap().into_retired_io().ok().unwrap();
+            check_snapshot(
+                activation,
+                owner.as_ref(),
+                ("unavailable", "unknown", "unknown", "unknown"),
+            );
             assert!(returned.authorizes(scope.guest, scope.updater));
             for _ in 0..2 {
                 assert_eq!(
@@ -3206,15 +3355,18 @@ mod bridge {
                 let replacement = active.create(Priority::NORMAL, context(0x50_0000)).unwrap();
                 assert_eq!(replacement.token() as u32, updater.token() as u32);
                 assert_ne!(replacement, updater);
-                let replacement_peer = Peer::from_task_token(replacement.token()).unwrap();
                 drop(active);
-                let mut stale = Some(packet_offer());
-                assert!(
-                    PacketPort::take_installed(scope.guest, replacement_peer, &mut stale).is_none()
-                );
-                assert!(stale.is_some());
-                old_request = Some((updater, updater_control));
-                old_retire = Some((delivery.generation, exact));
+                if !observe_retirement_orders {
+                    let replacement_peer = Peer::from_task_token(replacement.token()).unwrap();
+                    let mut stale = Some(packet_offer());
+                    assert!(
+                        PacketPort::take_installed(scope.guest, replacement_peer, &mut stale)
+                            .is_none()
+                    );
+                    assert!(stale.is_some());
+                    old_request = Some((updater, updater_control));
+                    old_retire = Some((delivery.generation, exact));
+                }
                 updater = replacement;
                 runtime.borrow_mut().start();
                 assert_eq!(runtime.borrow().current(), Some(launcher));
@@ -3231,12 +3383,14 @@ mod bridge {
                 .withdraw_fixed_peer(&mut packet_slot, packet_route)
                 .unwrap();
             assert!(packet_slot.is_none());
-            assert!(matches!(
-                runtime
-                    .borrow()
-                    .withdraw_fixed_peer(&mut packet_slot, packet_route),
-                Err(FixedPeerError::StaleDelivery)
-            ));
+            if !observe_retirement_orders {
+                assert!(matches!(
+                    runtime
+                        .borrow()
+                        .withdraw_fixed_peer(&mut packet_slot, packet_route),
+                    Err(FixedPeerError::StaleDelivery)
+                ));
+            }
             retired_observation = Some((activation, ready));
         }
     }
