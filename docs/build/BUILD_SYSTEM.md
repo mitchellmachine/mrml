@@ -432,14 +432,18 @@ early-boot/TCB graphs.
 
 ## UEFI and package construction
 
+The x86-64 UEFI CI build uses `mrml build --all --target uefi-x86_64 --release`.
+Component manifests select their profiles. A separate QEMU/OVMF job step
+exercises an x86-64 boot fixture.
+
 ```text
-source -> mrml build --profile uefi-bootloader --target x86_64-uefi
+x86-64 UEFI sources
   -> pinned rustc/linker -> PE/COFF BOOTX64.EFI
   -> mrml package -> org.mrml.system.bootloader package
   -> EFI/x86_64/BOOTX64.EFI + META manifest/digests/security metadata/signatures
 ```
 
-Future AArch64 emits `BOOTAA64.EFI`. `.efi` is the firmware-consumable artifact;
+AArch64 UEFI support is planned. `.efi` is the firmware-consumable artifact;
 the signed package is distribution. UEFI understands neither packages nor Cargo.
 EFI export/inspection remains straightforward and separate from signing.
 
