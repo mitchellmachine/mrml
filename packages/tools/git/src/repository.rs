@@ -939,6 +939,12 @@ impl Repository {
     }
 
     fn inspect_worktree_at(start: &str, stop_at_bare: bool) -> Result<(Self, Text), RepositoryError> {
+        let (repo, directory) = Self::inspect_worktree_layout_at(start, stop_at_bare)?;
+        repo.check_worktree_inspection_config()?;
+        Ok((repo, directory))
+    }
+
+    fn inspect_worktree_layout_at(start: &str, stop_at_bare: bool) -> Result<(Self, Text), RepositoryError> {
         let directory = canonical_path(start)?;
         #[cfg(windows)]
         require_local_worktree_path(&directory)?;
@@ -953,8 +959,21 @@ impl Repository {
         }) {
             return Err(RepositoryError::UnsupportedLayout);
         }
-        repo.check_worktree_inspection_config()?;
         Ok((repo, directory))
+    }
+
+    /// Reports the files ref backend of an admitted ordinary or registered worktree.
+    pub fn worktree_ref_format_at(start: &str) -> Result<&'static str, RepositoryError> {
+        let (repo, _) = Self::inspect_worktree_layout_at(start, true)?;
+        let config = repo.check_worktree_inspection_config()?;
+        // Git accepts a leading UTF-8 BOM. The checked config parser does not
+        // recognize a section header preceded by one.
+        if config.starts_with(b"\xef\xbb\xbf") || config.contains(&0) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        // The checked config admits only the objectformat extension. In
+        // particular it excludes refstorage and per-worktree configuration.
+        Ok("files")
     }
 
     /// Reports the supported single object format of a discovered worktree.
@@ -964,7 +983,7 @@ impl Repository {
         Ok(repo.object_format)
     }
 
-    fn check_worktree_inspection_config(&self) -> Result<(), RepositoryError> {
+    fn check_worktree_inspection_config(&self) -> Result<Vector<u8>, RepositoryError> {
         let file = File::open_regular(&join_path(&self.git_dir, "config"))?;
         let bytes = read_open_file_bounded(file, 1024 * 1024)?;
         let config = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::UnsupportedLayout)?;
@@ -990,7 +1009,7 @@ impl Repository {
         if format != self.object_format {
             return Err(RepositoryError::UnsupportedLayout);
         }
-        Ok(())
+        Ok(bytes)
     }
 
     pub fn verified_revision_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {

@@ -622,6 +622,8 @@ fn help() {
         "[-C PATH] rev-parse --path-format=absolute|relative --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
+        "[-C PATH] rev-parse --show-object-format[=storage|input|output]",
+        "[-C PATH] rev-parse --show-ref-format",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
         "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
@@ -3778,6 +3780,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
             #[cfg(target_os = "windows")]
             let path = path.replace("\\", "/");
             println!("{}", path);
+            Ok(())
+        }
+        "rev-parse" if matches!(tail, [flag] if flag == "--show-ref-format") => {
+            check_worktree_query_environment()?;
+            let format = Repository::worktree_ref_format_at(repository.unwrap_or("."))
+                .map_err(|error| anyhow!("{}", error))?;
+            mrml_runtime::write_stdout(format_args!("{format}\n"))
+                .map_err(|error| anyhow!("{}", error))?;
             Ok(())
         }
         "rev-parse" if matches!(tail, [flag] if matches!(

@@ -418,6 +418,20 @@ unsupported registrations and repository environment overrides before
 printing a line. Stock Git's `false` result outside an ordinary worktree
 and multi-query invocations are outside this profile.
 
+## Reporting repository formats
+
+Run `mrml-git rev-parse --show-ref-format` as a single query from an
+ordinary primary or registered linked checkout. It reports one
+LF-terminated `files` line after checking the shared repository layout
+and configuration. A nested directory or an effective `-C` location
+can select the checkout. Ref storage extensions and configuration includes,
+direct admin or bare paths, and repository environment overrides are
+outside this profile. The query doesn't enumerate refs.
+
+The existing `--show-object-format` query accepts no suffix or exactly
+`=storage`, `=input`, or `=output`. The admitted single-format repositories
+report one `sha1` or `sha256` line for each spelling.
+
 ## Querying a symbolic HEAD
 
 From an ordinary primary or registered linked checkout, use `mrml-git
