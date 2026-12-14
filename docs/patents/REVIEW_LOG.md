@@ -1,5 +1,16 @@
 # Patent review log
 
+## 2026-12-14 - GigaFS design proposal
+
+Patent review: **TRIGGERED**. The [decision checklist](../gigafs/REVIEW.md)
+holds new storage publication, retention, space accounting, authorization,
+encryption, key recovery and compression mechanisms for Canadian claim-level
+review. The first encrypted-volume target combines XTS-AES-256 with
+separately keyed authentication. Review the combination, migration path
+and any future suite before admission. No GigaFS claim search or status
+verification has been completed.
+No implementation, clearance or change to prior decisions follows.
+
 ## 2026-12-09 - Hosted GPT-OSS 20B paired prefill
 
 - **Result:** **TRIGGERED**, scoped technical design-around comparison.

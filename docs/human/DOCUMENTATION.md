@@ -47,7 +47,7 @@ reading every technical document in order.
 | Native graphics API, backend profiles and acceptance | [Graphics API design](../gpu/graphics-api/README.md) |
 | GPU architecture or bring-up | [GPU architecture](../gpu/GPU_ARCHITECTURE.md), [Virtual GPU](../gpu/VIRTUAL_GPU.md), and [Driver bring-up](../gpu/DRIVER_BRINGUP.md) |
 | Ethernet, Wi-Fi, or Bluetooth administration | [Network administration](../network/NETWORK_ADMINISTRATION.md) |
-| Storage, optical media, or filesystems | [Storage and optical](../storage/STORAGE_AND_OPTICAL.md) |
+| Storage, optical media, or filesystems | [Storage and optical](../storage/STORAGE_AND_OPTICAL.md) and [GigaFS design proposal](../gigafs/README.md) |
 | Compatibility research, reverse engineering, or firmware licensing | [Reverse Engineering](../REVERSE_ENGINEERING.md) |
 | Patent-sensitive mechanisms | [Patent review](../patents/README.md) and [Review log](../patents/REVIEW_LOG.md) |
 
