@@ -1,10 +1,10 @@
 //! Offline preparation inputs and checks against a supervisor-retained route.
 
+use mrml_doors_common::launch_layout::ApplicationLaunchLayout;
 use mrml_kernel::{
     ApplicationMicrovmEndpoint, IsolationAdmissionTable, IsolationApplicationSpec,
     IsolationPlacement, Rights, RoutedIsolationApplication,
 };
-use mrml_windows_compat::launch_layout::ApplicationLaunchLayout;
 
 use crate::ConsoleBudget;
 

@@ -7,11 +7,10 @@ use command_line::{CommandLineError, ConsoleCommandLine};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod command_line;
-pub mod console_bytes;
-pub mod launch_layout;
 pub mod x64;
 
 pub use console_bytes::MAX_CONSOLE_BYTES;
+pub use mrml_doors_common::{console_bytes, launch_layout};
 pub const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
 /// Value-only events staged for the Doors application result collector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

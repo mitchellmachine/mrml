@@ -42,6 +42,12 @@ compile_name = "mrml-windows-compat"
 package = "org.mrml.library.windows-compat"
 scope = "compile"
 
+[[dependency]]
+alias = "mrml_doors_common"
+compile_name = "mrml-doors-common"
+package = "org.mrml.library.doors-common"
+scope = "compile"
+
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
 

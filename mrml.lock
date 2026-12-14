@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 379
+compile_edges = 381
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 311
+package_edges = 313
 system_release_edges = 3
 
 [[package]]
@@ -384,6 +384,19 @@ isolation_supported = ["in-process"]
 compile_dependencies = ["org.mrml.library.runtime"]
 
 static_runtime = ["org.mrml.library.runtime"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.library.doors-common"
+path = "packages/doors/common"
+isolation_default = "in-process"
+isolation_minimum = "in-process"
+isolation_maximum = "in-process"
+isolation_supported = ["in-process"]
+compile_dependencies = []
+
+static_runtime = []
 boot_bound = []
 system_release_bound = []
 
@@ -784,9 +797,9 @@ isolation_default = "in-process"
 isolation_minimum = "in-process"
 isolation_maximum = "in-process"
 isolation_supported = ["in-process"]
-compile_dependencies = []
+compile_dependencies = ["org.mrml.library.doors-common"]
 
-static_runtime = []
+static_runtime = ["org.mrml.library.doors-common"]
 boot_bound = []
 system_release_bound = []
 
@@ -810,9 +823,9 @@ isolation_default = "in-process"
 isolation_minimum = "in-process"
 isolation_maximum = "in-process"
 isolation_supported = ["in-process"]
-compile_dependencies = ["org.mrml.library.windows-compat", "org.mrml.system.kernel"]
+compile_dependencies = ["org.mrml.library.doors-common", "org.mrml.library.windows-compat", "org.mrml.system.kernel"]
 
-static_runtime = ["org.mrml.library.windows-compat", "org.mrml.system.kernel"]
+static_runtime = ["org.mrml.library.doors-common", "org.mrml.library.windows-compat", "org.mrml.system.kernel"]
 boot_bound = []
 system_release_bound = []
 

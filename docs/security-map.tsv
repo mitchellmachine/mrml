@@ -26,6 +26,7 @@ folder	+	packages/services/gitd/src/identity
 folder	+	packages/services/gitd/tests
 folder	+	packages/tests/tls-rsa-cutover/src
 folder	+	packages/tests/gitd-offline-intake/src
+folder	+	packages/doors/common/src
 folder	+	packages/doors/core/src
 folder	+	packages/doors/core/src/x64
 folder	+	packages/doors/core/fixtures
@@ -90,6 +91,7 @@ area	Runtime and host adapters	High	File and process capabilities, OS calls, run
 path	packages/libraries/runtime	Runtime and host adapters
 path	packages/libraries/linux	Runtime and host adapters
 path	packages/libraries/windows	Runtime and host adapters
+path	packages/doors/common/src	Runtime and host adapters
 path	packages/doors/core/src	Runtime and host adapters
 path	packages/doors/pe/src	Runtime and host adapters
 path	packages/doors/result/src	Runtime and host adapters

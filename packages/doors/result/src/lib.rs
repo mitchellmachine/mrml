@@ -5,12 +5,12 @@
 
 pub mod launch_plan;
 
+use mrml_doors_common::console_bytes::{self, MAX_CONSOLE_BYTES};
 use mrml_kernel::{
     ApplicationMicrovmEndpoint, IsolationAdmissionTable, RetiredApplicationMicrovm,
     RoutedIsolationApplication,
 };
 pub use mrml_windows_compat::GuestResultEvent;
-use mrml_windows_compat::console_bytes::{self, MAX_CONSOLE_BYTES};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConsoleBudget(usize);

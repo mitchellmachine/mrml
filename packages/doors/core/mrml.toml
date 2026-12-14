@@ -30,6 +30,12 @@ crate_name = "mrml_windows_compat"
 crate_type = "lib"
 source = "packages/doors/core/src/lib.rs"
 
+[[dependency]]
+alias = "mrml_doors_common"
+compile_name = "mrml-doors-common"
+package = "org.mrml.library.doors-common"
+scope = "compile"
+
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
 
