@@ -41,6 +41,19 @@ pub enum ResultRefusal {
     Finished,
 }
 
+/// Progress of the collector's local result validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResultState {
+    /// The collector is accepting records and has yet to receive an exit.
+    Receiving,
+    /// An exit is staged. Validation still requires closed ingress and exact guest teardown.
+    AwaitingValidation,
+    /// The one successful validation call returned the local result to its caller.
+    Validated,
+    /// This collector can no longer yield a result.
+    Unavailable,
+}
+
 #[derive(Clone, Copy)]
 enum Records {
     Receiving,
@@ -52,7 +65,8 @@ enum Records {
 enum Phase {
     Open(Records),
     Closed(Records),
-    Finished,
+    Validated,
+    FinishedWithoutResult,
 }
 
 /// Consumes the supervisor's unique route for one admitted application.
@@ -84,6 +98,20 @@ impl ApplicationResultCollector {
 
     pub const fn endpoint(&self) -> ApplicationMicrovmEndpoint {
         *self.route.endpoint()
+    }
+
+    /// Observes collection progress without reading records or consuming validation.
+    pub const fn state(&self) -> ResultState {
+        match self.phase {
+            Phase::Open(Records::Receiving) => ResultState::Receiving,
+            Phase::Open(Records::Terminated(_)) | Phase::Closed(Records::Terminated(_)) => {
+                ResultState::AwaitingValidation
+            }
+            Phase::Validated => ResultState::Validated,
+            Phase::Open(Records::Rejected)
+            | Phase::Closed(Records::Receiving | Records::Rejected)
+            | Phase::FinishedWithoutResult => ResultState::Unavailable,
+        }
     }
 
     /// `source` must come from the adapter's authenticated route, never from
@@ -125,7 +153,7 @@ impl ApplicationResultCollector {
         sequence: u32,
     ) -> Result<(), ResultRefusal> {
         match self.phase {
-            Phase::Finished => return Err(ResultRefusal::Finished),
+            Phase::Validated | Phase::FinishedWithoutResult => return Err(ResultRefusal::Finished),
             Phase::Closed(_) => return self.reject(ResultRefusal::IngressClosed),
             Phase::Open(Records::Rejected) => return Err(ResultRefusal::Rejected),
             Phase::Open(Records::Terminated(_)) => {
@@ -155,7 +183,7 @@ impl ApplicationResultCollector {
         let records = match self.phase {
             Phase::Open(records) => records,
             Phase::Closed(_) => return Err(ResultRefusal::IngressClosed),
-            Phase::Finished => return Err(ResultRefusal::Finished),
+            Phase::Validated | Phase::FinishedWithoutResult => return Err(ResultRefusal::Finished),
         };
         if self.route.retire_in(admission).is_err() {
             return self.reject(ResultRefusal::InactiveAdmission);
@@ -174,13 +202,17 @@ impl ApplicationResultCollector {
         let records = match self.phase {
             Phase::Open(_) => return Err(ResultRefusal::IngressOpen),
             Phase::Closed(records) => records,
-            Phase::Finished => return Err(ResultRefusal::Finished),
+            Phase::Validated | Phase::FinishedWithoutResult => return Err(ResultRefusal::Finished),
         };
         if retired.endpoint() != self.endpoint() {
             return self.reject(ResultRefusal::WrongRetirement);
         }
 
-        self.phase = Phase::Finished;
+        self.phase = if matches!(records, Records::Terminated(_)) {
+            Phase::Validated
+        } else {
+            Phase::FinishedWithoutResult
+        };
         match records {
             Records::Receiving => Err(ResultRefusal::MissingTermination),
             Records::Rejected => Err(ResultRefusal::Rejected),
@@ -196,7 +228,7 @@ impl ApplicationResultCollector {
         self.phase = match self.phase {
             Phase::Open(_) => Phase::Open(Records::Rejected),
             Phase::Closed(_) => Phase::Closed(Records::Rejected),
-            Phase::Finished => Phase::Finished,
+            Phase::Validated | Phase::FinishedWithoutResult => self.phase,
         };
         self.stdout[..self.stdout_len].fill(0);
         self.stdout_len = 0;

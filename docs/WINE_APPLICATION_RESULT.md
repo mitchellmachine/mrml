@@ -16,6 +16,15 @@ Selected bytes and the exit code become available for local validation once
 the ingress route is closed and the exact guest teardown receipt has been
 checked. The collector permits one successful validation.
 
+Use `ApplicationResultCollector::state()` for a read-only view of local
+validation progress. `Receiving` covers the period while stdout may be
+staged. `AwaitingValidation` means an exit has been recorded and the
+collector still needs closed ingress and an exact teardown receipt before
+it can yield the result. `Validated` means the one successful validation
+call already handed the caller its result. `Unavailable` means this
+collector can no longer yield one. The observation carries no record bytes
+or exit value.
+
 ## Live publication boundary
 
 Live publication also requires matching projection retirement. The common

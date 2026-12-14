@@ -102,6 +102,45 @@ fn exact_fixture_bytes_and_unsigned_exit_are_committed_only_once() {
 }
 
 #[test]
+fn state_tracks_collection_and_exact_retirement_without_consuming_the_result() {
+    let mut instance = Instance::new(8);
+    let endpoint = instance.collector.endpoint();
+    assert_eq!(instance.collector.state(), ResultState::Receiving);
+    instance
+        .record(0, GuestResultEvent::Stdout(b"one "))
+        .unwrap();
+    instance
+        .record(1, GuestResultEvent::Stdout(b"two"))
+        .unwrap();
+    assert_eq!(instance.collector.state(), ResultState::Receiving);
+
+    instance
+        .record(2, GuestResultEvent::Exit(WIDE_EXIT))
+        .unwrap();
+    assert_eq!(instance.collector.state(), ResultState::AwaitingValidation);
+    instance
+        .collector
+        .close_ingress(&mut instance.admission)
+        .unwrap();
+    assert_eq!(instance.collector.state(), ResultState::AwaitingValidation);
+    let receipt = instance.backend.retire_guest(&endpoint).unwrap();
+    assert_eq!(instance.collector.state(), ResultState::AwaitingValidation);
+
+    let validated = instance
+        .collector
+        .validate_after_teardown(&receipt)
+        .unwrap();
+    assert_eq!(validated.endpoint(), endpoint);
+    assert_eq!(validated.stdout(), b"one two");
+    assert_eq!(validated.guest_exit_code(), WIDE_EXIT);
+    assert_eq!(instance.collector.state(), ResultState::Validated);
+    assert_eq!(
+        instance.collector.validate_after_teardown(&receipt),
+        Err(ResultRefusal::Finished)
+    );
+}
+
+#[test]
 fn different_launch_of_the_same_application_cannot_finish_this_stream() {
     let mut current = Instance::new(8);
     let sibling = Instance::new(8);
@@ -221,10 +260,12 @@ fn teardown_without_terminal_and_records_after_closure_fail() {
         .record(0, GuestResultEvent::Stdout(b"half"))
         .unwrap();
     let receipt = incomplete.retire();
+    assert_eq!(incomplete.collector.state(), ResultState::Unavailable);
     assert_eq!(
         incomplete.collector.validate_after_teardown(&receipt),
         Err(ResultRefusal::MissingTermination)
     );
+    assert_eq!(incomplete.collector.state(), ResultState::Unavailable);
 
     let mut closed = Instance::new(8);
     closed.record(0, GuestResultEvent::Exit(0)).unwrap();
