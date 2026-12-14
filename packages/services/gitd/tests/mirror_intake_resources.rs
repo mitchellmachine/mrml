@@ -47,6 +47,20 @@ pub struct AdditionalSpace {
     pub recovery: Space,
 }
 
+/// A logical estimate by component. These values confer no storage authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpaceBreakdown {
+    pub staged_pack: Space,
+    pub scratch: Space,
+    pub candidate_files: Space,
+    /// At most one allocation unit minus one byte per staged, scratch or candidate file.
+    pub alignment_headroom: Space,
+    pub metadata: Space,
+    pub retained: Space,
+    pub recovery: Space,
+    pub total: Space,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerRequest {
     binding: PublicationBinding,
@@ -77,23 +91,39 @@ impl OwnerRequest {
     }
 
     pub fn required(self, allocation_unit: u64) -> Result<Space, Refusal> {
+        self.required_breakdown(allocation_unit).map(|breakdown| breakdown.total)
+    }
+
+    /// Explain the same checked estimate as `required` using caller declarations.
+    pub fn required_breakdown(self, allocation_unit: u64) -> Result<SpaceBreakdown, Refusal> {
         if !allocation_unit.is_power_of_two() {
             return Err(Refusal::AllocationUnit);
         }
-        let bytes = self.logical.pack_bytes
-            .checked_add(self.logical.scratch_bytes)
-            .ok_or(Refusal::Overflow)?;
-        let inodes = self.logical.scratch_slots.checked_add(1).ok_or(Refusal::Overflow)?;
-        let files = Space { bytes, inodes }
-            .checked_add(self.extra.candidate_files)
+        let staged_pack = Space { bytes: self.logical.pack_bytes, inodes: 1 };
+        let scratch = Space { bytes: self.logical.scratch_bytes, inodes: self.logical.scratch_slots };
+        let AdditionalSpace { candidate_files, metadata, retained, recovery } = self.extra;
+        let files = staged_pack
+            .checked_add(scratch)
+            .and_then(|space| space.checked_add(candidate_files))
             .ok_or(Refusal::Overflow)?;
         let padding = files.inodes.checked_mul(allocation_unit - 1).ok_or(Refusal::Overflow)?;
-        files
-            .checked_add(Space { bytes: padding, inodes: 0 })
-            .and_then(|space| space.checked_add(self.extra.metadata))
-            .and_then(|space| space.checked_add(self.extra.retained))
-            .and_then(|space| space.checked_add(self.extra.recovery))
-            .ok_or(Refusal::Overflow)
+        let alignment_headroom = Space { bytes: padding, inodes: 0 };
+        let total = files
+            .checked_add(alignment_headroom)
+            .and_then(|space| space.checked_add(metadata))
+            .and_then(|space| space.checked_add(retained))
+            .and_then(|space| space.checked_add(recovery))
+            .ok_or(Refusal::Overflow)?;
+        Ok(SpaceBreakdown {
+            staged_pack,
+            scratch,
+            candidate_files,
+            alignment_headroom,
+            metadata,
+            retained,
+            recovery,
+            total,
+        })
     }
 }
 
@@ -195,6 +225,66 @@ mod tests {
             starts: 10,
             expires: 30,
         }
+    }
+
+    #[test]
+    fn breakdown_matches_the_exact_requirement_and_record() {
+        let request = request();
+        let expected = SpaceBreakdown {
+            staged_pack: Space { bytes: 80, inodes: 1 },
+            scratch: Space { bytes: 42, inodes: 2 },
+            candidate_files: Space { bytes: 13, inodes: 3 },
+            alignment_headroom: Space { bytes: 42, inodes: 0 },
+            metadata: Space { bytes: 8, inodes: 1 },
+            retained: Space { bytes: 64, inodes: 2 },
+            recovery: Space { bytes: 9, inodes: 1 },
+            total: Space { bytes: 258, inodes: 10 },
+        };
+        assert_eq!(request.required_breakdown(8), Ok(expected));
+        assert_eq!(request.required(8), Ok(expected.total));
+        assert_eq!(compare_record(request, &record(request), 12, 20), Ok(expected.total));
+    }
+
+    #[test]
+    fn allocation_unit_changes_only_alignment_and_total_bytes() {
+        let request = request();
+        let baseline = request.required_breakdown(8).unwrap();
+        for (unit, padding, bytes) in [(1, 0, 216), (4, 18, 234), (16, 90, 306)] {
+            let expected = SpaceBreakdown {
+                alignment_headroom: Space { bytes: padding, inodes: 0 },
+                total: Space { bytes, inodes: 10 },
+                ..baseline
+            };
+            assert_eq!(request.required_breakdown(unit), Ok(expected));
+            assert_eq!(request.required(unit), Ok(expected.total));
+        }
+    }
+
+    #[test]
+    fn retained_and_recovery_allowances_affect_the_total_separately() {
+        let request = request();
+        let baseline = request.required_breakdown(8).unwrap();
+        let extra = request.additional_space();
+        let retained = Space { bytes: 80, inodes: 3 };
+        let recovery = Space { bytes: 33, inodes: 3 };
+        let more_retained = OwnerRequest::new(
+            request.binding(),
+            request.logical,
+            AdditionalSpace { retained, ..extra },
+        ).unwrap();
+        let more_recovery = OwnerRequest::new(
+            request.binding(),
+            request.logical,
+            AdditionalSpace { recovery, ..extra },
+        ).unwrap();
+        assert_eq!(
+            more_retained.required_breakdown(8),
+            Ok(SpaceBreakdown { retained, total: Space { bytes: 274, inodes: 11 }, ..baseline }),
+        );
+        assert_eq!(
+            more_recovery.required_breakdown(8),
+            Ok(SpaceBreakdown { recovery, total: Space { bytes: 282, inodes: 12 }, ..baseline }),
+        );
     }
 
     #[test]

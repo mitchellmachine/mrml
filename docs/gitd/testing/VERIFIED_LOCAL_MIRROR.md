@@ -300,6 +300,31 @@ are separate already-accounted bytes and inode allowances. Include files
 that coexist through staging, pointer replacement and recovery. The owner
 must verify those allowances against the actual backing and retention state.
 
+For a component view, call `OwnerRequest::required_breakdown(allocation_unit)`
+in the development model. It returns named `Space` values for staged pack,
+scratch, candidate files, alignment headroom, metadata, retained generations,
+and recovery, plus the same total as `required`. The alignment headroom is
+one allocation unit minus one byte for each staged, scratch, or candidate
+file slot, with no extra inodes. The already-accounted metadata, retained,
+and recovery allowances add directly to the total.
+
+For example, with an eight-byte allocation unit, the following declarations
+have six file slots eligible for alignment headroom:
+
+| Component | Bytes | Inodes |
+| --- | ---: | ---: |
+| Staged pack | 80 | 1 |
+| Scratch | 42 | 2 |
+| Candidate files | 13 | 3 |
+| Alignment headroom | 42 | 0 |
+| Metadata | 8 | 1 |
+| Retained | 64 | 2 |
+| Recovery | 9 | 1 |
+| Total | 258 | 10 |
+
+This breakdown explains the declarations. The storage owner must still
+authenticate the export, verify backing and enforce any reservation.
+
 An abandoned candidate's hold stays in the declared recovery allowance while
 it remains outstanding. When the declaration removes that hold, the next
 estimate still counts retained generations and other recovery allowances.
