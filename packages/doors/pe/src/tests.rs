@@ -340,6 +340,34 @@ fn refuses_the_gui_subsystem_for_the_console_profile() {
 }
 
 #[test]
+fn refuses_tls_even_with_the_exact_default_named_imports() {
+    let mut bytes = [0; 0x800];
+    bytes[..0x600].copy_from_slice(&console_image(b"kernel32.dll", SUPPORTED));
+    write_u16(&mut bytes, PE + 6, 3);
+    write_u32(&mut bytes, OPTIONAL + 8, 0x400);
+    write_u32(&mut bytes, OPTIONAL + 56, 0x4000);
+    section(&mut bytes, SECTIONS + 80, b".data", 0x3000, 0x600, 0xc000_0040);
+    assert!(ConsolePePlan::from_bytes(&bytes).is_ok());
+
+    const TLS_DIRECTORY: usize = OPTIONAL + 112 + 9 * 8;
+    const TLS_RAW: usize = DATA_RAW + 0x120;
+    const IMAGE_BASE: u64 = 0x1_4000_0000;
+    write_u32(&mut bytes, TLS_DIRECTORY, DATA_RVA + 0x120);
+    write_u32(&mut bytes, TLS_DIRECTORY + 4, 40);
+    write_u64(&mut bytes, TLS_RAW, IMAGE_BASE + 0x3000);
+    write_u64(&mut bytes, TLS_RAW + 8, IMAGE_BASE + 0x3008);
+    write_u64(&mut bytes, TLS_RAW + 16, IMAGE_BASE + 0x3010);
+    // The callback array contains only its existing zero terminator.
+    write_u64(&mut bytes, TLS_RAW + 24, IMAGE_BASE + 0x2160);
+    let image = PeFileInspection::parse(&bytes, MAX_CONSOLE_PE_BYTES).unwrap();
+    assert_eq!(image.data_directories().nth(9), Some((DATA_RVA + 0x120, 40)));
+    assert_eq!(
+        ConsolePePlan::from_bytes(&bytes).err(),
+        Some(ConsolePeError::ImportShape),
+    );
+}
+
+#[test]
 fn refuses_imports_in_an_otherwise_valid_read_write_section() {
     let mut bytes = console_image(b"kernel32.dll", SUPPORTED);
     write_u32(&mut bytes, SECTIONS + 40 + 36, 0xc000_0040);

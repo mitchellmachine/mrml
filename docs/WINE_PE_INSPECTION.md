@@ -25,6 +25,10 @@ and load-configuration directories are checked as file-backed metadata.
 Their runtime behavior remains unsupported. [PE/COFF import and image
 layout specifications](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
 
+The [headless readiness matrix](WINE_HEADLESS_READINESS.md) compares the
+exact no-CRT image with a build-only standard-Rust sample and records the
+current profile, ABI, and launch requirements.
+
 ## Test-only console-text import
 
 A hosted PE unit test substitutes the named `kernel32.dll!WriteConsoleW`
