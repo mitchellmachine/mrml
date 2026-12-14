@@ -1875,7 +1875,6 @@ fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str
         (&bare, args.as_slice()),
         (&bare_nested, args.as_slice()),
         (&outside, args.as_slice()),
-        (&linked, &["rev-parse", "--git-common-dir"][..]),
     ] {
         let result = command(native, cwd, &scope, args).output().unwrap();
         assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
@@ -1884,7 +1883,7 @@ fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str
         .env("GIT_COMMON_DIR", primary.join(".git")).output().unwrap();
     assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
     assert_eq!(snapshot(), before);
-    println!("{format}: 5 explicit common-directory byte comparisons; 5 refusals; metadata unchanged");
+    println!("{format}: 5 explicit common-directory byte comparisons; 4 refusals; metadata unchanged");
 }
 
 fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
@@ -2043,6 +2042,7 @@ enum WorktreeLocationScope {
     RootPrefix,
     LinkedRootPrefixAt,
     BareWorktreePair,
+    DefaultCommonDir,
     Predicates,
     GitDir,
     Formats,
@@ -2091,6 +2091,33 @@ fn worktree_location_fixture(
     let linked_nested = linked.join("nested space/café");
     for path in [&primary_nested, &linked_nested] {
         fs::create_dir_all(path).unwrap();
+    }
+
+    if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::DefaultCommonDir) {
+        let before = ref_inventory_snapshot(&scope);
+        let primary_dir = git(&primary, &["rev-parse", "--absolute-git-dir"]);
+        assert_ne!(primary_dir, admin_bytes);
+        for (cwd, private, shared) in [
+            (&primary, primary_dir.as_slice(), b".git\n".as_slice()),
+            (&primary_nested, primary_dir.as_slice(), b"../../.git\n".as_slice()),
+            (&linked, admin_bytes.as_slice(), primary_dir.as_slice()),
+            (&linked_nested, admin_bytes.as_slice(), primary_dir.as_slice()),
+        ] {
+            for (flag, expected) in [("--absolute-git-dir", private), ("--git-common-dir", shared)] {
+                let args = ["-C", cwd.to_str().unwrap(), "rev-parse", flag];
+                for exe in [stock, native] {
+                    let result = run(exe, &primary, &scope, &args);
+                    assert_eq!(result.status.code(), Some(0), "{format} {args:?}: {result:?}");
+                    assert_eq!(result.stdout, expected, "{format} {args:?}");
+                    assert!(result.stderr.is_empty(), "{format} {args:?}: {result:?}");
+                }
+            }
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 8 private/common directory stock comparisons; metadata unchanged");
+        if matches!(test_scope, WorktreeLocationScope::DefaultCommonDir) {
+            return;
+        }
     }
 
     if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::BareWorktreePair) {
@@ -4107,6 +4134,7 @@ fn main() {
         && (mode == "--rev-parse-location" || mode == "--rev-parse-layout-predicates"
             || mode == "--rev-parse-root-prefix" || mode == "--rev-parse-linked-root-prefix-at"
             || mode == "--rev-parse-bare-worktree-pair"
+            || mode == "--rev-parse-default-common-dir"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
             || mode == "--rev-parse-packed-refs-path"
@@ -4116,7 +4144,9 @@ fn main() {
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            let test_scope = if mode == "--rev-parse-bare-worktree-pair" {
+            let test_scope = if mode == "--rev-parse-default-common-dir" {
+                WorktreeLocationScope::DefaultCommonDir
+            } else if mode == "--rev-parse-bare-worktree-pair" {
                 WorktreeLocationScope::BareWorktreePair
             } else if mode == "--rev-parse-linked-root-prefix-at" {
                 WorktreeLocationScope::LinkedRootPrefixAt

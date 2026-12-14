@@ -746,8 +746,11 @@ compound expressions are refused before stdout.
 
 `rev-parse --git-dir` prints `.git` at the root of an ordinary
 worktree. It prints the absolute private admin path from a nested
-directory or a registered linked worktree. `--path-format=absolute`
-and `--path-format=relative` select the output form explicitly
+directory or a registered linked worktree. `--absolute-git-dir` reports
+the absolute private admin path. `--git-common-dir` reports the directory
+shared by objects and config. Its default is relative to the effective
+directory in a primary checkout and absolute in a linked checkout.
+`--path-format=absolute` and `--path-format=relative` select the output form explicitly
 for `--git-dir` or `--git-common-dir`. Relative paths are
 formatted from the effective `-C` directory to the already validated
 private or shared directory on the same volume. Output uses slash

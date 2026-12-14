@@ -621,7 +621,7 @@ fn help() {
         "[-C PATH] rev-parse --verify [--quiet|-q] <exact-local-ref>",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-dir",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|logs/HEAD|ORIG_HEAD|config|objects|refs|packed-refs>",
-        "[-C PATH] rev-parse --path-format=absolute|relative --git-common-dir",
+        "[-C PATH] rev-parse [--path-format=absolute|relative] --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse --is-inside-work-tree --show-prefix (either order)",
         "[-C PATH] rev-parse --show-toplevel --show-prefix (either order)",
@@ -3963,7 +3963,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             mrml_runtime::write_stdout(format_args!("{path}\n")).map_err(|error| anyhow!("{}", error))?;
             Ok(())
         }
-        "rev-parse" if matches!(tail, [flag] if flag == "--git-dir")
+        "rev-parse" if matches!(tail, [flag] if matches!(flag.as_str(), "--git-dir" | "--git-common-dir"))
             || matches!(tail, [format, flag]
                 if (flag == "--git-dir" && matches!(format.as_str(), "--path-format=absolute" | "--path-format=relative"))
                     || (flag == "--git-common-dir" && format == "--path-format=relative")) =>

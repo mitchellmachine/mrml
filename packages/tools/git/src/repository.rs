@@ -910,7 +910,7 @@ impl Repository {
     ) -> Result<Text, RepositoryError> {
         let (repo, directory) = Self::inspect_worktree_at(start, true)?;
         let target = if common { repo.git_dir.as_str() } else { repo.worktree_admin() };
-        let use_relative = relative.unwrap_or(repo.linked_admin.is_none() && directory == repo.worktree);
+        let use_relative = relative.unwrap_or(repo.linked_admin.is_none() && (common || directory == repo.worktree));
         Self::format_git_metadata_directory(directory, target, use_relative)
     }
 
