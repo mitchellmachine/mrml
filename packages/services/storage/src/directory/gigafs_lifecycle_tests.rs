@@ -1,0 +1,254 @@
+extern crate std;
+
+use super::{DirectoryError, GigaFsModelError, GigaFsNestedModel};
+use crate::{StorageName, StorageObjectId, StorageObjectKind, VolumeId};
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+use DirectoryError::{
+    AlreadyExists, Capacity, InvalidState, NotFound, SameDirectory, WrongDirectory,
+};
+use StorageObjectKind::{Directory, File};
+
+type Model = GigaFsNestedModel<4, 3>;
+type Children = BTreeMap<&'static str, (u64, StorageObjectKind)>;
+type Namespace = BTreeMap<u64, Children>;
+type Outcome = Result<(), GigaFsModelError>;
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Create(u64, &'static str, StorageObjectKind),
+    Rename(u64, &'static str, u64, &'static str),
+    Move(u64, &'static str, u64, u64, &'static str),
+    Remove(u64, &'static str, u64),
+    Retire(u64, &'static str, u64),
+}
+
+struct Reference {
+    directories: Namespace,
+    next_id: u64,
+}
+
+impl Reference {
+    // Outcomes are specified by the trace. This model describes successful
+    // transitions only, independently of the fixed-slot preflight logic.
+    fn apply(&mut self, op: Op) {
+        match op {
+            Op::Create(parent, label, kind) => {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.children(parent).insert(label, (id, kind));
+                if kind == Directory {
+                    self.directories.insert(id, Children::new());
+                }
+            }
+            Op::Rename(parent, old, _, new) => {
+                let value = self.children(parent).remove(old).unwrap();
+                self.children(parent).insert(new, value);
+            }
+            Op::Move(parent, old, _, destination, new) => {
+                let value = self.children(parent).remove(old).unwrap();
+                self.children(destination).insert(new, value);
+            }
+            Op::Remove(parent, label, _) => {
+                self.children(parent).remove(label).unwrap();
+            }
+            Op::Retire(parent, label, id) => {
+                self.children(parent).remove(label).unwrap();
+                assert!(self.directories.remove(&id).unwrap().is_empty());
+            }
+        }
+    }
+
+    fn children(&mut self, parent: u64) -> &mut Children {
+        self.directories.get_mut(&parent).unwrap()
+    }
+}
+
+fn id(local: u64) -> StorageObjectId {
+    StorageObjectId::new(VolumeId::new([43; 16]).unwrap(), local).unwrap()
+}
+
+fn name(label: &str) -> StorageName {
+    StorageName::new(label).unwrap()
+}
+
+fn execute(model: &mut Model, op: Op, next_id: u64) -> Outcome {
+    match op {
+        Op::Create(parent, label, kind) => {
+            model.create(id(parent), name(label), kind).map(|actual| {
+                assert_eq!(actual, id(next_id));
+            })
+        }
+        Op::Rename(parent, old, expected, new) => {
+            model.rename(id(parent), name(old), id(expected), name(new))
+        }
+        Op::Move(parent, old, expected, destination, new) => model.move_empty_file(
+            id(parent),
+            name(old),
+            id(expected),
+            id(destination),
+            name(new),
+        ),
+        Op::Remove(parent, label, expected) => {
+            model.remove_empty_file(id(parent), name(label), id(expected))
+        }
+        Op::Retire(parent, label, expected) => {
+            model.retire_empty_directory(id(parent), name(label), id(expected))
+        }
+    }
+}
+
+fn run(trace: &[(Op, Outcome)]) {
+    let mut model = Model::new(id(1).volume()).unwrap();
+    let mut reference = Reference {
+        directories: [(1, Children::new())].into(),
+        next_id: 2,
+    };
+    let sentinel = (name("unused"), id(1));
+    for &(op, expected) in trace {
+        let before = reference.directories.clone();
+        let cursors: Vec<_> = before
+            .keys()
+            .filter_map(|&parent| {
+                let mut page = [sentinel];
+                model
+                    .enumerate_page(id(parent), None, &mut page)
+                    .unwrap()
+                    .1
+                    .map(|cursor| (parent, cursor))
+            })
+            .collect();
+        assert_eq!(
+            execute(&mut model, op, reference.next_id),
+            expected,
+            "{op:?}"
+        );
+        if expected.is_ok() {
+            reference.apply(op);
+        }
+        for (parent, cursor) in cursors {
+            let mut page = [sentinel];
+            let result = model.enumerate_page(id(parent), Some(cursor), &mut page);
+            match reference.directories.get(&parent) {
+                None => assert_eq!(result, Err(WrongDirectory.into()), "{op:?}"),
+                Some(entries) if entries == &before[&parent] => {
+                    assert_eq!(result.unwrap().0, 1, "{op:?}");
+                    let (&label, &(local, _)) = entries.iter().nth(1).unwrap();
+                    assert_eq!(page, [(name(label), id(local))], "{op:?}");
+                    continue;
+                }
+                Some(_) => assert_eq!(result, Err(GigaFsModelError::StaleCursor), "{op:?}"),
+            }
+            assert_eq!(page, [sentinel], "{op:?}");
+        }
+        for parent in 1..reference.next_id {
+            let mut listing = [sentinel; 4];
+            let Some(entries) = reference.directories.get(&parent) else {
+                assert_eq!(
+                    model.enumerate(id(parent), &mut listing),
+                    Err(WrongDirectory.into()),
+                    "{op:?}"
+                );
+                assert_eq!(listing, [sentinel; 4]);
+                continue;
+            };
+            assert_eq!(
+                model.enumerate(id(parent), &mut listing),
+                Ok(entries.len()),
+                "{op:?}"
+            );
+            let mut resume = None;
+            for (index, (&label, &(local, kind))) in entries.iter().enumerate() {
+                let pair = (name(label), id(local));
+                assert_eq!(listing[index], pair, "{op:?}");
+                assert_eq!(
+                    model.inspect(id(parent), name(label), Some(id(local))),
+                    Ok((pair.0, kind, pair.1))
+                );
+                let mut page = [sentinel];
+                let (count, next) = model.enumerate_page(id(parent), resume, &mut page).unwrap();
+                assert_eq!(count, 1, "{op:?}");
+                assert_eq!(page, [pair], "{op:?}");
+                assert_eq!(next.is_some(), index + 1 < entries.len());
+                resume = next;
+            }
+            assert!(
+                listing[entries.len()..]
+                    .iter()
+                    .all(|&entry| entry == sentinel)
+            );
+            if entries.is_empty() {
+                assert_eq!(
+                    model.enumerate_page(id(parent), None, &mut []),
+                    Ok((0, None))
+                );
+            }
+        }
+    }
+}
+
+use Op::*;
+
+#[test]
+fn moves_exact_names_between_live_parents() {
+    run(&[
+        (Create(1, "left", Directory), Ok(())),
+        (Create(1, "right", Directory), Ok(())),
+        (Create(1, "third", Directory), Ok(())),
+        (Create(2, "é", File), Ok(())),
+        (Create(2, "a", File), Ok(())),
+        (Create(3, "e\u{301}", File), Ok(())),
+        (Create(3, "A", File), Ok(())),
+        (Create(4, "a", File), Ok(())),
+        (Create(4, "b", File), Ok(())),
+        (Move(2, "e\u{301}", 5, 3, "z"), Err(NotFound.into())),
+        (Move(2, "é", 5, 3, "A"), Err(AlreadyExists.into())),
+        (Rename(2, "é", 5, "É"), Ok(())),
+        (Move(2, "É", 5, 3, "z"), Ok(())),
+        (Move(2, "a", 6, 3, "q"), Err(Capacity.into())),
+        (Remove(3, "z", 5), Ok(())),
+        (Create(3, "z", File), Ok(())),
+        (Remove(3, "z", 5), Err(GigaFsModelError::StaleObject)),
+    ]);
+}
+
+#[test]
+fn retires_and_recreates_at_directory_capacity() {
+    run(&[
+        (Create(1, "top", Directory), Ok(())),
+        (Create(1, "other", Directory), Ok(())),
+        (Create(2, "child", Directory), Ok(())),
+        (Create(2, "spare", Directory), Err(Capacity.into())),
+        (Create(4, "file", File), Ok(())),
+        (Retire(2, "child", 4), Err(InvalidState.into())),
+        (Remove(4, "file", 5), Ok(())),
+        (Retire(2, "child", 4), Ok(())),
+        (Create(2, "child", Directory), Ok(())),
+        (Create(4, "stale", File), Err(WrongDirectory.into())),
+        (Retire(2, "child", 4), Err(GigaFsModelError::StaleObject)),
+        (Create(6, "file", File), Ok(())),
+        (Move(6, "file", 7, 3, "file"), Ok(())),
+        (Retire(2, "child", 6), Ok(())),
+    ]);
+}
+
+#[test]
+fn refusal_leaves_room_and_identity_for_the_next_create() {
+    run(&[
+        (Create(1, "parent", Directory), Ok(())),
+        (Create(2, "one", File), Ok(())),
+        (Create(2, "two", File), Ok(())),
+        (Create(2, "three", File), Ok(())),
+        (Create(2, "four", File), Err(Capacity.into())),
+        (Move(2, "one", 3, 2, "other"), Err(SameDirectory.into())),
+        (
+            Rename(2, "one", 4, "other"),
+            Err(GigaFsModelError::StaleObject),
+        ),
+        (Remove(2, "two", 4), Ok(())),
+        (Create(2, "four", File), Ok(())),
+        (Rename(2, "four", 6, "two"), Ok(())),
+        (Remove(2, "two", 4), Err(GigaFsModelError::StaleObject)),
+    ]);
+}

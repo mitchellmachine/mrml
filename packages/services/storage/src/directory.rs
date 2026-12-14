@@ -10,6 +10,8 @@ use crate::{
 
 mod gigafs_model;
 mod gigafs_nested;
+#[cfg(test)]
+mod gigafs_lifecycle_tests;
 pub use gigafs_nested::GigaFsNestedModel;
 pub use gigafs_model::{GigaFsModel, GigaFsModelError, GigaFsPageCursor};
 
