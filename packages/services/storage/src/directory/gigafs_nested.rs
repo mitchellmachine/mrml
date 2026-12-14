@@ -1,0 +1,274 @@
+use super::{DirectoryError, DirectoryState, GigaFsModelError, StorageObjectAllocator};
+use crate::{DirectoryEntry, StorageName, StorageObjectId, StorageObjectKind, VolumeId};
+
+/// A synthetic volume with D directory slots (including root) and N entries per directory.
+/// Supply a distinct volume ID for each model lifetime.
+pub struct GigaFsNestedModel<const D: usize, const N: usize> {
+    root: StorageObjectId,
+    directories: [Option<DirectoryState<N>>; D],
+    allocator: StorageObjectAllocator,
+}
+
+impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
+    pub fn new(volume: VolumeId) -> Result<Self, GigaFsModelError> {
+        let root = StorageObjectId::new(volume, 1).map_err(|_| DirectoryError::InvalidState)?;
+        let mut directories = core::array::from_fn(|_| None);
+        *directories.first_mut().ok_or(DirectoryError::Capacity)? =
+            Some(DirectoryState::new(root, 1, &[])?);
+        Ok(Self {
+            root,
+            directories,
+            allocator: StorageObjectAllocator::new(volume, 2)?,
+        })
+    }
+
+    pub const fn root(&self) -> StorageObjectId {
+        self.root
+    }
+
+    pub fn lookup(
+        &self,
+        parent: StorageObjectId,
+        name: StorageName,
+    ) -> Result<StorageObjectId, GigaFsModelError> {
+        let directory = self.directory(parent)?;
+        let index = directory.find_name(name).ok_or(DirectoryError::NotFound)?;
+        Ok(directory
+            .entry(index)
+            .ok_or(DirectoryError::InvalidState)?
+            .object())
+    }
+
+    /// Resolves at most D exact native components from an explicit directory.
+    pub fn resolve(
+        &self,
+        parent: StorageObjectId,
+        components: &[StorageName],
+    ) -> Result<StorageObjectId, GigaFsModelError> {
+        if components.len() > D {
+            return Err(DirectoryError::Capacity.into());
+        }
+        self.directory(parent)?;
+        components
+            .iter()
+            .try_fold(parent, |parent, &name| self.lookup(parent, name))
+    }
+
+    pub fn create(
+        &mut self,
+        parent: StorageObjectId,
+        name: StorageName,
+        kind: StorageObjectKind,
+    ) -> Result<StorageObjectId, GigaFsModelError> {
+        let parent_index = self.directory_index(parent)?;
+        let directory = self.directories[parent_index]
+            .as_ref()
+            .expect("live parent");
+        let object = self.allocator.peek()?;
+        let slot = directory.preflight_insert(name, object)?;
+        directory.next_generation()?;
+        let child = match kind {
+            StorageObjectKind::File => None,
+            StorageObjectKind::Directory => {
+                let index = self
+                    .directories
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(DirectoryError::Capacity)?;
+                Some((index, DirectoryState::new(object, 1, &[])?))
+            }
+            StorageObjectKind::Volume => return Err(DirectoryError::InvalidKind.into()),
+        };
+        let entry =
+            DirectoryEntry::new(name, object, kind, 1).map_err(|_| DirectoryError::InvalidState)?;
+        self.allocator.consume()?;
+        self.directories[parent_index]
+            .as_mut()
+            .expect("live parent")
+            .insert_preflighted(slot, entry);
+        if let Some((index, directory)) = child {
+            self.directories[index] = Some(directory);
+        }
+        Ok(object)
+    }
+
+    pub fn rename(
+        &mut self,
+        parent: StorageObjectId,
+        old_name: StorageName,
+        expected: StorageObjectId,
+        new_name: StorageName,
+    ) -> Result<(), GigaFsModelError> {
+        let index = self.directory_index(parent)?;
+        if expected.volume() != self.root.volume() {
+            return Err(DirectoryError::WrongVolume.into());
+        }
+        let directory = self.directories[index].as_mut().expect("live parent");
+        let slot = directory
+            .find_name(old_name)
+            .ok_or(DirectoryError::NotFound)?;
+        if directory.entry(slot).map(DirectoryEntry::object) != Some(expected) {
+            return Err(GigaFsModelError::StaleObject);
+        }
+        directory.rename_at(slot, new_name)?;
+        Ok(())
+    }
+
+    fn directory(&self, object: StorageObjectId) -> Result<&DirectoryState<N>, DirectoryError> {
+        let index = self.directory_index(object)?;
+        Ok(self.directories[index].as_ref().expect("live directory"))
+    }
+
+    fn directory_index(&self, object: StorageObjectId) -> Result<usize, DirectoryError> {
+        if object.volume() != self.root.volume() {
+            return Err(DirectoryError::WrongVolume);
+        }
+        self.directories
+            .iter()
+            .position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|directory| directory.object() == object)
+            })
+            .ok_or(DirectoryError::WrongDirectory)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(value: &str) -> StorageName {
+        StorageName::new(value).unwrap()
+    }
+
+    fn volume() -> VolumeId {
+        VolumeId::new([7; 16]).unwrap()
+    }
+
+    #[test]
+    fn parent_local_exact_names_and_bounded_traversal() {
+        let mut model = GigaFsNestedModel::<3, 4>::new(volume()).unwrap();
+        let root = model.root();
+        let left = model
+            .create(root, name("left"), StorageObjectKind::Directory)
+            .unwrap();
+        let right = model
+            .create(root, name("right"), StorageObjectKind::Directory)
+            .unwrap();
+        let upper = model
+            .create(left, name("A"), StorageObjectKind::File)
+            .unwrap();
+        let lower = model
+            .create(left, name("a"), StorageObjectKind::File)
+            .unwrap();
+        let other = model
+            .create(right, name("A"), StorageObjectKind::File)
+            .unwrap();
+        let composed = model
+            .create(left, name("é"), StorageObjectKind::File)
+            .unwrap();
+        let decomposed = model
+            .create(left, name("e\u{301}"), StorageObjectKind::File)
+            .unwrap();
+        assert_eq!(model.resolve(root, &[name("left"), name("A")]), Ok(upper));
+        assert_eq!(model.lookup(left, name("a")), Ok(lower));
+        assert_eq!(model.lookup(right, name("A")), Ok(other));
+        assert_eq!(model.lookup(left, name("é")), Ok(composed));
+        assert_eq!(model.lookup(left, name("e\u{301}")), Ok(decomposed));
+        assert_ne!(composed, decomposed);
+        assert_eq!(
+            model.lookup(right, name("a")),
+            Err(DirectoryError::NotFound.into())
+        );
+        assert_eq!(
+            model.resolve(root, &[name("left"), name("A"), name("x")]),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        assert_eq!(
+            model.resolve(root, &[name("x"); 4]),
+            Err(DirectoryError::Capacity.into())
+        );
+        assert_eq!(
+            model.create(upper, name("x"), StorageObjectKind::File),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+    }
+
+    #[test]
+    fn rename_preserves_subtree_and_refuses_stale_expected_identity() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let child = model
+            .create(root, name("old"), StorageObjectKind::Directory)
+            .unwrap();
+        let leaf = model
+            .create(child, name("leaf"), StorageObjectKind::File)
+            .unwrap();
+        model.rename(root, name("old"), child, name("new")).unwrap();
+        assert_eq!(
+            model.lookup(root, name("old")),
+            Err(DirectoryError::NotFound.into())
+        );
+        assert_eq!(model.lookup(root, name("new")), Ok(child));
+        assert_eq!(model.resolve(root, &[name("new"), name("leaf")]), Ok(leaf));
+        let replacement = model
+            .create(root, name("old"), StorageObjectKind::Directory)
+            .unwrap();
+        let generation = model.directory(root).unwrap().generation();
+        assert_eq!(
+            model.rename(root, name("old"), child, name("wrong")),
+            Err(GigaFsModelError::StaleObject)
+        );
+        assert_eq!(
+            model.rename(root, name("old"), replacement, name("new")),
+            Err(DirectoryError::AlreadyExists.into())
+        );
+        assert_eq!(model.directory(root).unwrap().generation(), generation);
+        assert_eq!(model.lookup(root, name("old")), Ok(replacement));
+        assert_eq!(
+            model.lookup(root, name("wrong")),
+            Err(DirectoryError::NotFound.into())
+        );
+        assert_eq!(model.lookup(child, name("leaf")), Ok(leaf));
+        model
+            .rename(root, name("old"), replacement, name("free"))
+            .unwrap();
+    }
+
+    #[test]
+    fn capacity_and_foreign_refusals_preserve_slots_and_allocator() {
+        assert!(matches!(
+            GigaFsNestedModel::<0, 1>::new(volume()),
+            Err(GigaFsModelError::Directory(DirectoryError::Capacity))
+        ));
+        let mut model = GigaFsNestedModel::<2, 1>::new(volume()).unwrap();
+        let root = model.root();
+        let child = model
+            .create(root, name("child"), StorageObjectKind::Directory)
+            .unwrap();
+        let foreign = StorageObjectId::new(VolumeId::new([8; 16]).unwrap(), 1).unwrap();
+        assert_eq!(
+            model.create(root, name("full"), StorageObjectKind::File),
+            Err(DirectoryError::Capacity.into())
+        );
+        assert_eq!(
+            model.create(child, name("full"), StorageObjectKind::Directory),
+            Err(DirectoryError::Capacity.into())
+        );
+        assert_eq!(
+            model.create(child, name("kind"), StorageObjectKind::Volume),
+            Err(DirectoryError::InvalidKind.into())
+        );
+        assert_eq!(
+            model.create(foreign, name("foreign"), StorageObjectKind::File),
+            Err(DirectoryError::WrongVolume.into())
+        );
+        assert_eq!(model.directory(root).unwrap().generation(), 2);
+        assert_eq!(model.directory(child).unwrap().generation(), 1);
+        let file = model
+            .create(child, name("file"), StorageObjectKind::File)
+            .unwrap();
+        assert_eq!(file, StorageObjectId::new(volume(), 3).unwrap());
+        assert_eq!(model.lookup(child, name("file")), Ok(file));
+    }
+}

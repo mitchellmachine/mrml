@@ -37,6 +37,14 @@ own unique volume ID. A continuation scans only the current model's
 in-memory entries. It carries no permission, guest identity or durable
 snapshot.
 
+The separate nested model uses a fixed number of directory slots, including
+the root, and a fixed entry capacity per directory. It creates empty file
+or directory entries and resolves exact native names under a supplied
+parent ID. A bounded walk can follow up to one name component per directory
+slot. Same-parent rename verifies the expected child ID and preserves the
+subtree and its IDs. Refusals leave the namespace and allocation frontier
+intact. The nested model has no cross-parent moves, removal, or listing API.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text
@@ -44,8 +52,8 @@ mrml test org.mrml.service.storage --target windows --release --output structure
 mrml test org.mrml.service.storage --target linux --release --output structured
 ```
 
-The model supports flat namespace operations on empty file entries. Nested
-directories, file contents, payload budgets, quotas, mounted providers,
+The flat model also supports removal and listing. File contents, payload
+budgets, quotas, mounted providers,
 guest transport, and on-disk behavior are outside this checkpoint. Its
 typed operations give a future admitted provider a narrow call surface.
 Storage retains all authority and provider admission decisions.

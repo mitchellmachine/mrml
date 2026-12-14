@@ -9,6 +9,8 @@ use crate::{
 };
 
 mod gigafs_model;
+mod gigafs_nested;
+pub use gigafs_nested::GigaFsNestedModel;
 pub use gigafs_model::{GigaFsModel, GigaFsModelError, GigaFsPageCursor};
 
 pub const DIRECTORY_IMAGE_HEADER_BYTES: usize = 96;
