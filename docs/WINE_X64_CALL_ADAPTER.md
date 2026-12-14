@@ -304,6 +304,36 @@ import.
 
 [Microsoft GetModuleFileNameW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamew)
 
+## Synthetic startup information
+
+Microsoft defines `GetStartupInfoW` as a void call with one output pointer.
+The fixture accepts it only when the caller supplies the explicit
+all-unset startup profile. RCX selects an eight-byte-aligned destination
+for the complete 104-byte x64 `STARTUPINFOW` record.
+
+| Offsets | x64 fields | Fixture value |
+| --- | --- | --- |
+| 0–3 | `cb` | Little-endian DWORD 104 |
+| 4–7 | Alignment padding | Zero |
+| 8–31 | `lpReserved`, `lpDesktop`, `lpTitle` | NULL pointers |
+| 32–63 | `dwX` through `dwFlags` | Zero DWORDs |
+| 64–67 | `wShowWindow`, `cbReserved2` | Zero WORDs |
+| 68–71 | Alignment padding | Zero |
+| 72–79 | `lpReserved2` | NULL pointer |
+| 80–103 | `hStdInput`, `hStdOutput`, `hStdError` | NULL handles |
+
+The fixture validates the running instance, the callee frame, and the
+full destination before copying. The range must fit the writable window
+and be disjoint from the active return and home slots. Refusals write
+nothing and provide no modeled return register. A successful call leaves
+last-error state intact and emits no result event. A console grant has no
+effect on this record. Other startup profiles remain unsupported and the
+default PE resolver refuses the import.
+
+[Microsoft GetStartupInfoW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getstartupinfow) ·
+[Microsoft STARTUPINFOW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-startupinfow) ·
+[Microsoft x64 type and aggregate layout](https://learn.microsoft.com/en-us/cpp/build/x64-software-conventions?view=msvc-170#x64-aggregate-and-union-layout)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.

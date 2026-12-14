@@ -1152,6 +1152,111 @@ fn last_error_round_trips_dwords_in_independent_fixture_instances() {
 }
 
 #[test]
+fn startup_info_writes_exact_x64_record_and_preserves_last_error() {
+    let mut console = [0; 8];
+    let mut abi =
+        ConsoleX64::new(ConsoleFixture::new(Some(&mut console)).unwrap()).with_unset_startup_info();
+    let mut bytes = [0xa5; 168];
+    stdout(&mut abi, &mut bytes);
+    let mut memory =
+        ConsoleGuestBytes::new(STACK_BASE, &mut bytes, Some((DATA_BASE, DATA))).unwrap();
+    let frame = CallFrame {
+        rcx: STACK_BASE + 56,
+        rdx: u64::MAX,
+        r8: u64::MAX,
+        r9: u64::MAX,
+        ..frame()
+    };
+    let sentinel = 0x2000_1234;
+    abi.set_last_error(
+        CallFrame {
+            rcx: sentinel,
+            ..frame
+        },
+        &memory,
+    )
+    .unwrap();
+
+    let outcome = abi.get_startup_info_w(frame, &mut memory).unwrap();
+    assert_eq!(outcome, CallOutcome::ReturnedVoid);
+    assert_eq!(outcome.event(), None);
+    let mut expected = [0xa5; 168];
+    expected[56..160].fill(0);
+    expected[56..60].copy_from_slice(&[0x68, 0, 0, 0]);
+    assert_eq!(memory.writable, &expected);
+    assert_eq!(
+        abi.get_last_error(frame, &memory),
+        Ok(CallOutcome::Returned {
+            rax: sentinel,
+            stdout: None
+        }),
+    );
+}
+
+#[test]
+fn startup_info_refuses_absent_profile_bad_destinations_and_exit_without_writes() {
+    let bare = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap()).with_unset_startup_info();
+    let mut bytes = [0xa5; 160];
+    let before = bytes;
+    let mut memory =
+        ConsoleGuestBytes::new(STACK_BASE, &mut bytes, Some((DATA_BASE, DATA))).unwrap();
+    let frame = CallFrame {
+        rcx: STACK_BASE + 56,
+        ..frame()
+    };
+    let refused = |reason| Err(CallRefusal { reason, rax: None });
+    assert_eq!(
+        bare.get_startup_info_w(frame, &mut memory),
+        refused(RefusalReason::StartupInfoUnavailable),
+    );
+    assert_eq!(memory.writable, &before);
+    let sentinel = 0x2000_4321;
+    abi.set_last_error(
+        CallFrame {
+            rcx: sentinel,
+            ..frame
+        },
+        &memory,
+    )
+    .unwrap();
+    for (rcx, reason) in [
+        (0, RefusalReason::InvalidStartupInfoOutput),
+        (DATA_BASE, RefusalReason::InvalidStartupInfoOutput),
+        (STACK_BASE + 57, RefusalReason::InvalidStartupInfoOutput),
+        (STACK_BASE + 64, RefusalReason::InvalidStartupInfoOutput),
+        (u64::MAX - 7, RefusalReason::InvalidStartupInfoOutput),
+        (STACK_BASE, RefusalReason::OverlappingOutput),
+        (frame.rsp, RefusalReason::OverlappingOutput),
+    ] {
+        assert_eq!(
+            abi.get_startup_info_w(CallFrame { rcx, ..frame }, &mut memory),
+            refused(reason),
+        );
+        assert_eq!(memory.writable, &before);
+    }
+    assert_eq!(
+        abi.get_startup_info_w(CallFrame { rsp: 0, ..frame }, &mut memory),
+        refused(RefusalReason::InvalidStack),
+    );
+    assert_eq!(memory.writable, &before);
+    let exit = abi
+        .dispatch(
+            ConsoleImport::ExitProcess,
+            CallFrame { rcx: 37, ..frame },
+            &mut memory,
+        )
+        .unwrap();
+    assert_eq!(exit.event(), Some(GuestResultEvent::Exit(37)));
+    assert_eq!(
+        abi.get_startup_info_w(frame, &mut memory),
+        refused(RefusalReason::Fixture(FixtureError::Exited)),
+    );
+    assert_eq!(abi.last_error, sentinel as u32);
+    assert_eq!(memory.writable, &before);
+}
+
+#[test]
 fn last_error_survives_unrelated_calls_invalid_frames_and_exit() {
     let id = NonZeroU32::new(7).unwrap();
     let mut abi =

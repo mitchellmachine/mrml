@@ -368,7 +368,7 @@ fn replay(
     Ok(())
 }
 
-fn check_main_image_query(plan: &ConsolePePlan<'_>) -> Result<(), String> {
+fn check_startup_queries(plan: &ConsolePePlan<'_>) -> Result<(), String> {
     let mut stack = [0; 128];
     let mut memory = ConsoleGuestBytes::new(
         STACK_BASE,
@@ -376,7 +376,8 @@ fn check_main_image_query(plan: &ConsolePePlan<'_>) -> Result<(), String> {
         Some((IMAGE_BASE, plan.main_image_headers())),
     )
     .ok_or("invalid main-image fixture windows")?;
-    let fixture = ConsoleX64::new(ConsoleFixture::new(None).map_err(|error| format!("{error:?}"))?);
+    let fixture = ConsoleX64::new(ConsoleFixture::new(None).map_err(|error| format!("{error:?}"))?)
+        .with_unset_startup_info();
     let name: Vec<_> = "C:\\fixture\\caf├⌐≡ƒÿâ.exe"
         .encode_utf16()
         .chain([0])
@@ -420,6 +421,32 @@ fn check_main_image_query(plan: &ConsolePePlan<'_>) -> Result<(), String> {
     {
         return Err("main-image query wrote unexpected name bytes".into());
     }
+
+    let mut info = [0xa5; 152];
+    let mut view = ConsoleGuestBytes::new(
+        STACK_BASE,
+        &mut info,
+        Some((IMAGE_BASE, plan.main_image_headers())),
+    )
+    .ok_or("invalid startup-info fixture windows")?;
+    let startup = CallFrame {
+        rcx: STACK_BASE + 48,
+        rsp: STACK_BASE + 8,
+        ..frame
+    };
+    let outcome = fixture
+        .get_startup_info_w(startup, &mut view)
+        .map_err(|refusal| format!("startup-info query: {refusal:?}"))?;
+    let mut expected = [0; 152];
+    expected[..48].fill(0xa5);
+    expected[48] = 0x68;
+    if outcome != CallOutcome::ReturnedVoid || outcome.event().is_some() || info != expected {
+        return Err("startup-info query wrote unexpected bytes or produced a result event".into());
+    }
+    println!(
+        "startup_info_w_bytes={} optional_fields=unset",
+        info.len() - 48
+    );
     Ok(())
 }
 
@@ -450,7 +477,7 @@ fn main() -> Result<(), String> {
     }
     let plan = ConsolePePlan::from_bytes(&encoded)
         .map_err(|error| format!("fixture admission plan: {error:?}"))?;
-    check_main_image_query(&plan)?;
+    check_startup_queries(&plan)?;
     let image = PeFileInspection::parse(&encoded, MAX_CONSOLE_PE_BYTES)
         .map_err(|error| format!("fixture layout: {error:?}"))?;
     let payload = image

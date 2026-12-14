@@ -13,6 +13,8 @@ const STACK_PREFIX: usize = 8 + 32;
 const STACK_WITH_FIFTH: usize = STACK_PREFIX + 8;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 const STILL_ACTIVE: u32 = 259;
+const STARTUP_INFO_W_SIZE: usize = 104;
+const STARTUP_INFO_W_ALIGN: u64 = 8;
 const GUEST_USER_END: u64 = 1 << 47;
 const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
 const ENABLE_WRAP_AT_EOL_OUTPUT: u32 = 0x0002;
@@ -72,6 +74,8 @@ pub enum RefusalReason {
     ModuleFileNameUnavailable,
     InsufficientModuleFileNameCapacity,
     InvalidModuleFileNameOutput,
+    StartupInfoUnavailable,
+    InvalidStartupInfoOutput,
     ReservedConsoleParameter,
     InvalidUtf16,
     Fixture(FixtureError),
@@ -331,6 +335,7 @@ pub struct ConsoleX64<'a> {
     process_id: Option<NonZeroU32>,
     current_thread_id: Option<NonZeroU32>,
     last_error: u32,
+    unset_startup_info: bool,
     process_query: Option<ProcessQueryHandle>,
     output: ConsoleOutput,
 }
@@ -345,6 +350,7 @@ impl<'a> ConsoleX64<'a> {
             process_id: None,
             current_thread_id: None,
             last_error: 0,
+            unset_startup_info: false,
             process_query: None,
             output: ConsoleOutput::Stream,
         }
@@ -385,6 +391,12 @@ impl<'a> ConsoleX64<'a> {
             output: ConsoleOutput::ReadableScreenBuffer,
             ..Self::new(console)
         }
+    }
+
+    /// Supplies explicit startup metadata with all optional fields unset.
+    pub const fn with_unset_startup_info(mut self) -> Self {
+        self.unset_startup_info = true;
+        self
     }
 
     /// Supplies the local harness with a read-only query token for this fixture.
@@ -684,6 +696,48 @@ impl<'a> ConsoleX64<'a> {
             .call_stack(frame.rsp, STACK_PREFIX)
             .ok_or_else(CallRefusal::invalid_stack)?;
         Ok(())
+    }
+
+    /// Writes the value-only x64 STARTUPINFOW record into the fixture window.
+    /// The PE resolver does not admit this call.
+    pub fn get_startup_info_w(
+        &self,
+        frame: CallFrame,
+        memory: &mut ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.require_running()?;
+        let stack = memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        if !self.unset_startup_info {
+            return Err(CallRefusal {
+                reason: RefusalReason::StartupInfoUnavailable,
+                rax: None,
+            });
+        }
+        if frame.rcx % STARTUP_INFO_W_ALIGN != 0 {
+            return Err(CallRefusal {
+                reason: RefusalReason::InvalidStartupInfoOutput,
+                rax: None,
+            });
+        }
+        let (_, output) = memory
+            .output_span(
+                frame.rcx,
+                STARTUP_INFO_W_SIZE,
+                stack,
+                RefusalReason::InvalidStartupInfoOutput,
+            )
+            .map_err(|refusal| CallRefusal {
+                rax: None,
+                ..refusal
+            })?;
+
+        // cb is the only populated field. The rest includes the ABI padding.
+        let mut record = [0; STARTUP_INFO_W_SIZE];
+        record[0..4].copy_from_slice(&(STARTUP_INFO_W_SIZE as u32).to_le_bytes());
+        memory.writable[output].copy_from_slice(&record);
+        Ok(CallOutcome::ReturnedVoid)
     }
 
     /// Reads the last-error value of the running synthetic thread.

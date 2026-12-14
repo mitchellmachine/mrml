@@ -711,6 +711,19 @@ fn main_image_query_rejects_absent_and_former_views_at_the_same_base() {
     assert_eq!(launch_stack, [0; 128]);
 }
 
+#[test]
+fn default_pe_console_profile_refuses_startup_info() {
+    let bytes = console_image(
+        MODULE,
+        [b"GetStdHandle", b"GetStartupInfoW", b"ExitProcess"],
+    );
+    PeFileInspection::parse(&bytes, MAX_CONSOLE_PE_BYTES).unwrap();
+    assert_eq!(
+        ConsolePePlan::from_bytes(&bytes).err(),
+        Some(ConsolePeError::UnsupportedImport),
+    );
+}
+
 const MODULE_FILE_NAME: &[u16] = &[
     0x43, 0x3a, 0x5c, 0xe9, 0xd83d, 0xde03, 0x2e, 0x65, 0x78, 0x65, 0,
 ];

@@ -80,6 +80,13 @@ path, Unicode text, tabs, and trailing spaces against the original UTF-8
 bytes. The write count excludes the final UTF-16 NUL. The replay uses the
 same synthetic stdout grant and checks exit status `0x01020325`.
 
+Before console replay, the checker evaluates the synthetic startup queries
+against fixture views of the exact inspected PE. It checks the main-image
+address and name and the golden 104-byte `GetStartupInfoW` record. The
+startup-info destination ends at the writable window boundary, immediately
+after the active callee frame. The frame bytes stay intact and the query
+produces no result event.
+
 The synthetic check exercises the documented ABI subset. Runtime admission
 would need a real guest from the generic `ApplicationMicrovmFactory` for
 the exact `IsolationApplicationSpec` and its `ApplicationMicrovmEndpoint`.
