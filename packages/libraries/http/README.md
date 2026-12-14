@@ -237,10 +237,18 @@ snapshot. Loss of observation or subscription shutdown retires that source, so a
 new subscription must collect fresh state. The client checks both the owner's
 generation and the observation revision through request dispatch.
 
-The existing Windows and Linux adapters still need platform owners to supply
-these notifications and bind actual sockets. Event delivery alone cannot
-guarantee the socket follows the observed route. A returned response uses the
-existing transport's application I/O lifetime.
+A caller can subscribe a read-only runtime `RouteChangeMonitor` before invoking
+`DirectNetworkChanges::observe_with_host_routes`. On Windows this covers route,
+interface and unicast-address notifications. On x86-64 Linux it watches
+routing netlink interface, address and route groups in the current namespace
+without sending requests or reading notification payloads. After an event or
+observation failure the caller must subscribe again and collect fresh state.
+Changes outside those notifications, including resolver and admission changes,
+remain the owner's responsibility.
+
+The monitor neither selects a source address nor binds sockets to a route or
+resolver. Those bindings still need an existing platform owner. A returned
+response uses the existing transport's application I/O lifetime.
 
 | Area | Hosted behavior |
 | --- | --- |

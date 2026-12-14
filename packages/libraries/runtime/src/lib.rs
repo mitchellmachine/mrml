@@ -9,6 +9,10 @@ mod map;
 mod net;
 mod net_address;
 pub use net_address::{ResolvedEndpoints, resolve_ip_endpoints};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use mrml_linux::RouteChangeMonitor;
+#[cfg(windows)]
+pub use mrml_windows::RouteChangeMonitor;
 mod output;
 mod owned;
 mod process;

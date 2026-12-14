@@ -2,7 +2,7 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
-use mrml_runtime::Shared;
+use mrml_runtime::{RouteChangeMonitor, Shared};
 
 use crate::{Client, Url, dns::EncryptedResolver};
 
@@ -76,11 +76,31 @@ impl DirectNetworkChanges {
         &self,
         collect: impl FnOnce() -> Result<O, HappyEyeballsError>,
     ) -> Result<ObservedDirectNetwork<'_, O>, HappyEyeballsError> {
+        self.observe_inner(None, collect)
+    }
+
+    /// Also check a read-only host monitor that was subscribed before
+    /// sampling this owner. A host event or monitor failure invalidates the
+    /// view. The caller still owns socket, resolver and admission bindings.
+    pub fn observe_with_host_routes<'a, O: DirectNetworkOwner>(
+        &'a self,
+        host_routes: &'a RouteChangeMonitor,
+        collect: impl FnOnce() -> Result<O, HappyEyeballsError>,
+    ) -> Result<ObservedDirectNetwork<'a, O>, HappyEyeballsError> {
+        self.observe_inner(Some(host_routes), collect)
+    }
+
+    fn observe_inner<'a, O: DirectNetworkOwner>(
+        &'a self,
+        host_routes: Option<&'a RouteChangeMonitor>,
+        collect: impl FnOnce() -> Result<O, HappyEyeballsError>,
+    ) -> Result<ObservedDirectNetwork<'a, O>, HappyEyeballsError> {
         let stamp = ObservationStamp {
             changes: self,
+            host_routes,
             revision: self.revision.load(Ordering::Acquire),
         };
-        if stamp.revision == 0 {
+        if !stamp.is_current() {
             return Err(HappyEyeballsError::NetworkChanged);
         }
         let owner = collect();
@@ -97,12 +117,15 @@ impl DirectNetworkChanges {
 #[derive(Clone, Copy)]
 struct ObservationStamp<'a> {
     changes: &'a DirectNetworkChanges,
+    host_routes: Option<&'a RouteChangeMonitor>,
     revision: usize,
 }
 
 impl ObservationStamp<'_> {
     fn is_current(self) -> bool {
-        self.changes.revision.load(Ordering::Acquire) == self.revision
+        self.revision != 0
+            && self.host_routes.is_none_or(RouteChangeMonitor::is_current)
+            && self.changes.revision.load(Ordering::Acquire) == self.revision
     }
 }
 
