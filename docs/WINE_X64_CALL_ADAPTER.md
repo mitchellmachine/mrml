@@ -119,6 +119,24 @@ The default PE resolver refuses the import.
 [Microsoft GetACP](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getacp) ·
 [Microsoft console code pages](https://learn.microsoft.com/en-us/windows/console/console-code-pages)
 
+## Synthetic GetCommandLineW
+
+Windows exposes the calling process's command-line string through
+`GetCommandLineW(void)`. The system manages the lifetime, and applications
+must leave the string intact. The Doors fixture retains the original,
+NUL-terminated UTF-16 units alongside its parsed startup arguments.
+
+The fixture caller supplies a read-only guest range containing those exact
+little-endian units. The adapter binds it once, checks the full range and
+two-byte alignment, and returns the same guest address in RAX while that
+binding remains in the current checked memory view. Calls read no argument
+registers, write no memory, and emit no result event. Missing or different
+backing stops the synthetic call. No Windows process parameters or
+executable-path normalization are modeled. The default PE resolver refuses
+the import.
+
+[Microsoft GetCommandLineW](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinew)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.

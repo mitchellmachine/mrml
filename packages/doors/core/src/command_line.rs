@@ -23,8 +23,10 @@ pub enum CommandLineError {
 }
 
 /// Parsed arguments for the fixture's Microsoft C startup grammar subset.
-/// This value contains only UTF-16 text, including the program-name token.
+/// Retains both the exact startup string and the parsed argument units.
 pub struct ConsoleCommandLine {
+    raw: [u16; MAX_COMMAND_LINE_UNITS],
+    raw_len: usize,
     units: [u16; MAX_COMMAND_LINE_UNITS],
     ends: [usize; MAX_ARGUMENTS + 1],
     used: usize,
@@ -48,7 +50,11 @@ impl ConsoleCommandLine {
             return Err(CommandLineError::InvalidUtf16);
         }
 
+        let mut raw = [0; MAX_COMMAND_LINE_UNITS];
+        raw[..terminated.len()].copy_from_slice(terminated);
         let mut parsed = Self {
+            raw,
+            raw_len: terminated.len(),
             units: [0; MAX_COMMAND_LINE_UNITS],
             ends: [0; MAX_ARGUMENTS + 1],
             used: 0,
@@ -83,6 +89,11 @@ impl ConsoleCommandLine {
             parsed.parse_argument(&mut input)?;
             parsed.finish_argument();
         }
+    }
+
+    /// Returns the original code units, including the final NUL.
+    pub fn raw_units(&self) -> &[u16] {
+        &self.raw[..self.raw_len]
     }
 
     /// Iterates the UTF-16 arguments without their terminators, starting at argv[0].

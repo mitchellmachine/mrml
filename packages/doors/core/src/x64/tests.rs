@@ -619,3 +619,113 @@ fn output_code_page_requires_its_own_grant_and_a_running_session() {
     assert_eq!(stack, before);
     assert_eq!(output, [0; 8]);
 }
+
+#[test]
+fn command_line_returns_one_stable_address_for_the_exact_raw_utf16() {
+    use crate::command_line::MAX_COMMAND_LINE_UNITS;
+
+    let text = "\"C:\\fixture folder\\console.exe\"\t\"two words\" \"\" \"\u{1f642}\" ";
+    let mut units = [0; MAX_COMMAND_LINE_UNITS];
+    let len = text.encode_utf16().count() + 1;
+    for (unit, encoded) in units.iter_mut().zip(text.encode_utf16()) {
+        *unit = encoded;
+    }
+    let mut bytes = [0; MAX_COMMAND_LINE_UNITS * 2];
+    for (slot, unit) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(units) {
+        *slot = unit.to_le_bytes();
+    }
+    let raw = &bytes[..len * 2];
+    let console = ConsoleFixture::with_command_line(None, &units[..len]).unwrap();
+    let command_line = console.command_line().unwrap();
+    assert_eq!(command_line.raw_units(), &units[..len]);
+    assert_eq!(command_line.args().nth(2), Some([].as_slice()));
+    let mut abi = ConsoleX64::new(console);
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, raw))).unwrap();
+    abi.bind_process_command_line(&view, DATA_BASE).unwrap();
+    let query = CallFrame {
+        rcx: u64::MAX,
+        rdx: u64::MAX,
+        r8: u64::MAX,
+        r9: u64::MAX,
+        ..frame()
+    };
+    for _ in 0..2 {
+        let result = abi.get_command_line_w(query, &view).unwrap();
+        assert_eq!(result, CallOutcome::Returned { rax: DATA_BASE, stdout: None });
+        assert_eq!(result.event(), None);
+    }
+    assert_eq!(view.read(GuestSpan::new(DATA_BASE, raw.len()).unwrap()), Some(raw));
+    let callee = view.call_stack(ENTRY_RSP, STACK_PREFIX).unwrap();
+    assert!(view
+        .output_dword(DATA_BASE, callee, RefusalReason::InvalidBytesWritten)
+        .is_err());
+    abi.dispatch(ConsoleImport::ExitProcess, frame(), &mut view).unwrap();
+    assert_eq!(
+        abi.get_command_line_w(query, &view),
+        Err(CallRefusal { reason: RefusalReason::Fixture(FixtureError::Exited), rax: None }),
+    );
+    assert_eq!(stack, before);
+}
+
+#[test]
+fn command_line_refuses_missing_and_mismatched_memory_without_rebinding() {
+    let raw = [b'p', 0, 0, 0];
+    let copied = raw;
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut other_stack = before;
+    let mut abi = ConsoleX64::new(ConsoleFixture::with_command_line(None, &[0x70, 0]).unwrap());
+    let original =
+        ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, &raw))).unwrap();
+    let missing = Err(CallRefusal {
+        reason: RefusalReason::CommandLineUnavailable,
+        rax: None,
+    });
+    assert_eq!(abi.get_command_line_w(frame(), &original), missing);
+    let mut no_startup = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    assert_eq!(
+        no_startup.bind_process_command_line(&original, DATA_BASE),
+        Err(RefusalReason::CommandLineUnavailable),
+    );
+    for address in [0, ENTRY_RSP, DATA_BASE + 1, DATA_BASE + 2, u64::MAX - 1] {
+        assert_eq!(
+            abi.bind_process_command_line(&original, address),
+            Err(RefusalReason::InvalidCommandLineWindow),
+        );
+    }
+
+    let wrong = [b'q', 0, 0, 0];
+    let mut mismatch_stack = before;
+    let mismatch =
+        ConsoleGuestBytes::new(STACK_BASE, &mut mismatch_stack, Some((DATA_BASE, &wrong))).unwrap();
+    assert_eq!(
+        abi.bind_process_command_line(&mismatch, DATA_BASE),
+        Err(RefusalReason::InvalidCommandLineWindow),
+    );
+
+    abi.bind_process_command_line(&original, DATA_BASE).unwrap();
+    assert_eq!(
+        abi.bind_process_command_line(&original, DATA_BASE),
+        Err(RefusalReason::CommandLineAlreadyBound),
+    );
+    for region in [
+        None,
+        Some((DATA_BASE + 2, raw.as_slice())),
+        Some((DATA_BASE, copied.as_slice())),
+    ] {
+        let other = ConsoleGuestBytes::new(STACK_BASE, &mut other_stack, region).unwrap();
+        assert_eq!(
+            abi.get_command_line_w(frame(), &other),
+            Err(CallRefusal { reason: RefusalReason::InvalidCommandLineWindow, rax: None }),
+        );
+    }
+    assert_eq!(
+        abi.get_command_line_w(frame(), &original),
+        Ok(CallOutcome::Returned { rax: DATA_BASE, stdout: None }),
+    );
+    assert_eq!(stack, before);
+    assert_eq!(other_stack, before);
+    assert_eq!(mismatch_stack, before);
+}

@@ -9,6 +9,7 @@ use super::{
 const STACK_PREFIX: usize = 8 + 32;
 const STACK_WITH_FIFTH: usize = STACK_PREFIX + 8;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const GUEST_USER_END: u64 = 1 << 47;
 const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
 const ENABLE_WRAP_AT_EOL_OUTPUT: u32 = 0x0002;
 const FIXTURE_OUTPUT_MODE: u32 = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT;
@@ -52,6 +53,9 @@ pub enum RefusalReason {
     NotConsoleScreenBuffer,
     ConsoleModeNotGranted,
     ConsoleOutputCodePageNotGranted,
+    CommandLineUnavailable,
+    CommandLineAlreadyBound,
+    InvalidCommandLineWindow,
     InvalidModeOutput,
     ReservedConsoleParameter,
     InvalidUtf16,
@@ -231,6 +235,10 @@ impl<'a> ConsoleGuestBytes<'a> {
         if let Some(offsets) = self.writable_span.offsets(requested) {
             return self.writable.get(offsets);
         }
+        self.readonly_bytes(requested)
+    }
+
+    fn readonly_bytes(&self, requested: GuestSpan) -> Option<&'a [u8]> {
         let (span, bytes) = self.readonly?;
         bytes.get(span.offsets(requested)?)
     }
@@ -253,6 +261,7 @@ enum ConsoleOutput {
 /// token can select only the typed handle already issued to this instance.
 pub struct ConsoleX64<'a> {
     console: ConsoleFixture<'a>,
+    command_line: Option<(GuestSpan, &'a [u8])>,
     stdout: Option<StdoutHandle>,
     output: ConsoleOutput,
 }
@@ -261,6 +270,7 @@ impl<'a> ConsoleX64<'a> {
     pub const fn new(console: ConsoleFixture<'a>) -> Self {
         Self {
             console,
+            command_line: None,
             stdout: None,
             output: ConsoleOutput::Stream,
         }
@@ -385,6 +395,70 @@ impl<'a> ConsoleX64<'a> {
         })?;
         Ok(CallOutcome::Returned {
             rax: u64::from(page as u32),
+            stdout: None,
+        })
+    }
+
+    /// Binds the exact startup bytes to one aligned, read-only guest range.
+    /// The caller supplies the backing and retains responsibility for its layout.
+    pub fn bind_process_command_line(
+        &mut self,
+        memory: &ConsoleGuestBytes<'a>,
+        address: u64,
+    ) -> Result<(), RefusalReason> {
+        self.console.require_running().map_err(RefusalReason::Fixture)?;
+        if self.command_line.is_some() {
+            return Err(RefusalReason::CommandLineAlreadyBound);
+        }
+        let units = self
+            .console
+            .command_line()
+            .ok_or(RefusalReason::CommandLineUnavailable)?
+            .raw_units();
+        let span = GuestSpan::new(address, size_of_val(units))
+            .filter(|span| span.start % 2 == 0 && span.end <= GUEST_USER_END)
+            .ok_or(RefusalReason::InvalidCommandLineWindow)?;
+        let bytes = memory
+            .readonly_bytes(span)
+            .ok_or(RefusalReason::InvalidCommandLineWindow)?;
+        if !units
+            .iter()
+            .zip(bytes.as_chunks::<2>().0)
+            .all(|(unit, encoded)| unit.to_le_bytes() == *encoded)
+        {
+            return Err(RefusalReason::InvalidCommandLineWindow);
+        }
+        self.command_line = Some((span, bytes));
+        Ok(())
+    }
+
+    /// Returns the bound process string's guest address in RAX.
+    /// The zero-argument call requires the current view to retain the binding.
+    pub fn get_command_line_w(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.require_running()?;
+        memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        let (span, bound) = self.command_line.ok_or(CallRefusal {
+            reason: RefusalReason::CommandLineUnavailable,
+            rax: None,
+        })?;
+        // Compare borrowed slice identity. Only the guest address leaves this call.
+        if !memory
+            .readonly_bytes(span)
+            .is_some_and(|bytes| core::ptr::eq(bytes, bound))
+        {
+            return Err(CallRefusal {
+                reason: RefusalReason::InvalidCommandLineWindow,
+                rax: None,
+            });
+        }
+        Ok(CallOutcome::Returned {
+            rax: span.start,
             stdout: None,
         })
     }

@@ -8,6 +8,7 @@ const MODULE: &[u8] = b"kernel32.dll";
 const CONSOLE_TEXT: &[u8] = b"WriteConsoleW";
 const CONSOLE_MODE: &[u8] = b"GetConsoleMode";
 const CONSOLE_OUTPUT_CP: &[u8] = b"GetConsoleOutputCP";
+const COMMAND_LINE: &[u8] = b"GetCommandLineW";
 const IAT: u32 = DATA_RVA + 0x60;
 const TEXT_RVA: u32 = DATA_RVA + 0x140;
 const UTF16_TEXT: &[u8] = &[0x41, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde];
@@ -21,6 +22,7 @@ enum SyntheticConsoleCall {
     Text,
     Mode,
     OutputCodePage,
+    CommandLine,
 }
 
 impl SyntheticConsoleCall {
@@ -29,6 +31,7 @@ impl SyntheticConsoleCall {
             Self::Text => CONSOLE_TEXT,
             Self::Mode => CONSOLE_MODE,
             Self::OutputCodePage => CONSOLE_OUTPUT_CP,
+            Self::CommandLine => COMMAND_LINE,
         }
     }
 }
@@ -78,6 +81,9 @@ fn dispatch_slot<'a>(
         FixtureImport::Synthetic(SyntheticConsoleCall::Mode) => abi.get_console_mode(frame, memory),
         FixtureImport::Synthetic(SyntheticConsoleCall::OutputCodePage) => {
             abi.get_console_output_cp(frame, memory)
+        }
+        FixtureImport::Synthetic(SyntheticConsoleCall::CommandLine) => {
+            abi.get_command_line_w(frame, memory)
         }
     }
     .unwrap()
@@ -256,4 +262,38 @@ fn fixture_selects_the_session_output_code_page_from_its_checked_slot() {
         bind_console_fixture(&image, SyntheticConsoleCall::OutputCodePage),
         Err(ConsolePeError::UnsupportedImport)
     ));
+}
+
+#[test]
+fn fixture_selects_raw_command_line_from_its_checked_import_slot() {
+    let mut bytes = console_image(MODULE, [b"ExitProcess", COMMAND_LINE, b"GetStdHandle"]);
+    bytes[TEXT_RAW..TEXT_RAW + 0x200].fill(0);
+    let raw = [b'p', 0, b' ', 0, b'"', 0, b'"', 0, 0, 0];
+    bytes[DATA_RAW + 0x140..DATA_RAW + 0x140 + raw.len()].copy_from_slice(&raw);
+    assert_eq!(
+        ConsolePePlan::from_bytes(&bytes).err(),
+        Some(ConsolePeError::UnsupportedImport),
+    );
+    let image = PeFileInspection::parse(&bytes, MAX_CONSOLE_PE_BYTES).unwrap();
+    let bindings = bind_console_fixture(&image, SyntheticConsoleCall::CommandLine).unwrap();
+    assert_eq!(bindings.map(|(rva, _)| rva), [IAT + 16, IAT + 8, IAT]);
+    let input = image.read_only_data(TEXT_RVA, raw.len() as u32).unwrap();
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut view =
+        ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((INPUT_ADDRESS, input))).unwrap();
+    let console = ConsoleFixture::with_command_line(None, &[0x70, 0x20, 0x22, 0x22, 0]).unwrap();
+    let mut abi = ConsoleX64::new(console);
+    abi.bind_process_command_line(&view, INPUT_ADDRESS).unwrap();
+    let frame = CallFrame {
+        rcx: 0,
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        rsp: STACK_BASE + 8,
+    };
+    let outcome = dispatch_slot(&bindings, IAT + 8, &mut abi, frame, &mut view);
+    assert_eq!(outcome, CallOutcome::Returned { rax: INPUT_ADDRESS, stdout: None });
+    assert_eq!(outcome.event(), None);
+    assert_eq!(stack, before);
 }

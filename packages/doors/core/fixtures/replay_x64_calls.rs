@@ -98,14 +98,23 @@ fn replay(
         return Err("unexpected fixture imports".into());
     }
 
+    let mut readonly = [0; CONSOLE_TEXT_UTF16.len() + MAX_COMMAND_LINE_UNITS * 2];
     let (data_address, input, payload, count) = match sample {
         WriteSample::FixtureBytes(bytes) => (IMAGE_DATA_ADDRESS, bytes, bytes, bytes.len()),
-        WriteSample::ConsoleText => (
-            TEXT_DATA_ADDRESS,
-            CONSOLE_TEXT_UTF16,
-            CONSOLE_TEXT_UTF8,
-            CONSOLE_TEXT_UTF16.len() / size_of::<u16>(),
-        ),
+        WriteSample::ConsoleText => {
+            let (text, command) = readonly.split_at_mut(CONSOLE_TEXT_UTF16.len());
+            text.copy_from_slice(CONSOLE_TEXT_UTF16);
+            for (slot, &unit) in command.as_chunks_mut::<2>().0.iter_mut().zip(command_line) {
+                *slot = unit.to_le_bytes();
+            }
+            let end = CONSOLE_TEXT_UTF16.len() + size_of_val(command_line);
+            (
+                TEXT_DATA_ADDRESS,
+                &readonly[..end],
+                CONSOLE_TEXT_UTF8,
+                CONSOLE_TEXT_UTF16.len() / size_of::<u16>(),
+            )
+        }
     };
     let mut stack = [0; 128];
     let mut memory =
@@ -173,6 +182,20 @@ fn replay(
         r9: 0,
         rsp: STACK_BASE + CALLEE_OFFSET as u64,
     };
+    if matches!(sample, WriteSample::ConsoleText) {
+        let address = TEXT_DATA_ADDRESS + CONSOLE_TEXT_UTF16.len() as u64;
+        abi.bind_process_command_line(&memory, address)
+            .map_err(|error| format!("command-line layout: {error:?}"))?;
+        for _ in 0..2 {
+            if abi
+                .get_command_line_w(base, &memory)
+                .map_err(|error| format!("GetCommandLineW: {error:?}"))?
+                != (CallOutcome::Returned { rax: address, stdout: None })
+            {
+                return Err("fixture command-line address differs".into());
+            }
+        }
+    }
     let get_stdout = CallFrame {
         rcx: u64::from(STD_OUTPUT_HANDLE),
         ..base

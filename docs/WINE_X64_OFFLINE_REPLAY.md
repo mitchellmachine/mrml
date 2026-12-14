@@ -64,12 +64,14 @@ its three admitted imports and checked launch description. A separate
 read-only window supplies synthetic little-endian UTF-16 for an explicit
 `WriteConsoleW` fixture call. The existing collector records seven UTF-8
 bytes, the call reports four UTF-16 code units, and the replay retains
-exit status `0x01020325`. Before requesting a stdout handle, the fixture
-checks that its session grant reports code page 65001 and that a detached
-session returns zero. The readable screen-buffer fixture then reports
-mode `0x00000003` in its own DWORD slot. Both queries emit no result event,
-so the original sequence and byte budget apply to the write and exit.
-The PE's bytes remain data-only.
+exit status `0x01020325`. The read-only window also carries the original
+startup string in little-endian UTF-16. The replay checks that two
+`GetCommandLineW` calls return its exact guest address. Before requesting
+a stdout handle, the fixture checks that its session grant reports code
+page 65001 and that a detached session returns zero. The readable screen
+buffer then reports mode `0x00000003` in its own DWORD slot. These queries
+emit no result events, so the original sequence and byte budget apply to
+the write and exit. The PE's bytes remain data-only.
 
 The synthetic check exercises the documented ABI subset. Runtime admission
 would need a real guest from the generic `ApplicationMicrovmFactory` for
