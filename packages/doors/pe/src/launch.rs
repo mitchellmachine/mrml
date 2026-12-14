@@ -1,7 +1,10 @@
 //! Checked, data-only address description for the initial Windows console fixture.
 
 pub use mrml_windows_compat::launch_layout::ApplicationLaunchLayout as ConsoleLaunchImage;
-use mrml_windows_compat::x64::InitialEntryStack;
+use mrml_windows_compat::x64::{
+    CallFrame, CallOutcome, CallRefusal, ConsoleGuestBytes, ConsoleX64, InitialEntryStack,
+    RefusalReason,
+};
 
 use super::{ConsolePageIntent, ConsolePeError, ConsolePePlan, ConsoleSectionIntent};
 
@@ -16,10 +19,74 @@ pub enum ConsoleLaunchError {
     EntryPageIntent,
     StackAddress,
     StackOverlapsImage,
+    MainImageView,
 }
 
+/// A read-only main-image query admitted for one borrowed offline fixture.
+pub struct ConsoleMainImageQuery<'a> {
+    fixture: &'a ConsoleX64<'a>,
+    layout: ConsoleLaunchImage,
+    headers: &'a [u8],
+}
+
+impl ConsoleMainImageQuery<'_> {
+    /// Models the NULL-name case against the exact admitted image header view.
+    pub fn get_module_handle_w(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.fixture.check_read_only_call(frame, memory)?;
+        if frame.rcx != 0 {
+            return Err(CallRefusal {
+                reason: RefusalReason::ModuleNameUnsupported,
+                rax: Some(0),
+            });
+        }
+        if !memory.matches_launch_view(&self.layout, self.headers) {
+            return Err(CallRefusal {
+                reason: RefusalReason::InvalidMainImageView,
+                rax: Some(0),
+            });
+        }
+        Ok(CallOutcome::Returned {
+            rax: self.layout.image.start,
+            stdout: None,
+        })
+    }
+}
 
 impl ConsolePePlan<'_> {
+    /// Returns the checked file-backed header bytes at image RVA zero.
+    pub fn main_image_headers(&self) -> &[u8] {
+        &self.encoded()[..self.image.headers_size() as usize]
+    }
+
+    /// Admits the query for one synthetic fixture and its exact header view.
+    pub fn bind_main_image_query<'a>(
+        &'a self,
+        fixture: &'a ConsoleX64<'a>,
+        memory: &ConsoleGuestBytes<'_>,
+        image_base: u64,
+        proposed_entry: u64,
+        proposed_rsp: u64,
+    ) -> Result<ConsoleMainImageQuery<'a>, ConsoleLaunchError> {
+        let initial_stack = memory
+            .initial_entry_stack()
+            .ok_or(ConsoleLaunchError::StackAddress)?;
+        let layout =
+            self.describe_launch(image_base, proposed_entry, proposed_rsp, &initial_stack)?;
+        let headers = self.main_image_headers();
+        if !memory.matches_launch_view(&layout, headers) {
+            return Err(ConsoleLaunchError::MainImageView);
+        }
+        Ok(ConsoleMainImageQuery {
+            fixture,
+            layout,
+            headers,
+        })
+    }
+
     /// Checks the proposed entry and stack against the inspected file and
     /// borrowed starting bytes. The addresses describe the low 48-bit
     /// fixture profile and do not select any host or guest mapping.

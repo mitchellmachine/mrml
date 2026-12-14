@@ -368,6 +368,34 @@ fn replay(
     Ok(())
 }
 
+fn check_main_image_query(plan: &ConsolePePlan<'_>) -> Result<(), String> {
+    let mut stack = [0; 128];
+    let memory = ConsoleGuestBytes::new(
+        STACK_BASE,
+        &mut stack,
+        Some((IMAGE_BASE, plan.main_image_headers())),
+    )
+    .ok_or("invalid main-image fixture windows")?;
+    let fixture = ConsoleX64::new(ConsoleFixture::new(None).map_err(|error| format!("{error:?}"))?);
+    let query = plan
+        .bind_main_image_query(&fixture, &memory, IMAGE_BASE, IMAGE_ENTRY, INITIAL_RSP)
+        .map_err(|error| format!("main-image query binding: {error:?}"))?;
+    let frame = CallFrame {
+        rcx: 0,
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        rsp: INITIAL_RSP,
+    };
+    match query.get_module_handle_w(frame, &memory) {
+        Ok(CallOutcome::Returned {
+            rax: IMAGE_BASE,
+            stdout: None,
+        }) => Ok(()),
+        outcome => Err(format!("main-image query: {outcome:?}")),
+    }
+}
+
 fn main() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let path = args.next().ok_or("expected the original first-party PE path")?;
@@ -395,6 +423,7 @@ fn main() -> Result<(), String> {
     }
     let plan = ConsolePePlan::from_bytes(&encoded)
         .map_err(|error| format!("fixture admission plan: {error:?}"))?;
+    check_main_image_query(&plan)?;
     let image = PeFileInspection::parse(&encoded, MAX_CONSOLE_PE_BYTES)
         .map_err(|error| format!("fixture layout: {error:?}"))?;
     let payload = image

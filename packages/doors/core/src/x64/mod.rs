@@ -2,7 +2,7 @@
 
 use core::{num::NonZeroU32, ops::Range};
 
-use crate::command_line::ProcessAnsiCodePage;
+use crate::{command_line::ProcessAnsiCodePage, launch_layout::ApplicationLaunchLayout};
 
 use super::{
     ConsoleFixture, ConsoleImport, FixtureError, GuestResultEvent, MAX_CONSOLE_BYTES, StdoutHandle,
@@ -66,6 +66,8 @@ pub enum RefusalReason {
     InvalidExitCodeOutput,
     ProcessIdUnavailable,
     ThreadIdUnavailable,
+    ModuleNameUnsupported,
+    InvalidMainImageView,
     ReservedConsoleParameter,
     InvalidUtf16,
     Fixture(FixtureError),
@@ -183,6 +185,15 @@ impl<'a> ConsoleGuestBytes<'a> {
             writable,
             readonly,
         })
+    }
+
+    /// Checks the exact offline launch stack range and borrowed read-only window.
+    pub fn matches_launch_view(&self, layout: &ApplicationLaunchLayout, readonly: &[u8]) -> bool {
+        self.writable_span.start == layout.stack.start
+            && self.writable_span.end == layout.stack.end
+            && self.readonly.is_some_and(|(span, bytes)| {
+                span.start == layout.image.start && core::ptr::eq(bytes, readonly)
+            })
     }
 
     /// Describes the return slot and four home slots for initial fixture entry.
@@ -621,16 +632,26 @@ impl<'a> ConsoleX64<'a> {
         })
     }
 
+    /// Checks the fixture lifetime and frame for a read-only ABI query.
+    pub fn check_read_only_call(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<(), CallRefusal> {
+        self.require_running()?;
+        memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        Ok(())
+    }
+
     /// Reads the last-error value of the running synthetic thread.
     pub fn get_last_error(
         &self,
         frame: CallFrame,
         memory: &ConsoleGuestBytes<'_>,
     ) -> Result<CallOutcome<'static>, CallRefusal> {
-        self.require_running()?;
-        memory
-            .call_stack(frame.rsp, STACK_PREFIX)
-            .ok_or_else(CallRefusal::invalid_stack)?;
+        self.check_read_only_call(frame, memory)?;
         Ok(CallOutcome::Returned {
             rax: u64::from(self.last_error),
             stdout: None,

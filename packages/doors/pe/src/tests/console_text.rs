@@ -3,7 +3,9 @@
 use super::*;
 use core::num::NonZeroU32;
 use mrml_windows_compat::command_line::ProcessAnsiCodePage;
-use mrml_windows_compat::x64::{CallFrame, CallOutcome, ConsoleGuestBytes, ConsoleX64};
+use mrml_windows_compat::x64::{
+    CallFrame, CallOutcome, CallRefusal, ConsoleGuestBytes, ConsoleX64, RefusalReason,
+};
 use mrml_windows_compat::{ConsoleFixture, ConsoleOutputCodePage, GuestResultEvent, STD_OUTPUT_HANDLE};
 
 const MODULE: &[u8] = b"kernel32.dll";
@@ -515,4 +517,196 @@ fn fixture_selects_last_error_calls_only_through_test_imports() {
     );
     assert_eq!(read.event(), None);
     assert_eq!(stack, before);
+}
+
+const MAIN_IMAGE_BASE: u64 = 0x0001_4000_0000;
+const MAIN_IMAGE_ENTRY: u64 = MAIN_IMAGE_BASE + 0x1000;
+const MAIN_IMAGE_RSP: u64 = STACK_BASE + 88;
+
+#[test]
+fn main_image_query_returns_the_full_base_only_for_an_admitted_null_name() {
+    let imports = [b"GetStdHandle".as_slice(), b"WriteFile", b"ExitProcess"];
+    let bytes = console_image(MODULE, imports);
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    let named = console_image(
+        MODULE,
+        [b"GetStdHandle", b"GetModuleHandleW", b"ExitProcess"],
+    );
+    PeFileInspection::parse(&named, MAX_CONSOLE_PE_BYTES).unwrap();
+    assert_eq!(
+        ConsolePePlan::from_bytes(&named).err(),
+        Some(ConsolePeError::UnsupportedImport),
+    );
+
+    let mut stack = [0; 128];
+    let before = stack;
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let frame = CallFrame {
+        rcx: 0,
+        rdx: u64::MAX,
+        r8: u64::MAX,
+        r9: u64::MAX,
+        rsp: MAIN_IMAGE_RSP,
+    };
+    let absent = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    assert_eq!(
+        plan.bind_main_image_query(
+            &abi,
+            &absent,
+            MAIN_IMAGE_BASE,
+            MAIN_IMAGE_ENTRY,
+            MAIN_IMAGE_RSP
+        )
+        .err(),
+        Some(ConsoleLaunchError::MainImageView),
+    );
+    let view = ConsoleGuestBytes::new(
+        STACK_BASE,
+        &mut stack,
+        Some((MAIN_IMAGE_BASE, plan.main_image_headers())),
+    )
+    .unwrap();
+    let seeded = CallFrame {
+        rcx: 0x2000_0067,
+        ..frame
+    };
+    assert_eq!(
+        abi.set_last_error(seeded, &view),
+        Ok(CallOutcome::ReturnedVoid)
+    );
+    assert_eq!(
+        plan.bind_main_image_query(
+            &abi,
+            &view,
+            MAIN_IMAGE_BASE,
+            MAIN_IMAGE_ENTRY + 1,
+            MAIN_IMAGE_RSP
+        )
+        .err(),
+        Some(ConsoleLaunchError::EntryAddress),
+    );
+    let query = plan
+        .bind_main_image_query(
+            &abi,
+            &view,
+            MAIN_IMAGE_BASE,
+            MAIN_IMAGE_ENTRY,
+            MAIN_IMAGE_RSP,
+        )
+        .unwrap();
+
+    for _ in 0..2 {
+        let result = query.get_module_handle_w(frame, &view).unwrap();
+        assert_eq!(
+            result,
+            CallOutcome::Returned {
+                rax: MAIN_IMAGE_BASE,
+                stdout: None
+            }
+        );
+        assert_eq!(result.event(), None);
+    }
+    // Nonzero RCX with all low 32 bits clear must still be treated as a name.
+    assert_eq!(
+        query.get_module_handle_w(
+            CallFrame {
+                rcx: 1 << 32,
+                ..frame
+            },
+            &view
+        ),
+        Err(CallRefusal {
+            reason: RefusalReason::ModuleNameUnsupported,
+            rax: Some(0)
+        }),
+    );
+    assert_eq!(
+        query.get_module_handle_w(CallFrame { rsp: 0, ..frame }, &view),
+        Err(CallRefusal {
+            reason: RefusalReason::InvalidStack,
+            rax: None
+        }),
+    );
+    assert_eq!(
+        abi.get_last_error(frame, &view),
+        Ok(CallOutcome::Returned {
+            rax: seeded.rcx,
+            stdout: None
+        }),
+    );
+    assert_eq!(stack, before);
+}
+
+#[test]
+fn main_image_query_rejects_absent_and_former_views_at_the_same_base() {
+    let imports = [b"GetStdHandle".as_slice(), b"WriteFile", b"ExitProcess"];
+    let former = console_image(MODULE, imports);
+    let current = console_image(MODULE, imports);
+    let former_plan = ConsolePePlan::from_bytes(&former).unwrap();
+    let plan = ConsolePePlan::from_bytes(&current).unwrap();
+    let headers = plan.main_image_headers();
+    assert_eq!(headers, former_plan.main_image_headers());
+    let mut launch_stack = [0; 128];
+    let view = ConsoleGuestBytes::new(
+        STACK_BASE,
+        &mut launch_stack,
+        Some((MAIN_IMAGE_BASE, headers)),
+    )
+    .unwrap();
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let frame = CallFrame {
+        rcx: 0,
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        rsp: MAIN_IMAGE_RSP,
+    };
+    let seeded = CallFrame {
+        rcx: 0x2000_4321,
+        ..frame
+    };
+    abi.set_last_error(seeded, &view).unwrap();
+    let query = plan
+        .bind_main_image_query(
+            &abi,
+            &view,
+            MAIN_IMAGE_BASE,
+            MAIN_IMAGE_ENTRY,
+            MAIN_IMAGE_RSP,
+        )
+        .unwrap();
+
+    let mut other_stack = [0xa5; 128];
+    let before = other_stack;
+    for readonly in [
+        None,
+        Some((MAIN_IMAGE_BASE, former_plan.main_image_headers())),
+        Some((MAIN_IMAGE_BASE + 0x1_0000, headers)),
+        Some((MAIN_IMAGE_BASE, &headers[..headers.len() - 1])),
+    ] {
+        let other = ConsoleGuestBytes::new(STACK_BASE, &mut other_stack, readonly).unwrap();
+        assert_eq!(
+            query.get_module_handle_w(frame, &other),
+            Err(CallRefusal {
+                reason: RefusalReason::InvalidMainImageView,
+                rax: Some(0)
+            }),
+        );
+    }
+    assert_eq!(
+        query.get_module_handle_w(frame, &view),
+        Ok(CallOutcome::Returned {
+            rax: MAIN_IMAGE_BASE,
+            stdout: None
+        }),
+    );
+    assert_eq!(
+        abi.get_last_error(frame, &view),
+        Ok(CallOutcome::Returned {
+            rax: seeded.rcx,
+            stdout: None
+        }),
+    );
+    assert_eq!(other_stack, before);
+    assert_eq!(launch_stack, [0; 128]);
 }

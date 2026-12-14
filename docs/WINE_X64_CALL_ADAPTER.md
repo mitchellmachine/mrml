@@ -252,6 +252,31 @@ refuses them.
 [Microsoft GetLastError](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-getlasterror) ·
 [Microsoft SetLastError](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setlasterror)
 
+## Synthetic main-image module handle
+
+Win32's `GetModuleHandleW(NULL)` returns the module handle for the
+executable that created the calling process. On x64 that handle carries
+the full image base.
+
+The data-only fixture admits this query through the checked PE plan. The
+caller supplies the proposed image and initial stack, and the plan checks
+the image extent, entry and disjoint stack. The read-only byte view must
+hold the exact borrowed file-backed headers at the proposed image base.
+The query borrows one synthetic ABI fixture and checks the running
+fixture, active callee frame, stack window and the same header slice on
+each call. The successful result is the synthetic guest image base in
+RAX.
+
+An absent or mismatched header window cannot establish the binding. A
+former view, copied headers or a non-NULL name cannot produce an image
+handle. Non-NULL RCX returns a modeled NULL without reading the name or
+looking up modules. The query preserves modeled last-error state. It
+does not create a mapping or authorize use of the returned address beyond
+this fixture. The default PE resolver refuses the import.
+
+[Microsoft GetModuleHandleW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulehandlew) ·
+[Microsoft Windows data types](https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.
