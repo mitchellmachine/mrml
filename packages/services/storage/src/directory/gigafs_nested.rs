@@ -1000,6 +1000,35 @@ mod tests {
         assert_eq!(output, [(name("moved"), branch), (name("leaf"), leaf), sentinel]);
     }
 
+    #[test]
+    fn moved_directory_and_same_name_file_have_distinct_live_bindings() {
+        let mut model = GigaFsNestedModel::<4, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let left = model.create(root, name("left"), directory).unwrap();
+        let right = model.create(root, name("right"), directory).unwrap();
+        let branch = model.create(left, name("branch"), directory).unwrap();
+        let leaf = model.create(branch, name("leaf"), file).unwrap();
+        assert_eq!(model.resolve_typed(left, &[name("branch")]), Ok((branch, directory)));
+
+        model.move_directory(left, name("branch"), branch, right, name("moved")).unwrap();
+        let replacement = model.create(left, name("branch"), file).unwrap();
+        assert_ne!(branch, replacement);
+        assert_eq!(model.resolve_typed(left, &[name("branch")]), Ok((replacement, file)));
+        assert_eq!(model.locate_binding(branch), Ok(Some((right, name("moved"), directory))));
+        assert_eq!(model.locate_binding(leaf), Ok(Some((branch, name("leaf"), file))));
+
+        // Ancestry describes the synthetic model. Storage establishes the caller's view.
+        let sentinel = (name("unused"), root);
+        let mut path = [sentinel; 1];
+        assert_eq!(model.ancestry_path(left, branch, &mut path), Err(DirectoryError::NotFound.into()));
+        assert_eq!(path, [sentinel]);
+        assert_eq!(model.ancestry_path(right, branch, &mut path), Ok(1));
+        assert_eq!(path, [(name("moved"), branch)]);
+        assert_eq!(model.resolve_typed(right, &[path[0].0, name("leaf")]), Ok((leaf, file)));
+    }
+
     fn volume() -> VolumeId {
         VolumeId::new([7; 16]).unwrap()
     }
