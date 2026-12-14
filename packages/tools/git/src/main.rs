@@ -624,6 +624,7 @@ fn help() {
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
         "[-C PATH] rev-parse --show-object-format[=storage|input|output]",
         "[-C PATH] rev-parse --show-ref-format",
+        "[-C PATH] rev-parse --is-shallow-repository",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
         "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
@@ -3752,13 +3753,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "rev-parse" if tail.len() == 1 && tail[0] == "--is-shallow-repository" => {
-            for variable in ["GIT_DIR", "GIT_COMMON_DIR", "GIT_SHALLOW_FILE", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"] {
-                if mrml_runtime::environment_variable(variable).is_some() {
-                    return Err(anyhow!("unsupported Git repository environment override"));
-                }
+            check_worktree_query_environment()?;
+            if mrml_runtime::environment_variable("GIT_SHALLOW_FILE").is_some() {
+                return Err(anyhow!("unsupported Git repository environment override"));
             }
             let shallow = Repository::is_shallow_at(repository.unwrap_or(".")).map_err(|error| anyhow!("{}", error))?;
-            println!("{}", shallow);
+            mrml_runtime::write_stdout(format_args!("{shallow}\n"))
+                .map_err(|error| anyhow!("{}", error))?;
             Ok(())
         }
         "rev-parse" if matches!(tail, [flag] if flag == "--git-dir")

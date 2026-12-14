@@ -1735,6 +1735,7 @@ enum WorktreeLocationScope {
     Predicates,
     GitDir,
     Formats,
+    Shallow,
 }
 
 fn worktree_location_fixture(
@@ -1775,6 +1776,92 @@ fn worktree_location_fixture(
     let linked_nested = linked.join("nested space/café");
     for path in [&primary_nested, &linked_nested] {
         fs::create_dir_all(path).unwrap();
+    }
+
+    if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::Shallow) {
+        let query = ["rev-parse", "--is-shallow-repository"];
+        let compare = |cwd: &Path, args: &[&str], expected: &[u8]| {
+            let oracle = run(stock, cwd, &scope, args);
+            let actual = run(native, cwd, &scope, args);
+            assert_eq!(oracle.status.code(), Some(0), "{format}: {cwd:?}: {args:?}: {oracle:?}");
+            assert_eq!(actual.status.code(), oracle.status.code(), "{format}: {cwd:?}: {args:?}: {actual:?}");
+            assert_eq!(oracle.stdout, expected);
+            assert_eq!(actual.stdout, oracle.stdout, "{format}: {cwd:?}: {args:?}");
+            assert!(oracle.stderr.is_empty() && actual.stderr.is_empty(), "{oracle:?} {actual:?}");
+        };
+        let compare_layouts = |expected: &[u8]| {
+            let before = ref_inventory_snapshot(&scope);
+            for cwd in [&primary, &primary_nested, &linked, &linked_nested] {
+                compare(cwd, &query, expected);
+            }
+            compare(&primary, &["-C", "nested space/café", query[0], query[1]], expected);
+            compare(&primary, &["-C", linked_nested.to_str().unwrap(), query[0], query[1]], expected);
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        };
+        let refuses = |cwd: &Path, args: &[&str]| {
+            let actual = run(native, cwd, &scope, args);
+            assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {cwd:?}: {args:?}: {actual:?}");
+        };
+        compare_layouts(b"false\n");
+        let before = ref_inventory_snapshot(&scope);
+        for cwd in [&bare, &embedded_bare, &primary_git, admin] {
+            refuses(cwd, &query);
+        }
+        refuses(&primary, &["rev-parse", "--is-shallow-repository", "HEAD"]);
+        for key in ["GIT_SHALLOW_FILE", "GIT_COMMON_DIR"] {
+            let actual = command(native, &linked, &scope, &query)
+                .env(key, &primary_git).output().unwrap();
+            assert!(!actual.status.success() && actual.stdout.is_empty(), "{actual:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+
+        let tip = git(&primary, &["rev-parse", "HEAD"]);
+        let marker = primary_git.join("shallow");
+        fs::write(&marker, &tip).unwrap();
+        compare_layouts(b"true\n");
+        fs::write(&marker, tip.strip_suffix(b"\n").unwrap()).unwrap();
+        compare_layouts(b"true\n");
+
+        fs::write(&marker, b"").unwrap();
+        let before = ref_inventory_snapshot(&scope);
+        assert_eq!(git(&linked, &query), b"true\n");
+        refuses(&primary, &query);
+        refuses(&linked, &query);
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+
+        fs::write(&marker, b"short\n").unwrap();
+        let before = ref_inventory_snapshot(&scope);
+        let oracle = run(stock, &linked, &scope, &query);
+        assert_eq!(oracle.status.code(), Some(128), "{oracle:?}");
+        assert!(oracle.stdout.is_empty(), "{oracle:?}");
+        refuses(&linked, &query);
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+
+        let wrong_width = if format == "sha1" { 64 } else { 40 };
+        fs::write(&marker, format!("{}\n", "a".repeat(wrong_width))).unwrap();
+        let before = ref_inventory_snapshot(&scope);
+        refuses(&linked, &query);
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+
+        fs::write(&marker, &tip).unwrap();
+        let other_link = scope.join("marker-link");
+        fs::hard_link(&marker, &other_link).unwrap();
+        let before = ref_inventory_snapshot(&scope);
+        refuses(&linked, &query);
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+
+        // Keep the marker controls outside either checkout for the remaining
+        // location tests.
+        fs::rename(&marker, scope.join("retained-marker")).unwrap();
+        fs::create_dir(&marker).unwrap();
+        let before = ref_inventory_snapshot(&scope);
+        refuses(&linked, &query);
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        fs::rename(&marker, scope.join("retained-marker-directory")).unwrap();
+        println!("{format}: 18 shallow-query stock comparisons; 13 empty-output refusals; metadata unchanged");
+    }
+    if matches!(test_scope, WorktreeLocationScope::Shallow) {
+        return;
     }
 
     if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::Formats) {
@@ -2656,7 +2743,8 @@ fn main() {
     }
     if let [stock, native, root, mode] = args.as_slice()
         && (mode == "--rev-parse-location" || mode == "--rev-parse-layout-predicates"
-            || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format")
+            || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
+            || mode == "--rev-parse-shallow")
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -2668,6 +2756,8 @@ fn main() {
                 WorktreeLocationScope::Predicates
             } else if mode == "--rev-parse-repository-format" {
                 WorktreeLocationScope::Formats
+            } else if mode == "--rev-parse-shallow" {
+                WorktreeLocationScope::Shallow
             } else {
                 WorktreeLocationScope::All
             };

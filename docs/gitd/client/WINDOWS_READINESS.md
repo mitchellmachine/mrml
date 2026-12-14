@@ -432,6 +432,20 @@ The existing `--show-object-format` query accepts no suffix or exactly
 `=storage`, `=input`, or `=output`. The admitted single-format repositories
 report one `sha1` or `sha256` line for each spelling.
 
+## Checking shallow metadata
+
+Use `mrml-git rev-parse --is-shallow-repository` as a single query in
+an ordinary primary or registered linked checkout. It checks the common
+Git directory and writes `false` after confirming that the canonical
+`shallow` entry is absent. A plain marker containing exact, nonzero IDs
+of the repository's hash format produces `true`. This is a metadata
+observation and does not verify object existence or history completeness.
+
+Empty markers, unreadable or non-plain entries, alternate spellings,
+oversized metadata, repository environment overrides, and direct bare
+or administrative paths are refused before output. Stock Git treats an
+empty marker as shallow. This profile requires at least one valid ID.
+
 ## Querying a symbolic HEAD
 
 From an ordinary primary or registered linked checkout, use `mrml-git

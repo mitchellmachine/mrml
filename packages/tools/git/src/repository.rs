@@ -804,9 +804,58 @@ impl Repository {
         Ok(())
     }
 
-    /// Inspect the common object store even when HEAD belongs to a linked worktree.
+    /// Inspect the canonical shallow marker in an admitted checkout's common directory.
     pub fn is_shallow_at(start: &str) -> Result<bool, RepositoryError> {
-        Self::discover_layout(start, true)?.is_shallow()
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let (repo, _) = Self::inspect_worktree_layout_at(start, true)?;
+            let config = repo.check_worktree_inspection_config()?;
+            if config.starts_with(b"\xef\xbb\xbf") || config.contains(&0) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+
+            const MAX_ENTRIES: usize = 4096;
+            #[cfg(target_os = "linux")]
+            let (file, entries) = {
+                let common = DirectoryCapability::open_root(&repo.git_dir)?;
+                let file = common.try_open_exact_regular_child("shallow", MAX_ENTRIES)?;
+                (file, common.read_directory_complete(MAX_ENTRIES)?)
+            };
+            #[cfg(windows)]
+            let (file, entries) = {
+                // Pin the common directory and, when present, retain a plain
+                // single-link file without write or delete sharing through the scan.
+                let _common = File::pin_directory(&repo.git_dir)?;
+                let file = File::try_open_regular(&join_path(&repo.git_dir, "shallow"))?;
+                (file, mrml_runtime::read_directory_complete(&repo.git_dir, MAX_ENTRIES)?)
+            };
+            let mut observed = false;
+            for entry in entries.iter().filter(|entry| entry.name.eq_ignore_ascii_case("shallow")) {
+                if observed || entry.name != "shallow" || entry.is_directory || entry.is_symlink {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                observed = true;
+            }
+            let file = match (file, observed) {
+                (None, false) => return Ok(false),
+                (Some(file), true) => file,
+                _ => return Err(RepositoryError::UnsupportedLayout),
+            };
+            let bytes = read_open_file_bounded(file, MAX_INDEX_BYTES)?;
+            let list = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
+            if list.is_empty() || list.lines().any(|line| {
+                ObjectId::parse_for(repo.object_format, line)
+                    .is_none_or(|id| id.as_bytes().iter().all(|&byte| byte == 0))
+            }) {
+                return Err(RepositoryError::InvalidReference);
+            }
+            Ok(true)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = start;
+            Err(RepositoryError::UnsupportedLayout)
+        }
     }
 
     fn is_shallow(&self) -> Result<bool, RepositoryError> {
