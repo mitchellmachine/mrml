@@ -20,6 +20,13 @@ negative seconds. `as_duration` accepts only nonnegative values and uses
 `core::time::Duration` to preserve seconds and fractional nanoseconds
 without normalization or rounding. [Linux v6.12 time types](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/time_types.h) ┬╖ [Linux timespec fields](https://man7.org/linux/man-pages/man3/timespec.3type.html)
 
+`from_duration` accepts whole seconds through `i64::MAX`. Every duration
+in that range round-trips through `Timespec` without changing its fraction.
+The x86-64 little-endian value format occupies 16 bytes. Seconds are the
+first signed eight-byte field and normalized fractional nanoseconds are the
+second. Byte round trips preserve the full signed seconds range, including
+values outside the nonnegative duration conversion.
+
 This is a Rust value contract. A future time-service owner must select the
 clock domain, authorize each operation and supply the actual observation.
 Conversion gives no clock reading, timer, or syscall authority.
@@ -87,6 +94,7 @@ The standard compiler sysroot supplies core.
 | Linux terminal values | Compile linux/src/lib.rs as mrml_doors_linux with no project externs. Compile [the fixture](linux/fixtures/termination.rs) with --extern mrml_doors_linux pointing to that metadata. Its compile-time assertions keep a normal exit of 143 distinct from termination by signal 15 and check the signal-number bounds. Additional assertions decode ordinary exit, signal, stop, and continuation words. |
 | Windows startup and bounded stdout | Compile Windows Core with Common and build a consumer using those two metadata files. Accept an existing ConsoleCommandLine and ApplicationLaunchLayout alongside a separate optional plan budget and lent buffer. Check both capacity limits, absent grants, zero capacity, and the documented stdout selector. A Windows exit value retains every bit independently of the Linux model. |
 | Linux timespec values | Compile [the fixture](linux/fixtures/timespec.rs) against Doors Linux metadata. It checks zero, a positive fractional duration, and the normalized signed value boundary. |
+| Linux timespec bytes | Compile [the fixture](linux/fixtures/timespec_bytes.rs) against Doors Linux metadata. It checks a positive fractional value and the largest representable duration through both conversions. |
 | Linux startup argument tables | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/startup_arguments.rs) against that metadata. It checks table bounds, empty and one-argument shapes, and an aligned multiword prefix. |
 | Linux auxiliary vector | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/auxiliary_vector.rs) against that metadata. It checks explicit termination, entry ordering, the optional program-header pair, and composition with the argument layout. |
 | Composed Linux startup layout | Compile [the fixture](linux/fixtures/startup_layout.rs) against Doors Linux metadata. Both layouts check continuity between the argument and auxiliary blocks, including an interior aligned start. |
