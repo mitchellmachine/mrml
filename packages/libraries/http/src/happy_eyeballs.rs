@@ -5,7 +5,8 @@ use crate::address_selection::DestinationPreference;
 pub use crate::address_selection::{PathTransport, SelectedSource};
 use crate::dns::{
     DiscoveryAnswer, DnsDiscoveryPoll, DnsError, DnsName, DnsObservation, DnsQuestion, DnsRecord,
-    DnsReply, EncryptedResolver, RecordType, answer_https_target, start_bounded_discovery,
+    DnsReply, EncryptedResolver, RecordType, answer_https_target, sample_record_index,
+    start_bounded_discovery,
 };
 use crate::service_binding::{
     ALPN, ECH, HttpsAlpnSupport, IPV4_HINT, IPV6_HINT, NO_DEFAULT_ALPN, PORT, ServiceBinding,
@@ -425,6 +426,25 @@ fn without_https(priority: u32, port: u16, target: usize) -> Service {
     }
 }
 
+fn shuffle_equal_priority(
+    services: &mut [Service],
+    mut choose: impl FnMut(usize) -> Result<usize, DnsError>,
+) -> Result<(), HappyEyeballsError> {
+    for index in 0..services.len() {
+        let priority = services[index].priority;
+        let remaining = || {
+            (index..services.len()).filter(|&other| services[other].priority == priority)
+        };
+        let count = remaining().count();
+        if count > 1 {
+            let draw = choose(count).map_err(|_| HappyEyeballsError::Discovery)?;
+            let selected = remaining().nth(draw).ok_or(HappyEyeballsError::Discovery)?;
+            services.swap(index, selected);
+        }
+    }
+    Ok(())
+}
+
 impl Plan {
     fn new(
         origin: DnsName,
@@ -586,6 +606,9 @@ impl Plan {
                 return Err(HappyEyeballsError::ServiceUnavailable);
             }
         }
+        // Shuffle only the services published at each equal priority. The
+        // address groups for each service move together before racing starts.
+        shuffle_equal_priority(&mut self.services, sample_record_index)?;
         if final_question.name() != lookup.name() {
             let target = self.target(reply.canonical_name().clone())?;
             self.services
@@ -1207,6 +1230,32 @@ fn connect<R: DirectRoutePolicy>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn equal_priority_shuffle_preserves_service_priority_and_group_membership() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        for (priority, port) in [(1, 1), (2, 2), (1, 3), (2, 4), (1, 5)] {
+            let mut service = without_https(priority, port, 0);
+            service.hints[0].push(Ipv6Addr::from(u128::from(port)).into());
+            plan.services.push(service);
+        }
+
+        let mut draws = Vector::new();
+        shuffle_equal_priority(&mut plan.services, |count| {
+            draws.push(count);
+            Ok(count - 1)
+        })
+        .unwrap();
+        assert_eq!(&draws[..], &[3, 2, 2]);
+        for (service, (priority, port)) in plan.services.iter().zip([(1, 5), (2, 4), (1, 1), (2, 2), (1, 3)]) {
+            assert_eq!((service.priority, service.port), (priority, port));
+            assert_eq!(&service.hints[0][..], &[IpAddr::V6(Ipv6Addr::from(u128::from(port)))]);
+        }
+        let first = plan.next(Duration::ZERO, |_| None, |_| true).unwrap();
+        assert_eq!(first.endpoint.port(), 5);
+    }
+
     #[test]
     fn native_path_preference_requires_observations_for_the_service_group() {
         let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();

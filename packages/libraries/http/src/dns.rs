@@ -13,7 +13,7 @@ pub use discovery::{
 
 };
 
-pub(crate) use discovery::{answer_https_target, start_bounded_discovery};
+pub(crate) use discovery::{answer_https_target, sample_record_index, start_bounded_discovery};
 
 use crate::service_binding::ServiceBinding;
 use crate::{Client, HttpError, Url};

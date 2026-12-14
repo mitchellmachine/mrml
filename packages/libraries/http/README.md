@@ -237,9 +237,11 @@ response.
 
 The source observation comes from the existing route policy and does not bind
 the outgoing socket. A service with any missing source observation uses only
-destination precedence and scope. Source lookup, home-address and native-path
+destination precedence and scope. When every eligible endpoint in a service
+has an owner-reported path type, ordering prefers native over encapsulated
+transport after address precedence. Platform source lookup, home-address
 state, known-local ULA discovery, custom OS policy tables and automatic
-network-change detection need a route owner that can provide those inputs.
+network-change detection still need corresponding route-owner inputs.
 This bounded ordering does not establish full RFC 6724 conformance. There is
 no cached path history, active latency probe, or interface configuration change.
 
@@ -248,8 +250,9 @@ deadline. Native candidates can start while it runs. A network-specific
 prefix supplied by the route owner uses the existing endpoint admission
 policy. Native IPv4 eligibility is independent of synthesis.
 
-Positive HTTPS alias-hop lifetimes start at receipt. The earliest expiry
-limits new attempts while existing attempts can finish. Each call examines
+Positive HTTPS alias-hop and address-record lifetimes start at receipt.
+Expiry limits new attempts while existing attempts can finish. Services with
+equal priority are shuffled within each request. Each call examines
 at most 128 distinct logical endpoint and transport pairs and starts at most
 32 admitted attempts. Reaching either limit leaves any active attempts running.
 

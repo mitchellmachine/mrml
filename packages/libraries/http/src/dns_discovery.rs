@@ -307,15 +307,22 @@ fn select_alias(reply: &DnsReply) -> Result<Option<ServiceBinding<'_>>, DnsError
     if count < 2 {
         return Ok(aliases().next());
     }
+    Ok(aliases().nth(sample_record_index(count)?))
+}
+
+pub(crate) fn sample_record_index(count: usize) -> Result<usize, DnsError> {
     // Uniform sampling within this RRset without persistent preferences.
-    let count = count as u32;
+    let count = u32::try_from(count).map_err(|_| DnsError::Limit)?;
+    if count == 0 {
+        return Err(DnsError::Limit);
+    }
     let limit = u32::MAX - u32::MAX % count;
     for _ in 0..16 {
         let mut bytes = [0; 4];
         fill_random(&mut bytes).map_err(|_| DnsError::Random)?;
         let draw = u32::from_ne_bytes(bytes);
         if draw < limit {
-            return Ok(aliases().nth((draw % count) as usize));
+            return Ok((draw % count) as usize);
         }
     }
     Err(DnsError::Random)
