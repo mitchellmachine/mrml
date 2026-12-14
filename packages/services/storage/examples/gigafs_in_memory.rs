@@ -42,4 +42,16 @@ fn main() {
         })
         .unwrap();
     assert_eq!(first_file, ControlFlow::Break(draft));
+
+    // Retain IDs from the selected view and inspect at most two levels below it.
+    let file_binding = namespace
+        .visit_subtree_until(root, 2, |depth, parent, _, child, kind| {
+            if child == draft && kind == StorageObjectKind::File {
+                ControlFlow::Break((depth, parent, child))
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    assert_eq!(file_binding, ControlFlow::Break((2, archive, draft)));
 }

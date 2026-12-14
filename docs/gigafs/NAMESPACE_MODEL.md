@@ -72,6 +72,35 @@ Use visit_children_until when only a prefix is needed. A ControlFlow break
 returns the supplied value and prevents further callbacks. Early stop
 does not shorten the scan or sort required for canonical name order.
 
+For offline subtree inspection, supply a live directory ID and a maximum
+relative depth to visit_subtree_until. Direct children have depth one.
+The visitor expands parents breadth-first in discovery order and visits
+each parent's children in exact UTF-8 byte order. It returns each
+binding's depth, parent ID, native name, child ID and kind. The starting
+directory is excluded. A zero bound validates the starting directory
+without emitting rows, and a bound above the configured directory slot
+count D is refused. A callback break ends traversal immediately. The
+visitor follows child bindings under the supplied root during one
+immutable borrow. The caller chooses the root within its existing view.
+
+The queue reserves D directory ID/depth pairs and the ordering helper
+uses N optional entry references, where N is the per-directory entry
+capacity. There is no heap allocation or recursion. For P expanded
+directories, lookup takes at most P times D slot probes and the scans
+take at most P times N entry probes, with one sort per expanded parent.
+At most D directories are expanded and each live binding is emitted at
+most once. A break skips the remaining callbacks and parent expansions.
+The current parent's scan and sort already happened before its first
+callback.
+
+A complete walk with one full child visit per expanded parent has the
+same per-parent scan and sort work. Repeated one-row pages rescan the
+parent's occupied prefix. A three-entry star takes three entry probes
+with the subtree visitor and nine across three one-row pages. This
+compares logical entry probes and excludes lookups and sort comparisons.
+The compile-only Storage example finds an existing file ID and reports
+its relative depth and current parent ID after a move within the view.
+
 Nested inspection reads a child's native name, kind, and stable ID under
 an explicit parent. An optional expected ID rejects a stale name binding.
 Inspection leaves the directory generation and outstanding continuations
