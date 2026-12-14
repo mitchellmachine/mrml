@@ -1,5 +1,77 @@
 # mrml-rustc durable checkpoint
 
+## 2026-12-14 — Source inspection recovery
+
+The signed recovery base is `2d0e91b650a9fe3eee01cc35b2bb29da884961af`.
+Use [the compiler guide](../COMPILER.md) for the supported language and CLI
+contract and [the compiler evidence ledger](../../packages/compiler/core/README.md)
+for the dated implementation and test records. The November checkpoints below
+retain their original Oracle versions, host environments, and instructions.
+
+### Published source
+
+`Parser::parse_module_with_features` accepts a caller-owned set of up to 64
+feature names. `mrml-rustc --inspect-source` requires an explicit target OS and
+`--features`. A bare `--features` supplies an empty set. Feature operands match
+decoded cooked strings or literal raw strings. Missing or invalid operands
+retain their source spans. This path parses bounded source and reports the active
+item count. Its feature set is scoped to source inspection.
+
+The signed compiler changes below are ancestors of the recovery base. Parser
+paths are relative to `packages/compiler/core/src/`, and driver paths are relative
+to `packages/compiler/driver/src/`. Follow the commit links for exact diffs.
+
+| Published change | Source paths |
+| --- | --- |
+| [`ed44ee2ac`](https://github.com/mitchellmachine/mrml/commit/ed44ee2ac8c87daf60d8955f69536e78fec3de7e) Unfinished block comments and unexpected or missing closing delimiters | `pipeline.rs`, driver `main.rs` |
+| [`94847d608`](https://github.com/mitchellmachine/mrml/commit/94847d608b74869fcf3cbcee270f99459df85e09) Explicit feature set | `lib.rs`, `parser/implementation.rs`, `parser/inherent_record.rs`, `parser/tests.rs` |
+| [`809faf8ae`](https://github.com/mitchellmachine/mrml/commit/809faf8ae0f6ae20a2b2391e4eaf1c946b32bdce) Parse-only caller | `parser/implementation.rs`, driver `main.rs` |
+| [`3b38db6bc`](https://github.com/mitchellmachine/mrml/commit/3b38db6bc94b648f7bfc62dd70c222739b9e2337) Cooked escapes in feature operands | `parser/implementation.rs`, `parser/tests.rs` |
+| [`3d5b64cda`](https://github.com/mitchellmachine/mrml/commit/3d5b64cda68208fa8c336e3e08789f32f283929e) Expected string operand diagnostic | `parser/implementation.rs`, `parser/tests.rs`, `pipeline.rs` |
+| [`c041fd31e`](https://github.com/mitchellmachine/mrml/commit/c041fd31e34de17a6bc2346c1f401e0415fdc72d) Values on crate flags and missing `inline` delimiters | `parser/implementation.rs`, `parser/tests.rs`, `pipeline.rs` |
+
+[`f65f3f2c0`](https://github.com/mitchellmachine/mrml/commit/f65f3f2c024f6da8ec7dc0996e0b68cda4bff0d4)
+documents the existing position format in the compiler guide. Lines and columns
+are one-based, columns count Unicode scalar values, and the zero-based
+half-open byte span addresses the original UTF-8 input. CRLF advances the line
+once and occupies two bytes in the byte span.
+
+### Oracle and focused host receipts
+
+The active pin is [Oracle 6 r2](oracles/ORACLE-0006.md), compiler build
+`725c06fe9f32c87125361fadd06faa19be82ee0a` (`rustc 1.102.0-nightly`, LLVM
+23.1.7). Its signed package record supplies the host archives and checksum
+manifest. The focused receipts below use Windows x86-64 GNU LLVM and non-root
+Debian WSL x86-64 GNU (`q`, UID 1000). Oracle 5 and Arch WSL in the historical
+checkpoints describe the environment of those earlier runs.
+
+| Published stage | Exact host-harness checks that passed on each host |
+| --- | --- |
+| `ed44ee2ac` | Two [driver formatting tests](../../packages/compiler/driver/src/main.rs), covering aggregate errors and incomplete source with UTF-8 columns and CRLF lines |
+| `809faf8ae` and parent `94847d608` | Four tests covering caller feature names and target, operand spans and refusal without a feature set, explicit driver arguments, and missing or invalid arguments |
+| `3b38db6bc` | Two parser tests covering decoded string matching and invalid escapes with an empty feature set |
+| `3d5b64cda` | Two parser tests covering the expected-string diagnostic at the operand and the existing refusal and span regression |
+| `c041fd31e` | Three parser tests covering values on `no_std` and `no_main`, missing `]` on `inline`, and missing `)` in an inline mode |
+
+Each exact filter ran one ordinary host unit test. The assertions use source
+strings or driver argument fixtures. The [parser tests](../../packages/compiler/core/src/parser/tests.rs)
+and driver tests define the assertions. The receipt input records matched
+75/75, 40/40, 44/44 and 44/44 at `809faf8ae`, `3b38db6bc`, `3d5b64cda` and
+`c041fd31e`, respectively. These passes belong to those exact stages. On the
+recovery base, the most recent 44-input set still has identical compiler test
+source, with three different records for the compiler guide and workspace
+manifest and lock.
+
+### Verification still open
+
+Full compiler core and driver suites, intact self-build, lowering and object
+emission, linking, and execution of generated programs require separate
+evidence. The focused runs establish parser, source-inspection and formatter
+behavior only. Local lexical and type-diagnostic previews have metadata-only
+evidence, with assertions unexecuted. The nested `cfg` separator and unclosed
+function generic parameter previews have static source review only. Those
+previews are outside the published source record above.
+
 ## 2026-11-30: Compound trait-method predicates
 
 Source checking covers primitive ordering and comparison literals,
