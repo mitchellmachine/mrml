@@ -9,7 +9,7 @@ resources, and retirement. [Architecture](../../docs/WINE_MICROVM.md#architectur
 | --- | --- |
 | Bounded bytes and layout | [Doors Common](common/mrml.toml) is a dependency-free, opt-in library. Its [layout](common/src/launch_layout.rs) describes ranges and an entry address. Its [append helper](common/src/console_bytes.rs) returns the new occupied prefix length inside an already lent buffer. A consumer can borrow that prefix as a byte slice. Format admission, output grants, and eventual publication remain with their owners. |
 | Windows startup and exit | [Windows Core](core/src/lib.rs) re-exports the Common modules and owns Win32 handles, accepted UTF-16 parameters, and the full unsigned Windows exit value. The existing offline fixture selects stdout using STD_OUTPUT_HANDLE and checks a separate buffer grant. A caller preparing a fixture can limit that borrow to the smaller of the logical stdout budget and the available owner-lent storage. An absent budget or grant leaves stdout unavailable in this model. A granted zero-length window permits selection with zero byte capacity. An accepted command line carries no right to open a path or device. [Command-line intake](core/src/command_line.rs#L57) · [Hosted replay](core/fixtures/replay_x64_calls.rs#L176) |
-| Linux termination | [Doors Linux](linux/src/lib.rs) owns wait-facing termination values for x86-64. Normal completion carries an eight-bit exit value. Signal termination carries a distinct signal number. The contract takes an already classified outcome and does not encode a raw wait word or shell summary. Linux consumers can opt into Common separately for layout and bytes. ELF validation, entry conventions and syscall decoding remain planned. [Linux wait semantics](https://man7.org/linux/man-pages/man2/wait.2.html) |
+| Linux termination | [Doors Linux](linux/src/lib.rs) owns wait-facing termination values for x86-64. Normal completion carries an eight-bit exit value. Signal termination carries a distinct signal number. The ordinary child wait decoder also distinguishes a stop and a continuation without converting them into terminal results. Linux consumers can opt into Common separately for layout and bytes. ELF validation, entry conventions and syscall decoding remain planned. [Linux wait semantics](https://man7.org/linux/man-pages/man2/wait.2.html) |
 
 ## Compile-only checks
 
@@ -22,13 +22,34 @@ The standard compiler sysroot supplies core.
 | Check | Inputs and expected compile-time observation |
 | --- | --- |
 | Common-only consumer | Compile Common's src/lib.rs with no project externs. Compile a small no_std consumer with only mrml_doors_common as an external crate. Construct or receive an ApplicationLaunchLayout and use console_bytes::append on caller-supplied storage. The consumer can borrow just the resulting prefix. |
-| Linux terminal values | Compile linux/src/lib.rs as mrml_doors_linux with no project externs. Compile [the fixture](linux/fixtures/termination.rs) with --extern mrml_doors_linux pointing to that metadata. Its compile-time assertions keep a normal exit of 143 distinct from termination by signal 15 and check the signal-number bounds. |
+| Linux terminal values | Compile linux/src/lib.rs as mrml_doors_linux with no project externs. Compile [the fixture](linux/fixtures/termination.rs) with --extern mrml_doors_linux pointing to that metadata. Its compile-time assertions keep a normal exit of 143 distinct from termination by signal 15 and check the signal-number bounds. Additional assertions decode ordinary exit, signal, stop, and continuation words. |
 | Windows startup and bounded stdout | Compile Windows Core with Common and build a consumer using those two metadata files. Accept an existing ConsoleCommandLine and ApplicationLaunchLayout alongside a separate optional plan budget and lent buffer. Check both capacity limits, absent grants, zero capacity, and the documented stdout selector. A Windows exit value retains every bit independently of the Linux model. |
 
 These checks type-check data and policy boundaries without starting a guest or
 loading an application. Existing Windows callers can continue to use Core's
 re-exported Common paths. The public result for each personality retains its
 own termination type.
+
+## Linux child wait status
+
+Use the Doors Linux decoder for an ordinary x86-64 Linux child status word.
+The [Linux wait API](https://man7.org/linux/man-pages/man2/wait.2.html)
+distinguishes normal exit, termination by signal, stop, and continuation.
+[Linux v6.12's wait producer](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c)
+and the [glibc 2.40 status definitions](https://github.com/bminor/glibc/blob/glibc-2.40/bits/waitstatus.h)
+show the corresponding packed fields. The ordinary stop form uses low
+byte `0x7f` and the stop signal in the high byte. The complete value `0xffff`
+means continuation. For signal termination, the decoder uses the signal
+number and discards the documentary core-dump bit. Extended tracing
+encodings are outside this contract.
+
+A future process lifecycle producer must first establish that its wait
+actually reported the exact child and that the status belongs to that
+observation. A wait return code, a no-event poll, and a `waitid` result are
+different inputs. Decode a status only after the child was reported.
+Handle stopped and continued observations without completing the process.
+Only the terminal variant supplies a normalized `LinuxTermination`. Terminal
+classification supplies neither authenticated delivery nor retirement evidence.
 
 ## Installed owner checklist
 

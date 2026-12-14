@@ -1,4 +1,4 @@
-//! Completed process termination values for the x86-64 Linux personality.
+//! Child wait observations for the x86-64 Linux personality.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -32,4 +32,47 @@ pub enum LinuxTermination {
     Exited(u8),
     /// The signal that terminated the process.
     Signaled(SignalNumber),
+}
+
+/// The ordinary child status reported by an x86-64 Linux wait operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinuxWaitStatus {
+    /// The child has finished.
+    Terminated(LinuxTermination),
+    /// The child stopped after receiving this signal.
+    Stopped(SignalNumber),
+    /// The stopped child resumed.
+    Continued,
+}
+
+impl LinuxWaitStatus {
+    /// Decodes the status word written for a reported child.
+    ///
+    /// The caller supplies an ordinary wait status, separate from the wait
+    /// call's return value and any `waitid` information. Encodings outside
+    /// this subset, including extended trace events, return `None`.
+    /// A signal status may carry the core-dump bit, which is discarded.
+    pub const fn from_raw(raw: i32) -> Option<Self> {
+        if raw < 0 || raw > u16::MAX as i32 {
+            return None;
+        }
+        if raw == 0xffff {
+            return Some(Self::Continued);
+        }
+
+        let low = raw as u8;
+        let high = (raw >> 8) as u8;
+        match low {
+            0 => Some(Self::Terminated(LinuxTermination::Exited(high))),
+            0x7f => match SignalNumber::new(high) {
+                Some(signal) => Some(Self::Stopped(signal)),
+                None => None,
+            },
+            _ if high == 0 => match SignalNumber::new(low & 0x7f) {
+                Some(signal) => Some(Self::Terminated(LinuxTermination::Signaled(signal))),
+                None => None,
+            },
+            _ => None,
+        }
+    }
 }
