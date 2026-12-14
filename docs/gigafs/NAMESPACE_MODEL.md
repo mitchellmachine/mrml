@@ -89,6 +89,16 @@ The temporary array trades bounded scratch and extra shallow-tree work for
 fewer repeated scans in deep trees. These are deterministic probe counts
 for the model, with no latency claim.
 
+Subtree inventory takes a directory ID and reports directory and regular
+file bindings by relative depth. Direct children are at depth one and
+the selected directory is excluded. An empty subtree writes zero rows.
+A short slice reports the required row count, with no output changed.
+Errors also leave the output intact. The iterative traversal uses D slot
+indices and D pairs of counters for D directory slots. It visits each
+reached directory once and scans at most N entry slots per directory.
+Each directory binding can also require up to D slot probes and D queue
+comparisons. These are logical namespace counts.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text

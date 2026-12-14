@@ -3,6 +3,20 @@ use super::{
 };
 use crate::{DirectoryEntry, StorageName, StorageObjectId, StorageObjectKind, VolumeId};
 
+/// Counts of child bindings at one relative depth in the synthetic namespace.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GigaFsDepthCounts {
+    pub directories: usize,
+    pub files: usize,
+}
+
+/// Depth rows written, or required when the output is too short.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GigaFsInventory {
+    Written(usize),
+    Needed(usize),
+}
+
 /// A synthetic volume with D directory slots (including root) and N entries per directory.
 /// Supply a distinct volume ID for each model lifetime.
 pub struct GigaFsNestedModel<const D: usize, const N: usize> {
@@ -95,6 +109,55 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         output: &mut [(StorageName, StorageObjectId)],
     ) -> Result<(usize, Option<GigaFsPageCursor>), GigaFsModelError> {
         self.directory(parent)?.enumerate_live_page(cursor, output)
+    }
+
+    /// Counts descendant bindings by depth, starting at one for direct children.
+    /// The selected directory itself is excluded. A short buffer reports the
+    /// required depth rows. Neither a short buffer nor an error changes output.
+    /// At most D rows are needed. The unused tail of the output is preserved.
+    pub fn inventory(
+        &self,
+        directory: StorageObjectId,
+        output: &mut [GigaFsDepthCounts],
+    ) -> Result<GigaFsInventory, GigaFsModelError> {
+        let start = self.directory_index(directory)?;
+        let mut queue = [0; D];
+        let mut counts = [GigaFsDepthCounts::default(); D];
+        queue[0] = start;
+        let (mut scanned, mut queued, mut depth) = (0, 1, 0);
+        let mut needed = 0;
+        while scanned < queued {
+            let level_end = queued;
+            while scanned < level_end {
+                let parent = self.directories[queue[scanned]]
+                    .as_ref()
+                    .ok_or(DirectoryError::InvalidState)?;
+                scanned += 1;
+                for entry in parent.entries.iter().flatten() {
+                    let row = counts.get_mut(depth).ok_or(DirectoryError::InvalidState)?;
+                    match entry.kind() {
+                        StorageObjectKind::Directory => {
+                            let child = self.directory_index(entry.object())?;
+                            if queue[..queued].contains(&child) {
+                                return Err(DirectoryError::InvalidState.into());
+                            }
+                            *queue.get_mut(queued).ok_or(DirectoryError::InvalidState)? = child;
+                            queued += 1;
+                            row.directories += 1;
+                        }
+                        StorageObjectKind::File => row.files += 1,
+                        _ => return Err(DirectoryError::InvalidState.into()),
+                    }
+                    needed = depth + 1;
+                }
+            }
+            depth += 1;
+        }
+        let Some(prefix) = output.get_mut(..needed) else {
+            return Ok(GigaFsInventory::Needed(needed));
+        };
+        prefix.copy_from_slice(&counts[..needed]);
+        Ok(GigaFsInventory::Written(needed))
     }
 
     pub fn create(
@@ -1189,5 +1252,98 @@ mod tests {
         let last = wide.lookup(root, name("o")).unwrap();
         assert_eq!(compare(&wide, first, last), ((1, 15), (16, 15)));
         assert_eq!(compare(&wide, first, first), ((0, 0), (0, 0)));
+    }
+
+    #[test]
+    fn inventory_tracks_relative_depth_through_moves_and_retirement() {
+        let mut model = GigaFsNestedModel::<4, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let branch = model
+            .create(root, name("branch"), StorageObjectKind::Directory)
+            .unwrap();
+        let target = model
+            .create(root, name("target"), StorageObjectKind::Directory)
+            .unwrap();
+        let inner = model
+            .create(branch, name("inner"), StorageObjectKind::Directory)
+            .unwrap();
+        assert_eq!(
+            model.create(inner, name("extra"), StorageObjectKind::Directory),
+            Err(DirectoryError::Capacity.into())
+        );
+        let file = model
+            .create(inner, name("file"), StorageObjectKind::File)
+            .unwrap();
+        let sentinel = GigaFsDepthCounts {
+            directories: 99,
+            files: 99,
+        };
+        let mut rows = [sentinel; 5];
+        let directory = GigaFsDepthCounts {
+            directories: 1,
+            files: 0,
+        };
+        let leaf = GigaFsDepthCounts {
+            directories: 0,
+            files: 1,
+        };
+        let pair = GigaFsDepthCounts {
+            directories: 2,
+            files: 0,
+        };
+
+        assert_eq!(
+            model.inventory(target, &mut []),
+            Ok(GigaFsInventory::Written(0))
+        );
+        assert_eq!(
+            model.inventory(root, &mut rows[..2]),
+            Ok(GigaFsInventory::Needed(3))
+        );
+        assert_eq!(rows, [sentinel; 5]);
+        assert_eq!(
+            model.inventory(root, &mut rows),
+            Ok(GigaFsInventory::Written(3))
+        );
+        assert_eq!(rows, [pair, directory, leaf, sentinel, sentinel]);
+
+        model
+            .move_directory(root, name("branch"), branch, target, name("moved"))
+            .unwrap();
+        assert_eq!(
+            model.inventory(root, &mut rows),
+            Ok(GigaFsInventory::Written(4))
+        );
+        assert_eq!(rows, [directory, directory, directory, leaf, sentinel]);
+        assert_eq!(
+            model.inventory(branch, &mut rows),
+            Ok(GigaFsInventory::Written(2))
+        );
+        assert_eq!(rows[..2], [directory, leaf]);
+
+        model.remove_empty_file(inner, name("file"), file).unwrap();
+        model
+            .retire_empty_directory(branch, name("inner"), inner)
+            .unwrap();
+        rows.fill(sentinel);
+        assert_eq!(
+            model.inventory(inner, &mut rows),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        assert_eq!(
+            model.inventory(file, &mut rows),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        assert_eq!(rows, [sentinel; 5]);
+        assert_eq!(
+            model.inventory(branch, &mut rows),
+            Ok(GigaFsInventory::Written(0))
+        );
+        assert_eq!(rows, [sentinel; 5]);
+        assert_eq!(
+            model.inventory(root, &mut rows),
+            Ok(GigaFsInventory::Written(2))
+        );
+        assert_eq!(rows, [directory, directory, sentinel, sentinel, sentinel]);
     }
 }
