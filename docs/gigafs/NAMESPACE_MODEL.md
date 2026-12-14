@@ -491,3 +491,23 @@ scratch. The fixture performs neither native policy translation nor I/O.
 
 This checkpoint implements no on-disk mechanism. The design decisions are
 tracked separately in the [review log](../patents/REVIEW_LOG.md).
+
+## Four-target evidence
+
+Record the exact linked artifact and target, the result of fabricated
+read-only execution, and the evidence for native access policy separately.
+
+| Target | Exact target linkage | Fabricated read-only execution | Native access policy |
+| --- | --- | --- | --- |
+| Linux | Pinned Debian x86_64 GNU hosted ordering library and Storage harness qualified. | Two ordering and three Storage selectors passed on fabricated rows and grants. The byte-read vector below is pending. | Linux credentials, POSIX access checks and SELinux translation require separate adapter evidence. |
+| Windows | Pinned x86_64 Windows gnullvm hosted ordering library and Storage harness qualified. | The same five selectors passed. The byte-read vector below is pending. | Windows tokens and NTFS access checks require separate adapter evidence. |
+| Gigakernel | Standalone ordering linkage on x86_64-unknown-none is unqualified. Keep Storage ownership in the service and preserve the kernel dependency direction. | A fabricated admitted-view run is pending. | Capability admission and lifecycle remain with the existing owners. Native adapter evidence is pending. |
+| UEFI | Standalone ordering and application linkage on x86_64-unknown-uefi are unqualified. | A fabricated admitted-view run is pending. | The proposed boot owner supplies an already-admitted bounded read-only source and caller-owned scratch. Firmware and post-exit admission require separate evidence. |
+
+Hosted no_std compilation establishes a library property on the host
+target. UEFI needs its own exact target linkage. The first proposed UEFI
+application would be loaded from the ordinary EFI System Partition and
+read only the bounded source supplied by its owner. This design has no
+firmware boot path from a raw GigaFS partition. A later post-ExitBootServices
+consumer would need explicitly retained rows with a valid lifetime and
+separate admission.
