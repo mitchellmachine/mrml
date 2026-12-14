@@ -33,6 +33,7 @@ const STACK_BASE: u64 = 0x7000_0000;
 const INITIAL_RSP: u64 = STACK_BASE + 88;
 const CALLEE_OFFSET: usize = 8;
 const COUNT_OFFSET: usize = CALLEE_OFFSET + 0x3c;
+const STD_ERROR_SELECTOR: u32 = (-12_i32) as u32;
 const MODE_OFFSET: usize = COUNT_OFFSET + 4;
 const FIRST_WRITE_COUNT_OFFSET: usize = MODE_OFFSET + 4;
 const FIRST_WRITE_LEN: usize = b"MRML PE ".len();
@@ -49,6 +50,7 @@ enum WriteSample<'a> {
     FixtureBytes(&'a [u8]),
     FixtureBytesWithMode(&'a [u8]),
     FixtureBytesSplit(&'a [u8]),
+    FixtureBytesWithStderrRefusal(&'a [u8]),
     ConsoleText { command_line_readout: bool },
 }
 
@@ -109,11 +111,15 @@ fn replay(
     let console_text = matches!(sample, WriteSample::ConsoleText { .. });
     let byte_mode = matches!(sample, WriteSample::FixtureBytesWithMode(_));
     let split_bytes = matches!(sample, WriteSample::FixtureBytesSplit(_));
+    let stderr_refusal = matches!(sample, WriteSample::FixtureBytesWithStderrRefusal(_));
     let mut readonly = [0; CONSOLE_TEXT_UTF16.len() + MAX_COMMAND_LINE_UNITS * 2];
     let (data_address, input, payload, count) = match sample {
         WriteSample::FixtureBytes(bytes)
         | WriteSample::FixtureBytesWithMode(bytes)
-        | WriteSample::FixtureBytesSplit(bytes) => (IMAGE_DATA_ADDRESS, bytes, bytes, bytes.len()),
+        | WriteSample::FixtureBytesSplit(bytes)
+        | WriteSample::FixtureBytesWithStderrRefusal(bytes) => {
+            (IMAGE_DATA_ADDRESS, bytes, bytes, bytes.len())
+        }
         WriteSample::ConsoleText { command_line_readout } => {
             let end = CONSOLE_TEXT_UTF16.len() + size_of_val(command_line);
             let input = readonly.get_mut(..end).ok_or("command line exceeds fixture backing")?;
@@ -132,7 +138,7 @@ fn replay(
         }
     };
     let mut stack = [0; 128];
-    if byte_mode {
+    if byte_mode || stderr_refusal {
         stack[COUNT_OFFSET - 1..MODE_OFFSET + 5].fill(0xa5);
     }
     if split_bytes {
@@ -196,7 +202,9 @@ fn replay(
     };
     let code = synthetic_exit_code(&console, expected_program)?;
     let mut abi = match sample {
-        WriteSample::FixtureBytes(_) | WriteSample::FixtureBytesSplit(_) => ConsoleX64::new(console),
+        WriteSample::FixtureBytes(_)
+        | WriteSample::FixtureBytesSplit(_)
+        | WriteSample::FixtureBytesWithStderrRefusal(_) => ConsoleX64::new(console),
         WriteSample::FixtureBytesWithMode(_) => ConsoleX64::with_readable_screen_buffer(console),
         WriteSample::ConsoleText { .. } => ConsoleX64::with_readable_screen_buffer(
             console.with_output_code_page(ConsoleOutputCodePage::Utf8),
@@ -339,7 +347,8 @@ fn replay(
     let result = match sample {
         WriteSample::FixtureBytes(_)
         | WriteSample::FixtureBytesWithMode(_)
-        | WriteSample::FixtureBytesSplit(_) => {
+        | WriteSample::FixtureBytesSplit(_)
+        | WriteSample::FixtureBytesWithStderrRefusal(_) => {
             abi.dispatch(write.operation, write_frame, &mut memory)
         }
         WriteSample::ConsoleText { .. } => abi.write_console_w(write_frame, &mut memory),
@@ -361,6 +370,41 @@ fn replay(
     let staged = collector.record(&admission, endpoint, sequence, event);
     if expected_exit.is_some() {
         staged.map_err(|error| format!("console result: {error:?}"))?;
+        if stderr_refusal {
+            let outcome = abi.dispatch(
+                get.operation,
+                CallFrame {
+                    rcx: u64::from(STD_ERROR_SELECTOR),
+                    ..base
+                },
+                &mut memory,
+            );
+            let Err(CallRefusal {
+                reason: RefusalReason::Fixture(FixtureError::UnsupportedSelector),
+                rax: Some(u64::MAX),
+            }) = outcome
+            else {
+                return Err("the stdout grant did not refuse the stderr selector".into());
+            };
+            let outcome = abi.dispatch(
+                write.operation,
+                CallFrame {
+                    rcx: u64::MAX,
+                    r8: 4,
+                    r9: STACK_BASE + MODE_OFFSET as u64,
+                    ..write_frame
+                },
+                &mut memory,
+            );
+            if outcome
+                != Err(CallRefusal {
+                    reason: RefusalReason::Fixture(FixtureError::InvalidHandle),
+                    rax: Some(0),
+                })
+            {
+                return Err("the refused stderr selector became a usable write handle".into());
+            }
+        }
         let terminal = abi
             .dispatch(
                 exit.operation,
@@ -403,13 +447,15 @@ fn replay(
     if (console_text || byte_mode) && stack[MODE_OFFSET..MODE_OFFSET + 4] != [3, 0, 0, 0] {
         return Err("fixture screen buffer mode differs".into());
     }
-    if byte_mode {
+    if byte_mode || stderr_refusal {
         let mut expected_stack = initial_stack;
         expected_stack[COUNT_OFFSET..COUNT_OFFSET + 4]
             .copy_from_slice(&(count as u32).to_le_bytes());
-        expected_stack[MODE_OFFSET..MODE_OFFSET + 4].copy_from_slice(&3_u32.to_le_bytes());
+        if byte_mode {
+            expected_stack[MODE_OFFSET..MODE_OFFSET + 4].copy_from_slice(&3_u32.to_le_bytes());
+        }
         if stack != expected_stack {
-            return Err("mode and byte replay changed bytes outside the two DWORD slots".into());
+            return Err("console replay changed bytes outside the expected DWORD slots".into());
         }
     }
     if written as usize != count || backend.active() != Some(endpoint) {
@@ -446,7 +492,8 @@ fn replay(
     let count_label = match sample {
         WriteSample::FixtureBytes(_)
         | WriteSample::FixtureBytesWithMode(_)
-        | WriteSample::FixtureBytesSplit(_) => "bytes_written",
+        | WriteSample::FixtureBytesSplit(_)
+        | WriteSample::FixtureBytesWithStderrRefusal(_) => "bytes_written",
         WriteSample::ConsoleText { .. } => "utf16_units_written",
     };
     println!(
@@ -460,6 +507,11 @@ fn replay(
     if split_bytes {
         println!(
             "write_file_counts={FIRST_WRITE_LEN},{last_written} result_order=stdout@0,stdout@1,exit@2"
+        );
+    }
+    if stderr_refusal {
+        println!(
+            "stderr_handle=refused stderr_write=refused count_slot=unchanged result_order=stdout@0,exit@1"
         );
     }
     Ok(())
@@ -595,6 +647,12 @@ fn main() -> Result<(), String> {
         (
             wide,
             WriteSample::FixtureBytesSplit(payload),
+            payload.len(),
+            Some(0x0102_0325),
+        ),
+        (
+            wide,
+            WriteSample::FixtureBytesWithStderrRefusal(payload),
             payload.len(),
             Some(0x0102_0325),
         ),

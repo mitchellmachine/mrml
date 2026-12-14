@@ -54,6 +54,14 @@ collector receives stdout at sequences 0 and 1, then the full
 0x01020325 exit value at sequence 2. The result contains the original
 25 bytes in order within the original 25-byte budget.
 
+The default replay also checks the stdout-only grant after staging the
+ordinary 25-byte write. The synthetic GetStdHandle call with the
+standard error selector returns INVALID_HANDLE_VALUE. A WriteFile call
+using that value returns FALSE and preserves its sentinel count slot.
+Both refusals leave the accepted stdout intact. The collector still
+receives stdout at sequence 0 and the full 0x01020325 exit at sequence 1.
+The current model has a stdout grant and event type only.
+
 The budget control keeps the original 25-byte write and stdout grant but
 supplies a 24-byte budget through the launch plan. The fixture-local call
 still reports 25 bytes written. The collector refuses the record with
