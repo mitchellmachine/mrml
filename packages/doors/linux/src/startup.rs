@@ -111,4 +111,20 @@ impl StartupMetadataLayout {
     pub const fn extent(&self) -> Range<usize> {
         self.arguments.prefix().start..self.end
     }
+
+    /// Borrows the argument prefix and auxiliary block, in that order.
+    ///
+    /// The caller supplies the same coordinate window used for the layout.
+    /// A slice too short for either block returns `None`. The returned bytes
+    /// include the planned terminator words. This checks the ranges only.
+    pub const fn view<'a>(&self, window: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        let prefix = self.arguments.prefix();
+        let Some((through_auxiliary, _)) = window.split_at_checked(self.end) else {
+            return None;
+        };
+        let Some((_, blocks)) = through_auxiliary.split_at_checked(prefix.start) else {
+            return None;
+        };
+        blocks.split_at_checked(prefix.end - prefix.start)
+    }
 }

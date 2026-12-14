@@ -67,6 +67,7 @@ The standard compiler sysroot supplies core.
 | Linux startup argument tables | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/startup_arguments.rs) against that metadata. It checks table bounds, empty and one-argument shapes, and an aligned multiword prefix. |
 | Linux auxiliary vector | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/auxiliary_vector.rs) against that metadata. It checks explicit termination, counts, and preserved entry ordering. |
 | Composed Linux startup layout | Compile [the fixture](linux/fixtures/startup_layout.rs) against Doors Linux metadata. Both layouts check continuity between the argument and auxiliary blocks, including an interior aligned start. |
+| Borrowed Linux startup blocks | Compile [the fixture](linux/fixtures/startup_view.rs) against Doors Linux metadata. Two consumers compare ranges and bytes for populated tables and an empty environment. |
 
 These checks type-check data and policy boundaries without starting a guest or
 loading an application. Existing Windows callers can continue to use Core's
@@ -139,6 +140,15 @@ The planner describes the modeled blocks. A future launcher still validates
 actual entry alignment, string backing, the complete auxiliary vector, and
 admission and custody for the exact launch. Process result delivery and
 retirement remain separate owner operations.
+
+`StartupMetadataLayout::view` borrows the argument prefix and the adjacent
+auxiliary block from that coordinate window. It rechecks the full extent
+against the supplied slice before returning either block. The argument
+view includes the count and both terminator slots, including the slot for
+an empty environment. The auxiliary view includes the planned `AT_NULL`
+slot. The byte views leave content validation and ownership with the caller.
+An installed launcher still needs a complete ABI vector with verified
+address-bearing entries and owner-bound backing for the exact launch.
 
 ## Installed owner checklist
 
