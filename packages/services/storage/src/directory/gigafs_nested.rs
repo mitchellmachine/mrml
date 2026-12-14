@@ -1383,6 +1383,117 @@ mod tests {
     }
 
     #[test]
+    fn subtree_star_visits_in_name_order_and_stops_at_prefix() {
+        let mut model = GigaFsNestedModel::<1, 3>::new(volume()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        assert_eq!(
+            model.visit_subtree_until(root, 1, |_, _, _, _, _| -> ControlFlow<()> {
+                panic!("empty subtree emitted a row")
+            }),
+            Ok(ControlFlow::Continue(()))
+        );
+        let last = model.create(root, name("é"), file).unwrap();
+        let first = model.create(root, name("A"), file).unwrap();
+        let middle = model.create(root, name("z"), file).unwrap();
+        let expected = [
+            (1, root, name("A"), first, file),
+            (1, root, name("z"), middle, file),
+            (1, root, name("é"), last, file),
+        ];
+        let mut rows = expected.into_iter();
+        assert_eq!(
+            model.visit_subtree_until(root, 1, |depth, parent, label, id, kind| {
+                assert_eq!(rows.next(), Some((depth, parent, label, id, kind)));
+                ControlFlow::<()>::Continue(())
+            }),
+            Ok(ControlFlow::Continue(()))
+        );
+        assert_eq!(rows.next(), None);
+
+        let mut calls = 0;
+        assert_eq!(
+            model.visit_subtree_until(root, 1, |depth, parent, label, id, kind| {
+                assert_eq!((depth, parent, label, id, kind), expected[calls]);
+                calls += 1;
+                if calls == 2 {
+                    ControlFlow::Break(id)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }),
+            Ok(ControlFlow::Break(middle))
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn subtree_depth_and_move_keep_ids_inside_the_selected_view() {
+        let mut model = GigaFsNestedModel::<5, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view = model.create(root, name("view"), directory).unwrap();
+        model.create(root, name("outside"), file).unwrap();
+        let right = model.create(view, name("right"), directory).unwrap();
+        let left = model.create(view, name("left"), directory).unwrap();
+        let branch = model.create(left, name("branch"), directory).unwrap();
+        let leaf = model.create(branch, name("leaf"), file).unwrap();
+        let common = [
+            (1, view, name("left"), left, directory),
+            (1, view, name("right"), right, directory),
+        ];
+        let check = |model: &GigaFsNestedModel<5, 2>, bound, expected: &[_]| {
+            let mut rows = expected.iter();
+            assert_eq!(
+                model.visit_subtree_until(view, bound, |depth, parent, label, id, kind| {
+                    assert_eq!(rows.next(), Some(&(depth, parent, label, id, kind)));
+                    ControlFlow::<()>::Continue(())
+                }),
+                Ok(ControlFlow::Continue(()))
+            );
+            assert_eq!(rows.next(), None);
+        };
+
+        check(&model, 0, &[]);
+        check(&model, 1, &common);
+        check(
+            &model,
+            3,
+            &[
+                common[0],
+                common[1],
+                (2, left, name("branch"), branch, directory),
+                (3, branch, name("leaf"), leaf, file),
+            ],
+        );
+        model
+            .move_directory(left, name("branch"), branch, right, name("moved"))
+            .unwrap();
+        check(
+            &model,
+            5,
+            &[
+                common[0],
+                common[1],
+                (2, right, name("moved"), branch, directory),
+                (3, branch, name("leaf"), leaf, file),
+            ],
+        );
+
+        let foreign = StorageObjectId::new(VolumeId::new([8; 16]).unwrap(), 1).unwrap();
+        let unexpected = |_, _, _, _, _| -> ControlFlow<()> { panic!("refused visit emitted a row") };
+        assert_eq!(
+            model.visit_subtree_until(foreign, 1, unexpected),
+            Err(DirectoryError::WrongVolume.into())
+        );
+        assert_eq!(
+            model.visit_subtree_until(view, 6, unexpected),
+            Err(DirectoryError::Capacity.into())
+        );
+    }
+
+    #[test]
     fn typed_picker_resumes_then_repairs_focus_from_visible_rows() {
         let mut model = GigaFsNestedModel::<3, 2>::new(volume()).unwrap();
         let root = model.root();
