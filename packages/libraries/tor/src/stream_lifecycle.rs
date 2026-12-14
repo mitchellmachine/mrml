@@ -267,3 +267,86 @@ fn waits_for_connected_without_reoffering_an_accepted_begin() {
     drain_acknowledged.set(true);
     assert_eq!(pending.poll_complete(), Ok(Poll::Ready(*b"ping")));
 }
+
+#[test]
+fn observation_distinguishes_connected_wait_peer_eof_and_retirement() {
+    let request = Connect {
+        destination: Destination::new("ordered.example", NonZeroU16::new(443).unwrap()).unwrap(),
+        isolation: Isolation(NonZeroU64::MIN),
+        deadline: 10,
+    };
+    let slot = ConsumerSlot::new(request.destination, request.isolation);
+    let now = Cell::new(1);
+    let connected_ready = Cell::new(true);
+    let entropy_calls = Cell::new(0);
+    let begin_calls = Cell::new(0);
+    let peer_finished = Cell::new(false);
+    let receive_calls = Cell::new(0);
+    let fenced = Cell::new(false);
+    let drain_acknowledged = Cell::new(false);
+    let mut stream = slot
+        .connect(request, |admitted| {
+            Ok(QueuedEcho {
+                admitted,
+                phase: ReplyPhase::AwaitingBegin,
+                queued: [0; MAX_RELAY_DATA],
+                queued_len: 0,
+                now: &now,
+                connected_ready: &connected_ready,
+                entropy_calls: &entropy_calls,
+                begin_calls: &begin_calls,
+                peer_finished: &peer_finished,
+                receive_calls: &receive_calls,
+                fenced: &fenced,
+                drain_acknowledged: &drain_acknowledged,
+            })
+        })
+        .unwrap();
+    let opening = StreamObservation {
+        status: StreamStatus::Opening,
+        awaiting_connected: false,
+        peer_eof: false,
+    };
+    assert_eq!(stream.observation(), opening);
+    assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+    assert_eq!(
+        stream.observation(),
+        StreamObservation {
+            awaiting_connected: true,
+            ..opening
+        }
+    );
+    assert_eq!((begin_calls.get(), receive_calls.get()), (1, 0));
+
+    assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(
+        stream.observation(),
+        StreamObservation {
+            status: StreamStatus::Open,
+            ..opening
+        }
+    );
+
+    peer_finished.set(true);
+    let mut output = [0];
+    assert_eq!(stream.poll_read(&mut output), Ok(Poll::Ready(0)));
+    let peer_closed = StreamObservation {
+        status: StreamStatus::Draining,
+        peer_eof: true,
+        ..opening
+    };
+    assert_eq!(stream.observation(), peer_closed);
+    assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+    assert_eq!(stream.observation(), peer_closed);
+
+    drain_acknowledged.set(true);
+    assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+    assert_eq!(
+        stream.observation(),
+        StreamObservation {
+            status: StreamStatus::Retired,
+            ..peer_closed
+        }
+    );
+    assert_eq!((begin_calls.get(), receive_calls.get()), (1, 2));
+}

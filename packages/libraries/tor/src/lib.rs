@@ -14,7 +14,9 @@
 //! and the stream into [OutboundStream::retire_with], then poll
 //! [RetiringStream::poll_complete]. [RetiringStream::status] observes whether
 //! the result is pending, delivered, or discarded after a drain error. Peer
-//! EOF can end reads before retirement.
+//! EOF can end reads before retirement. [OutboundStream::observation] shows
+//! when the stream is waiting for CONNECTED and whether clean peer EOF was
+//! observed.
 //! Report confirmed close only after retirement is ready, even if the original
 //! request deadline elapsed during teardown. [OutboundStream::status] reports
 //! the last observed stream phase without driving I/O or retirement. Before a
@@ -43,5 +45,5 @@ pub use admission::{OwnerAdmission, OwnerCircuit, ScopedCircuitTransport};
 pub use consumer::{ConsumerSlot, OwnedCircuit};
 pub use stream::{
     CircuitTransport, Connect, Destination, Error, ExitAddressFamily, Isolation, OutboundStream,
-    RetirementStatus, RetiringStream, StreamStatus,
+    RetirementStatus, RetiringStream, StreamObservation, StreamStatus,
 };

@@ -245,6 +245,17 @@ pub enum StreamStatus {
     DrainFailed,
 }
 
+/// Read-only details about an outbound stream's current phase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamObservation {
+    /// The same phase reported by [OutboundStream::status].
+    pub status: StreamStatus,
+    /// The owner accepted BEGIN and the stream is waiting for matching CONNECTED.
+    pub awaiting_connected: bool,
+    /// A matching clean peer END ended reads on this stream.
+    pub peer_eof: bool,
+}
+
 /// One outbound stream consumes one admitted circuit. The application owns
 /// TLS, HTTP and retry policy. The core has no dial or fallback path.
 pub struct OutboundStream<'a, T: CircuitTransport> {
@@ -340,6 +351,18 @@ impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
             Phase::Fenced => StreamStatus::Draining,
             Phase::Retired => StreamStatus::Retired,
             Phase::Lost => StreamStatus::DrainFailed,
+        }
+    }
+
+    /// Observe opening progress and clean peer EOF without polling or
+    /// consuming input. Peer EOF remains visible after owner retirement.
+    /// A retired stream has released its own reservation when opened via
+    /// [crate::ConsumerSlot].
+    pub fn observation(&self) -> StreamObservation {
+        StreamObservation {
+            status: self.status(),
+            awaiting_connected: self.phase == Phase::WaitConnected,
+            peer_eof: self.eof,
         }
     }
 
