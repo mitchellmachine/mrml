@@ -112,6 +112,43 @@ fn padding_start_frame() -> [u8; FIXED_LEN] {
 }
 
 #[test]
+fn single_append_preserves_two_adjacent_fixed_cells() {
+    let link = Negotiated::from_initial(&versions::initial_offer()).unwrap();
+    let netinfo = netinfo_frame();
+    let padding = padding_start_frame();
+    let mut read = [0; 2 * FIXED_LEN];
+    read[..FIXED_LEN].copy_from_slice(&netinfo);
+    read[FIXED_LEN..].copy_from_slice(&padding);
+
+    let mut storage = [0; 2 * FIXED_LEN];
+    let mut feed = CellFeed::new(&link, &mut storage);
+    feed.append(&read).unwrap();
+    assert_eq!(feed.remaining_capacity(), 0);
+
+    let first = feed.next_cell().unwrap().unwrap();
+    assert_eq!(first.encoded, &netinfo);
+    assert_eq!(
+        netinfo::inspect(first.encoded).unwrap().other_address,
+        Some(Ipv4Addr::new(192, 0, 2, 4).into())
+    );
+    assert_eq!(feed.unread(), &padding);
+    assert_eq!(feed.remaining_capacity(), FIXED_LEN);
+
+    let second = feed.next_cell().unwrap().unwrap();
+    assert_eq!(second.encoded, &padding);
+    assert_eq!(
+        padding_negotiate_frame::inspect(&link, second.encoded),
+        Ok(UnverifiedPaddingRequest::Start {
+            low_ms: 1500,
+            high_ms: 9500,
+        })
+    );
+    assert!(feed.unread().is_empty());
+    assert!(feed.next_cell().unwrap().is_none());
+    assert_eq!(feed.remaining_capacity(), read.len());
+}
+
+#[test]
 fn ordinary_link_transcripts_keep_exact_order_across_chunkings() {
     let netinfo = netinfo_frame();
     let padding = padding_start_frame();
