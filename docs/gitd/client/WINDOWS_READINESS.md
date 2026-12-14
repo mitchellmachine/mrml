@@ -418,6 +418,23 @@ unsupported registrations and repository environment overrides before
 printing a line. Stock Git's `false` result outside an ordinary worktree
 and multi-query invocations are outside this profile.
 
+## Reporting fixed Git metadata paths
+
+Use `mrml-git rev-parse --git-path` with one of `HEAD`, `index`,
+`config`, `objects`, or `refs` from an ordinary primary or registered
+linked checkout. `HEAD` and `index` use the checkout's private Git
+directory. The other three use the common Git directory.
+By default the path is relative to the effective working directory in a
+primary checkout and absolute in a linked checkout. Put
+`--path-format=absolute` or `--path-format=relative` before
+`--git-path` to select the output format explicitly. The effective
+working directory includes any supported `-C` location.
+
+The reported path is a logical location. The command does not check
+whether the selected entry exists or resolve links at that entry. It
+refuses other selectors, combined queries, repository and index overrides,
+and direct bare or administrative paths before output.
+
 ## Reporting repository formats
 
 Run `mrml-git rev-parse --show-ref-format` as a single query from an

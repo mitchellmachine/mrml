@@ -1736,6 +1736,7 @@ enum WorktreeLocationScope {
     GitDir,
     Formats,
     Shallow,
+    GitPath,
 }
 
 fn worktree_location_fixture(
@@ -1776,6 +1777,66 @@ fn worktree_location_fixture(
     let linked_nested = linked.join("nested space/café");
     for path in [&primary_nested, &linked_nested] {
         fs::create_dir_all(path).unwrap();
+    }
+
+    if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::GitPath) {
+        let unborn = scope.join("unborn");
+        fs::create_dir(&unborn).unwrap();
+        git(&unborn, &["init", "-q", &object_format]);
+        assert!(!unborn.join(".git/index").exists());
+        let before = ref_inventory_snapshot(&scope);
+        let forms: &[&[&str]] = &[&[], &["--path-format=absolute"], &["--path-format=relative"]];
+        let compare = |cwd: &Path, prefix: &[&str], name: &str| {
+            for format_flag in forms {
+                let args = [prefix, &["rev-parse"], format_flag, &["--git-path", name]].concat();
+                let oracle = run(stock, cwd, &scope, &args);
+                let actual = run(native, cwd, &scope, &args);
+                assert_eq!(oracle.status.code(), Some(0), "{format}: {cwd:?}: {args:?}: {oracle:?}");
+                assert_eq!(actual.status.code(), oracle.status.code(), "{format}: {cwd:?}: {args:?}: {actual:?}");
+                assert_eq!(actual.stdout, oracle.stdout, "{format}: {cwd:?}: {args:?}");
+                assert!(oracle.stderr.is_empty() && actual.stderr.is_empty(), "{oracle:?} {actual:?}");
+            }
+        };
+        for name in ["HEAD", "index", "config", "objects", "refs"] {
+            for cwd in [&primary, &primary_nested, &linked, &linked_nested] {
+                compare(cwd, &[], name);
+            }
+            compare(&primary, &["-C", "nested space/café"], name);
+            compare(&primary, &["-C", linked_nested.to_str().unwrap()], name);
+        }
+        compare(&unborn, &[], "index");
+
+        let query = ["rev-parse", "--git-path", "index"];
+        let refuses = |cwd: &Path, args: &[&str]| {
+            let actual = run(native, cwd, &scope, args);
+            assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {cwd:?}: {args:?}: {actual:?}");
+        };
+        for cwd in [&bare, &embedded_bare, &primary_git, admin] {
+            refuses(cwd, &query);
+        }
+        for args in [
+            &["rev-parse", "--git-path"][..],
+            &["rev-parse", "--git-path=HEAD"],
+            &["rev-parse", "--git-path", "head"],
+            &["rev-parse", "--git-path", "config.worktree"],
+            &["rev-parse", "--git-path", "refs/heads/main"],
+            &["rev-parse", "--git-path", "HEAD", "--path-format=relative"],
+            &["rev-parse", "--path-format=unknown", "--git-path", "HEAD"],
+            &["rev-parse", "--git-path", "HEAD", "--git-path", "index"],
+            &["rev-parse", "--show-toplevel", "--git-path", "index"],
+        ] {
+            refuses(&primary, args);
+        }
+        for key in ["GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
+            let actual = command(native, &linked, &scope, &query)
+                .env(key, &primary_git).output().unwrap();
+            assert!(!actual.status.success() && actual.stdout.is_empty(), "{actual:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 93 git-path stock comparisons; 16 empty-output refusals; metadata unchanged");
+    }
+    if matches!(test_scope, WorktreeLocationScope::GitPath) {
+        return;
     }
 
     if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::Shallow) {
@@ -2744,7 +2805,7 @@ fn main() {
     if let [stock, native, root, mode] = args.as_slice()
         && (mode == "--rev-parse-location" || mode == "--rev-parse-layout-predicates"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
-            || mode == "--rev-parse-shallow")
+            || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path")
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -2758,6 +2819,8 @@ fn main() {
                 WorktreeLocationScope::Formats
             } else if mode == "--rev-parse-shallow" {
                 WorktreeLocationScope::Shallow
+            } else if mode == "--rev-parse-git-path" {
+                WorktreeLocationScope::GitPath
             } else {
                 WorktreeLocationScope::All
             };

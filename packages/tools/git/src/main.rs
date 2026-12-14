@@ -619,6 +619,7 @@ fn help() {
         "[-C PATH] rev-parse --verify <full-object-id>^{tree|blob|object}",
         "[-C PATH] rev-parse --verify <full-object-id>^{}",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-dir",
+        "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|config|objects|refs>",
         "[-C PATH] rev-parse --path-format=absolute|relative --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
@@ -3760,6 +3761,28 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let shallow = Repository::is_shallow_at(repository.unwrap_or(".")).map_err(|error| anyhow!("{}", error))?;
             mrml_runtime::write_stdout(format_args!("{shallow}\n"))
                 .map_err(|error| anyhow!("{}", error))?;
+            Ok(())
+        }
+        "rev-parse" if tail.iter().any(|arg| arg == "--git-path") => {
+            let (name, relative) = match tail {
+                [flag, name] if flag == "--git-path" => (name, None),
+                [mode, flag, name] if flag == "--git-path" => {
+                    let relative = match mode.as_str() {
+                        "--path-format=absolute" => false,
+                        "--path-format=relative" => true,
+                        _ => return Err(anyhow!("unsupported git-path format")),
+                    };
+                    (name, Some(relative))
+                }
+                _ => return Err(anyhow!("expected one fixed git-path selector")),
+            };
+            check_worktree_query_environment()?;
+            if mrml_runtime::environment_variable("GIT_INDEX_FILE").is_some() {
+                return Err(anyhow!("unsupported Git repository environment override"));
+            }
+            let path = Repository::git_path_at(repository.unwrap_or("."), name, relative)
+                .map_err(|error| anyhow!("{}", error))?;
+            mrml_runtime::write_stdout(format_args!("{path}\n")).map_err(|error| anyhow!("{}", error))?;
             Ok(())
         }
         "rev-parse" if matches!(tail, [flag] if flag == "--git-dir")

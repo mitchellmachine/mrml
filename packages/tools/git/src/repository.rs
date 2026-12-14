@@ -902,10 +902,43 @@ impl Repository {
     ) -> Result<Text, RepositoryError> {
         let (repo, directory) = Self::inspect_worktree_at(start, true)?;
         let target = if common { repo.git_dir.as_str() } else { repo.worktree_admin() };
+        let use_relative = relative.unwrap_or(repo.linked_admin.is_none() && directory == repo.worktree);
+        Self::format_git_metadata_directory(directory, target, use_relative)
+    }
+
+    /// Reports one fixed Git metadata path without opening the selected entry.
+    pub fn git_path_at(
+        start: &str,
+        selector: &str,
+        relative: Option<bool>,
+    ) -> Result<Text, RepositoryError> {
+        let common = match selector {
+            "HEAD" | "index" => false,
+            "config" | "objects" | "refs" => true,
+            _ => return Err(RepositoryError::UnsupportedLayout),
+        };
+        let (repo, directory) = Self::inspect_worktree_layout_at(start, true)?;
+        let config = repo.check_worktree_inspection_config()?;
+        if config.starts_with(b"\xef\xbb\xbf") || config.contains(&0) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+
+        let target = if common { repo.git_dir.as_str() } else { repo.worktree_admin() };
+        let use_relative = relative.unwrap_or(repo.linked_admin.is_none());
+        let mut path = Self::format_git_metadata_directory(directory, target, use_relative)?;
+        path.push('/');
+        path.push_str(selector);
+        Ok(path)
+    }
+
+    fn format_git_metadata_directory(
+        directory: Text,
+        target: &str,
+        use_relative: bool,
+    ) -> Result<Text, RepositoryError> {
         if target.chars().chain(directory.chars()).any(char::is_control) {
             return Err(RepositoryError::UnsupportedLayout);
         }
-        let use_relative = relative.unwrap_or(repo.linked_admin.is_none() && directory == repo.worktree);
         #[cfg(windows)]
         let target = Text::from(target).replace("\\", "/");
         #[cfg(not(windows))]
