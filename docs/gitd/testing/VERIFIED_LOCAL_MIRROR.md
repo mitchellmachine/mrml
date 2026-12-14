@@ -241,6 +241,14 @@ expected_active_generation, and proposed_generation when the pair is
 supplied. These labels come from the caller. The command reads no export
 metadata, verifies no active generation, and acquires no storage reservation.
 
+For example, label a logical estimate for an expected generation of 41 and a
+proposed generation of 44:
+
+    mirror-intake-preflight --generations 41 44 sha256 128 64 4 32 320 unused 68 4
+
+The report includes generations=declared, expected_active_generation=41,
+proposed_generation=44, and backing=unverified.
+
 ### Storage-owner handoff
 
 The model's `assess` produces a `LogicalFit` only when all applicable bounds
