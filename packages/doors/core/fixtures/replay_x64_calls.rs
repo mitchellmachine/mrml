@@ -38,13 +38,17 @@ const TEXT_DATA_ADDRESS: u64 = 0x7100_0000;
 const CONSOLE_TEXT_UTF16: &[u8] = &[0x41, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde];
 const CONSOLE_TEXT_UTF8: &[u8] = "Aé😃".as_bytes();
 
+const READOUT_PROGRAM: &str = "C:\\fixture \u{e9}\u{1f642}\\console.exe";
+const READOUT_COMMAND_LINE: &str =
+    "\"C:\\fixture \u{e9}\u{1f642}\\console.exe\"\t\"wide exit\" \"--stdout\"  ";
+
 #[derive(Clone, Copy)]
 enum WriteSample<'a> {
     FixtureBytes(&'a [u8]),
-    ConsoleText,
+    ConsoleText { command_line_readout: bool },
 }
 
-fn synthetic_exit_code(console: &ConsoleFixture<'_>) -> Result<u32, String> {
+fn synthetic_exit_code(console: &ConsoleFixture<'_>, expected_program: &str) -> Result<u32, String> {
     let mut args = console
         .command_line()
         .ok_or("missing synthetic startup arguments")?
@@ -54,7 +58,7 @@ fn synthetic_exit_code(console: &ConsoleFixture<'_>) -> Result<u32, String> {
     else {
         return Err("expected a program name, exit selection and stdout request".into());
     };
-    if !program.iter().copied().eq("console.exe".encode_utf16())
+    if !program.iter().copied().eq(expected_program.encode_utf16())
         || !request.iter().copied().eq("--stdout".encode_utf16())
     {
         return Err("unexpected synthetic program name or stdout request".into());
@@ -98,22 +102,25 @@ fn replay(
         return Err("unexpected fixture imports".into());
     }
 
+    let console_text = matches!(sample, WriteSample::ConsoleText { .. });
     let mut readonly = [0; CONSOLE_TEXT_UTF16.len() + MAX_COMMAND_LINE_UNITS * 2];
     let (data_address, input, payload, count) = match sample {
         WriteSample::FixtureBytes(bytes) => (IMAGE_DATA_ADDRESS, bytes, bytes, bytes.len()),
-        WriteSample::ConsoleText => {
-            let (text, command) = readonly.split_at_mut(CONSOLE_TEXT_UTF16.len());
+        WriteSample::ConsoleText { command_line_readout } => {
+            let end = CONSOLE_TEXT_UTF16.len() + size_of_val(command_line);
+            let input = readonly.get_mut(..end).ok_or("command line exceeds fixture backing")?;
+            let (text, command) = input.split_at_mut(CONSOLE_TEXT_UTF16.len());
             text.copy_from_slice(CONSOLE_TEXT_UTF16);
             for (slot, &unit) in command.as_chunks_mut::<2>().0.iter_mut().zip(command_line) {
                 *slot = unit.to_le_bytes();
             }
-            let end = CONSOLE_TEXT_UTF16.len() + size_of_val(command_line);
-            (
-                TEXT_DATA_ADDRESS,
-                &readonly[..end],
-                CONSOLE_TEXT_UTF8,
-                CONSOLE_TEXT_UTF16.len() / size_of::<u16>(),
-            )
+            let (payload, count) = if command_line_readout {
+                let count = command_line.len().checked_sub(1).ok_or("missing command-line NUL")?;
+                (READOUT_COMMAND_LINE.as_bytes(), count)
+            } else {
+                (CONSOLE_TEXT_UTF8, CONSOLE_TEXT_UTF16.len() / size_of::<u16>())
+            };
+            (TEXT_DATA_ADDRESS, &readonly[..end], payload, count)
         }
     };
     let mut stack = [0; 128];
@@ -164,13 +171,18 @@ fn replay(
     let budget = prepared.stdout_budget().ok_or("missing planned stdout budget")?;
     let mut collector = ApplicationResultCollector::new(route, budget);
 
-    let mut console_bytes = [0; FIXTURE_STDOUT.len()];
-    let console = ConsoleFixture::with_command_line(Some(&mut console_bytes), command_line)
+    let mut console_bytes = [0; FIXTURE_STDOUT.len() + READOUT_COMMAND_LINE.len()];
+    let capacity = payload.len().max(FIXTURE_STDOUT.len());
+    let console = ConsoleFixture::with_command_line(Some(&mut console_bytes[..capacity]), command_line)
         .map_err(|error| format!("fixture startup: {error:?}"))?;
-    let code = synthetic_exit_code(&console)?;
+    let expected_program = match sample {
+        WriteSample::ConsoleText { command_line_readout: true } => READOUT_PROGRAM,
+        _ => "console.exe",
+    };
+    let code = synthetic_exit_code(&console, expected_program)?;
     let mut abi = match sample {
         WriteSample::FixtureBytes(_) => ConsoleX64::new(console),
-        WriteSample::ConsoleText => ConsoleX64::with_readable_screen_buffer(
+        WriteSample::ConsoleText { .. } => ConsoleX64::with_readable_screen_buffer(
             console.with_output_code_page(ConsoleOutputCodePage::Utf8),
         ),
     };
@@ -182,20 +194,25 @@ fn replay(
         r9: 0,
         rsp: STACK_BASE + CALLEE_OFFSET as u64,
     };
-    if matches!(sample, WriteSample::ConsoleText) {
+    let guest_command_line = if console_text {
         let address = TEXT_DATA_ADDRESS + CONSOLE_TEXT_UTF16.len() as u64;
         abi.bind_process_command_line(&memory, address)
             .map_err(|error| format!("command-line layout: {error:?}"))?;
-        for _ in 0..2 {
-            if abi
-                .get_command_line_w(base, &memory)
-                .map_err(|error| format!("GetCommandLineW: {error:?}"))?
-                != (CallOutcome::Returned { rax: address, stdout: None })
-            {
-                return Err("fixture command-line address differs".into());
-            }
+        let query = || {
+            abi.get_command_line_w(base, &memory)
+                .map_err(|error| format!("GetCommandLineW: {error:?}"))
+        };
+        let result = query()?;
+        let CallOutcome::Returned { rax, stdout: None } = result else {
+            return Err("fixture command-line query did not return an address".into());
+        };
+        if rax != address || query()? != result {
+            return Err("fixture command-line address differs".into());
         }
-    }
+        Some(rax)
+    } else {
+        None
+    };
     let get_stdout = CallFrame {
         rcx: u64::from(STD_OUTPUT_HANDLE),
         ..base
@@ -211,7 +228,7 @@ fn replay(
     {
         return Err("detached fixture returned a console output code page".into());
     }
-    if matches!(sample, WriteSample::ConsoleText)
+    if console_text
         && abi
             .get_console_output_cp(base, &memory)
             .map_err(|error| format!("GetConsoleOutputCP: {error:?}"))?
@@ -239,7 +256,7 @@ fn replay(
     else {
         return Err("GetStdHandle did not produce only the fixture token".into());
     };
-    if matches!(sample, WriteSample::ConsoleText) {
+    if console_text {
         let query = CallFrame {
             rcx: token,
             rdx: STACK_BASE + MODE_OFFSET as u64,
@@ -252,16 +269,22 @@ fn replay(
             return Err("fixture mode query returned unexpected output".into());
         }
     }
+    let source = match sample {
+        WriteSample::ConsoleText { command_line_readout: true } => {
+            guest_command_line.ok_or("missing fixture command-line address")?
+        }
+        _ => data_address,
+    };
     let write_frame = CallFrame {
         rcx: token,
-        rdx: data_address,
+        rdx: source,
         r8: count as u64,
         r9: STACK_BASE + COUNT_OFFSET as u64,
         ..base
     };
     let result = match sample {
         WriteSample::FixtureBytes(_) => abi.dispatch(write.operation, write_frame, &mut memory),
-        WriteSample::ConsoleText => abi.write_console_w(write_frame, &mut memory),
+        WriteSample::ConsoleText { .. } => abi.write_console_w(write_frame, &mut memory),
     }
     .map_err(|error| format!("fixture write call: {error:?}"))?;
     if !matches!(result, CallOutcome::Returned { rax: 1, .. }) {
@@ -297,7 +320,7 @@ fn replay(
             .try_into()
             .map_err(|_| "invalid fixture count slot")?,
     );
-    if matches!(sample, WriteSample::ConsoleText)
+    if console_text
         && stack[MODE_OFFSET..MODE_OFFSET + 4] != [3, 0, 0, 0]
     {
         return Err("fixture screen buffer mode differs".into());
@@ -335,7 +358,7 @@ fn replay(
         .collect();
     let count_label = match sample {
         WriteSample::FixtureBytes(_) => "bytes_written",
-        WriteSample::ConsoleText => "utf16_units_written",
+        WriteSample::ConsoleText { .. } => "utf16_units_written",
     };
     println!(
         "guest_exit_code={:#010x} stdout_bytes={} {count_label}={written} stdout_hex={stdout_hex} ungranted_stdout=refused",
@@ -348,12 +371,15 @@ fn replay(
 fn main() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let path = args.next().ok_or("expected the original first-party PE path")?;
-    let console_text = match args.next() {
-        None => false,
-        Some(flag) if flag == "--console-text" && args.next().is_none() => true,
-        _ => {
-            return Err("expected the original first-party PE path and optional --console-text".into());
+    let sample = match args.next() {
+        None => None,
+        Some(flag) if flag == "--console-text" && args.next().is_none() => {
+            Some(WriteSample::ConsoleText { command_line_readout: false })
         }
+        Some(flag) if flag == "--command-line-readout" && args.next().is_none() => {
+            Some(WriteSample::ConsoleText { command_line_readout: true })
+        }
+        _ => return Err("expected the original PE path with optional --console-text or --command-line-readout".into()),
     };
     let mut encoded = Vec::new();
     File::open(path)
@@ -385,13 +411,19 @@ fn main() -> Result<(), String> {
         (wide, original, payload.len(), Some(0x0102_0325)),
         (ordinary, original, payload.len() - 1, None),
     ];
-    let text_samples = [(
-        wide,
-        WriteSample::ConsoleText,
-        CONSOLE_TEXT_UTF8.len(),
-        Some(0x0102_0325),
-    )];
-    let samples: &[_] = if console_text { &text_samples } else { &byte_samples };
+    let text_sample;
+    let samples = if let Some(sample) = sample {
+        let (command, limit) = match sample {
+            WriteSample::ConsoleText { command_line_readout: true } => {
+                (READOUT_COMMAND_LINE, READOUT_COMMAND_LINE.len())
+            }
+            _ => (wide, CONSOLE_TEXT_UTF8.len()),
+        };
+        text_sample = (command, sample, limit, Some(0x0102_0325));
+        std::slice::from_ref(&text_sample)
+    } else {
+        &byte_samples
+    };
     for &(line, sample, console_limit, expected_exit) in samples {
         let mut command_line = [0; MAX_COMMAND_LINE_UNITS];
         let length = line.encode_utf16().count();
