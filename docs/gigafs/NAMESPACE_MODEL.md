@@ -387,6 +387,28 @@ The batch adds its existing bounded walk for a nonempty display.
 An empty display returns before that walk. The example contains
 two saved IDs and at most two displayed rows.
 
+### Refreshing breadcrumb context
+
+Keep the saved selection ID and read the [example's breadcrumb](../../packages/services/storage/examples/gigafs_in_memory.rs)
+from the same selected in-memory view used for the picker. Use a returned
+Written prefix for text or speech, formatting its native names only
+for presentation. The breadcrumb provides context for a descendant;
+focus still follows the existing displayed-row rule above.
+
+For example, if a selected file appears as Inbox, Draft and is renamed
+to Revised inside the view, refresh the breadcrumb using the same ID.
+The new prefix can be announced as Inbox, Revised. Keep the saved ID,
+and restore focus only if the renamed row appears in the current page.
+If the current page does not contain it, keep focus on a control such
+as Refresh.
+
+A Needed result gives the output length for a retry. The caller buffer
+may still contain the previous read, so consume rows only after Written.
+If the file leaves the view, Unavailable supplies no rows. Clear its
+displayed breadcrumb and leave focus on a current control. When the
+selected root is retired and the read returns an error, have the caller
+choose a live view before trying again.
+
 The remaining directory slot count covers the entire model, including
 the slot already occupied by the root. A parent can have free entry slots
 while the model has no directory records left. Files use parent entries
