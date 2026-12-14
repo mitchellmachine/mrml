@@ -1,0 +1,213 @@
+//! Read-only full-mode comparison of two owner-supplied immutable snapshots.
+use super::{
+    BootScanoutError, Capability, CapabilitySpace, DisplayOutputIdentity, FramebufferError,
+    FramebufferLayout, IsolationAdmissionTable, IsolationServiceSpec, RoutedIsolationService,
+    output_pixel, validate_output, validate_route,
+};
+
+/// One comparison while the admission and grant tables remain borrowed.
+#[must_use]
+pub struct PreparedScanoutReadback<'a> {
+    frame: &'a [u8],
+    source: FramebufferLayout,
+    output: FramebufferLayout,
+    identity: DisplayOutputIdentity,
+}
+
+/// Bind the capture to the admitted endpoint and the owner's selected output.
+/// The visible dimensions must agree; source and output pitches and formats may differ.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_scanout_readback<'a, E, const N: usize, const D: usize>(
+    admission: &'a IsolationAdmissionTable<D>,
+    route: &'a RoutedIsolationService<E>,
+    expected: IsolationServiceSpec,
+    capabilities: &'a CapabilitySpace<N>,
+    control: Capability,
+    binding: DisplayOutputIdentity,
+    current: DisplayOutputIdentity,
+    source: FramebufferLayout,
+    output: FramebufferLayout,
+    capture: impl FnOnce(&E) -> Option<&'a [u8]>,
+) -> Result<PreparedScanoutReadback<'a>, BootScanoutError> {
+    validate_route(admission, route, expected)?;
+    validate_output(capabilities, control, binding, current)?;
+    if (source.width(), source.height()) != (output.width(), output.height()) {
+        return Err(BootScanoutError::Framebuffer(
+            FramebufferError::InvalidDimensions,
+        ));
+    }
+    let frame = capture(route.endpoint()).ok_or(BootScanoutError::CaptureUnavailable)?;
+    if frame.len() != source.byte_length() as usize {
+        return Err(BootScanoutError::Framebuffer(
+            FramebufferError::InvalidLength,
+        ));
+    }
+    Ok(PreparedScanoutReadback {
+        frame,
+        source,
+        output,
+        identity: current,
+    })
+}
+
+impl PreparedScanoutReadback<'_> {
+    /// Compare canonical visible pixels in a private snapshot. Row padding and
+    /// spare allocation bytes carry no image data. Success conveys no ownership.
+    pub fn matches(
+        self,
+        current: DisplayOutputIdentity,
+        layout: FramebufferLayout,
+        observed: &[u8],
+    ) -> Result<bool, BootScanoutError> {
+        if self.identity != current || self.output != layout {
+            return Err(BootScanoutError::StaleOutput);
+        }
+        if observed.len() != layout.byte_length() as usize {
+            return Err(BootScanoutError::Framebuffer(
+                FramebufferError::InvalidLength,
+            ));
+        }
+        let visible = layout.width() as usize * 4;
+        let swap = self.source.format() != layout.format();
+        let mut rows = self
+            .frame
+            .chunks_exact(self.source.stride() as usize * 4)
+            .zip(observed.chunks_exact(layout.stride() as usize * 4))
+            .take(layout.height() as usize);
+        Ok(rows.all(|(src, dst)| {
+            src[..visible]
+                .chunks_exact(4)
+                .zip(dst[..visible].chunks_exact(4))
+                .all(|(pixel, observed)| output_pixel(pixel, swap) == observed)
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mrml_kernel::{
+        IsolationMode, IsolationPlacement, ObjectId, PixelFormat, Rights, TotalMicrovmClass,
+        prepare_isolation_service_route,
+    };
+
+    #[test]
+    fn admitted_snapshot_checks_each_visible_pixel_for_the_selected_mode() {
+        let mut table =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1),
+            ObjectId(2),
+            1,
+            1,
+            1,
+            1,
+            TotalMicrovmClass::MicrovmEligible,
+            IsolationPlacement::Microvm,
+        )
+        .unwrap();
+        let route = prepare_isolation_service_route(&mut table, spec)
+            .unwrap()
+            .commit(&mut table, 17)
+            .unwrap();
+        let id = DisplayOutputIdentity::new(ObjectId(3), 1).unwrap();
+        let mut caps = CapabilitySpace::<1>::new();
+        let grant = caps.insert(id.object(), Rights::CONTROL).unwrap();
+        let rgb = PixelFormat::RedGreenBlueReserved;
+        let bgr = PixelFormat::BlueGreenRedReserved;
+        let source = FramebufferLayout::new(8, 1, 2, 1, rgb).unwrap();
+        let output = FramebufferLayout::new(20, 1, 2, 2, bgr).unwrap();
+        let pixels = [1, 2, 3, 77, 4, 5, 6, 88];
+        let mut observed = [99; 20];
+        observed[..4].copy_from_slice(&[3, 2, 1, 0]);
+        observed[8..12].copy_from_slice(&[6, 5, 4, 0]);
+        let prepare = || {
+            prepare_scanout_readback(
+                &table,
+                &route,
+                spec,
+                &caps,
+                grant,
+                id,
+                id,
+                source,
+                output,
+                |endpoint| {
+                    assert_eq!(*endpoint, 17);
+                    Some(&pixels)
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(prepare().matches(id, output, &observed), Ok(true));
+        let changed = FramebufferLayout::new(20, 1, 2, 1, bgr).unwrap();
+        assert_eq!(
+            prepare().matches(id, changed, &observed),
+            Err(BootScanoutError::StaleOutput)
+        );
+        let next = DisplayOutputIdentity::new(id.object(), 2).unwrap();
+        assert_eq!(
+            prepare().matches(next, output, &observed),
+            Err(BootScanoutError::StaleOutput)
+        );
+        assert_eq!(
+            prepare().matches(id, output, &observed[..16]),
+            Err(BootScanoutError::Framebuffer(
+                FramebufferError::InvalidLength
+            ))
+        );
+        observed[10] ^= 1;
+        assert_eq!(prepare().matches(id, output, &observed), Ok(false));
+        let wider = FramebufferLayout::new(20, 2, 2, 2, bgr).unwrap();
+        assert!(matches!(
+            prepare_scanout_readback(
+                &table,
+                &route,
+                spec,
+                &caps,
+                grant,
+                id,
+                id,
+                source,
+                wider,
+                |_| panic!("capture for incompatible geometry")
+            ),
+            Err(BootScanoutError::Framebuffer(
+                FramebufferError::InvalidDimensions
+            ))
+        ));
+        assert!(matches!(
+            prepare_scanout_readback(
+                &table,
+                &route,
+                spec,
+                &caps,
+                grant,
+                id,
+                id,
+                source,
+                output,
+                |_| Some(&pixels[..4])
+            ),
+            Err(BootScanoutError::Framebuffer(
+                FramebufferError::InvalidLength
+            ))
+        ));
+        caps.revoke(grant).unwrap();
+        assert!(matches!(
+            prepare_scanout_readback(
+                &table,
+                &route,
+                spec,
+                &caps,
+                grant,
+                id,
+                id,
+                source,
+                output,
+                |_| panic!("capture after withdrawal")
+            ),
+            Err(BootScanoutError::WrongAuthority)
+        ));
+    }
+}

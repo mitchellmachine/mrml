@@ -5,6 +5,10 @@ use mrml_kernel::{
     IsolationServiceSpec, Rights, RoutedIsolationService, TotalMicrovmClass,
 };
 
+#[path = "scanout_readback.rs"]
+mod readback;
+pub use readback::{PreparedScanoutReadback, prepare_scanout_readback};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootScanoutError {
     InvalidRoute,
@@ -251,15 +255,18 @@ fn copy_visible_pixels(
             .chunks_exact(4)
             .zip(dst[..visible].chunks_exact_mut(4))
         {
-            let (first, third) = if swap {
-                (pixel[2], pixel[0])
-            } else {
-                (pixel[0], pixel[2])
-            };
-            out.copy_from_slice(&[first, pixel[1], third, 0]);
+            out.copy_from_slice(&output_pixel(pixel, swap));
         }
     }
     Ok(())
+}
+
+fn output_pixel(pixel: &[u8], swap: bool) -> [u8; 4] {
+    if swap {
+        [pixel[2], pixel[1], pixel[0], 0]
+    } else {
+        [pixel[0], pixel[1], pixel[2], 0]
+    }
 }
 
 fn fit_viewport(sw: usize, sh: usize, w: usize, h: usize) -> (usize, usize, usize, usize) {

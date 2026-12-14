@@ -158,4 +158,10 @@ Each suite passed 61 tests. This checkpoint verifies hosted authorization and de
 
 **Handoff to the native supervisor owner.** ConfigService’s `BootTotalAdmission` and the kernel’s component launch transaction remain the source of authority. The graphics manifest on the baseline still lists only the render interface. The inspected native snapshot `19a3ac2c9a4a3ee0bcd392eba9f8703423493424` has no graphics firmware endpoint. The native owner must supply the canonical interface and sender assignment, bind the verified images to actual admitted microVMs and provision the per-launch transport. That transport must enforce byte quotas, recheck the current grant at commit, cancel outstanding input before reuse, and retain verified bytes in immutable, quota-backed staging before any upload. The fixture interface name, signal objects, signing keys and task associations are test-local. Display registration, device containment and GOP replacement remain separately gated.
 
+### Hosted full-mode readback
+
+The compositor can compare a stable capture from an admitted route with a second immutable snapshot supplied by the output owner. Preparation checks the exact output control grant, generation and visible dimensions before capture. The one-use comparison requires the same output identity and layout, including pitch, pixel format and allocation length. It compares every visible pixel in output byte order, including its normalized reserved byte. Pitch padding and spare allocation bytes are outside the image.
+
+The hosted fixture uses Rust arrays for both snapshots. A match gives the caller no output capability or evidence of a hardware present. GOP remains the display owner. The installed Launcher must still bind the admitted driver activation to exclusive device custody and independently observed first-frame completion before a physical handoff.
+
 Patent review: NOT_TRIGGERED. The host utility combines the existing SHA-256 implementation, the OS archive reader and ordinary filesystem publication. [Review log](../patents/REVIEW_LOG.md)

@@ -8,7 +8,8 @@ mod scanout_probe;
 mod transport;
 
 pub use boot_scanout::{
-    BootProjection, BootScanoutError, publish_total_guest_scanout, render_private_boot_frame,
+    BootProjection, BootScanoutError, PreparedScanoutReadback, prepare_scanout_readback,
+    publish_total_guest_scanout, render_private_boot_frame,
 };
 
 pub use scanout_probe::{
