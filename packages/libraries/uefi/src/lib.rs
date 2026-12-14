@@ -1,5 +1,8 @@
 #![no_std]
 
+#[cfg(test)]
+mod boot_table_records;
+
 #[cfg(target_arch = "x86_64")]
 pub mod microcode_census;
 

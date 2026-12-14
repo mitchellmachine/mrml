@@ -1,6 +1,11 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "retained-envelope-boot")]
+mod boot_table_records;
+#[cfg(feature = "retained-envelope-boot")]
+use boot_table_records::BootTableRecords;
+
 #[cfg(all(
     feature = "retained-envelope-boot",
     any(
@@ -201,9 +206,11 @@ struct Framebuffer {
     format: u32,
 }
 
-#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "retained-envelope-boot"), derive(Clone, Copy))]
 struct Transition {
     root: u64,
+    #[cfg(feature = "retained-envelope-boot")]
+    table_records: BootTableRecords,
     boot_dma: Option<u64>,
     #[cfg(feature = "retained-envelope-boot")]
     boot_host_tables: Option<u64>,
@@ -1544,6 +1551,14 @@ unsafe fn launch_after_exit(
     #[cfg(feature = "q35-mmio-probe")]
     q35_dxe: Option<mrml_kernel::BootDxeDiagnostic>,
 ) -> ! {
+    #[cfg(feature = "retained-envelope-boot")]
+    if !transition.table_records.matches(
+        transition.root,
+        transition.boot_host_tables.map(|base| (base, BOOT_HOST_TABLE_PAGES)),
+        service.envelope().version(),
+    ) {
+        halt();
+    }
     let map_bytes = unsafe { core::slice::from_raw_parts(MEMORY_MAP.0.get().cast(), map_size) };
     if let Some(base) = transition.boot_dma {
         if verify_boot_dma_backing(
@@ -2923,8 +2938,25 @@ fn prepare_transition(
         )?;
         frame_index += 1;
     }
+    let root = tables.root().get();
+    #[cfg(feature = "retained-envelope-boot")]
+    let table_records = {
+        // Move the original builder's list. The Boot Services pointer stays
+        // behind; these numbers are only retained data, not a writer or grant.
+        let mut store = tables.into_store();
+        BootTableRecords::take(
+            root,
+            &mut store.frames,
+            store.count,
+            boot_host_tables.map(|base| (base, BOOT_HOST_TABLE_PAGES)),
+            service.envelope().version(),
+        )
+        .map_err(|_| LOAD_ERROR)?
+    };
     Ok(Transition {
-        root: tables.root().get(),
+        root,
+        #[cfg(feature = "retained-envelope-boot")]
+        table_records,
         boot_dma,
         #[cfg(feature = "retained-envelope-boot")]
         boot_host_tables,
