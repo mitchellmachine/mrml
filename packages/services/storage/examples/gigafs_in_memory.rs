@@ -42,6 +42,40 @@ fn selections_in_displayed_page<const D: usize, const N: usize, const M: usize>(
     Ok(retained.iter().any(Option::is_some).then_some(retained))
 }
 
+type BreadcrumbRow = (StorageName, StorageObjectId, StorageObjectKind);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Breadcrumb {
+    Unavailable,
+    Needed(usize),
+    Written(usize),
+}
+
+/// Copies native bindings below an already selected in-memory view.
+/// Caller scratch can change even when the output is too short.
+fn breadcrumb_in_view<const D: usize, const N: usize>(
+    model: &GigaFsNestedModel<D, N>,
+    view: StorageObjectId,
+    target: StorageObjectId,
+    scratch: &mut [(StorageName, StorageObjectId); D],
+    output: &mut [BreadcrumbRow],
+) -> Result<Breadcrumb, GigaFsModelError> {
+    let Some((parent, name, kind)) = model.locate_binding_in_view(view, target)? else {
+        return Ok(Breadcrumb::Unavailable);
+    };
+    let count = model.ancestry_path(view, parent, scratch)?;
+    let needed = count + 1;
+    let Some(rows) = output.get_mut(..needed) else {
+        return Ok(Breadcrumb::Needed(needed));
+    };
+
+    for (row, &(name, id)) in rows[..count].iter_mut().zip(&scratch[..count]) {
+        *row = (name, id, StorageObjectKind::Directory);
+    }
+    rows[count] = (name, target, kind);
+    Ok(Breadcrumb::Written(needed))
+}
+
 fn refresh_multiple_selections() -> Result<(), GigaFsModelError> {
     let volume = VolumeId::new([86; 16]).expect("a synthetic volume ID");
     let mut model = GigaFsNestedModel::<3, 2>::new(volume)?;
@@ -157,6 +191,17 @@ fn main() {
     // The selected directory itself has no row in this page. On None, the
     // caller may leave focus on its existing Refresh control.
     assert_eq!(focus_in_displayed_page(&namespace, archive, archive, displayed), Ok(None));
+    let mut breadcrumb_scratch = [(label, root); 3];
+    let mut breadcrumb_rows = [(label, root, StorageObjectKind::Directory); 3];
+    assert_eq!(
+        breadcrumb_in_view(&namespace, root, draft, &mut breadcrumb_scratch, &mut breadcrumb_rows),
+        Ok(Breadcrumb::Written(2))
+    );
+    assert_eq!(
+        breadcrumb_rows[1],
+        (label, draft, StorageObjectKind::File)
+    );
+
     refresh_multiple_selections().unwrap();
 }
 
@@ -446,6 +491,47 @@ mod tests {
         }
         assert_eq!(total, expected.len());
         assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn breadcrumb_exports_current_view_relative_native_bindings() {
+        let mut model = GigaFsNestedModel::<6, 2>::new(VolumeId::new([92; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view = model.create(root, name("View"), directory).unwrap();
+        let outside = model.create(root, name("Outside"), directory).unwrap();
+        let inbox = model.create(view, name("Inbox"), directory).unwrap();
+        let archive = model.create(view, name("Archive"), directory).unwrap();
+        let nested = model.create(archive, name("Current"), directory).unwrap();
+        let draft = model.create(inbox, name("Draft"), file).unwrap();
+        model.move_empty_file(inbox, name("Draft"), draft, nested, name("Revised")).unwrap();
+
+        let sentinel = (name("unused"), root, directory);
+        let mut scratch = [(name("unused"), root); 6];
+        let mut rows = [sentinel; 4];
+        assert_eq!(
+            breadcrumb_in_view(&model, view, draft, &mut scratch, &mut rows[..2]),
+            Ok(Breadcrumb::Needed(3))
+        );
+        assert_eq!(rows, [sentinel; 4]);
+        assert_eq!(
+            breadcrumb_in_view(&model, view, draft, &mut scratch, &mut rows),
+            Ok(Breadcrumb::Written(3))
+        );
+        assert_eq!(
+            rows,
+            [(name("Archive"), archive, directory), (name("Current"), nested, directory),
+             (name("Revised"), draft, file), sentinel]
+        );
+
+        let previous = rows;
+        model.move_empty_file(nested, name("Revised"), draft, outside, name("Revised")).unwrap();
+        assert_eq!(
+            breadcrumb_in_view(&model, view, draft, &mut scratch, &mut rows),
+            Ok(Breadcrumb::Unavailable)
+        );
+        assert_eq!(rows, previous);
     }
 
     #[test]
