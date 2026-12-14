@@ -364,11 +364,14 @@ fn authenticated_doq_over_ipv4_and_ipv6_when_configured() {
 #[derive(Default)]
 struct LocalRace {
     started: Vector<SocketAddr>,
+    replaced: Option<mrml_runtime::Shared<core::sync::atomic::AtomicBool>>,
 }
 
 impl crate::happy_eyeballs::DirectRoutePolicy for LocalRace {
     fn network_is_current(&mut self) -> bool {
-        true
+        self.replaced.as_ref().is_none_or(|replaced| {
+            !replaced.load(core::sync::atomic::Ordering::Acquire)
+        })
     }
     fn permits_endpoint(
         &mut self,
@@ -399,6 +402,24 @@ fn race_resolver(
     mrml_runtime::Shared<crate::dns::EncryptedResolver>,
     mrml_runtime::JoinHandle,
 ) {
+    race_resolver_with(config, alpn, RaceDnsFixture::Ordinary)
+}
+
+#[derive(Clone)]
+enum RaceDnsFixture {
+    Ordinary,
+    ReplaceRouteWhilePending(mrml_runtime::Shared<core::sync::atomic::AtomicBool>),
+    AdvertiseEch,
+}
+
+fn race_resolver_with(
+    config: TlsServerConfig,
+    alpn: &'static [u8],
+    fixture: RaceDnsFixture,
+) -> (
+    mrml_runtime::Shared<crate::dns::EncryptedResolver>,
+    mrml_runtime::JoinHandle,
+) {
     use core::sync::atomic::{AtomicUsize, Ordering};
     let listener = TcpListener::bind_address(loopback(0)).unwrap();
     let port = listener.local_port().unwrap();
@@ -410,6 +431,7 @@ fn race_resolver(
             let connection = listener.accept().unwrap();
             let config = config.clone();
             let answered = answered.clone();
+            let fixture = fixture.clone();
             handlers.push(spawn_joinable(move || {
                 let mut tls = TlsServerStream::accept(connection, &config).unwrap();
                 let mut wire = [0u8; 1024];
@@ -435,7 +457,19 @@ fn race_resolver(
                 reply.try_extend_from_slice(&wire[end..end + length]).unwrap();
                 let kind = reply[length - 3];
                 assert!(matches!(kind, 1 | 28 | 65));
-                if kind == 1 {
+                if let RaceDnsFixture::ReplaceRouteWhilePending(replaced) = &fixture {
+                    // Hold all three authenticated queries open without DNS
+                    // answers until the route owner invalidates this operation.
+                    if answered.fetch_add(1, Ordering::AcqRel) == 2 {
+                        replaced.store(true, Ordering::Release);
+                    }
+                    tls.set_application_io_timeout_millis(2_000).unwrap();
+                    assert!(!matches!(tls.read(&mut [0; 1]), Ok(1..)));
+                    return;
+                }
+                let advertises_ech = matches!(fixture, RaceDnsFixture::AdvertiseEch);
+                let finish_last = if advertises_ech { 65 } else { 1 };
+                if kind == finish_last {
                     let start = mrml_runtime::Instant::now();
                     while answered.load(Ordering::Acquire) < 2 {
                         assert!(start.elapsed() < core::time::Duration::from_secs(4));
@@ -449,6 +483,10 @@ fn race_resolver(
                 service.push(alpn.len() as u8);
                 service.try_extend_from_slice(alpn).unwrap();
                 service.try_extend_from_slice(b"\0\x02\0\0").unwrap();
+                if advertises_ech {
+                    // One opaque, unsupported ECHConfig version in a well-formed list.
+                    service.try_extend_from_slice(b"\0\x05\0\x07\0\x05\x0a\x0a\0\x01\0").unwrap();
+                }
                 let v6 = Ipv6Addr::LOCALHOST.octets();
                 let rr = match kind {
                     1 => &b"\x7f\0\0\x01"[..],
@@ -466,7 +504,7 @@ fn race_resolver(
                 );
                 tls.write_all(head.as_bytes()).unwrap();
                 tls.write_all(&reply).unwrap();
-                if kind != 1 {
+                if kind != finish_last {
                     answered.fetch_add(1, Ordering::Release);
                 }
             }).ok().unwrap());
@@ -481,6 +519,56 @@ fn race_resolver(
         mrml_runtime::Shared::new(crate::dns::EncryptedResolver::Https(resolver)),
         worker,
     )
+}
+
+#[test]
+fn direct_happy_eyeballs_retires_pending_doh_after_route_replacement() {
+    use crate::happy_eyeballs::HappyEyeballsError;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let replaced = mrml_runtime::Shared::new(AtomicBool::new(false));
+    let (resolver, worker) = race_resolver_with(
+        fixture().expect("disposable localhost fixture"),
+        b"http/1.1",
+        RaceDnsFixture::ReplaceRouteWhilePending(replaced.clone()),
+    );
+    let mut route = LocalRace {
+        replaced: Some(replaced.clone()),
+        ..LocalRace::default()
+    };
+    let result = Client::new().get_happy_eyeballs(
+        "https://localhost/pending-dns",
+        &[],
+        resolver,
+        &mut route,
+        core::time::Duration::from_secs(6),
+    );
+    assert!(matches!(result, Err(HappyEyeballsError::NetworkChanged)));
+    assert!(replaced.load(Ordering::Acquire));
+    assert!(route.started.is_empty());
+    assert!(worker.join());
+}
+
+#[test]
+fn direct_happy_eyeballs_rejects_advertised_ech_before_endpoint_admission() {
+    use crate::happy_eyeballs::HappyEyeballsError;
+
+    let (resolver, worker) = race_resolver_with(
+        fixture().expect("disposable localhost fixture"),
+        b"http/1.1",
+        RaceDnsFixture::AdvertiseEch,
+    );
+    let mut route = LocalRace::default();
+    let result = Client::new().get_happy_eyeballs(
+        "https://localhost/ech-policy",
+        &[],
+        resolver,
+        &mut route,
+        core::time::Duration::from_secs(6),
+    );
+    assert!(matches!(result, Err(HappyEyeballsError::UnsupportedService)));
+    assert!(route.started.is_empty());
+    assert!(worker.join());
 }
 
 #[test]
