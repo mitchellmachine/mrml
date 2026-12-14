@@ -1063,6 +1063,13 @@ mod network_owning_fixture {
         Incomplete,
     }
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum RecordVisibility {
+        Exact,
+        Absent,
+        Other,
+    }
+
     fn observe_original_charge(
         issued: [WorkloadRegistrationId; 2],
         pool: &mut ServicePairPool<'_, 1, 4, 1, 10>,
@@ -1070,18 +1077,35 @@ mod network_owning_fixture {
         issuer: &CapabilitySpace<1>,
     ) -> ChargeOnlyObservation {
         let visible = issued.map(|(stage, ram, vcpu)| {
-            [
-                pool.ledger.object_pool(stage) == Ok(pool.pool),
-                pool.ledger.object_pool(ram) == Ok(pool.pool),
-                cpu.table
-                    .inspect_vcpu_reservation(vcpu, cpu.capability, issuer)
-                    .is_ok(),
-            ]
+            let object = |id| match pool.ledger.object_pool(id) {
+                Ok(found) if found == pool.pool => RecordVisibility::Exact,
+                Err(MemoryResourceError::InvalidObject) => RecordVisibility::Absent,
+                _ => RecordVisibility::Other,
+            };
+            let cpu_slot = match cpu
+                .table
+                .inspect_vcpu_reservation(vcpu, cpu.capability, issuer)
+            {
+                Ok(_) => RecordVisibility::Exact,
+                Err(mrml_kernel::CpuResourceError::InvalidReservation) => {
+                    RecordVisibility::Absent
+                }
+                _ => RecordVisibility::Other,
+            };
+            [object(stage), object(ram), cpu_slot]
         });
-        if visible.iter().flatten().all(|present| *present) {
+        if visible
+            .iter()
+            .flatten()
+            .all(|record| *record == RecordVisibility::Exact)
+        {
             return ChargeOnlyObservation::Outstanding;
         }
-        if visible.iter().flatten().any(|present| *present) {
+        if !visible
+            .iter()
+            .flatten()
+            .all(|record| *record == RecordVisibility::Absent)
+        {
             return ChargeOnlyObservation::Incomplete;
         }
         match pool.ledger.usage(pool.pool, pool.allocate, pool.capabilities) {
@@ -1250,6 +1274,16 @@ mod network_owning_fixture {
                     network.image.artifact().digest()
                 );
                 assert!(returned.charges_are_live());
+                let unrelated_issuer = CapabilitySpace::<1>::new();
+                assert_eq!(
+                    observe_original_charge(
+                        issued,
+                        returned.staging.pool(),
+                        &mut *returned.cpu,
+                        &unrelated_issuer,
+                    ),
+                    ChargeOnlyObservation::Incomplete,
+                );
 
                 // Only the returned Config owner can release. Moving it here
                 // consumes the unique withdrawal, and a later reservation must
