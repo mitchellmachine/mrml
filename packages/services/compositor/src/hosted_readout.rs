@@ -15,11 +15,14 @@ impl fmt::Display for Selection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}@{} ({}x{})",
+            "{}@{} ({}x{}, stride {} px, {:?}, {} B)",
             self.output.object().0,
             self.output.generation(),
             self.mode.width(),
-            self.mode.height()
+            self.mode.height(),
+            self.mode.stride(),
+            self.mode.format(),
+            self.mode.byte_length()
         )
     }
 }
@@ -127,13 +130,87 @@ fn readout_keeps_the_last_local_match_identified_on_a_new_selection() {
     assert_eq!(changed.last_local_match, Some(wide));
     assert_eq!(
         std::format!("{changed}"),
-        "selected 3@2 (1x2) | last local match 3@1 (2x1) | pixels differ | installed submission unobserved"
+        "selected 3@2 (1x2, stride 1 px, RedGreenBlueReserved, 8 B) | last local match 3@1 (2x1, stride 2 px, RedGreenBlueReserved, 8 B) | pixels differ | installed submission unobserved"
     );
 
     let matched = HostedReadout::observe(Some(&changed), tall, prepare(tall), &pixels);
     assert_eq!(matched.last_local_match, Some(tall));
     assert_eq!(
         std::format!("{matched}"),
-        "selected 3@2 (1x2) | last local match 3@2 (1x2) | pixels match | installed submission unobserved"
+        "selected 3@2 (1x2, stride 1 px, RedGreenBlueReserved, 8 B) | last local match 3@2 (1x2, stride 1 px, RedGreenBlueReserved, 8 B) | pixels match | installed submission unobserved"
     );
+}
+
+#[test]
+fn readout_describes_both_layouts_while_the_new_capture_is_pending() {
+    use crate::prepare_scanout_readback;
+    use core::cell::Cell;
+    use mrml_kernel::{
+        CapabilitySpace, IsolationAdmissionTable, IsolationMode, IsolationPlacement,
+        IsolationServiceSpec, ObjectId, PixelFormat, Rights, TotalMicrovmClass,
+        prepare_isolation_service_route,
+    };
+
+    let mut admission =
+        IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+    let spec = IsolationServiceSpec::new(
+        ObjectId(1),
+        ObjectId(2),
+        1,
+        1,
+        1,
+        1,
+        TotalMicrovmClass::MicrovmEligible,
+        IsolationPlacement::Microvm,
+    )
+    .unwrap();
+    let rgb = [3, 5, 7, 0, 11, 13, 17, 0];
+    let route = prepare_isolation_service_route(&mut admission, spec)
+        .unwrap()
+        .commit(&mut admission, Cell::new(Some(rgb.as_slice())))
+        .unwrap();
+    let object = ObjectId(3);
+    let mut caps = CapabilitySpace::<1>::new();
+    let control = caps.insert(object, Rights::CONTROL).unwrap();
+    let packed = Selection {
+        output: DisplayOutputIdentity::new(object, 1).unwrap(),
+        mode: FramebufferLayout::new(8, 1, 2, 1, PixelFormat::RedGreenBlueReserved).unwrap(),
+    };
+    let padded = Selection {
+        output: DisplayOutputIdentity::new(object, 2).unwrap(),
+        mode: FramebufferLayout::new(16, 1, 2, 2, PixelFormat::BlueGreenRedReserved).unwrap(),
+    };
+    let prepare = |selected: Selection| {
+        prepare_scanout_readback(
+            &admission,
+            &route,
+            spec,
+            &caps,
+            control,
+            selected.output,
+            selected.output,
+            packed.mode,
+            selected.mode,
+            Cell::get,
+        )
+    };
+
+    let previous = HostedReadout::observe(None, packed, prepare(packed), &rgb);
+    route.endpoint().set(None);
+    let pending = HostedReadout::observe(Some(&previous), padded, prepare(padded), &rgb);
+    assert_eq!(
+        std::format!("{pending}"),
+        concat!(
+            "selected 3@2 (1x2, stride 2 px, BlueGreenRedReserved, 16 B) | ",
+            "last local match 3@1 (1x2, stride 1 px, RedGreenBlueReserved, 8 B) | ",
+            "CaptureUnavailable | installed submission unobserved"
+        )
+    );
+
+    route.endpoint().set(Some(&rgb));
+    let bgr = [7, 5, 3, 0, 0, 0, 0, 0, 17, 13, 11, 0, 0, 0, 0, 0];
+    let matched = HostedReadout::observe(Some(&pending), padded, prepare(padded), &bgr);
+    assert_eq!(matched.comparison, Ok(true));
+    assert_eq!(matched.last_local_match, Some(padded));
+    assert_eq!(pending.last_local_match, Some(packed));
 }
