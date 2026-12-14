@@ -1054,6 +1054,44 @@ mod network_owning_fixture {
         issuer: &'p CapabilitySpace<1>,
     }
 
+    /// A read of the original fixture issuer's ledgers. Neither value says
+    /// whether a private backing mapping or any native translation retired.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ChargeOnlyObservation {
+        Outstanding,
+        AbsentFromIssuerLedgers,
+        Incomplete,
+    }
+
+    fn observe_original_charge(
+        issued: [WorkloadRegistrationId; 2],
+        pool: &mut ServicePairPool<'_, 1, 4, 1, 10>,
+        cpu: &mut ServiceGuestCpuBudget<'_, 1, 2>,
+        issuer: &CapabilitySpace<1>,
+    ) -> ChargeOnlyObservation {
+        let visible = issued.map(|(stage, ram, vcpu)| {
+            [
+                pool.ledger.object_pool(stage) == Ok(pool.pool),
+                pool.ledger.object_pool(ram) == Ok(pool.pool),
+                cpu.table
+                    .inspect_vcpu_reservation(vcpu, cpu.capability, issuer)
+                    .is_ok(),
+            ]
+        });
+        if visible.iter().flatten().all(|present| *present) {
+            return ChargeOnlyObservation::Outstanding;
+        }
+        if visible.iter().flatten().any(|present| *present) {
+            return ChargeOnlyObservation::Incomplete;
+        }
+        match pool.ledger.usage(pool.pool, pool.allocate, pool.capabilities) {
+            Ok(usage) if usage.object_pages() == 0 && usage.live_objects() == 0 => {
+                ChargeOnlyObservation::AbsentFromIssuerLedgers
+            }
+            _ => ChargeOnlyObservation::Incomplete,
+        }
+    }
+
     impl NetworkFixtureReservation<'_, '_> {
         fn image(&self) -> &StoppedServiceImage<'_> {
             &self.images.as_ref().unwrap()[self.network]
@@ -1072,15 +1110,8 @@ mod network_owning_fixture {
         fn charges_are_live(&mut self) -> bool {
             let registrations = self.registrations();
             let pool = self.staging.pool();
-            registrations.iter().all(|&(stage, ram, vcpu)| {
-                pool.ledger.object_pool(stage) == Ok(pool.pool)
-                    && pool.ledger.object_pool(ram) == Ok(pool.pool)
-                    && self
-                        .cpu
-                        .table
-                        .inspect_vcpu_reservation(vcpu, self.cpu.capability, self.issuer)
-                        .is_ok()
-            })
+            observe_original_charge(registrations, pool, &mut *self.cpu, self.issuer)
+                == ChargeOnlyObservation::Outstanding
         }
     }
 
@@ -1224,6 +1255,15 @@ mod network_owning_fixture {
                 // consumes the unique withdrawal, and a later reservation must
                 // leave every old identity invalid.
                 drop(returned);
+                assert_eq!(
+                    observe_original_charge(
+                        issued,
+                        &mut capacity.memory,
+                        &mut capacity.cpu,
+                        capacity.cpu_issuer,
+                    ),
+                    ChargeOnlyObservation::AbsentFromIssuerLedgers,
+                );
                 for (stage, ram, vcpu) in issued {
                     assert!(capacity.memory.ledger.object_pool(stage).is_err());
                     assert!(capacity.memory.ledger.object_pool(ram).is_err());
