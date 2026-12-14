@@ -23,11 +23,42 @@
 //! stream exists, allocation reports owner availability. The Network update
 //! lease remains specific to the updater.
 //!
-//! Build the destination with [Destination::with_exit_address_family] to opt
-//! into a DNS address-family policy. Use that same destination for the slot
-//! and the circuit owner's request. The exit resolves the hostname.
-//! [ConsumerSlot::connect_owner] accepts only the default policy with the
-//! current scoped owner contract.
+//! [`Destination::new`] selects [`ExitAddressFamily::Default`] for DNS names
+//! and IP literals. Use [`Destination::with_exit_address_family`] to select an
+//! IPv6 policy for a DNS name. Non-default policies on IP literals return
+//! [`Error::Destination`]. The exit resolves the hostname. The selected policy
+//! is part of the exact destination compared by the slot and circuit owner.
+//!
+//! Use the same destination and caller-assigned isolation in the slot and
+//! [`Connect`]. Keep the deadline in the owner's monotonic clock domain.
+//!
+//! ```rust
+//! use core::num::NonZeroU16;
+//! use mrml_tor::{Connect, ConsumerSlot, Destination, Error, ExitAddressFamily, Isolation};
+//!
+//! pub fn prepare_exit_request<'a, T: Copy>(
+//!     host: &'a str,
+//!     port: NonZeroU16,
+//!     family: ExitAddressFamily,
+//!     isolation: Isolation,
+//!     deadline: T,
+//! ) -> Result<(ConsumerSlot<'a>, Connect<'a, T>), Error> {
+//!     let destination = Destination::new(host, port)?.with_exit_address_family(family)?;
+//!     let slot = ConsumerSlot::new(destination, isolation);
+//!     let request = Connect {
+//!         destination,
+//!         isolation,
+//!         deadline,
+//!     };
+//!     Ok((slot, request))
+//! }
+//! ```
+//!
+//! Preparing these values does not allocate a circuit. [`ConsumerSlot::connect`]
+//! requires a trusted allocator for the exact request. [`ConsumerSlot::connect_owner`]
+//! takes an existing owner proof and supports only [`ExitAddressFamily::Default`]
+//! under the current scope. [`OutboundStream::new`] takes an already owned
+//! circuit directly, without reserving a slot.
 //!
 //! See `examples/echo_exchange.rs` for a Tor-only consumer that handles
 //! partial writes, short reads, and pending operations. The localhost fixture
