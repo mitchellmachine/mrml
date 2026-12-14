@@ -6,15 +6,15 @@
 
 | Measure | Current value |
 | --- | ---: |
-| Workspace packages | 116 |
-| Package manifests | 116 |
+| Workspace packages | 117 |
+| Package manifests | 117 |
 | Compile edges | 381 |
 | Package edges | 313 |
 | Runtime-interface edges | 6 |
 | Build-tool edges | 0 |
 | System-release edges | 3 |
 | Feature declarations | 136 |
-| Artifact declarations | 176 |
+| Artifact declarations | 177 |
 | Exact build-input declarations | 277 |
 | Declared integration tests | 11 |
 | Declared examples | 8 |
@@ -25,9 +25,9 @@
 
 | Measure | Current value |
 | --- | ---: |
-| Rust source files | 1259 |
-| Rust source lines | 885604 |
-| Static `#[test]` annotations | 6440 |
+| Rust source files | 1261 |
+| Rust source lines | 885722 |
+| Static `#[test]` annotations | 6441 |
 | Largest Rust source | `packages/compiler/core/src/codegen/tests.rs` (999752 bytes) |
 | Files containing admitted unsafe boundaries | 223 |
 | Unsafe blocks | 2902 |
