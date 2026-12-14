@@ -47,16 +47,10 @@ pub(crate) fn paint(
     }
     text(&mut out, layout, 37 * s, 4 * s, s, w, b"MRML", MUTED)?;
     if w >= 180 * s {
-        text(
-            &mut out,
-            layout,
-            w - 64 * s,
-            4 * s,
-            s,
-            w,
-            b"WORKSPACE 1",
-            MUTED,
-        )?;
+        let label = b"WORKSPACE 1";
+        // Six columns per character, with no trailing spacing after the last glyph.
+        let width = (6 * label.len() as u32 - 1) * s;
+        text(&mut out, layout, w - width, 4 * s, s, w, label, MUTED)?;
     }
     let gap = 6 * s;
     let top = bar + gap;
@@ -221,6 +215,49 @@ mod tests {
     extern crate std;
     use super::*;
     use mrml_kernel::PixelFormat;
+
+    #[test]
+    fn workspace_status_fits_at_both_scales() {
+        const PANEL: BootPanel<'static> = BootPanel {
+            open: false,
+            keys: 0,
+            input: &[],
+            output: &[],
+        };
+        for (width, height, scale) in [(320usize, 240, 1), (1024, 768, 2)] {
+            let stride = width + 3;
+            let len = 4 * stride * height;
+            let layout = FramebufferLayout::new(
+                len as u64,
+                width as u32,
+                height as u32,
+                stride as u32,
+                PixelFormat::RedGreenBlueReserved,
+            )
+            .unwrap();
+            let mut frame = std::vec![0xa5; len];
+            paint(PANEL, layout, &mut frame).unwrap();
+
+            // Eleven five-pixel glyph cells, with ten one-pixel gaps.
+            let left = width - 65 * scale;
+            for y in 0..14 * scale {
+                let row = &frame[y * stride * 4..][..stride * 4];
+                assert_eq!(&row[width * 4..], &[0xa5; 12]);
+                for x in (left - scale..width).rev() {
+                    let mut expected = [19, 22, 27, 0];
+                    if x >= left && (4 * scale..11 * scale).contains(&y) {
+                        let column = (x - left) / scale;
+                        let ch = b"WORKSPACE 1"[column / 6];
+                        let bits = glyph(char::from(ch))[y / scale - 4];
+                        if column % 6 < 5 && bits & (16 >> (column % 6)) != 0 {
+                            expected = [158, 174, 194, 0];
+                        }
+                    }
+                    assert_eq!(&row[x * 4..][..4], expected, "scale {scale} at ({x},{y})");
+                }
+            }
+        }
+    }
 
     #[test]
     fn geometry_reflows_with_compact_text_across_modes() {
