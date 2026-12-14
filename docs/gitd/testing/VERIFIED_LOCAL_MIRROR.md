@@ -163,6 +163,13 @@ invalid inventory files. Exit 64 reports `usage` for invalid arguments.
 Every result includes `input=unverified`. The comparison opens only the four
 supplied input files and grants no storage lease or publication authority.
 
+To check a particular ref, place `--show-ref FULL_REF` before `REPOSITORY`.
+A successful record adds `ref`, `previous_has_ref` and `candidate_has_ref`.
+These fields describe exact name membership in the supplied files. Equal
+row totals can still describe different selections. A missing name can be
+due to local filtering. Completeness and publication require separate proof.
+Split each record field at its first equals sign.
+
 Run the offline CLI fixture on Linux from the workspace root with the pinned
 native compiler:
 

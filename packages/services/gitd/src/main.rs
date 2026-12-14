@@ -163,6 +163,7 @@ fn mirror_compare_exit_code(
 fn mirror_ref_counts(
     options: &[std::ffi::OsString],
 ) -> Result<String, (&'static str, i32)> {
+    use mrml_git::FullRefName;
     use mrml_git_core::ObjectFormat;
     use mrml_gitd::{
         ExpectedSnapshotTransition, SnapshotComparisonError, SnapshotInventory,
@@ -170,6 +171,13 @@ fn mirror_ref_counts(
     };
 
     const USAGE: (&str, i32) = ("usage", 64);
+    let (options, show_ref) = match options {
+        [flag, name, rest @ ..] if flag == "--show-ref" => {
+            let name = FullRefName::parse(name.to_str().ok_or(USAGE)?).map_err(|_| USAGE)?;
+            (rest, Some(name))
+        }
+        _ => (options, None),
+    };
     let [repository, format, previous, candidate, previous_refs, previous_head, candidate_refs, candidate_head] =
         options else {
             return Err(USAGE);
@@ -215,10 +223,21 @@ fn mirror_ref_counts(
         SnapshotComparisonError::InvalidCandidateInventory => ("invalid-candidate", 2),
         SnapshotComparisonError::ScopeMismatch | SnapshotComparisonError::GenerationMismatch => USAGE,
     })?;
-    Ok(format!(
+    let summary = format!(
         "result=ok format={} previous={} candidate={} {} head_changed={}",
         format.name(), transition.previous, transition.candidate,
         report.counts, report.previous_head != report.candidate_head,
+    );
+    let Some(name) = show_ref else {
+        return Ok(summary);
+    };
+    let name = name.as_str();
+    let contains_ref = |refs: &str| {
+        refs.lines().any(|row| row.strip_prefix(name).is_some_and(|rest| rest.starts_with(' ')))
+    };
+    Ok(format!(
+        "{summary} ref={name} previous_has_ref={} candidate_has_ref={}",
+        contains_ref(&old_refs), contains_ref(&new_refs),
     ))
 }
 

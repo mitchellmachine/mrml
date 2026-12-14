@@ -56,11 +56,13 @@ fn assert_case(
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (cli, help_only) = match args.as_slice() {
-        [cli] => (cli, false),
-        [cli, selector] if selector == "--help-only" => (cli, true),
+    let (cli, selector) = match args.as_slice() {
+        [cli] => (cli, None),
+        [cli, selector] if selector == "--help-only" || selector == "--scope-only" => {
+            (cli, selector.to_str())
+        }
         _ => return Err(
-            "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH [--help-only]".into(),
+            "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH [--help-only|--scope-only]".into(),
         ),
     };
     let cli = Path::new(cli);
@@ -76,7 +78,7 @@ fn main() -> Result<()> {
         .join(format!("mrml-gitd-ref-counts-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     let scratch = Scratch(path);
-    if help_only {
+    if selector == Some("--help-only") {
         assert_case(
             &cli,
             &scratch.0,
@@ -100,6 +102,42 @@ fn main() -> Result<()> {
     }
 
     let [sha1, sha256] = stock::inventories();
+    if selector == Some("--scope-only") {
+        let (_, candidate) = sha256.candidate.split_once('\n').ok_or("empty stock inventory")?;
+        let files = [
+            ("old", sha256.previous.as_str()),
+            ("new", candidate),
+            ("head", stock::PREVIOUS_HEAD),
+        ];
+        for (name, bytes) in files {
+            fs::write(scratch.0.join(name), bytes)?;
+        }
+        assert_case(
+            &cli,
+            &scratch.0,
+            "offline-ref-scope",
+            &[
+                COMMAND, "--show-ref", "refs/tags/new", "owner/fixture", sha256.format,
+                "7", "9", "old", "head", "new", "head",
+            ],
+            0,
+            concat!(
+                "mirror-ref-counts-v1 result=ok format=sha256 previous=7 candidate=9 ",
+                "previous_refs=3 candidate_refs=3 added=1 moved=1 removed=1 unchanged=1 ",
+                "head_changed=false ref=refs/tags/new previous_has_ref=false ",
+                "candidate_has_ref=true input=unverified",
+            ),
+        )?;
+        for (name, bytes) in files {
+            if fs::read(scratch.0.join(name))? != bytes.as_bytes() {
+                return Err("Gitd changed a private scope input".into());
+            }
+        }
+        if fs::read_dir(&scratch.0)?.count() != files.len() {
+            return Err("Gitd created unexpected private scope state".into());
+        }
+        return Ok(());
+    }
     let files = [
         ("sha1-old", sha1.previous.as_str()),
         ("sha1-new", sha1.candidate.as_str()),
