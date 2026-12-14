@@ -502,9 +502,10 @@ and recursive review forms are separate.
 ## Reporting fixed Git metadata paths
 
 Use `mrml-git rev-parse --git-path` with one of `HEAD`, `index`,
-`logs/HEAD`, `config`, `objects`, `refs`, or `packed-refs` from an ordinary
-primary or registered linked checkout. `HEAD`, `index`, and `logs/HEAD`
-use the checkout's private Git directory. The other selectors, including
+`logs/HEAD`, `ORIG_HEAD`, `config`, `objects`, `refs`, or `packed-refs`
+from an ordinary primary or registered linked checkout. `HEAD`, `index`,
+`logs/HEAD`, and `ORIG_HEAD` use the checkout's private Git directory.
+The other selectors, including
 `objects` and `packed-refs`, use the common Git directory.
 By default the path is relative to the effective working directory in a
 primary checkout and absolute in a linked checkout. Put

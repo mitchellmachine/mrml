@@ -1970,6 +1970,7 @@ enum WorktreeLocationScope {
     GitPath,
     PackedRefsPath,
     HeadLogPath,
+    OrigHeadPath,
 }
 
 fn worktree_location_fixture(
@@ -2015,6 +2016,7 @@ fn worktree_location_fixture(
     if matches!(
         test_scope, WorktreeLocationScope::All | WorktreeLocationScope::GitPath
             | WorktreeLocationScope::PackedRefsPath | WorktreeLocationScope::HeadLogPath
+            | WorktreeLocationScope::OrigHeadPath
     ) {
         let unborn = scope.join("unborn");
         fs::create_dir(&unborn).unwrap();
@@ -2066,6 +2068,38 @@ fn worktree_location_fixture(
             println!("{format}: 21 packed-refs path and 2 storage-format stock comparisons; 4 empty-output refusals; metadata unchanged");
             return;
         }
+        if matches!(test_scope, WorktreeLocationScope::OrigHeadPath) {
+            let primary_marker = primary_git.join("ORIG_HEAD");
+            let linked_marker = admin.join("ORIG_HEAD");
+            let unborn_marker = unborn.join(".git/ORIG_HEAD");
+            assert!(!primary_marker.exists() && !unborn_marker.exists());
+            for cwd in [&unborn, &primary, &linked] {
+                compare(cwd, &[], "ORIG_HEAD");
+            }
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            assert!(!primary_marker.exists() && !unborn_marker.exists());
+
+            // Stock Git creates each marker in its own checkout without moving HEAD.
+            git(&primary, &["reset", "--soft", "HEAD"]);
+            git(&linked, &["reset", "--soft", "HEAD"]);
+            let marker_bytes = fs::read(&primary_marker).unwrap();
+            assert_eq!(marker_bytes, fs::read(&linked_marker).unwrap());
+            let before = ref_inventory_snapshot(&scope);
+            for cwd in [&primary, &primary_nested, &linked, &linked_nested] {
+                compare(cwd, &[], "ORIG_HEAD");
+            }
+            compare(&primary, &["-C", linked_nested.to_str().unwrap()], "ORIG_HEAD");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            assert_eq!(fs::read(&primary_marker).unwrap(), marker_bytes);
+            assert_eq!(fs::read(&linked_marker).unwrap(), marker_bytes);
+            assert!(!unborn_marker.exists());
+
+            let result = run(native, &linked, &scope, &["rev-parse", "--git-path", "orig_head"]);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+            println!("{format}: 24 ORIG_HEAD stock comparisons; 1 empty-output refusal; metadata unchanged");
+            return;
+        }
+
         if matches!(test_scope, WorktreeLocationScope::HeadLogPath) {
             assert!(!unborn.join(".git/logs/HEAD").exists());
             compare(&unborn, &[], "logs/HEAD");
@@ -3563,7 +3597,7 @@ fn main() {
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
             || mode == "--rev-parse-packed-refs-path"
-            || mode == "--rev-parse-head-log-path")
+            || mode == "--rev-parse-head-log-path" || mode == "--rev-parse-orig-head-path")
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -3583,6 +3617,8 @@ fn main() {
                 WorktreeLocationScope::PackedRefsPath
             } else if mode == "--rev-parse-head-log-path" {
                 WorktreeLocationScope::HeadLogPath
+            } else if mode == "--rev-parse-orig-head-path" {
+                WorktreeLocationScope::OrigHeadPath
             } else {
                 WorktreeLocationScope::All
             };

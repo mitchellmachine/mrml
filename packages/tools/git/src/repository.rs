@@ -913,7 +913,7 @@ impl Repository {
         relative: Option<bool>,
     ) -> Result<Text, RepositoryError> {
         let common = match selector {
-            "HEAD" | "index" | "logs/HEAD" => false,
+            "HEAD" | "index" | "logs/HEAD" | "ORIG_HEAD" => false,
             "config" | "objects" | "refs" | "packed-refs" => true,
             _ => return Err(RepositoryError::UnsupportedLayout),
         };
