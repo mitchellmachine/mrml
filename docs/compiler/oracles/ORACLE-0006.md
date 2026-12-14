@@ -75,6 +75,14 @@ The [build and test run](https://github.com/mitchellmachine/mrml/actions/runs/47
 and [AddressSanitizer run](https://github.com/mitchellmachine/mrml/actions/runs/47703519899)
 track hosted qualification of checkpoint `5075268c80e6f25afdc9b37a998a32275dee24ed`.
 
+Use the `linux` or `windows` job for the exact MRML source commit as the host
+test receipt. The signed r2 manifest's host archive digest identifies the
+toolchain input. The regular workflow has no artifact upload step. The Security
+Map workflow uploads its report and usage notes. Use the
+[release evidence checklist](../../build/CI.md#match-ci-evidence-to-a-release-artifact)
+to match distributed bytes to a build receipt or record artifact provenance as
+unverified when the digest binding is missing.
+
 The shipped Windows compiler supplies the normal GNU LLVM startup inputs
 through its bundled Clang driver. MRML's native Windows builder uses the
 absolute bundled LLD with explicit self-contained CRT inputs. This keeps
