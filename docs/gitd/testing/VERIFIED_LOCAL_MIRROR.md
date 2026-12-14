@@ -161,6 +161,18 @@ invalid inventory files. Exit 64 reports `usage` for invalid arguments.
 Every result includes `input=unverified`. The comparison opens only the four
 supplied input files and grants no storage lease or publication authority.
 
+Run the offline CLI fixture on Linux from the workspace root with the pinned
+native compiler:
+
+    mrml build org.mrml.service.gitd --target linux --release
+    mrml build org.mrml.test.gitd-offline-intake --target linux --release
+    target/mrml-native/linux/release/mrml-gitd-ref-counts-fixture \
+      "$PWD/target/mrml-native/linux/release/mrml-gitd"
+
+The fixture uses the same stock-derived SHA-1 and SHA-256 inventories as the
+portable count test. It checks ten exit codes and byte-exact output records
+in a private temporary directory, including both legacy usage records.
+
 Mirror ingestion takes local signed snapshot artifacts. A scoped HTTPS
 credential authenticates to a Git server. Network authorization and snapshot
 provenance are independent. Keep any future Tor-scoped acquisition outside

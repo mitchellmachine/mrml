@@ -179,6 +179,10 @@ pub fn parse_snapshot_inventory(
     Ok((head, inventory))
 }
 #[cfg(test)]
+#[path = "../tests/mirror_ref_count_inputs.rs"]
+mod stock_ref_fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -232,31 +236,22 @@ mod tests {
     #[test]
     fn renders_ref_counts_for_stock_inventories() {
         let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
-        // IDs from stock Git commit-tree over the empty tree and its child.
-        let commits = [
-            (ObjectFormat::Sha1,
-                "ff8b99d632588af74b7fbf1bf3146d4eb560ba5a",
-                "3075116eac9afbbc193f163f212fcfa6948b1d5e"),
-            (ObjectFormat::Sha256,
-                "3122cd827f2e96ad53b3bc38838020e187bb8d1e46691e1a02c370045cbe6f10",
-                "01814510ab18a6b587061a4da751a5cc18ac4bb2d68919237c1ac5f95667f9ba"),
-        ];
-        for (format, first, second) in commits {
+        for (format, stock) in [ObjectFormat::Sha1, ObjectFormat::Sha256]
+            .into_iter()
+            .zip(stock_ref_fixtures::inventories())
+        {
+            assert_eq!(format.name(), stock.format);
             let transition = expected(&repository, format);
-            let old = format!("refs/heads/main {first}\nrefs/heads/old {first}\nrefs/tags/release {first}\n");
-            let new = format!(
-                "refs/heads/early {second}\nrefs/heads/main {first}\nrefs/tags/new {second}\nrefs/tags/release {second}\n",
-            );
-            let previous = inventory(transition, 7, &old, MAIN);
+            let previous = inventory(transition, 7, &stock.previous, stock_ref_fixtures::PREVIOUS_HEAD);
             let changed = compare_snapshot_inventories(
-                transition, previous, inventory(transition, 9, &new, "refs/heads/early\n"),
+                transition, previous, inventory(transition, 9, &stock.candidate, stock_ref_fixtures::CANDIDATE_HEAD),
             ).unwrap();
             assert_eq!(
                 changed.counts.to_string(),
                 "previous_refs=3 candidate_refs=4 added=2 moved=1 removed=1 unchanged=1",
             );
             let unchanged = compare_snapshot_inventories(
-                transition, previous, inventory(transition, 9, &old, MAIN),
+                transition, previous, inventory(transition, 9, &stock.previous, stock_ref_fixtures::PREVIOUS_HEAD),
             ).unwrap();
             assert_eq!(
                 unchanged.counts.to_string(),

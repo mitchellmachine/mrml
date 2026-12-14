@@ -17,10 +17,21 @@ environment = "linux"
 kind = "lib"
 name = "mrml_gitd_offline_intake"
 
+[[artifact]]
+kind = "bin"
+name = "mrml-gitd-ref-counts-fixture"
+
 [rust]
 crate_name = "mrml_gitd_offline_intake"
 crate_type = "lib"
 source = "packages/tests/gitd-offline-intake/src/lib.rs"
+
+[[binary]]
+crate_name = "mrml_gitd_ref_counts_fixture"
+output = "mrml-gitd-ref-counts-fixture"
+self_extern = false
+source = "packages/tests/gitd-offline-intake/src/ref_counts_cli.rs"
+targets = ["LINUX"]
 
 [[host_test]]
 targets = ["LINUX"]
@@ -70,3 +81,11 @@ kind = "external-command"
 line = 141
 path = "packages/tests/gitd-offline-intake/src/reopen.rs"
 reason = "Run the same offline test executable once to reopen private fixture data in a fresh process."
+
+[[build_input]]
+fingerprint = "fnv1a64:0d1a1a4554c2d68b"
+id = "external-command.offline-ref-counts-local-cli"
+kind = "external-command"
+line = 38
+path = "packages/tests/gitd-offline-intake/src/ref_counts_cli.rs"
+reason = "Run the caller-selected native Gitd executable with fixed offline inputs from the shared stock ref inventory."
