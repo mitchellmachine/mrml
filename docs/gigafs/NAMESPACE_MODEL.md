@@ -293,10 +293,26 @@ if the caller's output is short.
 
 For a paged picker, start with the preselected directory of the caller's
 authorized view. Save the focused row's ID and append only the returned
-prefix on load-more. A sibling-directory edit leaves that continuation
-usable. If an edit to the selected directory makes the continuation stale,
-leave the displayed rows as they are until the caller refreshes. Start
-the refresh with no continuation and display only the newly written rows.
+prefix on load-more. Stop when the returned continuation is `None`.
+
+A continuation belongs to the exact parent and its generation in this
+in-memory model lifetime. It records the last native name returned.
+`enumerate_page` and `enumerate_page_typed` share the same continuation
+because both walk the same name order. You can change the output
+capacity between calls. For example, read two rows on the first call,
+then resume with room for one. A sibling-directory edit leaves the
+continuation usable.
+
+Renaming a child in the current directory invalidates the old
+continuation. On `StaleCursor`, keep the displayed rows until the caller
+refreshes. Start that refresh with no continuation and use only the newly
+written rows. A rename can move a saved ID onto a later page. Keep the
+focus candidate tied to the ID and restore it only when a current
+displayed page contains that ID.
+
+The [hosted picker example](../../packages/services/storage/examples/gigafs_in_memory.rs)
+checks both a rename across a page boundary and a smaller output buffer
+on continuation.
 
 The example's focus helper uses locate_binding_in_view and checks for a
 current direct binding in those displayed rows. A live descendant on an
@@ -326,7 +342,7 @@ distinguishable in keyboard navigation, text output, or speech.
 For example, an already selected synthetic view can contain a file named
 `Draft` under `Inbox` and another named `Draft` under `Archive`. A
 subtree search can return both. An adapter can show or announce
-“Draft, file in Inbox” and “Draft, file in Archive” using context from the
+ΓÇ£Draft, file in InboxΓÇ¥ and ΓÇ£Draft, file in ArchiveΓÇ¥ using context from the
 displayed view. Each row carries its own stable ID. If the Inbox row had
 focus, a refresh may restore focus only to that ID on a current displayed
 row. If only the Archive row is displayed, keep focus on an existing
