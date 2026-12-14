@@ -2568,7 +2568,7 @@ fn quoted_tree_name_fixture(stock: &Path, native: &Path, root: &Path, format: &s
 }
 
 fn exact_tree_nul_fixture(
-    stock: &Path, native: &Path, root: &Path, format: &str, names_only: bool,
+    stock: &Path, native: &Path, root: &Path, format: &str, mode: &str,
 ) {
     use std::{io::Write, process::Stdio};
 
@@ -2618,6 +2618,57 @@ fn exact_tree_nul_fixture(
     git(&primary, &["update-index", "--add", "--cacheinfo", &gitlink]);
     let unsupported_tree = git_id(&["write-tree"]);
 
+    if mode == "--ls-tree-object-only" {
+        let mut mktree = command(stock, &primary, &scope, &["mktree", "-z"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            mktree.stdin.take().unwrap(),
+            "100644 blob {blob}\ta.txt\0\
+             100644 blob {blob}\tb.txt\0\
+             040000 tree {child}\tc-dir\0"
+        ).unwrap();
+        let repeated = checked(mktree.wait_with_output().unwrap());
+        let repeated = std::str::from_utf8(&repeated).unwrap().trim_end();
+        let child_blob = git_id(&["rev-parse", "HEAD:dir/child"]);
+        let before = ref_inventory_snapshot(&scope);
+        let expected_ids = format!("{blob}\n{blob}\n{child}\n");
+        let child_ids = format!("{child_blob}\n");
+        for (cwd, args, output) in [
+            (&primary, &["ls-tree", "--object-only", repeated][..], expected_ids.as_bytes()),
+            (&primary, &["ls-tree", "--object-only", &child][..], child_ids.as_bytes()),
+            (&primary, &["ls-tree", "--object-only", empty][..], b"".as_slice()),
+            (&scope, &["-C", "primary", "ls-tree", "--object-only", repeated][..], expected_ids.as_bytes()),
+        ] {
+            for (client, exe) in [("stock", stock), ("native", native)] {
+                let result = run(exe, cwd, &scope, args);
+                assert_eq!(result.status.code(), Some(0), "{format}: {client}: {args:?}: {result:?}");
+                assert!(result.stderr.is_empty(), "{format}: {client}: {result:?}");
+                assert_eq!(result.stdout, output, "{format}: {client}: {args:?}");
+            }
+        }
+        for (cwd, args) in [
+            (&primary, &["ls-tree", "--object-only", "HEAD^{tree}"][..]),
+            (&primary, &["ls-tree", "--object-only", &tree[..12]][..]),
+            (&primary, &["ls-tree", "--object-only", &commit][..]),
+            (&primary, &["ls-tree", "--object-only", &blob][..]),
+            (&primary, &["ls-tree", "--object-only", &unsupported_tree][..]),
+            (&primary, &["ls-tree", "--object-only", &tree, "--", "dir"][..]),
+            (&primary, &["ls-tree", "-r", "--object-only", &tree][..]),
+            (&primary, &["ls-tree", "--object-only", "--abbrev=8", &tree][..]),
+            (&primary, &["ls-tree", "--object-only", "-z", &tree][..]),
+            (&nested, &["ls-tree", "--object-only", &tree][..]),
+        ] {
+            let result = run(native, cwd, &scope, args);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 4 object-only stock comparisons; 10 empty-output refusals; metadata unchanged");
+        return;
+    }
+
     // Store the quote in a valid tree without creating an invalid Windows filename.
     let mut mktree = command(stock, &primary, &scope, &["mktree", "-z"])
         .stdin(Stdio::piped())
@@ -2662,7 +2713,7 @@ fn exact_tree_nul_fixture(
     }
     assert_eq!(ref_inventory_snapshot(&scope), before);
     println!("{format}: 5 names-only NUL stock comparisons; 5 empty-output refusals; metadata unchanged");
-    if names_only {
+    if mode == "--ls-tree-names-nul" {
         return;
     }
 
@@ -3332,7 +3383,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -3341,7 +3392,7 @@ fn main() {
             if mode == "--ls-tree-quoted-text" {
                 quoted_tree_name_fixture(stock, native, root, format);
             } else {
-                exact_tree_nul_fixture(stock, native, root, format, mode == "--ls-tree-names-nul");
+                exact_tree_nul_fixture(stock, native, root, format, mode.to_str().unwrap());
             }
         }
         return;

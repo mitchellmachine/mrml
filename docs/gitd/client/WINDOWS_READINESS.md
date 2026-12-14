@@ -472,7 +472,7 @@ The existing `mrml-git cat-file -s OBJECT` keeps its ordinary behavior,
 including `-s HEAD`. For an accepted blob, the opt-in form's output
 matches stock `git cat-file -s FULL_BLOB_ID`.
 
-## Listing a single tree as NUL-delimited records
+## Listing direct entries of a single tree
 
 From an ordinary primary checkout root, use
 `mrml-git ls-tree -z FULL_TREE_ID` with the full SHA-1 or SHA-256 ID
@@ -486,7 +486,11 @@ open any listed child object or working-tree file.
 Use `mrml-git ls-tree --name-only -z FULL_TREE_ID` for just the literal
 UTF-8 names, in the same order and with a NUL after each name.
 
-Both forms accept trees up to 1 MiB. Commit and tag IDs, abbreviated
+Use `mrml-git ls-tree --object-only FULL_TREE_ID` for full object IDs,
+one per direct entry in the same order, each followed by LF. Repeated
+IDs are preserved. This form accepts no additional output flags.
+
+These forms accept trees up to 1 MiB. Commit and tag IDs, abbreviated
 IDs, ref names, links, submodules, nested working directories, pathspecs
 and recursive combinations are outside this profile. Existing text
 and recursive review forms are separate.

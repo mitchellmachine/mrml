@@ -638,6 +638,7 @@ fn help() {
         "[-C PATH] show-ref [--branches] [--tags]",
         "[-C PATH] ls-tree -z <full-tree-id>",
         "[-C PATH] ls-tree --name-only -z <full-tree-id>",
+        "[-C PATH] ls-tree --object-only <full-tree-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
     ] {
@@ -2340,22 +2341,32 @@ fn check_worktree_query_environment() -> Result<()> {
     Ok(())
 }
 
-fn list_exact_tree_nul(start: &str, name: &str, names_only: bool) -> Result<()> {
+enum ExactTreeOutput {
+    RecordsNul,
+    NamesNul,
+    ObjectIds,
+}
+
+fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput) -> Result<()> {
+    let form = match mode {
+        ExactTreeOutput::RecordsNul | ExactTreeOutput::NamesNul => "ls-tree -z",
+        ExactTreeOutput::ObjectIds => "ls-tree --object-only",
+    };
     check_exact_graph_query_environment()?;
     let repo = native_repository(Some(start))?;
     let directory = mrml_runtime::canonical_path(start)
         .map_err(|error| anyhow!("{}", error))?;
     if directory != repo.worktree {
-        return Err(anyhow!("ls-tree -z requires a primary checkout root"));
+        return Err(anyhow!("{} requires a primary checkout root", form));
     }
     let id = mrml_git::ObjectId::parse_for(repo.object_format(), name)
         .filter(|id| !id.is_zero())
-        .ok_or_else(|| anyhow!("ls-tree -z requires a full tree ID"))?;
+        .ok_or_else(|| anyhow!("{} requires a full tree ID", form))?;
     Repository::verified_exact_object_at(&directory, name)
         .map_err(|error| anyhow!("{}", error))?;
     let object = repo.read_object(id).map_err(|error| anyhow!("{}", error))?;
     if object.kind != mrml_git::ObjectKind::Tree {
-        return Err(anyhow!("ls-tree -z requires a tree object"));
+        return Err(anyhow!("{} requires a tree object", form));
     }
     if object.contents.len() > 1 << 20 {
         return Err(anyhow!("tree exceeds ls-tree listing bounds"));
@@ -2372,16 +2383,21 @@ fn list_exact_tree_nul(start: &str, name: &str, names_only: bool) -> Result<()> 
         if entry.name.eq_ignore_ascii_case(".git") || entry.id.is_zero() {
             return Err(anyhow!("unsupported ls-tree entry"));
         }
-        let header = (!names_only).then(|| format!("{:06o} {kind} {}\t", entry.mode, entry.id));
-        let header = header.as_deref().unwrap_or("");
-        if header.len() + entry.name.len() + 1
+        let (prefix, name, terminator) = match mode {
+            ExactTreeOutput::RecordsNul => (
+                format!("{:06o} {kind} {}\t", entry.mode, entry.id), entry.name.as_str(), '\0',
+            ),
+            ExactTreeOutput::NamesNul => (Text::new(), entry.name.as_str(), '\0'),
+            ExactTreeOutput::ObjectIds => (format!("{}", entry.id), "", '\n'),
+        };
+        if prefix.len() + name.len() + 1
             > mrml_git::MAX_DIFF_OUTPUT.saturating_sub(output.len())
         {
             return Err(anyhow!("ls-tree output exceeds listing bounds"));
         }
-        output.try_push_str(header).map_err(|_| anyhow!("ls-tree output allocation failed"))?;
-        output.try_push_str(&entry.name).map_err(|_| anyhow!("ls-tree output allocation failed"))?;
-        output.try_push('\0').map_err(|_| anyhow!("ls-tree output allocation failed"))?;
+        output.try_push_str(&prefix).map_err(|_| anyhow!("ls-tree output allocation failed"))?;
+        output.try_push_str(name).map_err(|_| anyhow!("ls-tree output allocation failed"))?;
+        output.try_push(terminator).map_err(|_| anyhow!("ls-tree output allocation failed"))?;
     }
     if !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
         return Err(anyhow!("ls-tree output incomplete"));
@@ -4093,10 +4109,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "ls-tree" if matches!(tail, [flag, _] if flag == "-z") => {
-            list_exact_tree_nul(repository.unwrap_or("."), &tail[1], false)
+            list_exact_tree(repository.unwrap_or("."), &tail[1], ExactTreeOutput::RecordsNul)
         }
         "ls-tree" if matches!(tail, [names, nul, _] if names == "--name-only" && nul == "-z") => {
-            list_exact_tree_nul(repository.unwrap_or("."), &tail[2], true)
+            list_exact_tree(repository.unwrap_or("."), &tail[2], ExactTreeOutput::NamesNul)
+        }
+        "ls-tree" if matches!(tail, [flag, _] if flag == "--object-only") => {
+            list_exact_tree(repository.unwrap_or("."), &tail[1], ExactTreeOutput::ObjectIds)
         }
         "cat-file" if tail.len() == 2 && tail[0] == "-t" => {
             let kind = Repository::object_kind_at(repository.unwrap_or("."), &tail[1])
