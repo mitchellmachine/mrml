@@ -64,11 +64,46 @@ mod tests {
         let error = Parser::new(malformed)
             .parse_module_with_features::<1, 0>(crate::TargetLayout::X86_64, features)
             .unwrap_err();
-        assert_eq!(error.kind, ParseErrorKind::InvalidConfigurationPredicate);
+        assert_eq!(error.kind, ParseErrorKind::ExpectedFeatureString);
         assert_eq!(error.span, Span { start: 35, end: 36 });
 
         assert!(SourceFeatures::new(&["trace"; SourceFeatures::MAX_NAMES]).is_some());
         assert!(SourceFeatures::new(&["trace"; SourceFeatures::MAX_NAMES + 1]).is_none());
+    }
+
+    #[test]
+    fn feature_inspection_reports_expected_string_at_the_operand() {
+        let prefix = "// caf\u{e9}\r\n/* \u{3bb} */ #[cfg(feature = ";
+        let features = SourceFeatures::new(&[]).unwrap();
+        for (tail, token) in [
+            (")] fn selected() {}", ")"),
+            (r#"b"trace")] fn selected() {}"#, r#"b"trace""#),
+            (r##"br#"trace"#)] fn selected() {}"##, r##"br#"trace"#"##),
+            (r#"c"trace")] fn selected() {}"#, r#"c"trace""#),
+            ("", ""),
+        ] {
+            let source = [prefix, tail].concat();
+            let error = Parser::new(&source)
+                .inspect_module_item_count::<1, 0>(crate::TargetLayout::X86_64, features)
+                .unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::ExpectedFeatureString);
+            assert_eq!(
+                error.span,
+                Span {
+                    start: prefix.len(),
+                    end: prefix.len() + token.len(),
+                },
+            );
+            assert_eq!(&source[error.span.start..error.span.end], token);
+            let diagnostic = crate::CompileError {
+                kind: crate::CompileErrorKind::Parse(error.kind),
+                span: Some(error.span),
+            };
+            assert_eq!(
+                diagnostic.message(),
+                "expected a Rust string literal after feature =",
+            );
+        }
     }
 
     #[test]

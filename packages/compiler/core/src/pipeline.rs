@@ -476,6 +476,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedDeriveExpansion) => {
                 "derive expansion requires the pinned Rust compiler"
             }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedFeatureString) => {
+                "expected a Rust string literal after feature ="
+            }
             CompileErrorKind::Parse(ParseErrorKind::InvalidConfigurationPredicate)
             | CompileErrorKind::Semantic(SemanticErrorKind::Expression(
                 crate::ExpressionErrorKind::InvalidConfigurationPredicate,

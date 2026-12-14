@@ -4272,6 +4272,7 @@ pub enum ParseErrorKind {
     DuplicateCloneImplementation,
     UnsupportedDeriveExpansion,
     InvalidConfigurationPredicate,
+    ExpectedFeatureString,
     UnsupportedConfigurationPredicate,
     ConfigurationTargetRequired,
     InvalidConditionalAttribute,
@@ -7417,13 +7418,16 @@ impl<'source> Parser<'source> {
         Ok(true)
     }
 
-    fn configuration_operand(&mut self) -> Result<Token<'source>, ParseError> {
+    fn configuration_string_operand(
+        &mut self,
+        operand_error: ParseErrorKind,
+    ) -> Result<Token<'source>, ParseError> {
         let invalid = ParseErrorKind::InvalidConfigurationPredicate;
         let equals = self.take()?;
         if !equals.is_some_and(|token| token.text == "=") {
             return Err(self.error(invalid, equals));
         }
-        self.take()?.ok_or_else(|| self.error(invalid, None))
+        self.expect_kind(TokenKind::String, operand_error)
     }
 
     fn configuration_predicate(&mut self, depth: usize) -> Result<bool, ParseError> {
@@ -7449,7 +7453,8 @@ impl<'source> Parser<'source> {
                         Some(name),
                     ));
                 };
-                let value = self.configuration_operand()?;
+                let value =
+                    self.configuration_string_operand(ParseErrorKind::ExpectedFeatureString)?;
                 features
                     .matches_literal(value)
                     .ok_or_else(|| self.error(invalid, Some(value)))
@@ -7468,7 +7473,7 @@ impl<'source> Parser<'source> {
             | "target_endian"
             | "target_os"
             | "target_family" => {
-                let value = self.configuration_operand()?;
+                let value = self.configuration_string_operand(invalid)?;
                 let actual = unescaped_string_literal(value)
                     .ok_or_else(|| self.error(invalid, Some(value)))?;
                 let expected = self
