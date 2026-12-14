@@ -1855,6 +1855,42 @@ mod tests {
     }
 
     #[test]
+    fn inventory_tracks_both_parents_after_a_populated_directory_move() {
+        let mut model = GigaFsNestedModel::<5, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let source = model.create(root, name("source"), directory).unwrap();
+        let destination = model.create(root, name("destination"), directory).unwrap();
+        let branch = model.create(source, name("branch"), directory).unwrap();
+        let sibling = model.create(source, name("sibling"), directory).unwrap();
+        model.create(branch, name("leaf"), file).unwrap();
+        model.create(sibling, name("stays"), file).unwrap();
+        model.create(destination, name("local"), file).unwrap();
+
+        let counts = |directories, files| GigaFsDepthCounts { directories, files };
+        let sentinel = counts(99, 99);
+        let read = |model: &GigaFsNestedModel<5, 2>, parent| {
+            let mut rows = [sentinel; 3];
+            let result = model.inventory(parent, &mut rows);
+            (result, rows)
+        };
+        let written = GigaFsInventory::Written;
+        assert_eq!(read(&model, source), (Ok(written(2)), [counts(2, 0), counts(0, 2), sentinel]));
+        assert_eq!(read(&model, destination), (Ok(written(1)), [counts(0, 1), sentinel, sentinel]));
+        let sibling_before = read(&model, sibling);
+        assert_eq!(sibling_before, (Ok(written(1)), [counts(0, 1), sentinel, sentinel]));
+
+        model
+            .move_directory(source, name("branch"), branch, destination, name("branch"))
+            .unwrap();
+
+        assert_eq!(read(&model, source), (Ok(written(2)), [counts(1, 0), counts(0, 1), sentinel]));
+        assert_eq!(read(&model, destination), (Ok(written(2)), [counts(1, 1), counts(0, 1), sentinel]));
+        assert_eq!(read(&model, sibling), sibling_before);
+    }
+
+    #[test]
     fn inventory_tracks_relative_depth_through_moves_and_retirement() {
         let mut model = GigaFsNestedModel::<4, 2>::new(volume()).unwrap();
         let root = model.root();
