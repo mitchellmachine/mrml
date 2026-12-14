@@ -1,10 +1,13 @@
 #[path = "update_attempt.rs"]
 pub mod update_attempt;
 
+use std::fmt;
 use std::io::{self, PipeReader, PipeWriter, Read};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+
+use crate::guest_dispatch::startup::PacketLifecycle;
 
 #[cfg(test)]
 #[path = "socket_poll_fixture.rs"]
@@ -13,6 +16,43 @@ mod socket_poll_fixture;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[path = "linux_receive.rs"]
 mod linux_receive;
+
+/// A de-identified line for a hosted observer's immutable lifecycle snapshot.
+///
+/// The caller supplies an observation from the current owner, or `None` when
+/// one is unavailable. The report carries no route or completion authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketLifecycleReport(Option<PacketLifecycle>);
+
+impl PacketLifecycleReport {
+    pub const fn from_observation(observation: Option<PacketLifecycle>) -> Self {
+        Self(observation)
+    }
+}
+
+impl fmt::Display for PacketLifecycleReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (phase, pending) = match self.0 {
+            Some(PacketLifecycle::Running { delivery_pending }) => {
+                ("running", Some(delivery_pending))
+            }
+            Some(PacketLifecycle::Stopping { delivery_pending }) => {
+                ("stopping", Some(delivery_pending))
+            }
+            Some(PacketLifecycle::AwaitingReleaseConfirmation) => {
+                ("awaiting-launcher-confirmation", Some(false))
+            }
+            Some(PacketLifecycle::ReadyToReturn) => ("ready-to-return", Some(false)),
+            None => ("unavailable", None),
+        };
+        let pending = match pending {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        write!(f, "phase={phase} pending_delivery={pending}")
+    }
+}
 
 pub const BUFFER_BYTES: usize = 64;
 
@@ -224,6 +264,51 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn packet_lifecycle_report_has_stable_deidentified_values() {
+        let cases = [
+            (None, "phase=unavailable pending_delivery=unknown"),
+            (
+                Some(PacketLifecycle::Running {
+                    delivery_pending: false,
+                }),
+                "phase=running pending_delivery=false",
+            ),
+            (
+                Some(PacketLifecycle::Running {
+                    delivery_pending: true,
+                }),
+                "phase=running pending_delivery=true",
+            ),
+            (
+                Some(PacketLifecycle::Stopping {
+                    delivery_pending: true,
+                }),
+                "phase=stopping pending_delivery=true",
+            ),
+            (
+                Some(PacketLifecycle::Stopping {
+                    delivery_pending: false,
+                }),
+                "phase=stopping pending_delivery=false",
+            ),
+            (
+                Some(PacketLifecycle::AwaitingReleaseConfirmation),
+                "phase=awaiting-launcher-confirmation pending_delivery=false",
+            ),
+            (
+                Some(PacketLifecycle::ReadyToReturn),
+                "phase=ready-to-return pending_delivery=false",
+            ),
+        ];
+        for (observation, expected) in cases {
+            assert_eq!(
+                PacketLifecycleReport::from_observation(observation).to_string(),
+                expected
+            );
+        }
+    }
 
     fn id(n: u64) -> NonZeroU64 {
         NonZeroU64::new(n).unwrap()

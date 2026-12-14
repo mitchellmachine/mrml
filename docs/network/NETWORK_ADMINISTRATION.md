@@ -131,6 +131,15 @@ observes it. The caller observes adapter return from a successful
 `into_retired_io()`. Launcher then withdraws the original fixed-peer route and
 recovers both directions from the kernel.
 
+The hosted `PacketLifecycleReport::from_observation` formatter accepts a copy of
+the current owner's snapshot. It produces one line with `phase` and
+`pending_delivery`. The phases are `running`, `stopping`,
+`awaiting-launcher-confirmation`, and `ready-to-return`. Pending delivery is
+`true` or `false`. Pass no observation to produce
+`phase=unavailable pending_delivery=unknown`. The line carries no identifiers.
+A host collector still needs the current owner's observation. Report text
+does not serve as an input to Network or Launcher custody operations.
+
 An installed provider still needs an authenticated startup envelope, the exact
 kernel-owned fixed-peer route, an admitted duplex circuit with its original
 owner-local deadline, and release confirmation from the same activation. The

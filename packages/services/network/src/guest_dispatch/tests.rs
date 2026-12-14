@@ -1871,6 +1871,7 @@ mod bridge {
     fn exercise_hosted_kernel_startup(fill_reply_inbox: bool) {
         use core::cell::RefCell;
 
+        use crate::PacketLifecycleReport;
         use crate::guest_dispatch::driver::Progress;
         use crate::guest_dispatch::packet::{
             Delivery as PacketDelivery, InstalledPacketIo, PacketPort, PacketReply, WIRE_VERSION,
@@ -2379,6 +2380,10 @@ mod bridge {
                     delivery_pending: true,
                 }
             );
+            assert_eq!(
+                PacketLifecycleReport::from_observation(Some(service.lifecycle())).to_string(),
+                "phase=running pending_delivery=true"
+            );
             assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
             let retire_frame = |sequence: u64| {
                 let mut frame = [0; 18];
@@ -2470,7 +2475,12 @@ mod bridge {
                 &Control::Release.encode(binding),
             );
             assert_eq!(service.serve_once(), Ok(Step::Released));
+            let awaiting = PacketLifecycleReport::from_observation(Some(service.lifecycle()));
             for _ in 0..2 {
+                assert_eq!(
+                    awaiting.to_string(),
+                    "phase=awaiting-launcher-confirmation pending_delivery=false"
+                );
                 assert_eq!(
                     service.lifecycle(),
                     PacketLifecycle::AwaitingReleaseConfirmation
@@ -2489,6 +2499,14 @@ mod bridge {
             assert!(service.poll_release_completion());
             assert!(service.poll_release_completion());
             assert_eq!(service.lifecycle(), PacketLifecycle::ReadyToReturn);
+            assert_eq!(
+                PacketLifecycleReport::from_observation(Some(service.lifecycle())).to_string(),
+                "phase=ready-to-return pending_delivery=false"
+            );
+            assert_eq!(
+                awaiting.to_string(),
+                "phase=awaiting-launcher-confirmation pending_delivery=false"
+            );
             assert_eq!(inert.fences.get(), 1);
             let returned = service.into_retired_io().ok().unwrap();
             assert!(returned.authorizes(scope.guest, scope.updater));
