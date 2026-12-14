@@ -918,8 +918,8 @@ mod tests {
             let end = HEADER_BYTES + HEIGHT * 2;
             slot[..4].copy_from_slice(&TAG);
             slot[4..6].copy_from_slice(&(end as u16).to_le_bytes());
-            for row in slot[HEADER_BYTES..end].chunks_exact_mut(2) {
-                row.copy_from_slice(&[WIDTH as u8, 0]);
+            for (y, row) in slot[HEADER_BYTES..end].chunks_exact_mut(2).enumerate() {
+                row.copy_from_slice(&[WIDTH as u8, (y % 2) as u8]);
             }
             Ok(())
         }).unwrap();
