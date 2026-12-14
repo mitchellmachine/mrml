@@ -43,7 +43,7 @@ mod tests {
         let entries = [Some(("z", 3)), Some(("\u{e9}", 1)), Some(("e\u{301}", 2)), None];
         let sentinel = ("sentinel", 0);
         let mut scratch = [Some(&sentinel); 4];
-        fn key(row: &(&'static str, u32)) -> &[u8] {
+        fn key<'a>(row: &'a (&'static str, u32)) -> &'a [u8] {
             row.0.as_bytes()
         }
         let mut probes = 0;
