@@ -1605,8 +1605,20 @@ fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     };
 
     git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    let compare_quiet = |cwd: &Path, args: &[&str], code: i32, stdout: &[u8]| {
+        let before = ref_inventory_snapshot(&scope);
+        for exe in [stock, native] {
+            let result = invoke(exe, cwd, args);
+            assert_eq!(result.status.code(), Some(code), "{format}: {exe:?}: {args:?}: {result:?}");
+            assert_eq!(result.stdout, stdout, "{format}: {exe:?}: {args:?}");
+            assert!(result.stderr.is_empty(), "{format}: {exe:?}: {args:?}: {result:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before, "{format}: changed during {args:?}");
+        }
+    };
     let empty = compare(&repo, &["for-each-ref", FORMAT]);
     ref_inventory_record::assert_matches(std::iter::empty::<(&str, &str)>(), &empty);
+    compare_quiet(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/main"], 1, b"");
+    compare_quiet(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/main"], 1, b"");
     fs::write(repo.join("tracked"), b"fixture\n").unwrap();
     git(&["add", "--", "tracked"]);
     git(&["commit", "-qm", "Initial"]);
@@ -1618,6 +1630,9 @@ fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     git(&["symbolic-ref", "refs/remotes/fixture/HEAD", "refs/remotes/fixture/main"]);
     let caller = ["for-each-ref", FORMAT, "refs/heads/", "refs/tags/"];
     let tag = String::from_utf8(git(&["rev-parse", "refs/tags/release"])).unwrap();
+    compare_quiet(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/main"], 0, b"");
+    compare_quiet(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/main"], 0, first.as_bytes());
+    compare_quiet(&repo, &["rev-parse", "--verify", "-q", "refs/heads/absent"], 1, b"");
     let advertised = [
         ("refs/heads/main", first.trim_end()),
         ("refs/heads/topic-extra", first.trim_end()),
@@ -1637,6 +1652,8 @@ fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     git(&["pack-refs", "--all", "--prune"]);
     let packed_transcript = compare(&repo, &caller);
     ref_inventory_record::assert_matches(advertised, &packed_transcript);
+    compare_quiet(&repo, &["show-ref", "--verify", "--quiet", "refs/tags/release"], 0, b"");
+    compare_quiet(&repo, &["rev-parse", "--verify", "-q", "refs/tags/release"], 0, tag.as_bytes());
     git(&["commit", "--allow-empty", "-qm", "Loose update over packed main"]);
     git(&["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
     let common_args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -1648,6 +1665,16 @@ fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     ref_inventory_record::assert_matches(linked_advertised, &linked_transcript);
     compare(&linked, &["for-each-ref", FORMAT]);
     compare(&linked, &["show-ref", "--head", "--dereference"]);
+    compare_quiet(&linked, &["rev-parse", "--verify", "--quiet", "refs/heads/main"], 0, main.as_bytes());
+    compare_quiet(&linked, &["show-ref", "--verify", "--quiet", "refs/heads/absent"], 1, b"");
+    for reference in ["main", "refs/remotes/fixture/main"] {
+        let before = ref_inventory_snapshot(&scope);
+        let args = ["rev-parse", "--verify", "--quiet", reference];
+        let actual = invoke(native, &repo, &args);
+        assert_eq!(actual.status.code(), Some(128), "{format}: {args:?}: {actual:?}");
+        assert!(actual.stdout.is_empty() && !actual.stderr.is_empty(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+    }
 
     for args in [
         &["for-each-ref"][..],
@@ -1663,7 +1690,7 @@ fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     fs::write(repo.join(".git/refs/heads/dangling"), format!("{}\n", "1".repeat(first.trim_end().len()))).unwrap();
     refuse(&caller);
 
-    println!("{format}: 11 ref inventory, recovery and show-ref byte comparisons; 6 empty-output refusals; metadata unchanged");
+    println!("{format}: 20 ref inventory, recovery and exact-ref comparisons; 8 empty-output refusals; metadata unchanged");
 }
 
 fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {

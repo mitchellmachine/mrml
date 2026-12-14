@@ -582,6 +582,14 @@ evidence.
 
 ## Verifying a tree from a full local object ID
 
+For an admitted checkout, `mrml-git show-ref --verify --quiet FULL_REF`
+tests presence without printing the ID. For scripts that need the verified
+ID, use `mrml-git rev-parse --verify --quiet FULL_REF` (or `-q` in place
+of `--quiet`). This accepts fully qualified local branch and tag names and
+prints the full ID on success, including the tag's own ID for annotated tags.
+A genuinely absent ref returns status 1 with both streams empty. Unsupported
+operands, layouts and unreadable or unresolved targets remain errors.
+
 Use `mrml-git rev-parse --verify FULL-OBJECT-ID^{tree}` in an ordinary
 primary or registered linked checkout. The operand must be a full ID
 in the repository's SHA-1 or SHA-256 format. A tree selects itself, a

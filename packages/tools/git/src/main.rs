@@ -618,6 +618,7 @@ fn help() {
         "[-C PATH] rev-parse [--verify] [--quiet|-q] --abbrev-ref[=strict|loose] HEAD",
         "[-C PATH] rev-parse --verify <full-object-id>^{tree|blob|object}",
         "[-C PATH] rev-parse --verify <full-object-id>^{}",
+        "[-C PATH] rev-parse --verify [--quiet|-q] <exact-local-ref>",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-dir",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|config|objects|refs>",
         "[-C PATH] rev-parse --path-format=absolute|relative --git-common-dir",
@@ -651,7 +652,7 @@ fn is_rev_parse_short(args: &[Text]) -> bool {
         .any(|arg| arg == "--short" || arg.starts_with("--short="))
 }
 
-fn rev_parse_short_missing(quiet: bool) -> ! {
+fn rev_parse_missing(quiet: bool) -> ! {
     if quiet {
         mrml_runtime::exit_process(1);
     }
@@ -684,12 +685,12 @@ fn rev_parse_short(repository: Option<&str>, args: &[Text]) -> Result<()> {
         }
     }
     let Some(revision) = revision.filter(|_| !multiple) else {
-        rev_parse_short_missing(quiet);
+        rev_parse_missing(quiet);
     };
     checked_positionals(core::slice::from_ref(revision))?;
     match Repository::verified_short_revision_at(repository.unwrap_or("."), revision, minimum) {
         Ok(id) => println!("{}", id),
-        Err(mrml_git::RepositoryError::ReferenceMissing) => rev_parse_short_missing(quiet),
+        Err(mrml_git::RepositoryError::ReferenceMissing) => rev_parse_missing(quiet),
         Err(error) => return Err(anyhow!("{}", error)),
     }
     Ok(())
@@ -2298,7 +2299,7 @@ fn rev_parse_abbreviated_head(repository: Option<&str>, args: &[Text]) -> Result
         .map_err(|error| anyhow!("{}", error))?
     {
         Some(name) => println!("{}", name),
-        None if verify => rev_parse_short_missing(quiet),
+        None if verify => rev_parse_missing(quiet),
         None => {
             // Git echoes the unresolved operand before reporting this error.
             println!("HEAD");
@@ -3930,6 +3931,29 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 Repository::verified_exact_tree_at(start, tail[1].strip_suffix("^{tree}").unwrap_or(&tail[1]))
             }.map_err(|error| anyhow!("{}", error))?;
             mrml_runtime::write_stdout(format_args!("{id}\n")).map_err(|error| anyhow!("{}", error))?;
+            Ok(())
+        }
+        "rev-parse" if matches!(tail, [verify, quiet, _]
+            if verify == "--verify" && matches!(quiet.as_str(), "--quiet" | "-q")) =>
+        {
+            check_exact_graph_query_environment()?;
+            let reference = tail[2].as_str();
+            if !reference.starts_with("refs/") {
+                return Err(anyhow!("quiet revision verification requires an exact local ref"));
+            }
+            let start = repository.unwrap_or(".");
+            match Repository::verified_local_ref_at(start, reference, false)
+                .map_err(|error| anyhow!("{}", error))? {
+                Some((id, _)) => println!("{}", id),
+                None => {
+                    if Repository::local_ref_exists_at(start, reference)
+                        .map_err(|error| anyhow!("{}", error))?
+                    {
+                        return Err(anyhow!("exact ref could not be resolved"));
+                    }
+                    rev_parse_missing(true);
+                }
+            }
             Ok(())
         }
         "rev-parse" if matches!(tail, [head] if head == "HEAD")
