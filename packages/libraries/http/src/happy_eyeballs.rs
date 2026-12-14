@@ -3,6 +3,9 @@
 
 use crate::address_selection::DestinationPreference;
 pub use crate::address_selection::{PathTransport, SelectedSource};
+#[path = "direct_network_snapshot.rs"]
+mod direct_network_snapshot;
+pub use direct_network_snapshot::{DirectNetworkOwner, DirectNetworkSnapshot};
 use crate::dns::{
     DiscoveryAnswer, DnsDiscoveryPoll, DnsError, DnsName, DnsObservation, DnsQuestion, DnsRecord,
     DnsReply, EncryptedResolver, RecordType, answer_https_target, sample_record_index,
@@ -1160,12 +1163,14 @@ fn connect<R: DirectRoutePolicy>(
                     continue;
                 };
                 candidate.endpoint = endpoint;
-                if !route.permits_endpoint(origin, candidate.endpoint, candidate.transport) {
-                    next = next_ready(&plan, route);
-                    continue;
-                }
+                let permitted =
+                    route.permits_endpoint(origin, candidate.endpoint, candidate.transport);
                 if !route.network_is_current() {
                     return Err(HappyEyeballsError::NetworkChanged);
+                }
+                if !permitted {
+                    next = next_ready(&plan, route);
+                    continue;
                 }
                 // Policy callbacks may take time after the candidate was
                 // selected. Let already-started attempts continue on expiry.

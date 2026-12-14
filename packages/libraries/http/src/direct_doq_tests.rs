@@ -7,7 +7,8 @@ use mrml_tls::{QuicAlpn, TlsServerConfig};
 
 use crate::dns::{DnsQuestion, DoqResolver, EncryptedResolver, RecordType};
 use crate::happy_eyeballs::{
-    DirectResponse, DirectRoutePolicy, DirectTransport, Nat64Prefix, PathTransport, SelectedSource,
+    DirectNetworkOwner, DirectNetworkSnapshot, DirectResponse, DirectRoutePolicy, DirectTransport,
+    Nat64Prefix, PathTransport, SelectedSource,
 };
 use crate::{
     Client, Http3ServerConnection, QuicConnectionHandle, QuicEndpointRoute, QuicError, QuicFrame,
@@ -226,6 +227,23 @@ struct ExactServiceRoute {
     origin_port: u16,
     service: SocketAddr,
     approved: usize,
+    resolver: Shared<EncryptedResolver>,
+}
+
+impl DirectNetworkOwner for ExactServiceRoute {
+    type Generation = u64;
+
+    fn active_generation(&self) -> Option<Self::Generation> {
+        // The two loopback endpoints are owned by this fixture for its lifetime.
+        Some(1)
+    }
+
+    fn resolver_for_generation(
+        &self,
+        generation: Self::Generation,
+    ) -> Option<Shared<EncryptedResolver>> {
+        (generation == 1).then(|| self.resolver.clone())
+    }
 }
 
 impl DirectRoutePolicy for ExactServiceRoute {
@@ -321,14 +339,17 @@ fn direct_happy_eyeballs_uses_doq_and_preserves_http3_origin() {
         origin_port,
         service: SocketAddr::from((LOOPBACK, service_port)),
         approved: 0,
+        resolver: Shared::new(EncryptedResolver::Quic(doq)),
     };
-    let response = Client::new().get_happy_eyeballs(
-        &url,
-        &[],
-        Shared::new(EncryptedResolver::Quic(doq)),
-        &mut route,
-        Duration::from_secs(6),
-    );
+    let response = {
+        let mut snapshot = DirectNetworkSnapshot::capture(&mut route).unwrap();
+        Client::new().get_happy_eyeballs_on_snapshot(
+            &url,
+            &[],
+            &mut snapshot,
+            Duration::from_secs(6),
+        )
+    };
     if response.is_err() {
         resolver.stop.store(true, Ordering::Release);
     }

@@ -1,0 +1,374 @@
+use core::net::{Ipv4Addr, SocketAddr};
+use core::time::Duration;
+
+use mrml_runtime::Shared;
+
+use crate::{Client, Url, dns::EncryptedResolver};
+
+use super::{
+    DirectResponse, DirectRoutePolicy, DirectTransport, HappyEyeballsError, Nat64Prefix,
+    SelectedSource,
+};
+
+/// Supplies the configured resolver and route observations for an existing
+/// direct admission policy. A generation identifies the network, resolver,
+/// path observations and admission policy together in this owner's namespace.
+/// The owner must invalidate it on any relevant change and must not reuse it.
+pub trait DirectNetworkOwner: DirectRoutePolicy {
+    type Generation: Copy + Eq;
+
+    /// The current generation, or None if this owner has no active network.
+    fn active_generation(&self) -> Option<Self::Generation>;
+
+    /// Return only the resolver configured for this exact generation.
+    fn resolver_for_generation(
+        &self,
+        generation: Self::Generation,
+    ) -> Option<Shared<EncryptedResolver>>;
+}
+
+/// A borrowed view of one existing policy and its generation's resolver.
+/// Capture conveys no socket rights. The owner remains responsible for
+/// binding actual resolver and destination sockets to its network.
+pub struct DirectNetworkSnapshot<'a, O: DirectNetworkOwner> {
+    route: SnapshotRoute<'a, O>,
+    resolver: Shared<EncryptedResolver>,
+}
+
+impl<'a, O: DirectNetworkOwner> DirectNetworkSnapshot<'a, O> {
+    pub fn capture(owner: &'a mut O) -> Result<Self, HappyEyeballsError> {
+        let generation = owner
+            .active_generation()
+            .ok_or(HappyEyeballsError::NetworkChanged)?;
+        let mut route = SnapshotRoute { owner, generation };
+        if !route.network_is_current() {
+            return Err(HappyEyeballsError::NetworkChanged);
+        }
+        let resolver = route
+            .observe(|owner| owner.resolver_for_generation(generation))?
+            .ok_or(HappyEyeballsError::Discovery)?;
+        Ok(Self { route, resolver })
+    }
+
+    /// The captured generation. Use a checked observation to test freshness.
+    pub fn generation(&self) -> O::Generation {
+        self.route.generation
+    }
+
+    /// Read the owner's source and path selection. None means the current
+    /// owner supplied no observation. A stale generation returns an error.
+    pub fn selected_source(
+        &self,
+        endpoint: SocketAddr,
+        transport: DirectTransport,
+    ) -> Result<Option<SelectedSource>, HappyEyeballsError> {
+        self.route
+            .observe(|owner| owner.selected_source(endpoint, transport))
+    }
+}
+
+// Keep the adapter private so a snapshot's route cannot be paired with a
+// separately configured resolver through the legacy direct API.
+struct SnapshotRoute<'a, O: DirectNetworkOwner> {
+    owner: &'a mut O,
+    generation: O::Generation,
+}
+
+impl<O: DirectNetworkOwner> SnapshotRoute<'_, O> {
+    fn generation_is_current(&self) -> bool {
+        self.owner.active_generation() == Some(self.generation)
+    }
+
+    fn observe<T>(&self, read: impl FnOnce(&O) -> T) -> Result<T, HappyEyeballsError> {
+        if !self.generation_is_current() {
+            return Err(HappyEyeballsError::NetworkChanged);
+        }
+        let value = read(self.owner);
+        if !self.generation_is_current() {
+            return Err(HappyEyeballsError::NetworkChanged);
+        }
+        Ok(value)
+    }
+}
+
+impl<O: DirectNetworkOwner> DirectRoutePolicy for SnapshotRoute<'_, O> {
+    fn network_is_current(&mut self) -> bool {
+        self.generation_is_current()
+            && self.owner.network_is_current()
+            && self.generation_is_current()
+    }
+
+    fn permits_endpoint(
+        &mut self,
+        origin: &Url,
+        endpoint: SocketAddr,
+        transport: DirectTransport,
+    ) -> bool {
+        self.generation_is_current()
+            && self.owner.permits_endpoint(origin, endpoint, transport)
+            && self.generation_is_current()
+    }
+
+    fn prefer_ipv6(&self) -> bool {
+        self.observe(DirectRoutePolicy::prefer_ipv6).unwrap_or(true)
+    }
+
+    fn selected_source(
+        &self,
+        endpoint: SocketAddr,
+        transport: DirectTransport,
+    ) -> Option<SelectedSource> {
+        self.observe(|owner| owner.selected_source(endpoint, transport))
+            .ok()
+            .flatten()
+    }
+
+    fn ipv4_route_available(&self, address: Ipv4Addr) -> bool {
+        self.observe(|owner| owner.ipv4_route_available(address))
+            .unwrap_or(false)
+    }
+
+    fn nat64_prefix(&self) -> Option<Nat64Prefix> {
+        self.observe(DirectRoutePolicy::nat64_prefix).ok().flatten()
+    }
+
+    fn discover_nat64(&self) -> bool {
+        self.observe(DirectRoutePolicy::discover_nat64)
+            .unwrap_or(false)
+    }
+}
+
+impl Client {
+    /// Use Happy Eyeballs with the resolver and admission policy captured
+    /// together from a single caller-owned network generation.
+    pub fn get_happy_eyeballs_on_snapshot<O: DirectNetworkOwner>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        snapshot: &mut DirectNetworkSnapshot<'_, O>,
+        timeout: Duration,
+    ) -> Result<DirectResponse, HappyEyeballsError> {
+        self.get_happy_eyeballs(
+            url,
+            headers,
+            snapshot.resolver.clone(),
+            &mut snapshot.route,
+            timeout,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+    use core::net::Ipv4Addr;
+
+    use super::*;
+    use crate::dns::DoqResolver;
+
+    const ENDPOINT: SocketAddr =
+        SocketAddr::V4(core::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8443));
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum ReplaceOn {
+        Never,
+        Resolver,
+        Source,
+        Admission,
+    }
+
+    struct Owner<'a> {
+        active: &'a Cell<Option<u64>>,
+        calls: Cell<usize>,
+        resolver: Option<Shared<EncryptedResolver>>,
+        source: Option<SelectedSource>,
+        replace_on: ReplaceOn,
+    }
+
+    impl<'a> Owner<'a> {
+        fn new(active: &'a Cell<Option<u64>>) -> Self {
+            let resolver = DoqResolver::new("localhost", ENDPOINT).unwrap();
+            Self {
+                active,
+                calls: Cell::new(0),
+                resolver: Some(Shared::new(EncryptedResolver::Quic(resolver))),
+                source: SelectedSource::new(Ipv4Addr::LOCALHOST.into(), 8, false),
+                replace_on: ReplaceOn::Never,
+            }
+        }
+
+        fn replace_on(&self, operation: ReplaceOn) {
+            if self.replace_on == operation {
+                self.active.set(Some(2));
+            }
+        }
+    }
+
+    impl DirectRoutePolicy for Owner<'_> {
+        fn network_is_current(&mut self) -> bool {
+            self.active.get().is_some()
+        }
+
+        fn permits_endpoint(
+            &mut self,
+            origin: &Url,
+            endpoint: SocketAddr,
+            transport: DirectTransport,
+        ) -> bool {
+            self.replace_on(ReplaceOn::Admission);
+            origin.host == "localhost" && endpoint == ENDPOINT && transport == DirectTransport::Quic
+        }
+
+        fn prefer_ipv6(&self) -> bool {
+            false
+        }
+
+        fn selected_source(
+            &self,
+            endpoint: SocketAddr,
+            transport: DirectTransport,
+        ) -> Option<SelectedSource> {
+            self.replace_on(ReplaceOn::Source);
+            if endpoint == ENDPOINT && transport == DirectTransport::Quic {
+                self.source
+            } else {
+                None
+            }
+        }
+
+        fn ipv4_route_available(&self, address: Ipv4Addr) -> bool {
+            address.is_loopback()
+        }
+
+        fn nat64_prefix(&self) -> Option<Nat64Prefix> {
+            None
+        }
+    }
+
+    impl DirectNetworkOwner for Owner<'_> {
+        type Generation = u64;
+
+        fn active_generation(&self) -> Option<Self::Generation> {
+            self.active.get()
+        }
+
+        fn resolver_for_generation(
+            &self,
+            generation: Self::Generation,
+        ) -> Option<Shared<EncryptedResolver>> {
+            self.calls.set(self.calls.get() + 1);
+            if self.active.get() != Some(generation) {
+                return None;
+            }
+            self.replace_on(ReplaceOn::Resolver);
+            self.resolver.clone()
+        }
+    }
+
+    #[test]
+    fn snapshot_reads_one_owner_without_widening_admission() {
+        let generation = Cell::new(Some(1));
+        let mut owner = Owner::new(&generation);
+        let source = owner.source;
+        let mut snapshot = DirectNetworkSnapshot::capture(&mut owner).unwrap();
+        assert_eq!(snapshot.generation(), 1);
+        assert_eq!(
+            snapshot.selected_source(ENDPOINT, DirectTransport::Quic),
+            Ok(source)
+        );
+        assert_eq!(
+            snapshot.selected_source(ENDPOINT, DirectTransport::Tcp),
+            Ok(None)
+        );
+        let origin = Url::parse("https://localhost/").unwrap();
+        assert!(
+            snapshot
+                .route
+                .permits_endpoint(&origin, ENDPOINT, DirectTransport::Quic)
+        );
+        assert!(
+            !snapshot
+                .route
+                .permits_endpoint(&origin, ENDPOINT, DirectTransport::Tcp)
+        );
+        assert_eq!(snapshot.route.owner.calls.get(), 1);
+    }
+
+    #[test]
+    fn snapshot_distinguishes_missing_source_resolver_and_network() {
+        let generation = Cell::new(Some(1));
+        let mut owner = Owner::new(&generation);
+        owner.source = None;
+        {
+            let snapshot = DirectNetworkSnapshot::capture(&mut owner).unwrap();
+            assert_eq!(
+                snapshot.selected_source(ENDPOINT, DirectTransport::Quic),
+                Ok(None)
+            );
+        }
+        owner.resolver = None;
+        assert!(matches!(
+            DirectNetworkSnapshot::capture(&mut owner),
+            Err(HappyEyeballsError::Discovery)
+        ));
+        generation.set(None);
+        assert!(matches!(
+            DirectNetworkSnapshot::capture(&mut owner),
+            Err(HappyEyeballsError::NetworkChanged)
+        ));
+    }
+
+    #[test]
+    fn stale_snapshot_refuses_reads_and_dispatch_without_recapturing() {
+        let generation = Cell::new(Some(1));
+        let mut owner = Owner::new(&generation);
+        let mut snapshot = DirectNetworkSnapshot::capture(&mut owner).unwrap();
+        generation.set(Some(2));
+        assert_eq!(
+            snapshot.selected_source(ENDPOINT, DirectTransport::Quic),
+            Err(HappyEyeballsError::NetworkChanged)
+        );
+        assert!(matches!(
+            Client::new().get_happy_eyeballs_on_snapshot(
+                "https://localhost/",
+                &[],
+                &mut snapshot,
+                Duration::from_secs(1)
+            ),
+            Err(HappyEyeballsError::NetworkChanged)
+        ));
+        assert_eq!(snapshot.route.owner.calls.get(), 1);
+    }
+
+    #[test]
+    fn snapshot_discards_results_if_generation_changes_during_callbacks() {
+        let generation = Cell::new(Some(1));
+        let mut owner = Owner::new(&generation);
+        owner.replace_on = ReplaceOn::Resolver;
+        assert!(matches!(
+            DirectNetworkSnapshot::capture(&mut owner),
+            Err(HappyEyeballsError::NetworkChanged)
+        ));
+
+        generation.set(Some(1));
+        owner.replace_on = ReplaceOn::Source;
+        {
+            let snapshot = DirectNetworkSnapshot::capture(&mut owner).unwrap();
+            assert_eq!(
+                snapshot.selected_source(ENDPOINT, DirectTransport::Quic),
+                Err(HappyEyeballsError::NetworkChanged)
+            );
+        }
+
+        generation.set(Some(1));
+        owner.replace_on = ReplaceOn::Admission;
+        let mut snapshot = DirectNetworkSnapshot::capture(&mut owner).unwrap();
+        let origin = Url::parse("https://localhost/").unwrap();
+        assert!(
+            !snapshot
+                .route
+                .permits_endpoint(&origin, ENDPOINT, DirectTransport::Quic)
+        );
+        assert!(!snapshot.route.network_is_current());
+    }
+}

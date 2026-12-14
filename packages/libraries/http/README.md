@@ -227,6 +227,15 @@ their prior resolver and behavior. The returned `DirectResponse` wraps
 the existing HTTP/1.1 streaming response or the bounded HTTP/2 or HTTP/3
 response.
 
+`Client::get_happy_eyeballs_on_snapshot` also accepts a
+`DirectNetworkSnapshot` captured from one `DirectNetworkOwner`. The owner
+supplies the configured resolver for its active network and admission
+generation. Source and path observations are checked against that generation.
+Socket binding and generation changes still need a platform owner. The
+existing Windows and Linux host adapters do not publish that snapshot.
+The client checks the generation through request dispatch. A returned
+response uses the existing transport's application I/O lifetime.
+
 | Area | Hosted behavior |
 | --- | --- |
 | Discovery | Independent HTTPS, AAAA and A queries, bounded AliasMode and target lookups, address hints until scoped address answers arrive, TTL filtering for unstarted choices. The client waits for the authenticated HTTPS service decision before TLS and gives the preferred family up to a 25 ms resolution delay after usable addresses appear. It does not retain a DNS cache or refresh expired replies within an operation. |
