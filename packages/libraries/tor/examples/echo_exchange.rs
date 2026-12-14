@@ -5,12 +5,15 @@
 //! Obtain the stream through `mrml_tor::ConsumerSlot::connect` with a trusted
 //! allocator that authorizes the exact request. Drive `OutboundStream::poll_open`
 //! until it returns `Poll::Ready(())`, then call `EchoExchange::poll` with
-//! nonempty scratch space. Resume pending operations through the caller's
-//! scheduler.
+//! nonempty scratch space. For an unfinished exchange, empty scratch returns
+//! `Error::EmptyBuffer` before the stream is polled. A pending result can follow
+//! a write or a partial read. Resume through the caller's scheduler.
 //!
-//! On completion or error, call `OutboundStream::cancel` and drive
-//! `OutboundStream::poll_retire` until the owner confirms drain before
-//! reusing the slot. A failed drain leaves the slot unavailable.
+//! The poll that verifies the final echo bytes reports `Poll::Ready(())`.
+//! For result delivery after drain, pass the finished result to
+//! `OutboundStream::retire_with` and drive `RetiringStream::poll_complete`.
+//! For cleanup without a result, cancel the stream and drive
+//! `OutboundStream::poll_retire`. Reuse the slot after the owner confirms drain.
 
 use core::task::Poll;
 use mrml_tor::{CircuitTransport, Error, OutboundStream};
@@ -38,6 +41,9 @@ impl<'a> EchoExchange<'a> {
         if self.received == self.input.len() {
             return Ok(Poll::Ready(()));
         }
+        if scratch.is_empty() {
+            return Err(Error::EmptyBuffer);
+        }
         if self.sent == self.received {
             if let Poll::Ready(count) = stream.poll_write(&self.input[self.sent..])? {
                 self.sent += count;
@@ -56,6 +62,10 @@ impl<'a> EchoExchange<'a> {
                 self.received = end;
             }
         }
-        Ok(Poll::Pending)
+        Ok(if self.received == self.input.len() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        })
     }
 }

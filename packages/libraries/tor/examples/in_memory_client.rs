@@ -48,12 +48,16 @@ pub fn run() {
         deadline: 10,
     };
     let slot = ConsumerSlot::new(destination, isolation);
+    let echo_ready = Cell::new(true);
     let drained = Cell::new(false);
     let mut stream = slot
         .connect(request, |_| {
             Ok(FixtureOwner {
                 admitted: request,
                 step: Step::Begin,
+                input: PAYLOAD,
+                echoed: 0,
+                echo_ready: &echo_ready,
                 drained: &drained,
             })
         })
@@ -64,9 +68,9 @@ pub fn run() {
 
     let mut exchange = EchoExchange::new(PAYLOAD);
     let mut scratch = [0; 1];
-    // One write, two short reads and one completion poll in this script.
+    // One write and two short reads. The second read completes the echo.
     // Real callers resume pending operations through their scheduler.
-    let result = (0..4)
+    let result = (0..3)
         .find_map(|_| match exchange.poll(&mut stream, &mut scratch) {
             Ok(Poll::Pending) => None,
             Ok(Poll::Ready(())) => Some(Ok(PAYLOAD.len())),
@@ -85,8 +89,7 @@ enum Step {
     Begin,
     Connected,
     Write,
-    Echo,
-    Done,
+    Echo(usize),
     Fenced,
 }
 
@@ -96,6 +99,9 @@ enum Step {
 struct FixtureOwner<'a> {
     admitted: Connect<'static, u64>,
     step: Step,
+    input: &'a [u8],
+    echoed: usize,
+    echo_ready: &'a Cell<bool>,
     drained: &'a Cell<bool>,
 }
 
@@ -121,7 +127,13 @@ impl CircuitTransport for FixtureOwner<'_> {
         assert_eq!(message.stream, STREAM);
         self.step = match (self.step, message.command) {
             (Step::Begin, 1) => Step::Connected,
-            (Step::Write, 2) if message.data == PAYLOAD => Step::Echo,
+            (Step::Write, 2) => {
+                let end = self.echoed + message.data.len();
+                if self.input.get(self.echoed..end) != Some(message.data) {
+                    return Err(Error::Protocol);
+                }
+                Step::Echo(end)
+            }
             _ => return Err(Error::Protocol),
         };
         Ok(Poll::Ready(()))
@@ -135,7 +147,10 @@ impl CircuitTransport for FixtureOwner<'_> {
         assert_eq!(deadline, self.admitted.deadline);
         let (command, data, next): (u8, &[u8], _) = match self.step {
             Step::Connected => (4, &[], Step::Write),
-            Step::Echo => (2, PAYLOAD, Step::Done),
+            Step::Echo(end) if self.echo_ready.get() => {
+                (2, &self.input[self.echoed..end], Step::Write)
+            }
+            Step::Echo(_) => return Ok(Poll::Pending),
             _ => return Err(Error::Protocol),
         };
         RelayMessage {
@@ -145,6 +160,7 @@ impl CircuitTransport for FixtureOwner<'_> {
         }
         .encode(output)
         .map_err(|_| Error::Protocol)?;
+        self.echoed += data.len();
         self.step = next;
         Ok(Poll::Ready(()))
     }
@@ -160,5 +176,70 @@ impl CircuitTransport for FixtureOwner<'_> {
         } else {
             Poll::Pending
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mrml_tor::{StreamStatus, wire::MAX_RELAY_DATA};
+
+    #[test]
+    fn small_echo_finishes_on_its_last_read() {
+        run();
+    }
+
+    #[test]
+    fn bounded_echo_finishes_on_final_bytes_before_owner_drain() {
+        let mut input = [0x3d; MAX_RELAY_DATA + 1];
+        input[MAX_RELAY_DATA] = 0x59;
+        let destination = Destination::new("echo.example", NonZeroU16::MIN).unwrap();
+        let request = Connect {
+            destination,
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 10,
+        };
+        let slot = ConsumerSlot::new(destination, request.isolation);
+        let echo_ready = Cell::new(false);
+        let drained = Cell::new(false);
+        let mut stream = slot
+            .connect(request, |admitted| {
+                Ok(FixtureOwner {
+                    admitted,
+                    step: Step::Begin,
+                    input: &input,
+                    echoed: 0,
+                    echo_ready: &echo_ready,
+                    drained: &drained,
+                })
+            })
+            .unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+
+        let mut echo = EchoExchange::new(&input);
+        let mut scratch = [0; 3];
+        assert_eq!(echo.poll(&mut stream, &mut []), Err(Error::EmptyBuffer));
+        assert_eq!(echo.poll(&mut stream, &mut scratch), Ok(Poll::Pending)); // First write
+        assert_eq!(echo.poll(&mut stream, &mut []), Err(Error::EmptyBuffer));
+        assert_eq!(echo.poll(&mut stream, &mut scratch), Ok(Poll::Pending)); // Owner waits
+        assert_eq!(scratch, [0; 3]);
+        echo_ready.set(true);
+
+        for expected in input[..MAX_RELAY_DATA].chunks(scratch.len()) {
+            assert_eq!(echo.poll(&mut stream, &mut scratch), Ok(Poll::Pending));
+            assert_eq!(&scratch[..expected.len()], expected);
+        }
+
+        assert_eq!(echo.poll(&mut stream, &mut scratch), Ok(Poll::Pending)); // Remaining write
+        assert_eq!(echo.poll(&mut stream, &mut scratch), Ok(Poll::Ready(())));
+        assert_eq!(scratch[0], input[MAX_RELAY_DATA]);
+        assert_eq!(echo.poll(&mut stream, &mut []), Ok(Poll::Ready(())));
+        assert_eq!(stream.status(), StreamStatus::Open);
+
+        let mut retirement = stream.retire_with(input.len());
+        assert_eq!(retirement.poll_complete(), Ok(Poll::Pending));
+        drained.set(true);
+        assert_eq!(retirement.poll_complete(), Ok(Poll::Ready(input.len())));
     }
 }
