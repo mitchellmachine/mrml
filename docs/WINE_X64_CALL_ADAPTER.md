@@ -212,6 +212,23 @@ PE resolver refuses both.
 [Microsoft GetCurrentProcessId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocessid) ·
 [Microsoft GetProcessId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessid)
 
+## Synthetic current-thread identity
+
+Win32's `GetCurrentThreadId()` returns the calling thread's identifier as a
+`DWORD`. The one-thread offline fixture accepts a caller-supplied nonzero
+thread ID alongside its process ID. The value belongs to that fixture's
+launch and needs no stdout or process-query token.
+
+The modeled call ignores argument registers, checks the callee stack, and
+returns the configured value in EAX while the fixture is running. The
+fixture refuses calls with an absent ID, an invalid stack, or after exit
+without a modeled return value. The call performs no guest writes and
+emits no result event. The thread ID carries no authority and there is no
+host thread lookup. The test-only PE resolver selects the import. The
+default resolver refuses it.
+
+[Microsoft GetCurrentThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentthreadid)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.

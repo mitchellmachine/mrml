@@ -14,6 +14,7 @@ const COMMAND_LINE: &[u8] = b"GetCommandLineW";
 const ANSI_COMMAND_LINE: &[u8] = b"GetCommandLineA";
 const PROCESS_EXIT_CODE: &[u8] = b"GetExitCodeProcess";
 const CURRENT_PROCESS_ID: &[u8] = b"GetCurrentProcessId";
+const CURRENT_THREAD_ID: &[u8] = b"GetCurrentThreadId";
 const PROCESS_ID: &[u8] = b"GetProcessId";
 const IAT: u32 = DATA_RVA + 0x60;
 const TEXT_RVA: u32 = DATA_RVA + 0x140;
@@ -32,6 +33,7 @@ enum SyntheticConsoleCall {
     AnsiCommandLine,
     ProcessExitCode,
     CurrentProcessId,
+    CurrentThreadId,
     ProcessId,
 }
 
@@ -45,6 +47,7 @@ impl SyntheticConsoleCall {
             Self::AnsiCommandLine => ANSI_COMMAND_LINE,
             Self::ProcessExitCode => PROCESS_EXIT_CODE,
             Self::CurrentProcessId => CURRENT_PROCESS_ID,
+            Self::CurrentThreadId => CURRENT_THREAD_ID,
             Self::ProcessId => PROCESS_ID,
         }
     }
@@ -107,6 +110,9 @@ fn dispatch_slot<'a>(
         }
         FixtureImport::Synthetic(SyntheticConsoleCall::CurrentProcessId) => {
             abi.get_current_process_id(frame, memory)
+        }
+        FixtureImport::Synthetic(SyntheticConsoleCall::CurrentThreadId) => {
+            abi.get_current_thread_id(frame, memory)
         }
         FixtureImport::Synthetic(SyntheticConsoleCall::ProcessId) => {
             abi.get_process_id(frame, memory)
@@ -398,11 +404,13 @@ fn fixture_selects_process_exit_query_from_its_checked_import_slot() {
 }
 
 #[test]
-fn fixture_selects_process_identity_queries_only_through_test_imports() {
+fn fixture_selects_identity_queries_only_through_test_imports() {
     let pid = NonZeroU32::new(0xf123_4567).unwrap();
-    for (operation, needs_token) in [
-        (SyntheticConsoleCall::CurrentProcessId, false),
-        (SyntheticConsoleCall::ProcessId, true),
+    let tid = NonZeroU32::new(0xfedc_ba98).unwrap();
+    for (operation, needs_token, expected) in [
+        (SyntheticConsoleCall::CurrentProcessId, false, pid),
+        (SyntheticConsoleCall::CurrentThreadId, false, tid),
+        (SyntheticConsoleCall::ProcessId, true, pid),
     ] {
         let mut bytes = console_image(MODULE, [b"ExitProcess", operation.name(), b"GetStdHandle"]);
         bytes[TEXT_RAW..TEXT_RAW + 0x200].fill(0);
@@ -416,7 +424,8 @@ fn fixture_selects_process_identity_queries_only_through_test_imports() {
         let mut stack = [0xa5; 128];
         let before = stack;
         let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
-        let mut abi = ConsoleX64::with_process_id(ConsoleFixture::new(None).unwrap(), pid);
+        let mut abi =
+            ConsoleX64::with_process_and_thread_ids(ConsoleFixture::new(None).unwrap(), pid, tid);
         let token = if needs_token {
             abi.grant_current_process_query().unwrap()
         } else {
@@ -433,7 +442,7 @@ fn fixture_selects_process_identity_queries_only_through_test_imports() {
         assert_eq!(
             outcome,
             CallOutcome::Returned {
-                rax: u64::from(pid.get()),
+                rax: u64::from(expected.get()),
                 stdout: None
             }
         );

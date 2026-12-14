@@ -63,6 +63,7 @@ pub enum RefusalReason {
     InvalidModeOutput,
     InvalidExitCodeOutput,
     ProcessIdUnavailable,
+    ThreadIdUnavailable,
     ReservedConsoleParameter,
     InvalidUtf16,
     Fixture(FixtureError),
@@ -274,6 +275,7 @@ pub struct ConsoleX64<'a> {
     ansi_command_line: Option<(GuestSpan, &'a [u8])>,
     stdout: Option<StdoutHandle>,
     process_id: Option<NonZeroU32>,
+    current_thread_id: Option<NonZeroU32>,
     process_query: Option<ProcessQueryHandle>,
     output: ConsoleOutput,
 }
@@ -286,6 +288,7 @@ impl<'a> ConsoleX64<'a> {
             ansi_command_line: None,
             stdout: None,
             process_id: None,
+            current_thread_id: None,
             process_query: None,
             output: ConsoleOutput::Stream,
         }
@@ -296,6 +299,18 @@ impl<'a> ConsoleX64<'a> {
         Self {
             process_id: Some(process_id),
             ..Self::new(console)
+        }
+    }
+
+    /// Starts a one-thread synthetic fixture with caller-supplied identifiers.
+    pub const fn with_process_and_thread_ids(
+        console: ConsoleFixture<'a>,
+        process_id: NonZeroU32,
+        current_thread_id: NonZeroU32,
+    ) -> Self {
+        Self {
+            current_thread_id: Some(current_thread_id),
+            ..Self::with_process_id(console, process_id)
         }
     }
 
@@ -574,6 +589,26 @@ impl<'a> ConsoleX64<'a> {
             .ok_or_else(CallRefusal::invalid_stack)?;
         let id = self.process_id.ok_or(CallRefusal {
             reason: RefusalReason::ProcessIdUnavailable,
+            rax: None,
+        })?;
+        Ok(CallOutcome::Returned {
+            rax: u64::from(id.get()),
+            stdout: None,
+        })
+    }
+
+    /// Returns the configured thread identifier for this running fixture in EAX.
+    pub fn get_current_thread_id(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.require_running()?;
+        memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        let id = self.current_thread_id.ok_or(CallRefusal {
+            reason: RefusalReason::ThreadIdUnavailable,
             rax: None,
         })?;
         Ok(CallOutcome::Returned {

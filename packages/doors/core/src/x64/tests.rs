@@ -1030,3 +1030,67 @@ fn process_id_query_requires_its_own_token_even_when_fixture_ids_match() {
     assert_eq!(abi.get_process_id(query, &view), expected);
     assert_eq!(view.writable, &before);
 }
+
+#[test]
+fn current_thread_id_is_value_only_and_scoped_to_each_running_fixture() {
+    let pid = NonZeroU32::new(7).unwrap();
+    let tid = NonZeroU32::new(u32::MAX).unwrap();
+    let sibling_tid = NonZeroU32::new(11).unwrap();
+    assert!(NonZeroU32::new(0).is_none());
+
+    let mut abi =
+        ConsoleX64::with_process_and_thread_ids(ConsoleFixture::new(None).unwrap(), pid, tid);
+    let sibling = ConsoleX64::with_process_and_thread_ids(
+        ConsoleFixture::new(None).unwrap(),
+        pid,
+        sibling_tid,
+    );
+    let missing = ConsoleX64::with_process_id(ConsoleFixture::new(None).unwrap(), pid);
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let query = CallFrame {
+        rcx: u64::from(sibling_tid.get()),
+        rdx: u64::MAX,
+        r8: u64::MAX,
+        r9: u64::MAX,
+        ..frame()
+    };
+
+    for (fixture, expected) in [(&abi, tid), (&sibling, sibling_tid)] {
+        let outcome = fixture.get_current_thread_id(query, &view).unwrap();
+        assert_eq!(
+            outcome,
+            CallOutcome::Returned {
+                rax: u64::from(expected.get()),
+                stdout: None,
+            }
+        );
+        assert_eq!(outcome.event(), None);
+        assert!(fixture.stdout.is_none());
+        assert!(fixture.process_query.is_none());
+    }
+    assert_eq!(
+        missing.get_current_thread_id(query, &view),
+        Err(CallRefusal {
+            reason: RefusalReason::ThreadIdUnavailable,
+            rax: None,
+        }),
+    );
+    assert_eq!(
+        abi.get_current_thread_id(CallFrame { rsp: 0, ..query }, &view),
+        Err(CallRefusal::invalid_stack()),
+    );
+    let exit = abi
+        .dispatch(ConsoleImport::ExitProcess, frame(), &mut view)
+        .unwrap();
+    assert_eq!(exit.event(), Some(GuestResultEvent::Exit(0)));
+    assert_eq!(
+        abi.get_current_thread_id(query, &view),
+        Err(CallRefusal {
+            reason: RefusalReason::Fixture(FixtureError::Exited),
+            rax: None,
+        }),
+    );
+    assert_eq!(view.writable, &before);
+}
