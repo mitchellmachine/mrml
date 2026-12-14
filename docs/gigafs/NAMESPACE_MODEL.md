@@ -322,6 +322,22 @@ focus on an existing control such as Refresh when there is no candidate.
 The selected directory and stored ID describe the synthetic view and
 focus preference. Authorization remains with the caller.
 
+If a sibling is removed and recreated under the same name in a live
+parent, start a fresh page and keep any saved selections keyed by ID.
+The new row has a new ID. A still-live saved ID may be on another page,
+so its absence from the current rows alone only rules out restoring focus
+on this page. Use the scoped binding lookup when the caller needs to
+check whether the saved ID is still reachable in the selected view.
+An absent result does not disclose any binding outside that view.
+
+For an explicit name check under a known parent, use
+[inspect](../../packages/services/storage/src/directory/gigafs_nested.rs)
+with the exact native name and the saved ID. A live binding at that name
+with a different ID yields StaleObject. A missing name yields NotFound.
+Use lookup by name when the caller intends to discover the current ID,
+and treat that ID as a separate selection. A retired parent requires
+the caller to choose a current view before refreshing its rows.
+
 The example also refreshes multiple selections against the displayed
 page. It batches the saved IDs, then retains each only when the current
 direct binding matches a displayed name, ID and kind. Retained IDs stay
@@ -347,6 +363,14 @@ displayed view. Each row carries its own stable ID. If the Inbox row had
 focus, a refresh may restore focus only to that ID on a current displayed
 row. If only the Archive row is displayed, keep focus on an existing
 control such as Refresh. The shared label does not select the Archive row.
+
+Two different native names in the same parent can also look or sound alike.
+For example, an adapter may present U+00E9 and U+0065 followed by U+0301
+with the same label. Keep both rows and choose distinguishing context
+for the caller even when their parent is the same. Store each row's
+stable ID for selection and focus, and use its exact native name for
+model lookup. A rendered label or formatted path is presentation data
+and may correspond to more than one row.
 
 The [synthetic example](../../packages/services/storage/examples/gigafs_in_memory.rs)
 checks exact-name matches under distinct parents in
