@@ -66,6 +66,7 @@ The standard compiler sysroot supplies core.
 | Windows startup and bounded stdout | Compile Windows Core with Common and build a consumer using those two metadata files. Accept an existing ConsoleCommandLine and ApplicationLaunchLayout alongside a separate optional plan budget and lent buffer. Check both capacity limits, absent grants, zero capacity, and the documented stdout selector. A Windows exit value retains every bit independently of the Linux model. |
 | Linux startup argument tables | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/startup_arguments.rs) against that metadata. It checks table bounds, empty and one-argument shapes, and an aligned multiword prefix. |
 | Linux auxiliary vector | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/auxiliary_vector.rs) against that metadata. It checks explicit termination, counts, and preserved entry ordering. |
+| Composed Linux startup layout | Compile [the fixture](linux/fixtures/startup_layout.rs) against Doors Linux metadata. Both layouts check continuity between the argument and auxiliary blocks, including an interior aligned start. |
 
 These checks type-check data and policy boundaries without starting a guest or
 loading an application. Existing Windows callers can continue to use Core's
@@ -122,6 +123,22 @@ bounds of its owned stack window.
 This composition describes relative ranges and ownership prerequisites. It
 does not perform stack placement or establish guest startup, live wait
 delivery, or teardown evidence.
+
+### Checked startup metadata extent
+
+`StartupMetadataLayout::in_slice` composes the argument prefix and the scalar
+auxiliary vector in one caller-owned slice. The returned ranges use byte
+offsets from the slice's logical origin and exclusive ends. The argument
+count offset must be 16-byte aligned relative to that origin. The helper
+places the auxiliary range directly after the environment null word on an
+eight-byte boundary. It checks the sum with the auxiliary byte length,
+including `AT_NULL`, against the same slice length. Leading and trailing
+unused bytes stay outside the reported extent.
+
+The planner describes the modeled blocks. A future launcher still validates
+actual entry alignment, string backing, the complete auxiliary vector, and
+admission and custody for the exact launch. Process result delivery and
+retirement remain separate owner operations.
 
 ## Installed owner checklist
 

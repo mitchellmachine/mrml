@@ -1,5 +1,6 @@
-//! Relative layout of the argument and environment prefix at x86-64 Linux entry.
+//! Relative layout of x86-64 Linux startup metadata.
 
+use crate::auxiliary::AuxiliaryVector;
 use core::ops::Range;
 
 /// Byte offsets for the count, argument slots, and environment slots.
@@ -59,5 +60,55 @@ impl StartupArgumentTable {
     /// Environment slots. The exclusive end is the offset of their null word.
     pub const fn envp(&self) -> Range<usize> {
         self.argv_null + Self::WORD_BYTES..self.envp_null
+    }
+}
+
+/// Consecutive x86-64 Linux argument tables and modeled auxiliary entries.
+/// All ranges use slice-relative byte offsets and an exclusive end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartupMetadataLayout {
+    arguments: StartupArgumentTable,
+    end: usize,
+}
+
+impl StartupMetadataLayout {
+    /// Describes both blocks within the length of one caller-owned slice.
+    ///
+    /// Offset zero denotes a logically aligned origin. The count word at
+    /// `start` requires 16-byte alignment. The auxiliary vector begins
+    /// immediately after the environment terminator on an eight-byte
+    /// boundary. The caller checks actual entry alignment separately.
+    pub const fn in_slice(
+        window: &[u8],
+        start: usize,
+        argc: usize,
+        envc: usize,
+        auxiliary: &AuxiliaryVector<'_>,
+    ) -> Option<Self> {
+        let Some(arguments) = StartupArgumentTable::in_slice(window, start, argc, envc) else {
+            return None;
+        };
+        let Some(end) = arguments.prefix().end.checked_add(auxiliary.byte_len()) else {
+            return None;
+        };
+        if end > window.len() {
+            return None;
+        }
+        Some(Self { arguments, end })
+    }
+
+    /// The argument and environment layout, including their terminators.
+    pub const fn arguments(&self) -> StartupArgumentTable {
+        self.arguments
+    }
+
+    /// The auxiliary extent, including the final `AT_NULL` entry.
+    pub const fn auxiliary(&self) -> Range<usize> {
+        self.arguments.prefix().end..self.end
+    }
+
+    /// Both blocks, starting at the count word and ending after `AT_NULL`.
+    pub const fn extent(&self) -> Range<usize> {
+        self.arguments.prefix().start..self.end
     }
 }
