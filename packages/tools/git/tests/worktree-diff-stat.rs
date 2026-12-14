@@ -86,7 +86,7 @@ fn staged_numstat_text_fixture(stock: &Path, native: &Path, root: &Path, format:
     fs::write(repo.join("binary-added.bin"), b"\0added").unwrap();
     fs::write(repo.join("binary-edited.bin"), b"\0new").unwrap();
     fs::remove_file(repo.join("binary-removed.bin")).unwrap();
-    fs::write(repo.join("text added.txt"), b"one\ntwo\n").unwrap();
+    fs::write(repo.join("text added.txt"), b"added one\nadded two\n").unwrap();
     fs::write(repo.join("text edited.txt"), b"keep\nnew\nextra\ntail\n").unwrap();
     fs::remove_file(repo.join("text removed.txt")).unwrap();
     git(&["add", "-A"]);
@@ -103,7 +103,22 @@ fn staged_numstat_text_fixture(stock: &Path, native: &Path, root: &Path, format:
     );
     let nul: Vec<_> = expected.iter().map(|&byte| if byte == b'\n' { 0 } else { byte }).collect();
     compare(&["diff", "--cached", "--numstat", "--no-renames", "-z"], &nul);
-    println!("{format}: staged numstat text matched stock Git in five comparisons; checkout unchanged");
+
+    fs::write(repo.join("text renamed.txt"), b"one\ntwo\n").unwrap();
+    git(&["add", "--", "text renamed.txt"]);
+    let exact = ["diff", "--cached", "--numstat", "--find-renames=100%"];
+    let pair = ["diff", "--cached", "--numstat", "--find-renames=100%", "--",
+        "text removed.txt", "text renamed.txt"];
+    let renamed = b"0\t0\ttext removed.txt => text renamed.txt\n";
+    compare(&pair, renamed);
+
+    fs::write(repo.join("text renamed.txt"), b"\0unstaged rename destination").unwrap();
+    compare(&pair, renamed);
+    compare(
+        &exact,
+        b"-\t-\tbinary-added.bin\n-\t-\tbinary-edited.bin\n-\t-\tbinary-removed.bin\n2\t0\ttext added.txt\n2\t1\ttext edited.txt\n0\t0\ttext removed.txt => text renamed.txt\n",
+    );
+    println!("{format}: staged numstat matched stock Git in eight comparisons; checkout unchanged");
 }
 
 fn staged_numstat_nul_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {

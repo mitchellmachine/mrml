@@ -280,7 +280,10 @@ Binary additions, changes and deletions emit `-` in both count fields.
 The comparison uses the selected checkout's HEAD tree and staged blob
 bytes. Later worktree edits do not affect those counts. The bounded
 profile requires an explicit rename mode. Use `--no-renames` for separate
-add and delete records, or `--find-renames=100%` for exact matches.
+add and delete records, or `--find-renames=100%` for exact matches. An exact
+text-file rename emits zero additions and deletions and a Git-style rename
+label. Later edits to the destination do not affect the staged rename or its
+counts.
 Add `-z` for NUL-delimited records, or `--` and literal relative paths to
 select entries. The fixture selector `--staged-numstat-text` checks these
 counts against stock Git for SHA-1 and SHA-256 repositories.
