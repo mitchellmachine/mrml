@@ -261,6 +261,7 @@ mod tests {
         destroy_calls: usize,
         fail_prepare: bool,
         fail_destroy: bool,
+        last_destroyed_guest: Option<u64>,
     }
 
     impl ApplicationMicrovmFactory for Factory {
@@ -282,8 +283,9 @@ mod tests {
             }
         }
 
-        fn destroy(&mut self, _guest: &mut Self::Guest) -> Result<(), Self::Error> {
+        fn destroy(&mut self, guest: &mut Self::Guest) -> Result<(), Self::Error> {
             self.destroy_calls += 1;
+            self.last_destroyed_guest = Some(*guest);
             if self.fail_destroy {
                 Err(FactoryError::Destroy)
             } else {
@@ -424,6 +426,80 @@ mod tests {
         assert_eq!(sibling_retired.endpoint(), sibling_endpoint);
         assert_eq!(sibling.active(), None);
         assert_eq!(sibling.factory().destroy_calls, 1);
+    }
+
+    #[test]
+    fn independent_owners_keep_failed_cleanup_local_in_both_release_orders() {
+        for sibling_first in [true, false] {
+            let selected = spec(3);
+            let mut first = PreparedMicrovmApplicationBackend::new(Factory {
+                fail_destroy: true,
+                ..Factory::default()
+            });
+            let mut sibling = PreparedMicrovmApplicationBackend::new(Factory::default());
+            let mut first_admission =
+                IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 14, 9).unwrap();
+            let mut sibling_admission =
+                IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 14, 9).unwrap();
+            let first_route =
+                route_isolation_application(&mut first_admission, &mut first, selected).unwrap();
+            let sibling_route =
+                route_isolation_application(&mut sibling_admission, &mut sibling, selected).unwrap();
+            let first_endpoint = *first_route.endpoint();
+            let sibling_endpoint = *sibling_route.endpoint();
+            assert_ne!(first_endpoint, sibling_endpoint);
+            *first.active_guest_mut(first_endpoint).unwrap() = 33;
+
+            first_route.retire_in(&mut first_admission).unwrap();
+            assert!(matches!(
+                first.retire_guest(&first_endpoint),
+                Err(ApplicationMicrovmError::Backend(FactoryError::Destroy))
+            ));
+            assert_eq!(first.active(), Some(first_endpoint));
+            assert_eq!(first.factory().last_destroyed_guest, Some(33));
+            assert_eq!(first.factory().destroy_calls, 1);
+            assert_eq!(
+                first.active_guest(first_endpoint),
+                Err(ApplicationMicrovmAccessError::Retiring)
+            );
+            assert!(matches!(
+                sibling.retire_guest(&first_endpoint),
+                Err(ApplicationMicrovmError::WrongEndpoint)
+            ));
+            assert!(sibling_route.is_live_in(&sibling_admission));
+            assert_eq!(sibling.active_guest(sibling_endpoint), Ok(&3));
+
+            let (first_retired, sibling_retired) = if sibling_first {
+                sibling_route.retire_in(&mut sibling_admission).unwrap();
+                let sibling_retired = sibling.retire_guest(&sibling_endpoint).unwrap();
+                assert_eq!(first.active(), Some(first_endpoint));
+                assert_eq!(first.factory().last_destroyed_guest, Some(33));
+                assert_eq!(first.factory().destroy_calls, 1);
+                first.factory_mut().fail_destroy = false;
+                (
+                    first.retire_guest(&first_endpoint).unwrap(),
+                    sibling_retired,
+                )
+            } else {
+                first.factory_mut().fail_destroy = false;
+                let first_retired = first.retire_guest(&first_endpoint).unwrap();
+                assert!(sibling_route.is_live_in(&sibling_admission));
+                assert_eq!(sibling.active_guest(sibling_endpoint), Ok(&3));
+                sibling_route.retire_in(&mut sibling_admission).unwrap();
+                (
+                    first_retired,
+                    sibling.retire_guest(&sibling_endpoint).unwrap(),
+                )
+            };
+            assert_eq!(first_retired.endpoint(), first_endpoint);
+            assert_eq!(sibling_retired.endpoint(), sibling_endpoint);
+            assert_eq!(first.active(), None);
+            assert_eq!(sibling.active(), None);
+            assert_eq!(first.factory().destroy_calls, 2);
+            assert_eq!(first.factory().last_destroyed_guest, Some(33));
+            assert_eq!(sibling.factory().destroy_calls, 1);
+            assert_eq!(sibling.factory().last_destroyed_guest, Some(3));
+        }
     }
 
     #[test]
