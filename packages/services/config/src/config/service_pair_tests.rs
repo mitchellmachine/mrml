@@ -1266,8 +1266,10 @@ mod network_owning_fixture {
 
     use mrml_kernel::{
         Endpoint, FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError,
-        FixedPeerReceipt, LauncherReceiptRoute, PhysAddr, Priority, ReceivedMessage, TaskId,
-        TaskRuntime, arch::x86_64::UserContext,
+        FixedPeerReceipt, LauncherReceiptRoute, PhysAddr, Priority, ReceivedMessage,
+        RestartPolicy, ServiceError, ServiceRegistrationPlan, ServiceSupervisor, TaskId,
+        TaskRuntime, TaskRuntimeError,
+        arch::x86_64::UserContext,
     };
 
     const FIXTURE_CONTROL: ObjectId = ObjectId(0x7a1);
@@ -1280,6 +1282,8 @@ mod network_owning_fixture {
         retained: Option<(FixedPeerDelivery, ReceivedMessage)>,
         launcher: TaskId,
         network: TaskId,
+        supervisor: ServiceSupervisor<1>,
+        pending_service: ServiceRegistrationPlan,
         original: NetworkFixtureReservation<'a, 'p>,
     }
 
@@ -1316,12 +1320,25 @@ mod network_owning_fixture {
             let binding = runtime
                 .install_fixed_peer(launcher, forward, reverse)
                 .unwrap();
+            // The original stopped task may be planned under this supervisor,
+            // but it cannot receive a ServiceId or become runnable yet.
+            let supervisor = ServiceSupervisor::<1>::new();
+            let pending_service = supervisor
+                .plan_registration_in_runtime(
+                    original.image().image().spec().domain(),
+                    network,
+                    RestartPolicy::ONCE_IMMEDIATE,
+                    &runtime,
+                )
+                .unwrap();
             Self {
                 runtime,
                 binding: Some(binding),
                 retained: None,
                 launcher,
                 network,
+                supervisor,
+                pending_service,
                 original,
             }
         }
@@ -1391,6 +1408,51 @@ mod network_owning_fixture {
                 .unwrap();
                 let original = fixture.original.registrations();
                 assert_eq!(fixture.original.activation, selected);
+                let network_object = fixture.original.image().image().spec().domain();
+                assert_eq!(fixture.pending_service.object(), network_object);
+                assert_eq!(fixture.pending_service.task(), fixture.network);
+                assert_eq!(
+                    fixture
+                        .supervisor
+                        .plan_registration_in_runtime(
+                            network_object,
+                            fixture.network,
+                            RestartPolicy::ONCE_IMMEDIATE,
+                            &fixture.runtime,
+                        )
+                        .unwrap(),
+                    fixture.pending_service,
+                );
+                let route = fixture
+                    .runtime
+                    .snapshot_fixed_peer(fixture.binding.as_ref().unwrap())
+                    .unwrap();
+                assert_eq!(route.owner(), fixture.launcher);
+                assert_eq!(
+                    route.directions(),
+                    [
+                        (fixture.launcher, FIXTURE_CONTROL),
+                        (fixture.network, FIXTURE_REPLY),
+                    ],
+                );
+                let refused_plan = fixture
+                    .supervisor
+                    .plan_registration_in_runtime(
+                        network_object,
+                        fixture.network,
+                        RestartPolicy::ONCE_IMMEDIATE,
+                        &fixture.runtime,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    fixture
+                        .supervisor
+                        .commit_registration_with_runtime(refused_plan, &fixture.runtime),
+                    Err(ServiceError::Runtime(
+                        TaskRuntimeError::ConstructionPending,
+                    )),
+                );
+                assert_eq!(fixture.pending_service.task(), fixture.network);
                 assert_eq!(fixture.runtime.current(), None);
                 assert_eq!(
                     fixture.runtime.construction_pending(fixture.network),
