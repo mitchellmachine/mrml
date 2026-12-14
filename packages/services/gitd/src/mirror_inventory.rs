@@ -326,6 +326,38 @@ mod tests {
     }
 
     #[test]
+    fn reports_only_the_secondary_branch_move() {
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let transition = expected(&repository, format);
+            let main = object(format, 0x11);
+            let previous_topic = object(format, 0x22);
+            let candidate_topic = object(format, 0x33);
+            let previous = format!("refs/heads/main {main}\nrefs/heads/topic {previous_topic}\n");
+            let candidate = format!("refs/heads/main {main}\nrefs/heads/topic {candidate_topic}\n");
+            let delta = compare_snapshot_inventories(
+                transition,
+                inventory(transition, 7, &previous, MAIN),
+                inventory(transition, 9, &candidate, MAIN),
+            ).unwrap();
+
+            assert_eq!(delta.previous_head.as_str(), "refs/heads/main");
+            assert_eq!(delta.candidate_head, delta.previous_head);
+            assert_eq!(
+                delta.counts.to_string(),
+                "previous_refs=2 candidate_refs=2 added=0 moved=1 removed=0 unchanged=1",
+            );
+            assert_eq!(
+                delta.changes,
+                [RefDelta {
+                    name: FullRefName::parse("refs/heads/topic").unwrap(),
+                    change: RefChange::Moved { previous: previous_topic, candidate: candidate_topic },
+                }],
+            );
+        }
+    }
+
+    #[test]
     fn refuses_unexpected_repository_format_and_generations() {
         use SnapshotComparisonError::{GenerationMismatch, ScopeMismatch};
         let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
