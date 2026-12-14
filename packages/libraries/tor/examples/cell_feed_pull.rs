@@ -111,6 +111,57 @@ mod tests {
     }
 
     #[test]
+    fn short_reads_charge_only_returned_bytes_against_capacity() {
+        let link = Negotiated::from_initial(&[0, 0, 7, 0, 2, 0, 5]).unwrap();
+        let bytes = cells();
+        let expected = [&bytes[..VARIABLE.len()], &bytes[VARIABLE.len()..]];
+        let mut source = &bytes[..];
+        let mut storage = [0; FIXED_LEN];
+        let mut scratch = [0xa5; FIXED_LEN];
+        let mut feed = CellFeed::new(&link, &mut storage);
+        let mut seen = 0;
+
+        // The first two fills return less than requested. The second
+        // finishes VPADDING and also leaves four NETINFO bytes in the feed.
+        let reads = [
+            (13, 13, 4, &bytes[..4]),
+            (13, 13, 9, &bytes[VARIABLE.len()..13]),
+            (FIXED_LEN, FIXED_LEN - 4, FIXED_LEN - 4, &[][..]),
+        ];
+        for (budget, expected_request, returned, expected_unread) in reads {
+            let requested = budget.min(scratch.len()).min(feed.remaining_capacity());
+            assert_eq!(requested, expected_request);
+            let (fragment, rest) = source.split_at(returned);
+            let output = &mut scratch[..requested];
+            output[..returned].copy_from_slice(fragment);
+            source = rest;
+
+            let mut staged = &output[..returned];
+            assert_eq!(
+                pull_step(&mut feed, &mut staged, |_| unreachable!()),
+                Ok(Progress::Appended(returned))
+            );
+            assert!(staged.is_empty());
+            loop {
+                match pull_step(&mut feed, &mut staged, |cell| {
+                    assert_eq!(cell.encoded, expected[seen]);
+                    seen += 1;
+                })
+                .unwrap()
+                {
+                    Progress::CellDelivered => {}
+                    Progress::NeedInput => break,
+                    Progress::Appended(_) => unreachable!(),
+                }
+            }
+            assert_eq!(feed.unread(), expected_unread);
+            assert_eq!(feed.remaining_capacity(), FIXED_LEN - expected_unread.len());
+        }
+        assert!(source.is_empty());
+        assert_eq!(seen, expected.len());
+    }
+
+    #[test]
     fn draining_a_full_feed_keeps_the_caller_suffix_for_the_next_step() {
         let link = Negotiated::from_initial(&[0, 0, 7, 0, 2, 0, 5]).unwrap();
         let bytes = cells();
