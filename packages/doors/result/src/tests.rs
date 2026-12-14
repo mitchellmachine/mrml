@@ -648,4 +648,51 @@ mod stderr {
         assert_eq!(stderr_bytes, b"note");
         assert_eq!(result.guest_exit_code(), WIDE_EXIT);
     }
+
+    #[test]
+    fn interleaved_stream_one_byte_over_budget_exposes_no_result() {
+        let (first_stdout, remaining_stdout) = ORIGINAL_STDOUT.split_at(8);
+        let stdout_cap = ORIGINAL_STDOUT.len();
+        let stderr_cap = b"note:\r\n".len();
+
+        for (stdout_budget, stderr_budget, refusal_sequence) in
+            [(stdout_cap - 1, stderr_cap, 2), (stdout_cap, stderr_cap - 1, 3)]
+        {
+            let mut instance = Instance::new(stdout_budget);
+            let mut stderr = StderrGrant::new(
+                instance.collector.endpoint(),
+                ConsoleBudget::new(stderr_budget).unwrap(),
+            );
+            instance
+                .record(0, GuestResultEvent::Stdout(first_stdout))
+                .unwrap();
+            assert_eq!(stderr.record(&mut instance, 1, b"note:"), Ok(5));
+
+            let stdout = instance.record(2, GuestResultEvent::Stdout(remaining_stdout));
+            let refused = if refusal_sequence == 2 {
+                stdout
+            } else {
+                stdout.unwrap();
+                let length = instance.collector.stdout_len;
+                assert_eq!(&instance.collector.stdout[..length], ORIGINAL_STDOUT);
+                stderr.record(&mut instance, 3, b"\r\n").map(|_| ())
+            };
+            assert_eq!(refused, Err(ResultRefusal::OutputLimit));
+            assert_eq!(instance.collector.next_sequence, refusal_sequence);
+            assert_eq!(instance.collector.stdout_len, 0);
+            assert!(instance.collector.stdout.iter().all(|&byte| byte == 0));
+            assert_eq!(&stderr.bytes[..stderr.len], b"note:");
+            assert!(stderr.bytes[stderr.len..].iter().all(|&byte| byte == 0));
+
+            assert_eq!(
+                instance.record(refusal_sequence, GuestResultEvent::Exit(WIDE_EXIT)),
+                Err(ResultRefusal::Rejected)
+            );
+            let retired = instance.retire();
+            assert_eq!(
+                stderr.validate(&mut instance, &retired),
+                Err(ResultRefusal::Rejected)
+            );
+        }
+    }
 }
