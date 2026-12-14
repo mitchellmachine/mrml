@@ -826,3 +826,89 @@ fn ansi_command_line_refuses_wrong_byte_ranges_and_substituted_backing() {
     assert_eq!(wrong_stack, before);
     assert_eq!(copied_stack, before);
 }
+
+#[test]
+fn process_query_distinguishes_running_from_exit_259_and_writes_one_dword() {
+    for code in [STILL_ACTIVE, 0x0102_0325] {
+        let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+        let token = abi.grant_current_process_query().unwrap();
+        assert_eq!(abi.grant_current_process_query(), Ok(token));
+        assert_eq!(abi.process_exit_status(token), Ok(None));
+
+        let mut stack = [0xa5; 128];
+        let mut expected = stack;
+        let query = CallFrame {
+            rcx: token,
+            rdx: STACK_BASE + COUNT_SLOT as u64,
+            r8: u64::MAX,
+            r9: u64::MAX,
+            ..frame()
+        };
+        let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+        let result = abi.get_exit_code_process(query, &mut view).unwrap();
+        assert_eq!(result, CallOutcome::Returned { rax: 1, stdout: None });
+        assert_eq!(result.event(), None);
+        expected[COUNT_SLOT..COUNT_SLOT + 4].copy_from_slice(&STILL_ACTIVE.to_le_bytes());
+        assert_eq!(view.writable, &expected);
+
+        let exit = CallFrame { rcx: u64::from(code), ..frame() };
+        let terminal = abi.dispatch(ConsoleImport::ExitProcess, exit, &mut view).unwrap();
+        assert_eq!(terminal.event(), Some(GuestResultEvent::Exit(code)));
+        assert_eq!(abi.process_exit_status(token), Ok(Some(code)));
+        assert_eq!(abi.grant_current_process_query(), Err(FixtureError::Exited));
+        let result = abi.get_exit_code_process(query, &mut view).unwrap();
+        assert_eq!(result, CallOutcome::Returned { rax: 1, stdout: None });
+        assert_eq!(result.event(), None);
+        expected[COUNT_SLOT..COUNT_SLOT + 4].copy_from_slice(&code.to_le_bytes());
+        assert_eq!(stack, expected);
+    }
+}
+
+#[test]
+fn process_query_refuses_unauthorized_tokens_and_invalid_dword_destinations_atomically() {
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut out = [0; 8];
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(Some(&mut out)).unwrap());
+    let stdout_token = stdout(&mut abi, &mut stack);
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, DATA))).unwrap();
+    let query = CallFrame {
+        rcx: stdout_token,
+        rdx: STACK_BASE + COUNT_SLOT as u64,
+        ..frame()
+    };
+    let invalid = CallRefusal::fixture_write_failed(FixtureError::InvalidHandle);
+    assert_eq!(abi.get_exit_code_process(query, &mut view), Err(invalid));
+    assert_eq!(view.writable, &before);
+
+    let token = abi.grant_current_process_query().unwrap();
+    let mut sibling = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let sibling_token = sibling.grant_current_process_query().unwrap();
+    assert_ne!(token, stdout_token);
+    assert_ne!(token, sibling_token);
+    for foreign in [stdout_token, sibling_token, 0, INVALID_HANDLE_VALUE] {
+        assert_eq!(
+            abi.get_exit_code_process(CallFrame { rcx: foreign, ..query }, &mut view),
+            Err(invalid),
+        );
+        assert_eq!(view.writable, &before);
+    }
+    for (address, reason) in [
+        (0, RefusalReason::InvalidExitCodeOutput),
+        (STACK_BASE + 125, RefusalReason::InvalidExitCodeOutput),
+        (DATA_BASE, RefusalReason::InvalidExitCodeOutput),
+        (ENTRY_RSP, RefusalReason::OverlappingOutput),
+    ] {
+        let frame = CallFrame { rcx: token, rdx: address, ..query };
+        assert_eq!(abi.get_exit_code_process(frame, &mut view), Err(CallRefusal::write_failed(reason)));
+        assert_eq!(view.writable, &before);
+    }
+    let invalid_stack = CallFrame { rcx: token, rsp: ENTRY_RSP + 1, ..query };
+    assert_eq!(abi.get_exit_code_process(invalid_stack, &mut view), Err(CallRefusal::invalid_stack()));
+    assert_eq!(
+        abi.dispatch(ConsoleImport::WriteFile, write_frame(token), &mut view),
+        Err(invalid),
+    );
+    assert_eq!(stack, before);
+    assert_eq!(out, [0; 8]);
+}

@@ -163,6 +163,31 @@ result event. The default PE resolver refuses the import.
 [Windows UTF-8 process code page](https://learn.microsoft.com/en-us/windows/apps/design/globalizing/use-utf8-code-page) ·
 [Microsoft GetConsoleOutputCP](https://learn.microsoft.com/en-us/windows/console/getconsoleoutputcp)
 
+## Synthetic GetExitCodeProcess
+
+Windows requires a process handle with `PROCESS_QUERY_INFORMATION` or
+`PROCESS_QUERY_LIMITED_INFORMATION`. A successful call returns a nonzero
+`BOOL` and writes a `DWORD` through `lpExitCode`. A running process yields
+`STILL_ACTIVE` (259). A process that actually exits with 259 yields the
+same number, so the value alone cannot establish termination.
+
+The fixture harness explicitly issues a separate query token for its own
+instance. A stdout token, another instance's token, and the Win32
+pseudohandle value cannot authorize this query. The checked x64 call takes
+the query token in RCX and a four-byte destination in RDX. It verifies
+the writable range and active frame before writing the full little-endian
+value. An invalid handle or ordinary destination refusal returns zero and
+leaves memory untouched.
+
+The fixture retains running state separately from every recorded exit
+code. The harness can query a retained instance after it has recorded
+termination. The observer only reads that synthetic state. The query
+emits no terminal event, consumes no stdout budget, and supplies no
+retirement evidence. The default PE resolver refuses the import.
+
+[Microsoft GetExitCodeProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess) ·
+[Windows process access rights](https://learn.microsoft.com/en-us/windows/win32/procthread/process-security-and-access-rights)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.

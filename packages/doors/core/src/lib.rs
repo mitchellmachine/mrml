@@ -61,9 +61,15 @@ pub enum FixtureStartError {
     Fixture(FixtureError),
 }
 
-// IDs distinguish lifetimes inside this guest-local fixture model. They carry
-// no host authority and are never sent across a capability boundary.
-static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+// Console and process-query tokens share one namespace so they cannot alias.
+// These tokens carry no host authority.
+static NEXT_FIXTURE_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_fixture_handle() -> Result<u64, FixtureError> {
+    NEXT_FIXTURE_HANDLE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| FixtureError::InstanceIdsExhausted)
+}
 
 /// Output-code-page metadata supplied to a synthetic console session.
 #[derive(Clone, Copy)]
@@ -115,9 +121,7 @@ impl<'a> ConsoleFixture<'a> {
         output: Option<&'a mut [u8]>,
         command_line: Option<ConsoleCommandLine>,
     ) -> Result<Self, FixtureError> {
-        let instance_id = NEXT_INSTANCE_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| FixtureError::InstanceIdsExhausted)?;
+        let instance_id = allocate_fixture_handle()?;
         Ok(Self {
             instance_id,
             command_line,

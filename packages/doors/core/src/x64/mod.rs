@@ -6,11 +6,13 @@ use crate::command_line::ProcessAnsiCodePage;
 
 use super::{
     ConsoleFixture, ConsoleImport, FixtureError, GuestResultEvent, MAX_CONSOLE_BYTES, StdoutHandle,
+    allocate_fixture_handle,
 };
 
 const STACK_PREFIX: usize = 8 + 32;
 const STACK_WITH_FIFTH: usize = STACK_PREFIX + 8;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const STILL_ACTIVE: u32 = 259;
 const GUEST_USER_END: u64 = 1 << 47;
 const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
 const ENABLE_WRAP_AT_EOL_OUTPUT: u32 = 0x0002;
@@ -59,6 +61,7 @@ pub enum RefusalReason {
     CommandLineAlreadyBound,
     InvalidCommandLineWindow,
     InvalidModeOutput,
+    InvalidExitCodeOutput,
     ReservedConsoleParameter,
     InvalidUtf16,
     Fixture(FixtureError),
@@ -259,6 +262,9 @@ enum ConsoleOutput {
     ReadableScreenBuffer,
 }
 
+#[derive(Clone, Copy)]
+struct ProcessQueryHandle(u64);
+
 /// Guest-local ABI state for one disposable fixture instance. The raw HANDLE
 /// token can select only the typed handle already issued to this instance.
 pub struct ConsoleX64<'a> {
@@ -266,6 +272,7 @@ pub struct ConsoleX64<'a> {
     command_line: Option<(GuestSpan, &'a [u8])>,
     ansi_command_line: Option<(GuestSpan, &'a [u8])>,
     stdout: Option<StdoutHandle>,
+    process_query: Option<ProcessQueryHandle>,
     output: ConsoleOutput,
 }
 
@@ -276,6 +283,7 @@ impl<'a> ConsoleX64<'a> {
             command_line: None,
             ansi_command_line: None,
             stdout: None,
+            process_query: None,
             output: ConsoleOutput::Stream,
         }
     }
@@ -295,6 +303,19 @@ impl<'a> ConsoleX64<'a> {
             output: ConsoleOutput::ReadableScreenBuffer,
             ..Self::new(console)
         }
+    }
+
+    /// Supplies the local harness with a read-only query token for this fixture.
+    /// The token is independent of stdout and remains usable by the synthetic
+    /// observer after the fixture exits.
+    pub fn grant_current_process_query(&mut self) -> Result<u64, FixtureError> {
+        self.console.require_running()?;
+        if let Some(handle) = self.process_query {
+            return Ok(handle.0);
+        }
+        let handle = ProcessQueryHandle(allocate_fixture_handle()?);
+        self.process_query = Some(handle);
+        Ok(handle.0)
     }
 
     /// The caller selects an already admitted import and captures its callee
@@ -528,6 +549,31 @@ impl<'a> ConsoleX64<'a> {
             rax: span.start,
             stdout: None,
         })
+    }
+
+    /// Observes one synthetic process through the existing local query token.
+    /// A retained fixture may be inspected after ExitProcess by the harness.
+    pub fn get_exit_code_process(
+        &self,
+        frame: CallFrame,
+        memory: &mut ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        let stack = memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        let status = self
+            .process_exit_status(frame.rcx)
+            .map_err(CallRefusal::fixture_write_failed)?;
+        let (_, output) = memory.output_dword(frame.rdx, stack, RefusalReason::InvalidExitCodeOutput)?;
+        memory.writable[output].copy_from_slice(&status.unwrap_or(STILL_ACTIVE).to_le_bytes());
+        Ok(CallOutcome::Returned { rax: 1, stdout: None })
+    }
+
+    fn process_exit_status(&self, token: u64) -> Result<Option<u32>, FixtureError> {
+        self.process_query
+            .filter(|handle| handle.0 == token)
+            .map(|_| self.console.exit_status())
+            .ok_or(FixtureError::InvalidHandle)
     }
 
     fn stdout_handle(&self, token: u64) -> Result<StdoutHandle, CallRefusal> {

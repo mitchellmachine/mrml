@@ -11,6 +11,7 @@ const CONSOLE_MODE: &[u8] = b"GetConsoleMode";
 const CONSOLE_OUTPUT_CP: &[u8] = b"GetConsoleOutputCP";
 const COMMAND_LINE: &[u8] = b"GetCommandLineW";
 const ANSI_COMMAND_LINE: &[u8] = b"GetCommandLineA";
+const PROCESS_EXIT_CODE: &[u8] = b"GetExitCodeProcess";
 const IAT: u32 = DATA_RVA + 0x60;
 const TEXT_RVA: u32 = DATA_RVA + 0x140;
 const UTF16_TEXT: &[u8] = &[0x41, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde];
@@ -26,6 +27,7 @@ enum SyntheticConsoleCall {
     OutputCodePage,
     CommandLine,
     AnsiCommandLine,
+    ProcessExitCode,
 }
 
 impl SyntheticConsoleCall {
@@ -36,6 +38,7 @@ impl SyntheticConsoleCall {
             Self::OutputCodePage => CONSOLE_OUTPUT_CP,
             Self::CommandLine => COMMAND_LINE,
             Self::AnsiCommandLine => ANSI_COMMAND_LINE,
+            Self::ProcessExitCode => PROCESS_EXIT_CODE,
         }
     }
 }
@@ -51,7 +54,7 @@ fn bind_console_fixture(
     operation: SyntheticConsoleCall,
 ) -> Result<[(u32, FixtureImport); IMPORT_COUNT], ConsolePeError> {
     let mut bindings = [None; IMPORT_COUNT];
-    inspect_named_imports::<{ CONSOLE_OUTPUT_CP.len() }>(image, |module, name, slot| {
+    inspect_named_imports::<{ PROCESS_EXIT_CODE.len() }>(image, |module, name, slot| {
         let (index, import) = match resolve_named_import(module, name) {
             Some(import @ ConsoleImport::GetStdHandle) => (0, FixtureImport::Standard(import)),
             Some(import @ ConsoleImport::ExitProcess) => (2, FixtureImport::Standard(import)),
@@ -91,6 +94,9 @@ fn dispatch_slot<'a>(
         }
         FixtureImport::Synthetic(SyntheticConsoleCall::AnsiCommandLine) => {
             abi.get_command_line_a(frame, memory)
+        }
+        FixtureImport::Synthetic(SyntheticConsoleCall::ProcessExitCode) => {
+            abi.get_exit_code_process(frame, memory)
         }
     }
     .unwrap()
@@ -340,4 +346,40 @@ fn fixture_selects_process_ansi_command_line_from_its_checked_import_slot() {
     assert_eq!(outcome, CallOutcome::Returned { rax: INPUT_ADDRESS, stdout: None });
     assert_eq!(outcome.event(), None);
     assert_eq!(stack, before);
+}
+
+#[test]
+fn fixture_selects_process_exit_query_from_its_checked_import_slot() {
+    let mut bytes = console_image(MODULE, [b"ExitProcess", PROCESS_EXIT_CODE, b"GetStdHandle"]);
+    bytes[TEXT_RAW..TEXT_RAW + 0x200].fill(0);
+    assert_eq!(
+        ConsolePePlan::from_bytes(&bytes).err(),
+        Some(ConsolePeError::UnsupportedImport),
+    );
+    let image = PeFileInspection::parse(&bytes, MAX_CONSOLE_PE_BYTES).unwrap();
+    let bindings = bind_console_fixture(&image, SyntheticConsoleCall::ProcessExitCode).unwrap();
+    assert_eq!(bindings.map(|(rva, _)| rva), [IAT + 16, IAT + 8, IAT]);
+
+    let mut stack = [0xa5; 128];
+    let mut expected = stack;
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let handle = abi.grant_current_process_query().unwrap();
+    let code = 0x0102_0325_u32;
+    let exit = CallFrame {
+        rcx: u64::from(code),
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        rsp: STACK_BASE + 8,
+    };
+    let terminal = dispatch_slot(&bindings, IAT, &mut abi, exit, &mut view);
+    assert_eq!(terminal.event(), Some(GuestResultEvent::Exit(code)));
+
+    let query = CallFrame { rcx: handle, rdx: STACK_BASE + COUNT_OFFSET as u64, ..exit };
+    let outcome = dispatch_slot(&bindings, IAT + 8, &mut abi, query, &mut view);
+    assert_eq!(outcome, CallOutcome::Returned { rax: 1, stdout: None });
+    assert_eq!(outcome.event(), None);
+    expected[COUNT_OFFSET..COUNT_OFFSET + 4].copy_from_slice(&code.to_le_bytes());
+    assert_eq!(stack, expected);
 }
