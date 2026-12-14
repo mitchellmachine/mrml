@@ -1177,26 +1177,35 @@ impl Repository {
         {
             return Err(RepositoryError::UnsupportedLayout);
         }
-        let ids = revisions.iter()
-            .map(|revision| ObjectId::parse_for(repo.object_format, revision)
-                .ok_or(RepositoryError::InvalidReference))
-            .collect::<Result<Vector<_>, _>>()?;
+        // Both vectors are bounded by EXACT_OBJECT_BATCH_LIMIT. The requested
+        // order is separate from the metadata slot for each verified full ID.
+        let mut rows = Vector::new();
+        let mut order = Vector::new();
+        for revision in revisions {
+            let id = ObjectId::parse_for(repo.object_format, revision)
+                .ok_or(RepositoryError::InvalidReference)?;
+            let slot = match rows.iter().position(|(known, _)| *known == id) {
+                Some(slot) => slot,
+                None => {
+                    let slot = rows.len();
+                    rows.push((id, None));
+                    slot
+                }
+            };
+            order.push(slot);
+        }
         let read_complete = |path: &str| mrml_runtime::read_directory_complete(path, 4096);
         let names = repo.storage_names_with_reader(true, true, read_complete)?;
         let root = join_path(&repo.git_dir, "objects");
         let mut remaining = 64 * 1024 * 1024;
-        let mut rows = Vector::new();
-        for id in ids {
-            let metadata = if names.0.binary_search_by(|entry| entry.as_bytes().cmp(id.as_bytes())).is_ok() {
-                let object = repo.read_verified_loose_bounded(&root, id, &mut remaining)?;
-                Some((object.kind, object.contents.len()))
-            } else {
-                None
-            };
-            rows.push((id, metadata));
+        for (id, metadata) in &mut rows {
+            if names.0.binary_search_by(|entry| entry.as_bytes().cmp(id.as_bytes())).is_ok() {
+                let object = repo.read_verified_loose_bounded(&root, *id, &mut remaining)?;
+                *metadata = Some((object.kind, object.contents.len()));
+            }
         }
-        // A missing answer requires checking every admitted pack, even if all
-        // requested IDs were found before the final pack.
+        // Require complete pack verification even if all requested IDs were
+        // found before the final pack.
         for &checksum in &names.1 {
             let (objects, _) = repo.verified_named_pack_contents(checksum, &mut remaining)?;
             for (id, metadata) in &mut rows {
@@ -1209,7 +1218,7 @@ impl Repository {
         if repo.storage_names_with_reader(true, true, read_complete)? != names {
             return Err(RepositoryError::CheckpointChanged);
         }
-        Ok(rows)
+        Ok(order.into_iter().map(|slot| rows[slot]).collect())
     }
 
     /// Verify a full local object ID and follow annotated tags to a non-tag.

@@ -2773,7 +2773,8 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
     let tag = id(&["rev-parse", "fixture-tag"]);
     let absent = id(&["hash-object", "unstored.txt"]).to_ascii_uppercase();
     let uppercase = blob.to_ascii_uppercase();
-    let input = format!("{blob}\n{tree}\n{commit}\n{tag}\n{absent}\n{blob}\n{uppercase}\n");
+    let mut input = format!("{blob}\n{tree}\n{commit}\n{tag}\n{absent}\n{blob}\n{uppercase}\n");
+    let mut loose_blob = None;
     let storage = if packed {
         git(&["repack", "-ad"]);
         let pack_dir = primary.join(".git/objects/pack");
@@ -2787,7 +2788,13 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
             let (prefix, suffix) = object.split_at(2);
             assert!(!primary.join(".git/objects").join(prefix).join(suffix).exists());
         }
-        "packed"
+        fs::write(primary.join("new-loose.txt"), b"new loose batch object\n").unwrap();
+        let loose = id(&["hash-object", "-w", "new-loose.txt"]);
+        let (prefix, suffix) = loose.split_at(2);
+        assert!(primary.join(".git/objects").join(prefix).join(suffix).is_file());
+        input.push_str(&format!("{loose}\n{loose}\n{}\n", loose.to_ascii_uppercase()));
+        loose_blob = Some(loose);
+        "packed with loose duplicates"
     } else {
         "loose"
     };
@@ -2807,7 +2814,7 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
     let output = std::str::from_utf8(&expected).unwrap();
     assert!(output.ends_with('\n'));
     let rows: Vec<_> = output.lines().collect();
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), if packed { 10 } else { 7 });
     for (row, (id, kind)) in rows.iter().zip([
         (&blob, "blob"), (&tree, "tree"), (&commit, "commit"), (&tag, "tag")
     ]) {
@@ -2817,8 +2824,13 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
     assert_eq!(rows[4], format!("{absent} missing"));
     assert_eq!(rows[5], rows[0]);
     assert_eq!(rows[6], rows[0]);
+    if let Some(loose) = loose_blob {
+        assert_eq!(rows[7], format!("{loose} blob 23"));
+        assert_eq!(rows[8], rows[7]);
+        assert_eq!(rows[9], rows[7]);
+    }
     assert_eq!(batch(native), expected, "{format}: exact batch stdout");
-    println!("{format}: one {storage} batch-check stock comparison, seven ordered rows; repository contents unchanged");
+    println!("{format}: one {storage} batch-check stock comparison, {} ordered rows; repository contents unchanged", rows.len());
 }
 
 fn exact_tree_nul_fixture(
