@@ -45,3 +45,38 @@ errno, descriptor lookup, or file operation occurs in these fixtures.
 The [positional fixture](fixtures/read_positional_hosted.rs) checks a short
 read near the end, subsequent sequential cursor position, zero counts at
 and beyond EOF, and negative-offset rejection with an untouched buffer.
+
+## Run the hosted I/O example
+
+The [standalone example](fixtures/hosted_io_example.rs) starts a private
+sequential cursor on five input bytes and reads the first three. It makes an
+empty request, then reads one available byte at offset four without moving
+the cursor. Its local sink accepts two bytes from the first read. The next
+sequential read returns the final two bytes, and the following call reports
+EOF. The example checks the admitted bytes and untouched suffixes in private
+buffers and prints only counts.
+
+Build the two provider libraries with the pinned MRML frontend. Use
+mrml build org.mrml.library.doors-common --target windows --release and
+mrml build org.mrml.library.doors-linux --target windows --release on Windows.
+Use the same package IDs with --target linux on Linux. ARTIFACTS is the
+matching target/mrml-native/<host>/release directory. REPLAY is a local
+output path with an .exe suffix on Windows. Use the pinned RUSTC for the
+selected host. Set TARGET to x86_64-pc-windows-gnullvm and LINKER to the
+toolchain's bundled x86_64-w64-mingw32-clang.exe on Windows. On Linux, set
+TARGET to x86_64-unknown-linux-gnu and LINKER to the host's /usr/bin/cc.
+Substitute the paths in the command and run REPLAY with no arguments.
+
+~~~text
+RUSTC --edition 2024 --target TARGET -D warnings -C linker=LINKER -C panic=abort -C opt-level=3 --extern mrml_doors_common=ARTIFACTS/libmrml_doors_common.rlib --extern mrml_doors_linux=ARTIFACTS/libmrml_doors_linux.rlib packages/doors/linux/fixtures/hosted_io_example.rs -o REPLAY
+REPLAY
+~~~
+
+Expected output:
+
+~~~text
+Byte counts (sequential 3, empty 0, positional 1, accepted output 2, resumed 2, EOF 0)
+~~~
+
+The example uses a local scratch sink. The printed counts grant no access to
+an installed stdin or stdout endpoint.
