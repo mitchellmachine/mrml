@@ -34,6 +34,8 @@ const INITIAL_RSP: u64 = STACK_BASE + 88;
 const CALLEE_OFFSET: usize = 8;
 const COUNT_OFFSET: usize = CALLEE_OFFSET + 0x3c;
 const MODE_OFFSET: usize = COUNT_OFFSET + 4;
+const FIRST_WRITE_COUNT_OFFSET: usize = MODE_OFFSET + 4;
+const FIRST_WRITE_LEN: usize = b"MRML PE ".len();
 const TEXT_DATA_ADDRESS: u64 = 0x7100_0000;
 const CONSOLE_TEXT_UTF16: &[u8] = &[0x41, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde];
 const CONSOLE_TEXT_UTF8: &[u8] = "Aé😃".as_bytes();
@@ -46,6 +48,7 @@ const READOUT_COMMAND_LINE: &str =
 enum WriteSample<'a> {
     FixtureBytes(&'a [u8]),
     FixtureBytesWithMode(&'a [u8]),
+    FixtureBytesSplit(&'a [u8]),
     ConsoleText { command_line_readout: bool },
 }
 
@@ -105,11 +108,12 @@ fn replay(
 
     let console_text = matches!(sample, WriteSample::ConsoleText { .. });
     let byte_mode = matches!(sample, WriteSample::FixtureBytesWithMode(_));
+    let split_bytes = matches!(sample, WriteSample::FixtureBytesSplit(_));
     let mut readonly = [0; CONSOLE_TEXT_UTF16.len() + MAX_COMMAND_LINE_UNITS * 2];
     let (data_address, input, payload, count) = match sample {
-        WriteSample::FixtureBytes(bytes) | WriteSample::FixtureBytesWithMode(bytes) => {
-            (IMAGE_DATA_ADDRESS, bytes, bytes, bytes.len())
-        }
+        WriteSample::FixtureBytes(bytes)
+        | WriteSample::FixtureBytesWithMode(bytes)
+        | WriteSample::FixtureBytesSplit(bytes) => (IMAGE_DATA_ADDRESS, bytes, bytes, bytes.len()),
         WriteSample::ConsoleText { command_line_readout } => {
             let end = CONSOLE_TEXT_UTF16.len() + size_of_val(command_line);
             let input = readonly.get_mut(..end).ok_or("command line exceeds fixture backing")?;
@@ -130,6 +134,9 @@ fn replay(
     let mut stack = [0; 128];
     if byte_mode {
         stack[COUNT_OFFSET - 1..MODE_OFFSET + 5].fill(0xa5);
+    }
+    if split_bytes {
+        stack[COUNT_OFFSET - 1..FIRST_WRITE_COUNT_OFFSET + 5].fill(0xa5);
     }
     let initial_stack = stack;
     let mut memory =
@@ -189,7 +196,7 @@ fn replay(
     };
     let code = synthetic_exit_code(&console, expected_program)?;
     let mut abi = match sample {
-        WriteSample::FixtureBytes(_) => ConsoleX64::new(console),
+        WriteSample::FixtureBytes(_) | WriteSample::FixtureBytesSplit(_) => ConsoleX64::new(console),
         WriteSample::FixtureBytesWithMode(_) => ConsoleX64::with_readable_screen_buffer(console),
         WriteSample::ConsoleText { .. } => ConsoleX64::with_readable_screen_buffer(
             console.with_output_code_page(ConsoleOutputCodePage::Utf8),
@@ -291,8 +298,48 @@ fn replay(
         r9: STACK_BASE + COUNT_OFFSET as u64,
         ..base
     };
+    let (sequence, write_frame) = if split_bytes {
+        let first = abi
+            .dispatch(
+                write.operation,
+                CallFrame {
+                    r8: FIRST_WRITE_LEN as u64,
+                    r9: STACK_BASE + FIRST_WRITE_COUNT_OFFSET as u64,
+                    ..write_frame
+                },
+                &mut memory,
+            )
+            .map_err(|error| format!("first WriteFile: {error:?}"))?;
+        if first
+            != (CallOutcome::Returned {
+                rax: 1,
+                stdout: Some(&payload[..FIRST_WRITE_LEN]),
+            })
+        {
+            return Err("first WriteFile did not return the expected stdout fragment".into());
+        }
+        collector
+            .record(
+                &admission,
+                endpoint,
+                0,
+                first.event().ok_or("missing first stdout event")?,
+            )
+            .map_err(|error| format!("first console result: {error:?}"))?;
+
+        let second = CallFrame {
+            rdx: source + FIRST_WRITE_LEN as u64,
+            r8: (count - FIRST_WRITE_LEN) as u64,
+            ..write_frame
+        };
+        (1, second)
+    } else {
+        (0, write_frame)
+    };
     let result = match sample {
-        WriteSample::FixtureBytes(_) | WriteSample::FixtureBytesWithMode(_) => {
+        WriteSample::FixtureBytes(_)
+        | WriteSample::FixtureBytesWithMode(_)
+        | WriteSample::FixtureBytesSplit(_) => {
             abi.dispatch(write.operation, write_frame, &mut memory)
         }
         WriteSample::ConsoleText { .. } => abi.write_console_w(write_frame, &mut memory),
@@ -301,8 +348,17 @@ fn replay(
     if !matches!(result, CallOutcome::Returned { rax: 1, .. }) {
         return Err("fixture write did not return TRUE".into());
     }
+    if split_bytes
+        && result
+            != (CallOutcome::Returned {
+                rax: 1,
+                stdout: Some(&payload[FIRST_WRITE_LEN..]),
+            })
+    {
+        return Err("second WriteFile did not return the expected stdout fragment".into());
+    }
     let event = result.event().ok_or("missing console event")?;
-    let staged = collector.record(&admission, endpoint, 0, event);
+    let staged = collector.record(&admission, endpoint, sequence, event);
     if expected_exit.is_some() {
         staged.map_err(|error| format!("console result: {error:?}"))?;
         let terminal = abi
@@ -319,18 +375,31 @@ fn replay(
             .record(
                 &admission,
                 endpoint,
-                1,
+                sequence + 1,
                 terminal.event().ok_or("missing terminal event")?,
             )
             .map_err(|error| format!("terminal result: {error:?}"))?;
     } else if staged != Err(ResultRefusal::OutputLimit) {
         return Err(format!("expected the planned console limit to refuse the write: {staged:?}"));
     }
-    let written = u32::from_le_bytes(
+    let last_written = u32::from_le_bytes(
         stack[COUNT_OFFSET..COUNT_OFFSET + 4]
             .try_into()
             .map_err(|_| "invalid fixture count slot")?,
     );
+    let written = if split_bytes {
+        let mut expected_stack = initial_stack;
+        expected_stack[FIRST_WRITE_COUNT_OFFSET..FIRST_WRITE_COUNT_OFFSET + 4]
+            .copy_from_slice(&(FIRST_WRITE_LEN as u32).to_le_bytes());
+        expected_stack[COUNT_OFFSET..COUNT_OFFSET + 4]
+            .copy_from_slice(&((count - FIRST_WRITE_LEN) as u32).to_le_bytes());
+        if stack != expected_stack {
+            return Err("split WriteFile counts or preserved stack bytes differ".into());
+        }
+        FIRST_WRITE_LEN as u32 + last_written
+    } else {
+        last_written
+    };
     if (console_text || byte_mode) && stack[MODE_OFFSET..MODE_OFFSET + 4] != [3, 0, 0, 0] {
         return Err("fixture screen buffer mode differs".into());
     }
@@ -375,7 +444,9 @@ fn replay(
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let count_label = match sample {
-        WriteSample::FixtureBytes(_) | WriteSample::FixtureBytesWithMode(_) => "bytes_written",
+        WriteSample::FixtureBytes(_)
+        | WriteSample::FixtureBytesWithMode(_)
+        | WriteSample::FixtureBytesSplit(_) => "bytes_written",
         WriteSample::ConsoleText { .. } => "utf16_units_written",
     };
     println!(
@@ -385,6 +456,11 @@ fn replay(
     );
     if byte_mode {
         println!("console_mode=0x00000003 mode_and_count_slots=exact");
+    }
+    if split_bytes {
+        println!(
+            "write_file_counts={FIRST_WRITE_LEN},{last_written} result_order=stdout@0,stdout@1,exit@2"
+        );
     }
     Ok(())
 }
@@ -516,6 +592,12 @@ fn main() -> Result<(), String> {
     let byte_samples = [
         (ordinary, original, payload.len(), Some(37)),
         (wide, original, payload.len(), Some(0x0102_0325)),
+        (
+            wide,
+            WriteSample::FixtureBytesSplit(payload),
+            payload.len(),
+            Some(0x0102_0325),
+        ),
         (ordinary, original, payload.len() - 1, None),
     ];
     let optional_sample;

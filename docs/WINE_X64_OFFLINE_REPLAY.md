@@ -46,7 +46,15 @@ bytes and the reported write count, then prints the validated bytes as hex
 alongside the exit code. It also checks that the result belongs to the
 same endpoint supplied to the launch plan's route check.
 
-A third control keeps the original 25-byte write and stdout grant but
+The default replay also splits the same PE-backed payload across two
+synchronous WriteFile calls on one synthetic stdout handle. It checks
+the 8-byte first fragment and the 17-byte second fragment separately,
+including both DWORD counts and the surrounding stack bytes. The
+collector receives stdout at sequences 0 and 1, then the full
+0x01020325 exit value at sequence 2. The result contains the original
+25 bytes in order within the original 25-byte budget.
+
+The budget control keeps the original 25-byte write and stdout grant but
 supplies a 24-byte budget through the launch plan. The fixture-local call
 still reports 25 bytes written. The collector refuses the record with
 `OutputLimit`, while the supervisor still holds the original endpoint.
