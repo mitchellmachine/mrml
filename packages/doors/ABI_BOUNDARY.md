@@ -243,6 +243,30 @@ Linux helper. The Linux [write-count fixture](linux/fixtures/write_byte_count.rs
 checks the numeric handoff when compiled to metadata. It opens no sink and
 provides no evidence of a live write.
 
+### Count return and stdout ownership
+
+The installed launch owner must resolve descriptor 1 against the live
+endpoint and retain its writable stdout binding before classifying either
+success below. [WriteByteCount](linux/src/descriptor.rs) carries the signed
+count for the completed operation. The endpoint, sink, budget, and
+delivery authority stay with the owner.
+
+| Qualified hosted control | ABI-facing success and output treatment |
+| --- | --- |
+| Empty request, already at the fixture's budget | Return zero and leave the occupied prefix and remaining budget unchanged. The success contributes no stdout bytes or output event. The hosted fixture supplies this behavior for its in-memory sink. Preserve the owner check on an installed path even for an empty request. [POSIX write](https://pubs.opengroup.org/onlinepubs/9799919799/functions/write.html) |
+| Four requested bytes, two accepted after a three-byte prefix | Return two after the append succeeds. The occupied prefix advances to five and the only new output is the accepted two-byte slice. The owner authenticates delivery of those bytes separately for the same launch. |
+
+The [hosted test](linux/fixtures/write_progress_hosted.rs) checks both
+controls in that order, including the untouched suffix and the unchanged
+buffer after the empty operation. Its numeric result leaves failure
+classification, including a nonempty request with zero accepted bytes, to
+the sink owner. The current [Windows result collector](result/src/lib.rs#L120)
+uses authenticated source metadata and rejects empty stdout records. An
+installed Linux adapter still needs an owner-provided endpoint-bound sink
+and authenticated ingress before it can deliver output. Closing ingress
+and confirming exact launch retirement remain separate gates for
+publication. [Launcher result ownership](../../docs/platform/LAUNCHER_APPLICATION_RESULT_OWNER.md)
+
 ### First-console admission evidence
 
 For the single-write fixture, record the exact expected output bytes and
