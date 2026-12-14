@@ -625,6 +625,77 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn delivers_two_results_in_order_on_one_consumer_slot() {
+        use crate::RetirementStatus;
+        use core::num::NonZeroU16;
+
+        let request = Connect {
+            destination: Destination::new("offline.example", NonZeroU16::MIN).unwrap(),
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 5,
+        };
+        let slot = ConsumerSlot::new(request.destination, request.isolation);
+        let now = Cell::new(1);
+        let drain_error = Cell::new(false);
+        let mailboxes = [Cell::new(None), Cell::new(None)];
+        let fences = [Cell::new(0), Cell::new(0)];
+        let drains = [Cell::new(0), Cell::new(0)];
+        let begin = |index: usize, request, body: &[u8; 4]| {
+            let mut stream = slot
+                .connect(request, |request| {
+                    Ok(FixtureOwner {
+                        owner_scope: None,
+                        request,
+                        now: &now,
+                        connected: false,
+                        fenced: false,
+                        reply: Reply::Echo(&mailboxes[index]),
+                        fence_calls: &fences[index],
+                        drain_error: &drain_error,
+                        drain_calls: &drains[index],
+                    })
+                })
+                .unwrap();
+            assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+            assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+            assert_eq!(stream.poll_write(body), Ok(Poll::Ready(body.len())));
+            let mut response = [0; 4];
+            assert_eq!(stream.poll_read(&mut response), Ok(Poll::Ready(body.len())));
+            let mut pending = stream.retire_with(Ok::<_, ()>(response));
+            assert_eq!(pending.status(), RetirementStatus::Pending);
+            assert_eq!(pending.poll_complete(), Ok(Poll::Pending));
+            assert_eq!(pending.status(), RetirementStatus::Pending);
+            pending
+        };
+
+        let mut first = begin(0, request, b"one!");
+        let second_request = Connect {
+            deadline: 8,
+            ..request
+        };
+        assert!(matches!(
+            slot.connect::<FixtureOwner<'_>>(second_request, |_| {
+                panic!("the second request must not allocate before first drain")
+            }),
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(first.poll_complete(), Ok(Poll::Ready(Ok(*b"one!"))));
+        assert_eq!(first.status(), RetirementStatus::Delivered);
+
+        let mut second = begin(1, second_request, b"two!");
+        assert_eq!(first.status(), RetirementStatus::Delivered);
+        assert_eq!(first.poll_complete(), Err(Error::Cancelled));
+        assert_eq!(second.status(), RetirementStatus::Pending);
+        assert_eq!((drains[0].get(), drains[1].get()), (2, 1));
+
+        assert_eq!(second.poll_complete(), Ok(Poll::Ready(Ok(*b"two!"))));
+        assert_eq!(second.status(), RetirementStatus::Delivered);
+        assert_eq!(second.poll_complete(), Err(Error::Cancelled));
+        assert_eq!((fences[0].get(), fences[1].get()), (1, 1));
+        assert_eq!((drains[0].get(), drains[1].get()), (2, 2));
+    }
+
+    #[test]
     fn failed_or_abandoned_retirement_discards_the_application_result() {
         use crate::RetirementStatus;
         use core::num::{NonZeroU16, NonZeroU64};
