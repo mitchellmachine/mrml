@@ -498,6 +498,10 @@ pub(crate) fn connected_body(body: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[path = "stream_lifecycle.rs"]
+mod lifecycle;
+
+#[cfg(test)]
 mod opening_tests {
     use super::*;
     use crate::ConsumerSlot;
