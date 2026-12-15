@@ -4112,7 +4112,7 @@ fn exact_object_fixture(
 }
 
 fn ordered_directory_pair_fixture(
-    stock: &Path, native: &Path, root: &Path, format: &str, late_format_only: bool,
+    stock: &Path, native: &Path, root: &Path, format: &str, mode: &str,
 ) {
     let scope = root.join(format);
     let primary = scope.join("primary checkout");
@@ -4143,7 +4143,7 @@ fn ordered_directory_pair_fixture(
     let always_absolute = "--absolute-git-dir";
     let relative = "--path-format=relative";
     let absolute = "--path-format=absolute";
-    if late_format_only {
+    if mode == "--rev-parse-linked-private-before-format" {
         let before = ref_inventory_snapshot(&scope);
         let cwd = linked_nested.to_str().unwrap();
         let default_private = checked(run(stock, &primary, &scope, &["-C", cwd, "rev-parse", private]));
@@ -4160,6 +4160,27 @@ fn ordered_directory_pair_fixture(
         }
         assert_eq!(ref_inventory_snapshot(&scope), before);
         println!("{format}: 1 linked private-before-format stock comparison; metadata unchanged");
+        return;
+    }
+
+    if mode == "--rev-parse-linked-private-relative-common-absolute" {
+        let before = ref_inventory_snapshot(&scope);
+        let cwd = linked_nested.to_str().unwrap();
+        let mut expected = checked(run(stock, &primary, &scope, &["-C", cwd, "rev-parse", relative, private]));
+        assert_eq!(expected, b"../../primary checkout/.git/worktrees/linked-checkout\n");
+        let common = checked(run(stock, &primary, &scope, &["-C", cwd, "rev-parse", absolute, both]));
+        let common_path = std::str::from_utf8(&common).unwrap().strip_suffix('\n').unwrap();
+        assert!(Path::new(common_path).is_absolute());
+        expected.extend_from_slice(&common);
+        let args = ["-C", cwd, "rev-parse", relative, private, absolute, both];
+        for binary in [stock, native] {
+            let result = run(binary, &primary, &scope, &args);
+            assert_eq!(result.status.code(), Some(0), "{format} {args:?}: {result:?}");
+            assert!(result.stderr.is_empty(), "{format} {args:?}: {result:?}");
+            assert_eq!(result.stdout, expected, "{format} {args:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 1 linked private-relative then common-absolute stock comparison; metadata unchanged");
         return;
     }
 
@@ -4384,14 +4405,18 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--rev-parse-directory-pair" | "--rev-parse-linked-private-before-format"))
+        && matches!(mode.to_str(), Some(
+            "--rev-parse-directory-pair"
+            | "--rev-parse-linked-private-before-format"
+            | "--rev-parse-linked-private-relative-common-absolute"
+        ))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             ordered_directory_pair_fixture(
-                stock, native, root, format, mode == "--rev-parse-linked-private-before-format",
+                stock, native, root, format, mode.to_str().unwrap(),
             );
         }
         return;
