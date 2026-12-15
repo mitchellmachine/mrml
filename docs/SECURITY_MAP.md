@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 72b12d9fce23c84822013781efd53b876271ba7d (committed 2026-12-15T04:05:35-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision a6a80148bba0b15e2fad9b026fc50453c264d17d (committed 2026-12-15T04:24:13-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
