@@ -176,6 +176,18 @@ owner handoff and runtime evidence. Declare a separate
 [Network lease dependency](../../packages/libraries/network-lease/mrml.toml)
 if the embedding names `CircuitScope` directly.
 
+At signed source
+[`b92f815a`](https://github.com/mitchellmachine/mrml/commit/b92f815af4193d6b5649f22359785344a6ace0d5),
+a standalone generic `no_std` consumer type-checked three public observations
+for `x86_64-unknown-none` using unchanged Tor and Network lease compile inputs.
+The compile-only check covered
+[`ConsumerSlot::status`](https://github.com/mitchellmachine/mrml/blob/b92f815af4193d6b5649f22359785344a6ace0d5/packages/libraries/tor/src/consumer.rs#L38),
+[`OutboundStream::observation`](https://github.com/mitchellmachine/mrml/blob/b92f815af4193d6b5649f22359785344a6ace0d5/packages/libraries/tor/src/stream.rs#L377),
+and [`RetiringStream::status`](https://github.com/mitchellmachine/mrml/blob/b92f815af4193d6b5649f22359785344a6ace0d5/packages/libraries/tor/src/stream.rs#L314).
+The generic functions remained uninstantiated. Executable linking, live
+circuits and the installed runtime were outside this check. Installed use
+still requires an authenticated transport-owner handoff.
+
 For a caller-owned input buffer, follow the
 [portable receive loop](TOR_PORTABLE_RECEIVE_LOOP.md)
 from the initial VERSIONS offer to borrowed negotiated cells. The framing

@@ -181,6 +181,34 @@ in both cases. Pass `src/windows_only.rs` as `INPUT` to inspect the child
 separately. Enabled module and external crate loading remain outside source
 inspection.
 
+### Count grouped imports in a library file
+
+Source inspection counts each accepted import leaf as one item. A grouped
+`use` can add several items, and the leaves share the driver's 64-item
+limit with other declarations.
+
+Save this as `library.rs`.
+
+```rust
+pub struct Reading;
+pub const BASE: u8 = 1;
+
+pub use self::{Reading as Sample, BASE as DEFAULT};
+```
+
+```text
+mrml-rustc --inspect-source library.rs --target-os linux --features
+```
+
+The source-derived expected output is `parsed 4 active source items`. The two declarations
+and two import leaves each contribute one item. `Sample` binds both the
+type and the unit constructor through a single leaf. See
+[Single-module imports](#single-module-imports) for the supported paths
+and re-export rules.
+
+The count describes the parser's item table for this file. Workspace
+dependency resolution and library qualification require their own checks.
+
 ### Read diagnostic locations
 
 Source inspection displays parse errors with a source location as
