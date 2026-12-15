@@ -236,6 +236,26 @@ keeps the fetch unpublished until the return and drain checks finish.
    next result belongs to that exchange and its own drain. Keep the fetch
    unavailable while fresh authority is absent.
 
+#### When the owner stops before the reply exists
+
+In the in-memory owner fixture, the caller has written `request` and a read is
+still pending. The owner begins retirement, and the next read returns
+`Error::Cancelled` without writing application bytes. The caller has no
+completed response to pass to `retire_with`; report the failure and retain the
+original stream for `poll_retire`. The Rust caller can keep the distinction
+explicit:
+
+    match stream.poll_read(&mut scratch) {
+        Ok(Poll::Pending) => { /* Wait for a read event. */ }
+        Ok(Poll::Ready(count)) => { /* Handle the bytes or clean EOF. */ }
+        Err(error) => { /* Report error and schedule poll_retire on stream. */ }
+    }
+
+Keep driving retirement on owner progress, including after the request
+deadline. Completion for a different circuit leaves this drain pending. Only
+the original owner's authenticated confirmation releases its reservation;
+any successor follows the fresh-admission flow above.
+
 ## Verification and roadmap
 
 The initial typed CLI milestone covers Ethernet enumerate/enable/DHCP/static/DNS/
