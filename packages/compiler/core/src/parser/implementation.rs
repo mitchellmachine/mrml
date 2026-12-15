@@ -4272,6 +4272,7 @@ pub enum ParseErrorKind {
     DuplicateCloneImplementation,
     UnsupportedDeriveExpansion,
     InvalidConfigurationPredicate,
+    ExpectedConfigurationPredicateSeparator,
     ExpectedFeatureString,
     UnsupportedConfigurationPredicate,
     ConfigurationTargetRequired,
@@ -7535,7 +7536,10 @@ impl<'source> Parser<'source> {
                         enabled || value
                     };
                     if self.take_text(",")?.is_none() {
-                        self.expect_kind(TokenKind::CloseParen, invalid)?;
+                        self.expect_kind(
+                            TokenKind::CloseParen,
+                            ParseErrorKind::ExpectedConfigurationPredicateSeparator,
+                        )?;
                         break;
                     }
                 }

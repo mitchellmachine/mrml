@@ -50,6 +50,60 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_nested_cfg_predicate_separators() {
+        let inspect = |source: &str| {
+            Parser::new(source).inspect_module_item_count::<1, 0>(
+                crate::TargetLayout::X86_64,
+                SourceFeatures::new(&[]).unwrap(),
+            )
+        };
+        let header = "// caf\u{e9}\r\n/* \u{3bb} */ ";
+        for (prefix, tail, token) in [
+            (
+                "#[cfg(all(any(false, true) ",
+                "not(false)))] fn selected() {}",
+                "not",
+            ),
+            (
+                "#[cfg_attr(all(), cfg_attr(any(false ",
+                "true), cfg(all())))] fn selected() {}",
+                "true",
+            ),
+            ("#[cfg(all(any(false, true) ", "] fn selected() {}", "]"),
+            ("#[cfg(any(all(), false", "", ""),
+        ] {
+            let source = [header, prefix, tail].concat();
+            let start = header.len() + prefix.len();
+            let error = inspect(&source).unwrap_err();
+            assert_eq!(
+                error.kind,
+                ParseErrorKind::ExpectedConfigurationPredicateSeparator,
+            );
+            assert_eq!(
+                error.span,
+                Span {
+                    start,
+                    end: start + token.len(),
+                },
+            );
+            assert_eq!(&source[error.span.start..error.span.end], token);
+            let diagnostic = crate::CompileError {
+                kind: crate::CompileErrorKind::Parse(error.kind),
+                span: Some(error.span),
+            };
+            assert_eq!(
+                diagnostic.message(),
+                "expected a comma or closing parenthesis after the configuration predicate",
+            );
+        }
+
+        assert_eq!(
+            inspect("#[cfg(all(any(false, true,), not(false),))] fn selected() {}").unwrap(),
+            1,
+        );
+    }
+
+    #[test]
     fn feature_inspection_preserves_refusal_and_operand_spans() {
         let absent = "// caf\u{e9}\r\n/* \u{3bb} */ #[cfg(feature = \"trace\")] fn tracing() {}";
         let error = Parser::new(absent)

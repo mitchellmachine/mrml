@@ -476,6 +476,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedDeriveExpansion) => {
                 "derive expansion requires the pinned Rust compiler"
             }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedConfigurationPredicateSeparator) => {
+                "expected a comma or closing parenthesis after the configuration predicate"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedFeatureString) => {
                 "expected a Rust string literal after feature ="
             }
