@@ -209,6 +209,30 @@ and re-export rules.
 The count describes the parser's item table for this file. Workspace
 dependency resolution and library qualification require their own checks.
 
+### Compare feature-gated fields
+
+A feature can change which fields are present while the struct remains one
+top-level item. Save this as `options.rs`.
+
+```rust
+pub struct Options {
+    pub enabled: bool,
+    #[cfg(feature = "trace")]
+    pub trace: bool,
+}
+```
+
+```text
+mrml-rustc --inspect-source options.rs --target-os linux --features
+mrml-rustc --inspect-source options.rs --target-os linux --features trace
+```
+
+Both commands are expected to print `parsed 1 active source items`. The CLI
+reports the item count. For the selected fields, parse with
+`Parser::parse_module_with_features`, find the `Item::Struct` in
+`Module::items()`, and call `fields()` on its declaration. The empty
+feature set keeps `enabled`. Supplying `trace` keeps `enabled` and `trace`.
+
 ### Read diagnostic locations
 
 Source inspection displays parse errors with a source location as

@@ -120,6 +120,44 @@ mod tests {
     }
 
     #[test]
+    fn reverse_pan_returns_to_the_focused_labels_last_text_page() {
+        let desktop = Desktop::new(960, 520).unwrap();
+        let view = desktop.public_snapshot(None);
+        assert_eq!(view.focus(), mrml_desktop::Control::OpenTerminal);
+        let full_page = [3, 37, 30, 30, 21, 29, 0, 11, 21, 9, 37, 14, 17, 25];
+        let short_page = [0, 11, 21, 9, 37, 14, 17, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (width, last_page, neighbor, expected_cells) in [
+            (14, "button focused", "Task manager b", full_page.as_slice()),
+            (20, " focused", "Task manager button", short_page.as_slice()),
+        ] {
+            let mut display = Braille::new(width).unwrap();
+            display.update(view, 1);
+            let mut presented = Vec::new();
+            for (command, expected_text) in [
+                ("pan next", last_page),
+                ("pan next", neighbor),
+                ("pan prev", last_page),
+            ] {
+                review_cells(
+                    command,
+                    &mut display,
+                    view,
+                    1,
+                    |cells| {
+                        presented.clear();
+                        presented.extend_from_slice(cells);
+                        Ok(())
+                    },
+                    None::<fn(&str) -> Result<()>>,
+                )
+                .unwrap();
+                assert_eq!(display.description(view), expected_text);
+            }
+            assert_eq!(presented.as_slice(), expected_cells);
+        }
+    }
+
+    #[test]
     fn revealing_the_terminal_keeps_the_focused_button_page() {
         use mrml_desktop::Control;
 
