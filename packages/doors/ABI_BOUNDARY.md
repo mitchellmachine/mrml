@@ -358,6 +358,21 @@ supplies inode and stream-position values, and controls record delivery.
 [Linux v6.12 directory record](https://github.com/torvalds/linux/blob/v6.12/include/linux/dirent.h) ·
 [Linux v6.12 record sizing](https://github.com/torvalds/linux/blob/v6.12/fs/readdir.c)
 
+[`write_record`](linux/src/dirent.rs) writes one little-endian record into
+a caller-owned byte slice after checking capacity for the complete padded
+record. Supply the validated name, inode, entry type and opaque stream
+position. It initializes the terminator and padding, preserves the unused
+suffix, and returns the byte count. The caller retains directory admission,
+name policy and stream position.
+
+The [hosted record-listing fixture](linux/fixtures/dirent64_listing_hosted.rs)
+uses `DirectoryListing::read_page` with a byte destination. A caller-owned
+provider writes one admitted row per call. The listing advances only after
+a complete record is written, so a short destination can retry the same
+continuation. This fixture uses fabricated rows and stream positions. An
+installed directory owner would still have to supply the admitted rows
+and their guest-visible positions.
+
 ### First-console admission evidence
 
 For the single-write fixture, record the exact expected output bytes and

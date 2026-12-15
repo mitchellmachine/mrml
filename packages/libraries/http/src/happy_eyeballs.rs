@@ -1441,6 +1441,45 @@ mod tests {
     }
 
     #[test]
+    fn implicit_https_alias_uses_the_prefixed_canonical_owner() {
+        use crate::dns::{reply_from_answers, reply_from_cname_and_answer};
+
+        let origin = Url::parse("https://origin.example:8443/").unwrap();
+        let origin_name = DnsName::parse(&origin.host).unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        // The final question is the AliasMode target, with its labels as published.
+        let alias = DnsQuestion::new("_7443._https.alias.example", RecordType::Https).unwrap();
+        let canonical = DnsName::parse("_8444._https.edge.example").unwrap();
+        let reply = reply_from_cname_and_answer(
+            &alias,
+            &canonical,
+            b"\0\x01\0\0\x03\0\x02\x24\xe3",
+        );
+        assert_eq!(reply.canonical_name(), &canonical);
+
+        let mut plan = Plan::new(origin_name, true, None).unwrap();
+        plan.https_answer(&origin, &lookup, &alias, &reply, Duration::ZERO, |_| {
+            panic!("one service needs no shuffle")
+        })
+        .unwrap();
+        assert_eq!(plan.targets.len(), 2);
+        assert_eq!(plan.targets[1].name, canonical);
+        assert!(plan.next(Duration::ZERO, |_| None, |_| true).is_none());
+
+        let address = DnsQuestion::at_name(canonical, RecordType::Aaaa);
+        let ip: Ipv6Addr = "2001:db8::42".parse().unwrap();
+        let reply = reply_from_answers(&address, &[&ip.octets()]);
+        let received = Duration::from_millis(8);
+        plan.addresses(1, address.record_type(), Ok(reply), received).unwrap();
+        let selected = plan.next(received, |_| None, |_| true).unwrap();
+        let service = &plan.services[selected.service];
+        assert_eq!(service.target, 1);
+        assert_eq!(service.priority, 1);
+        assert_eq!(selected.endpoint, SocketAddr::new(ip.into(), 9443));
+        assert_eq!(origin.authority(), Text::from("origin.example:8443"));
+    }
+
+    #[test]
     fn empty_preferred_family_reply_releases_ipv4_before_resolution_delay() {
         use crate::dns::reply_from_answers;
 

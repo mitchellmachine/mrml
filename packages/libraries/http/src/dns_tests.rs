@@ -31,6 +31,22 @@ pub(crate) fn reply_from_answers(question: &DnsQuestion, records: &[&[u8]]) -> D
     DnsReply::parse(question, wire_reply_from_answers(question, records)).unwrap()
 }
 
+pub(crate) fn reply_from_cname_and_answer(
+    question: &DnsQuestion,
+    canonical: &DnsName,
+    record: &[u8],
+) -> DnsReply {
+    let mut packet = response(question, 0x8180, [2, 0, 0]);
+    add_rr(&mut packet, &[0xc0, 12], CNAME, canonical.wire());
+    add_rr(
+        &mut packet,
+        canonical.wire(),
+        question.record_type() as u16,
+        record,
+    );
+    DnsReply::parse(question, packet).unwrap()
+}
+
 pub(super) fn wire_reply_from_answers(question: &DnsQuestion, records: &[&[u8]]) -> Vector<u8> {
     let answer_count = u8::try_from(records.len()).unwrap();
     let mut packet = response(question, 0x8180, [answer_count, 0, 0]);

@@ -55,3 +55,43 @@ impl Dirent64Layout {
         self.record_len
     }
 }
+
+/// A record that cannot be written to the caller's destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Dirent64WriteError {
+    /// The supplied name length cannot be represented in this layout.
+    NameLength,
+    /// The complete padded record does not fit in the destination.
+    DestinationTooShort,
+}
+
+/// Writes one little-endian x86-64 `linux_dirent64` into caller-owned memory.
+///
+/// Supply an already validated name without its terminator and the caller's
+/// inode, opaque stream position, and type. A successful write returns the
+/// full record length, including the NUL and zeroed padding. It preserves
+/// the unused destination suffix. An error leaves the destination unchanged.
+pub fn write_record(
+    destination: &mut [u8],
+    inode: u64,
+    stream_position: i64,
+    file_type: u8,
+    name: &[u8],
+) -> Result<usize, Dirent64WriteError> {
+    let layout = Dirent64Layout::for_name_len(name.len()).ok_or(Dirent64WriteError::NameLength)?;
+    let record_len = usize::from(layout.record_len());
+    let record = destination
+        .get_mut(..record_len)
+        .ok_or(Dirent64WriteError::DestinationTooShort)?;
+
+    record[Dirent64Layout::INODE_OFFSET..Dirent64Layout::STREAM_POSITION_OFFSET]
+        .copy_from_slice(&inode.to_le_bytes());
+    record[Dirent64Layout::STREAM_POSITION_OFFSET..Dirent64Layout::RECORD_LENGTH_OFFSET]
+        .copy_from_slice(&stream_position.to_le_bytes());
+    record[Dirent64Layout::RECORD_LENGTH_OFFSET..Dirent64Layout::FILE_TYPE_OFFSET]
+        .copy_from_slice(&layout.record_len().to_le_bytes());
+    record[Dirent64Layout::FILE_TYPE_OFFSET] = file_type;
+    record[layout.name_range()].copy_from_slice(name);
+    record[layout.terminator_offset()..].fill(0);
+    Ok(record_len)
+}
