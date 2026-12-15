@@ -1,0 +1,150 @@
+//! A caller reads the original command line, path, and environment of each session.
+
+#![forbid(unsafe_code)]
+
+use mrml_windows_compat::{
+    command_line::CommandLineRead,
+    current_directory::DirectoryRead,
+    hosted_startup::{EnvironmentNameError, EnvironmentValueRead, MAX_ENVIRONMENT_UNITS},
+    startup_session::StartupSession,
+};
+
+const GUARD: u16 = 0xffff;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+fn check_command(session: &StartupSession<'_>, original: &[u16], args: &[&[u16]]) {
+    let command_line = session.process().command_line().unwrap();
+    let length = original.len();
+    let mut destination = [GUARD; 32];
+
+    assert_eq!(command_line.raw_units(), original);
+    assert!(command_line.args().eq(args.iter().copied()));
+    assert_eq!(
+        command_line.read_into(&mut []),
+        CommandLineRead::Required(length as u32)
+    );
+    assert_eq!(
+        command_line.read_into(&mut destination[..length - 1]),
+        CommandLineRead::Required(length as u32)
+    );
+    assert_eq!(destination, [GUARD; 32]);
+    assert_eq!(
+        command_line.read_into(&mut destination[..length]),
+        CommandLineRead::Written(length as u32 - 1)
+    );
+    assert_eq!(&destination[..length], original);
+    assert!(destination[length..].iter().all(|&unit| unit == GUARD));
+}
+
+fn check_directory(session: &StartupSession<'_>, expected: &[u16]) {
+    let directory = session.current_directory();
+    let length = expected.len();
+    let mut destination = [GUARD; 8];
+    assert_eq!(
+        directory.read_into(&mut destination[..length - 1]),
+        DirectoryRead::Required(length as u32)
+    );
+    assert_eq!(destination, [GUARD; 8]);
+    assert_eq!(
+        directory.read_into(&mut destination),
+        DirectoryRead::Written(length as u32 - 1)
+    );
+    assert_eq!(&destination[..length], expected);
+    assert!(destination[length..].iter().all(|&unit| unit == GUARD));
+}
+
+fn check_wide_environment(first: &StartupSession<'_>, peer: &StartupSession<'_>) {
+    let first = first.environment();
+    let peer = peer.environment();
+    let name = wide("mOdE\0");
+    let mut destination = [GUARD; 4];
+    let mut overlong = [u16::from(b'A'); MAX_ENVIRONMENT_UNITS - 1];
+    *overlong.last_mut().unwrap() = 0;
+
+    assert_eq!(
+        first.read_wide_value_into(&overlong, &mut destination),
+        Err(EnvironmentNameError::TooLong)
+    );
+    assert_eq!(
+        first.read_wide_value_into(&name[..name.len() - 1], &mut destination),
+        Err(EnvironmentNameError::MissingTerminator)
+    );
+    for unsupported in [&[0][..], &[0x00e9, 0], &[77, 0, 79, 0]] {
+        assert_eq!(
+            first.read_wide_value_into(unsupported, &mut destination),
+            Err(EnvironmentNameError::UnsupportedName)
+        );
+    }
+    assert_eq!(destination, [GUARD; 4]);
+
+    assert_eq!(
+        first.read_wide_value_into(&name, &mut destination[..2]),
+        Ok(EnvironmentValueRead::Required(3))
+    );
+    assert_eq!(destination, [GUARD; 4]);
+    assert_eq!(
+        first.read_wide_value_into(&name, &mut destination[..3]),
+        Ok(EnvironmentValueRead::Written(2))
+    );
+    assert_eq!(destination, [0xd83d, 0xde42, 0, GUARD]);
+    assert_eq!(
+        peer.read_wide_value_into(&name, &mut destination),
+        Ok(EnvironmentValueRead::Written(2))
+    );
+    assert_eq!(destination, [79, 75, 0, GUARD]);
+
+    let empty = wide("eMpTy\0");
+    assert_eq!(
+        peer.read_wide_value_into(&empty, &mut destination),
+        Ok(EnvironmentValueRead::Missing)
+    );
+    assert_eq!(destination, [79, 75, 0, GUARD]);
+    assert_eq!(
+        first.read_wide_value_into(&empty, &mut destination[..1]),
+        Ok(EnvironmentValueRead::Written(0))
+    );
+    assert_eq!(destination, [0, 75, 0, GUARD]);
+}
+
+fn main() {
+    let first_command = wide("A  \"\" \"\u{1f642}\" \0");
+    let peer_command = wide("B \"\u{e9}\"\0");
+    let first = StartupSession::start(
+        &first_command,
+        &wide("EMPTY=\0Mode=\u{1f642}\0\0"),
+        &wide("Q:\\\u{e9}\0"),
+        None,
+    )
+    .unwrap();
+    let peer = StartupSession::start(
+        &peer_command,
+        &wide("MODE=OK\0\0"),
+        &wide("R:\\\u{1f680}\0"),
+        None,
+    )
+    .unwrap();
+
+    check_command(&peer, &peer_command, &[&[66], &[0x00e9]]);
+    check_command(&first, &first_command, &[&[65], &[], &[0xd83d, 0xde42]]);
+    check_directory(&first, &[81, 58, 92, 0x00e9, 0]);
+    check_directory(&peer, &[82, 58, 92, 0xd83d, 0xde80, 0]);
+
+    let mut value = [GUARD; 3];
+    assert_eq!(
+        first.environment().read_value_into("mOdE", &mut value),
+        EnvironmentValueRead::Written(2)
+    );
+    assert_eq!(value, [0xd83d, 0xde42, 0]);
+    assert_eq!(
+        peer.environment().read_value_into("mOdE", &mut value),
+        EnvironmentValueRead::Written(2)
+    );
+    assert_eq!(value, [79, 75, 0]);
+
+    check_wide_environment(&first, &peer);
+    println!("two command lines and directories copied with exact UTF-16 lengths");
+    println!("refused environment names left the buffer intact; valid retry stayed session-local");
+}

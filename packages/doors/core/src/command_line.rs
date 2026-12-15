@@ -23,6 +23,15 @@ pub enum CommandLineError {
     TooManyArguments,
 }
 
+/// Result of copying the original hosted command line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandLineRead {
+    /// Required destination units, including the trailing NUL.
+    Required(u32),
+    /// Command-line units written, excluding the trailing NUL.
+    Written(u32),
+}
+
 /// Explicit process ANSI page for the offline command-line fixture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -124,6 +133,19 @@ impl ConsoleCommandLine {
     /// Returns the original code units, including the final NUL.
     pub fn raw_units(&self) -> &[u16] {
         &self.raw[..self.raw_len]
+    }
+
+    /// Copies the original UTF-16 command line and its trailing NUL.
+    ///
+    /// A short destination stays unchanged. The raw string keeps its
+    /// original quoting and spacing regardless of the parsed arguments.
+    pub fn read_into(&self, destination: &mut [u16]) -> CommandLineRead {
+        let raw = self.raw_units();
+        let Some(prefix) = destination.get_mut(..raw.len()) else {
+            return CommandLineRead::Required(raw.len() as u32);
+        };
+        prefix.copy_from_slice(raw);
+        CommandLineRead::Written((raw.len() - 1) as u32)
     }
 
     /// Encodes the exact raw string, including the final NUL, for the selected

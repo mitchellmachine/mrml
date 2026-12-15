@@ -81,6 +81,40 @@ The module models explicit startup data only. Environment inheritance,
 Windows environment API dispatch, guest startup backing, and native
 launch and retirement remain outside this fixture.
 
+### Copy a hosted environment value
+
+After hosted startup validation, call
+`StartupSession::environment().read_value_into(name, destination)` to
+copy a variable by its case-insensitive name. A successful copy reports the
+number of UTF-16 units before the NUL. On a short buffer the required count
+includes the NUL, and the hosted read leaves the buffer intact. An absent
+name returns `Missing`. A present empty value needs one unit and writes
+a NUL with `Written(0)`. The query uses only the session-owned environment.
+[GetEnvironmentVariableW](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getenvironmentvariablew)
+
+Run the [startup query developer program](../packages/doors/core/fixtures/hosted_startup_queries.rs)
+with the pinned recipe in this section, using that program's source path.
+It reads the exact original command line, current directory, and environment
+of two hosted sessions. It checks the copy against raw UTF-16 units, including
+a surrogate pair. It also repairs an invalid value and retries startup without
+changing the existing session or touching the refused session's output grant.
+
+~~~text
+startup snapshots: first 3 environment units, peer 4; exact UTF-16
+short buffer unchanged; empty present in first and absent in peer
+invalid UTF-16 refused, peer startup succeeded after repair
+~~~
+
+### Query with a caller-supplied wide environment name
+
+Use `read_wide_value_into` when a hosted caller already has a NUL-terminated
+UTF-16 name. It accepts the block's ASCII letter, digit, and underscore
+profile and uses the same case-insensitive lookup as `read_value_into`.
+The name length is bounded by what can fit in one valid environment block.
+A missing terminator, unsupported spelling, or oversized name is refused
+before the destination changes. A valid absent name still yields `Missing`.
+The existing short-buffer and exact-fit counts apply to the value copy.
+
 ## Replay and evidence
 
 From the checkout on Windows after selecting standalone Oracle 6
@@ -373,6 +407,25 @@ still refuse those requests. The hosted stream grants remain separate,
 as do startup metadata and stdout ownership. Installed argument,
 environment, and directory backing, guest execution, authenticated
 terminal output, and retirement evidence remain unverified.
+
+### Copy the hosted command line
+
+The session's `process().command_line()` view provides the original
+UTF-16 string and parsed arguments. Its `read_into` method copies the
+original spelling, spacing, and quoting into a caller buffer. A short
+buffer stays untouched and reports the required count including the NUL.
+A successful copy writes the NUL and reports the preceding UTF-16 units.
+This is a hosted buffer API. The native API returns a system-owned pointer.
+[GetCommandLineW](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinew)
+
+Use the [startup surface developer program](../packages/doors/core/fixtures/hosted_startup_surface.rs)
+with the pinned build recipe in [Hosted stdout progress](#hosted-stdout-progress).
+The caller checks two independently owned command lines and directories.
+
+~~~text
+two command lines and directories copied with exact UTF-16 lengths
+refused environment names left the buffer intact; valid retry stayed session-local
+~~~
 
 ## Independent hosted startup sessions
 

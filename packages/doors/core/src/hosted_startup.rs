@@ -14,6 +14,25 @@ pub enum EnvironmentBlockError {
     NamesNotStrictlySorted,
 }
 
+/// Refusal of a caller-supplied, NUL-terminated query name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnvironmentNameError {
+    TooLong,
+    MissingTerminator,
+    UnsupportedName,
+}
+
+/// Result of copying a value from a hosted environment block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnvironmentValueRead {
+    /// The name is absent from this block.
+    Missing,
+    /// Required destination units, including the trailing NUL.
+    Required(u32),
+    /// Value units written, excluding the trailing NUL.
+    Written(u32),
+}
+
 /// An immutable, exact UTF-16 environment block for the hosted startup profile.
 ///
 /// The profile accepts ordinary ASCII names (letters, digits, and underscores)
@@ -41,12 +60,7 @@ impl<'a> EnvironmentBlock<'a> {
         let mut previous = None;
         for entry in entries.split(|&unit| unit == 0) {
             let (name, value) = split_entry(entry).ok_or(EnvironmentBlockError::InvalidEntry)?;
-            if name.is_empty()
-                || !name.iter().all(|&unit| {
-                    u8::try_from(unit)
-                        .is_ok_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                })
-            {
+            if !supported_name(name) {
                 return Err(EnvironmentBlockError::UnsupportedName);
             }
             if previous
@@ -70,9 +84,13 @@ impl<'a> EnvironmentBlock<'a> {
 
     /// Borrows the exact UTF-16 value. An empty value is distinct from absence.
     pub fn value(&self, name: &str) -> Option<&'a [u16]> {
+        self.matching_value(name.bytes().map(|byte| byte.to_ascii_uppercase()))
+    }
+
+    fn matching_value(&self, name: impl Iterator<Item = u8> + Clone) -> Option<&'a [u16]> {
         for entry in self.entries.split(|&unit| unit == 0) {
             let (entry_name, value) = split_entry(entry)?;
-            match folded_name(entry_name).cmp(name.bytes().map(|byte| byte.to_ascii_uppercase())) {
+            match folded_name(entry_name).cmp(name.clone()) {
                 Ordering::Less => continue,
                 Ordering::Equal => return Some(value),
                 Ordering::Greater => break,
@@ -80,6 +98,61 @@ impl<'a> EnvironmentBlock<'a> {
         }
         None
     }
+
+    /// Copies the named UTF-16 value and its trailing NUL.
+    ///
+    /// The lookup uses the block's case-insensitive name rules. If the value
+    /// is absent or the destination is short, the destination is unchanged.
+    pub fn read_value_into(&self, name: &str, destination: &mut [u16]) -> EnvironmentValueRead {
+        copy_value(self.value(name), destination)
+    }
+
+    /// Validates a wide name before looking up or copying a value.
+    ///
+    /// The name uses the same ASCII spelling rules as entries, with one
+    /// trailing NUL. A refused name never changes the destination.
+    pub fn read_wide_value_into(
+        &self,
+        terminated_name: &[u16],
+        destination: &mut [u16],
+    ) -> Result<EnvironmentValueRead, EnvironmentNameError> {
+        // The longest possible name in a block leaves room for '=', the
+        // entry terminator and the block terminator. This slice includes its own NUL.
+        if terminated_name.len() > MAX_ENVIRONMENT_UNITS - 2 {
+            return Err(EnvironmentNameError::TooLong);
+        }
+        let Some((&0, name)) = terminated_name.split_last() else {
+            return Err(EnvironmentNameError::MissingTerminator);
+        };
+        if !supported_name(name) {
+            return Err(EnvironmentNameError::UnsupportedName);
+        }
+        Ok(copy_value(
+            self.matching_value(folded_name(name)),
+            destination,
+        ))
+    }
+}
+
+fn supported_name(name: &[u16]) -> bool {
+    !name.is_empty()
+        && name.iter().all(|&unit| {
+            u8::try_from(unit).is_ok_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+}
+
+fn copy_value(value: Option<&[u16]>, destination: &mut [u16]) -> EnvironmentValueRead {
+    let Some(value) = value else {
+        return EnvironmentValueRead::Missing;
+    };
+    let length = value.len();
+    let required = length + 1;
+    let Some(prefix) = destination.get_mut(..required) else {
+        return EnvironmentValueRead::Required(required as u32);
+    };
+    prefix[..length].copy_from_slice(value);
+    prefix[length] = 0;
+    EnvironmentValueRead::Written(length as u32)
 }
 
 fn split_entry(entry: &[u16]) -> Option<(&[u16], &[u16])> {
@@ -87,7 +160,7 @@ fn split_entry(entry: &[u16]) -> Option<(&[u16], &[u16])> {
     Some((&entry[..equals], &entry[equals + 1..]))
 }
 
-fn folded_name(name: &[u16]) -> impl Iterator<Item = u8> + '_ {
+fn folded_name(name: &[u16]) -> impl Iterator<Item = u8> + Clone + '_ {
     // All parsed names are checked ASCII code units before comparison.
     name.iter().map(|&unit| (unit as u8).to_ascii_uppercase())
 }
