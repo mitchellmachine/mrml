@@ -65,8 +65,20 @@ generation, so `association=unverified` remains explicit even when an operator
 places the lines together. A different valid generation cannot be recognized
 or certified as matching through this summary.
 An inconsistent route/result pair or a caller-supplied backing claim is
-refused. This command neither reads an owner nor changes the existing human
+refused. The result argument must be one complete row in the supported hosted
+format; missing required fields, extra fields, and multiple rows are refused.
+A complete-looking prefix of a lost capture cannot be detected without an
+owner-issued capture boundary and remains untrusted. This command neither
+reads an owner nor changes the existing human
 preflight, application-isolation, or runner output.
+
+The separate hosted replay fixture owns its bounded input reader. Its positive
+control observes EOF at the exact cap; one extra byte and an interrupted read
+are distinct refusals. A fixture-local collector control shows that an owned
+read or format refusal leaves the synthetic guest requiring ordinary route
+closure and retirement, and that a later valid report uses a different
+endpoint. These controls do not authenticate a copied row or establish native
+backing release.
 
 ## Live publication boundary
 

@@ -385,6 +385,7 @@ fn hosted_caller_keeps_ingress_result_and_owner_backing_observation_separate() {
         report(&instance.collector),
         "ingress=Closed result=AwaitingValidation backing=unknown installed_admission=not_checked hardware=not_checked"
     );
+    std::println!("{}", report(&instance.collector));
     let retired = instance.backend.retire_guest(&endpoint).unwrap();
     assert_eq!(
         read(&instance.collector),
@@ -416,6 +417,50 @@ fn hosted_caller_keeps_ingress_result_and_owner_backing_observation_separate() {
         "ingress=Closed result=Unavailable backing=unknown installed_admission=not_checked hardware=not_checked"
     );
     std::println!("{}", report(&missing.collector));
+}
+
+#[test]
+fn completed_endpoint_cannot_retire_again_or_disturb_independent_next_result() {
+    let mut prior = Instance::new(8);
+    let prior_endpoint = prior.collector.endpoint();
+    prior.record(0, GuestResultEvent::Exit(37)).unwrap();
+    let prior_retired = prior.retire();
+    assert_eq!(
+        prior
+            .collector
+            .validate_after_teardown(&prior_retired)
+            .unwrap()
+            .endpoint(),
+        prior_endpoint
+    );
+
+    let mut next = Instance::new(8);
+    let next_endpoint = next.collector.endpoint();
+    assert_ne!(next_endpoint, prior_endpoint);
+    assert!(matches!(
+        prior.backend.retire_guest(&prior_endpoint),
+        Err(mrml_kernel::ApplicationMicrovmError::WrongEndpoint)
+    ));
+    assert!(matches!(
+        next.backend.retire_guest(&prior_endpoint),
+        Err(mrml_kernel::ApplicationMicrovmError::WrongEndpoint)
+    ));
+    assert_eq!(next.backend.active(), Some(next_endpoint));
+    assert_eq!(next.collector.ingress_state(), ResultIngressState::Open);
+    assert_eq!(next.collector.state(), ResultState::Receiving);
+
+    next.record(0, GuestResultEvent::Exit(WIDE_EXIT)).unwrap();
+    let next_retired = next.retire();
+    let next_result = next
+        .collector
+        .validate_after_teardown(&next_retired)
+        .unwrap();
+    assert_eq!(next_result.endpoint(), next_endpoint);
+    assert_eq!(next_result.guest_exit_code(), WIDE_EXIT);
+    assert_eq!(
+        prior.collector.validate_after_teardown(&prior_retired),
+        Err(ResultRefusal::Finished)
+    );
 }
 
 #[test]

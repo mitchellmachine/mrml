@@ -21,14 +21,14 @@ const ORIGINAL_STDOUT: &[u8] = b"MRML PE console fixture\r\n";
 const ORIGINAL_PE_SHA3_512: &str = "15740ff6bed8744973b4e1d8004f12a83bbcf3e16dce71ab8f5ba93055e6591827d4cec2d49e610e554c0ee4dde48fa5affd58df3b075110c1c807615992d281";
 
 fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|error| error.to_string())?;
-    if bytes.len() > limit {
-        return Err(format!("input exceeds {limit} bytes: {}", path.display()));
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    // This caller owns the file reader; the helper distinguishes EOF from refusal.
+    let capacity_error = || format!("input exceeds {limit} bytes: {}", path.display());
+    match read_owned_capture(file, limit) {
+        OwnedRead::Complete(bytes) => Ok(bytes),
+        OwnedRead::ReadFailed(error) => Err(error),
+        OwnedRead::CapacityRefused => Err(capacity_error()),
     }
-    Ok(bytes)
 }
 
 fn replay(digest: [u8; 64], stdout: &[u8], guest_exit_code: u32) -> Result<(), String> {
@@ -139,4 +139,170 @@ fn main() -> Result<(), String> {
         &[],
         WIDE_EXIT,
     )
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum OwnedRead {
+    /// The bounded reader returned EOF before its limit-plus-one guard.
+    Complete(Vec<u8>),
+    ReadFailed(String),
+    CapacityRefused,
+}
+
+fn read_owned_capture(input: impl Read, limit: usize) -> OwnedRead {
+    let Some(bound) = u64::try_from(limit)
+        .ok()
+        .and_then(|value| value.checked_add(1))
+    else {
+        return OwnedRead::CapacityRefused;
+    };
+    let mut bytes = Vec::new();
+    match input.take(bound).read_to_end(&mut bytes) {
+        Err(error) => OwnedRead::ReadFailed(error.to_string()),
+        Ok(_) if bytes.len() > limit => OwnedRead::CapacityRefused,
+        Ok(_) => OwnedRead::Complete(bytes),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Error};
+
+    struct HostedCase {
+        endpoint: mrml_kernel::ApplicationMicrovmEndpoint,
+        accepted: bool,
+        backend: PreparedMicrovmApplicationBackend<AdmittedApplicationGuestFactory<()>>,
+        collector: ApplicationResultCollector,
+    }
+
+    struct StopsAfterPrefix(bool);
+
+    impl Read for StopsAfterPrefix {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 {
+                return Err(Error::other("capture stopped before EOF"));
+            }
+            self.0 = true;
+            let count = buffer.len().min(3);
+            buffer[..count].copy_from_slice(&b"abc"[..count]);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn owned_bounded_reader_reports_eof_read_failure_and_capacity_separately() {
+        let complete = read_owned_capture(Cursor::new(b"abcd".as_slice()), 4);
+        assert_eq!(complete, OwnedRead::Complete(b"abcd".to_vec()),);
+        println!(
+            "owned_hosted_capture|case=eof_at_capacity|completion=complete|installed=unverified"
+        );
+
+        let read_error = read_owned_capture(StopsAfterPrefix(false), 4);
+        assert_eq!(
+            read_error,
+            OwnedRead::ReadFailed("capture stopped before EOF".into()),
+        );
+        println!("owned_hosted_capture|case=read_error|completion=incomplete|installed=unverified");
+
+        let too_large = read_owned_capture(Cursor::new(b"abcde".as_slice()), 4);
+        assert_eq!(too_large, OwnedRead::CapacityRefused,);
+        println!("owned_hosted_capture|case=over_capacity|completion=refused|installed=unverified");
+    }
+
+    fn hosted_report_after_owned_read(
+        input: impl Read,
+        expected: &[u8],
+    ) -> HostedCase {
+        let spec = IsolationApplicationSpec::new(
+            ObjectId(1),
+            ObjectId(2),
+            3,
+            Sha3_512::digest(b"hosted owned-reader control"),
+            5,
+            6,
+            IsolationPlacement::Microvm,
+        )
+        .unwrap();
+        let mut backend =
+            PreparedMicrovmApplicationBackend::new(AdmittedApplicationGuestFactory::new(spec, ()));
+        let mut admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 5, 6).unwrap();
+        let routed = route_isolation_application(&mut admission, &mut backend, spec).unwrap();
+        let mut collector =
+            ApplicationResultCollector::new(routed, ConsoleBudget::new(expected.len()).unwrap());
+        let endpoint = collector.endpoint();
+
+        let accepted = match read_owned_capture(input, expected.len()) {
+            OwnedRead::Complete(bytes) if bytes == expected => {
+                let terminal_sequence = if bytes.is_empty() { 0 } else { 1 };
+                if !bytes.is_empty() {
+                    collector
+                        .record(&admission, endpoint, 0, GuestResultEvent::Stdout(&bytes))
+                        .unwrap();
+                }
+                collector
+                    .record(
+                        &admission,
+                        endpoint,
+                        terminal_sequence,
+                        GuestResultEvent::Exit(37),
+                    )
+                    .unwrap();
+                true
+            }
+            OwnedRead::Complete(_) | OwnedRead::ReadFailed(_) | OwnedRead::CapacityRefused => false,
+        };
+        // A read or format refusal does not stand in for guest retirement.
+        assert!(backend.active_guest(endpoint).is_ok());
+        collector.close_ingress(&mut admission).unwrap();
+        assert!(backend.active_guest(endpoint).is_ok());
+        HostedCase {
+            endpoint,
+            accepted,
+            backend,
+            collector,
+        }
+    }
+
+    #[test]
+    fn failed_owned_capture_keeps_cleanup_and_does_not_contaminate_next_report() {
+        let mut interrupted = hosted_report_after_owned_read(StopsAfterPrefix(false), b"good");
+        assert!(!interrupted.accepted);
+        let prior_retired = interrupted.backend.retire_guest(&interrupted.endpoint).unwrap();
+        assert_eq!(
+            interrupted.collector.validate_after_teardown(&prior_retired),
+            Err(mrml_windows_compat_result::ResultRefusal::MissingTermination)
+        );
+
+        let mut malformed =
+            hosted_report_after_owned_read(Cursor::new(b"nope".as_slice()), b"good");
+        assert!(!malformed.accepted);
+        let malformed_retired = malformed.backend.retire_guest(&malformed.endpoint).unwrap();
+        assert_eq!(
+            malformed.collector.validate_after_teardown(&malformed_retired),
+            Err(mrml_windows_compat_result::ResultRefusal::MissingTermination)
+        );
+
+        let mut current =
+            hosted_report_after_owned_read(Cursor::new(b"good".as_slice()), b"good");
+        assert!(current.accepted);
+        assert_ne!(current.endpoint, interrupted.endpoint);
+        assert_ne!(current.endpoint, malformed.endpoint);
+        assert!(current.backend.active_guest(current.endpoint).is_ok());
+        assert!(matches!(
+            interrupted.backend.retire_guest(&interrupted.endpoint),
+            Err(mrml_kernel::ApplicationMicrovmError::WrongEndpoint)
+        ));
+        assert!(matches!(
+            current.backend.retire_guest(&interrupted.endpoint),
+            Err(mrml_kernel::ApplicationMicrovmError::WrongEndpoint)
+        ));
+        assert!(current.backend.active_guest(current.endpoint).is_ok());
+        let current_retired = current.backend.retire_guest(&current.endpoint).unwrap();
+        let result = current.collector.validate_after_teardown(&current_retired).unwrap();
+        assert_eq!(result.endpoint(), current.endpoint);
+        assert_eq!(result.stdout(), b"good");
+        assert_eq!(result.guest_exit_code(), 37);
+    }
 }

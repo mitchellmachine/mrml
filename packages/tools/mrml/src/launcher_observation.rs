@@ -84,4 +84,21 @@ mod tests {
         assert!(summarize(ACCEPT, ADMISSION, "ingress=Closed result=Validated backing=confirmed installed_admission=not_checked hardware=not_checked").is_err());
         assert!(summarize(ACCEPT, "application-isolation|status=PASS", VALID).is_err());
     }
+
+    #[test]
+    fn captured_result_requires_one_complete_exact_row() {
+        let line = summarize(ACCEPT, ADMISSION, VALID).unwrap();
+        assert!(line.contains("|route=closed|result=validated|association=unverified|"));
+
+        for capture in [
+            format!("{VALID}\n{MISSING}"),
+            format!("{VALID}\r\n"),
+            format!("{VALID} receipt=confirmed"),
+            VALID.strip_suffix(" hardware=not_checked").unwrap().to_owned(),
+        ] {
+            assert!(summarize(ACCEPT, ADMISSION, &capture).is_err());
+        }
+        // A copied row has no capture-length or owning-invocation proof. A
+        // complete-looking prefix of a lost capture remains untrusted.
+    }
 }
