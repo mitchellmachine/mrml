@@ -1124,6 +1124,34 @@ fallback, and an enumerated justified host/boot/recovery substrate.
 
 ## Hosted application microVM ASLR
 
+### Reading the application admission line
+
+The KVM and WHP application runners emit the existing machine record
+`application-isolation|status=PASS|scope=single-application|backend=...|system_generation=...|policy_generation=...|eligible=1|microvm=1|native_fallback=0`
+after checking the admitted route and activating its projection. Its `PASS`
+describes placement admission for that one hosted application at that point.
+It does not report console or exit collection, route closure, guest teardown,
+or return of the original RAM, vCPU, and projected resources. Those later
+outcomes remain **not reported** by this line even if admission succeeded.
+[KVM emission](../packages/tools/vmm/kvm-run/src/main.rs#L3867) ·
+[WHP emission](../packages/tools/vmm/whp-run/src/main.rs#L3560) ·
+[Admission predicate](../packages/system/kernel/src/isolation.rs#L3901) ·
+[Separate result validation](../packages/doors/result/src/lib.rs#L198)
+
+`mrml explain-application-isolation 'MACHINE_LINE'` gives the operator a
+read-only explanation of an exact record copied from either runner. The input
+is untrusted diagnostic text: the explanation grants no launch, publication,
+or backing reuse authority. The runner's original machine record and its field
+order are unchanged. An absent or unsupported record cannot be promoted to
+successful admission by this command.
+
+For example, the hosted synthetic line
+`application-isolation|status=PASS|scope=single-application|backend=kvm|system_generation=7|policy_generation=11|eligible=1|microvm=1|native_fallback=0`
+produces `Admission placement: reported PASS for one application`, followed by
+`Result collection: not reported` and `Backing retirement: not reported`.
+Those latter states remain unknown even when the placement counters are
+accepted. This example is a formatting control, not an observed guest run.
+
 Each hosted launcher now retains the application layout decoded from its own
 VM's boot handoff. Before mapping the signed application it checks that layout
 in full. After staging succeeds, the launcher retrieves the layout from the

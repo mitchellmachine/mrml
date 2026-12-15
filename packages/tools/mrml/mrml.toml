@@ -65,6 +65,22 @@ source = "packages/tools/mrml/src/usb_writer.rs"
 targets = ["LINUX"]
 
 [[build_input]]
+fingerprint = "fnv1a64:7d7704914da350b8"
+id = "included-file.application-isolation-report.kvm"
+kind = "included-file"
+line = 98
+path = "packages/tools/mrml/src/application_isolation_report.rs"
+reason = "Read the repository-owned KVM runner source in the hosted reporting test to check its documented output format."
+
+[[build_input]]
+fingerprint = "fnv1a64:2faff0398eff33f7"
+id = "included-file.application-isolation-report.whpx"
+kind = "included-file"
+line = 99
+path = "packages/tools/mrml/src/application_isolation_report.rs"
+reason = "Read the repository-owned WHPX runner source in the hosted reporting test to check its documented output format."
+
+[[build_input]]
 fingerprint = "fnv1a64:5ceade778ecc365a"
 id = "external-command.compiler-command.driver"
 kind = "external-command"

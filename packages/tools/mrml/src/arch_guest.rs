@@ -40,6 +40,12 @@ mod preflight;
 pub mod provisioning;
 pub use preflight::materialize;
 pub fn command(args: &[String]) -> Result<(), String> {
+    if let [verb, line] = args
+        && verb == "explain-preflight"
+    {
+        println!("{}", preflight::explain_line(line)?);
+        return Ok(());
+    }
     if let [verb, cache, destination] = args
         && verb == "prepare"
     {
@@ -207,7 +213,11 @@ fn prepare(cache: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub const USAGE: &str = "mrml arch-guest <fetch|check-cache> CACHE | mrml arch-guest <prepare|preflight> CACHE PREPARED";
+pub const USAGE: &str = concat!(
+    "mrml arch-guest <fetch|check-cache> CACHE | mrml arch-guest <prepare|preflight> CACHE PREPARED | mrml arch-guest explain-preflight RECORD\n",
+    "example: mrml arch-guest explain-preflight \"arch_guest_preflight|media=checked_accept initrd=checked_accept kernel=checked_accept layout=checked_accept owner_generation=not_checked native_startup=not_checked\"",
+    "\nreport contract: docs/platform/ARCH_GUEST_PREFLIGHT_REPORT.md",
+);
 
 #[cfg(test)]
 mod tests {

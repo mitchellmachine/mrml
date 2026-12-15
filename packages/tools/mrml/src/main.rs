@@ -2,6 +2,7 @@ pub mod abi;
 #[path = "../../../libraries/package-format/src/activation.rs"]
 pub mod activation;
 mod arch_guest;
+mod application_isolation_report;
 pub use arch_guest::provisioning as arch_provisioning;
 pub use arch_guest::materialize as arch_boot_image;
 mod assurance;
@@ -282,6 +283,9 @@ fn run() -> Result<(), String> {
     }
     if args[0] == "arch-guest" {
         return arch_guest::command(&args[1..]);
+    }
+    if args[0] == "explain-application-isolation" {
+        return application_isolation_report::command(&args[1..]);
     }
     if args[0] == "firmware" {
         #[cfg(windows)]

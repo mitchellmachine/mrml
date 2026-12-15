@@ -15,7 +15,7 @@
 | System-release edges | 3 |
 | Feature declarations | 136 |
 | Artifact declarations | 179 |
-| Exact build-input declarations | 280 |
+| Exact build-input declarations | 282 |
 | Declared integration tests | 11 |
 | Declared examples | 8 |
 | Declared benchmarks | 1 |
@@ -25,9 +25,9 @@
 
 | Measure | Current value |
 | --- | ---: |
-| Rust source files | 1334 |
-| Rust source lines | 909609 |
-| Static `#[test]` annotations | 6704 |
+| Rust source files | 1335 |
+| Rust source lines | 910048 |
+| Static `#[test]` annotations | 6715 |
 | Largest Rust source | `packages/compiler/core/src/codegen/tests.rs` (999752 bytes) |
 | Files containing admitted unsafe boundaries | 225 |
 | Unsafe blocks | 2933 |
