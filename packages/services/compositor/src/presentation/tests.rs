@@ -497,7 +497,7 @@ fn accepted_attachment_rechecks_live_grants_registry_and_application_generation(
 
 #[test]
 fn consecutive_surface_commits_repaint_the_same_private_output() {
-    use crate::{BootProjection, prepare_scanout_readback, publish_total_guest_scanout};
+    use crate::{BootProjection, publish_total_guest_scanout};
     use mrml_kernel::{
         FramebufferLayout, IsolationServiceSpec, PixelFormat, TotalMicrovmClass,
         prepare_isolation_service_route,
@@ -529,7 +529,6 @@ fn consecutive_surface_commits_repaint_the_same_private_output() {
     let mut owner = CapabilitySpace::<1>::new();
     let control = owner.insert(selected.object(), Rights::CONTROL).unwrap();
     let format = PixelFormat::BlueGreenRedReserved;
-    let source = FramebufferLayout::new(24, 2, 2, 3, format).unwrap();
     let mode = FramebufferLayout::new(16, 2, 2, 2, format).unwrap();
     let mut private_output = [0; 16];
     let mut observations = [[0; 16]; 2];
@@ -572,6 +571,12 @@ fn consecutive_surface_commits_repaint_the_same_private_output() {
         assert_eq!(binding.output(), selected);
         assert_eq!(binding.buffer().object(), ObjectId(3));
         assert_eq!((receipt, binding.serial()), (serial, serial));
+        let source = full_mode_capture_layout(binding, selected, mode).unwrap();
+        let next = DisplayOutputIdentity::new(selected.object(), 7).unwrap();
+        assert_eq!(
+            full_mode_capture_layout(binding, next, mode),
+            Err(BootScanoutError::StaleOutput)
+        );
 
         let capture = |bank: &&'static [(u64, [u8; 24]); 2]| {
             bank.iter()
@@ -579,17 +584,19 @@ fn consecutive_surface_commits_repaint_the_same_private_output() {
                 .map(|(_, image)| image.as_slice())
         };
         let prepare = || {
-            prepare_scanout_readback(
+            prepare_attachment_readback(
+                binding,
+                selected,
+                mode,
                 &table,
                 &compositor,
                 spec,
                 &owner,
                 control,
-                selected,
-                selected,
-                source,
-                mode,
-                capture,
+                |bank, attachment| {
+                    bank.iter().find(|(id, _)| *id == attachment.serial())
+                        .map(|(_, image)| image.as_slice())
+                },
             )
             .unwrap()
         };
@@ -613,6 +620,10 @@ fn consecutive_surface_commits_repaint_the_same_private_output() {
         for pixel in private_output.chunks_exact(4) {
             assert_eq!(pixel, [color, color, color, 0]);
         }
+        let mut regional = private_output;
+        regional[0] ^= 1;
+        assert_eq!(prepare().matches_region(selected, mode, &regional, 1..2, 0..2), Ok(true));
+        assert_eq!(prepare().matches(selected, mode, &regional), Ok(false));
         observations[i] = private_output;
     }
 
@@ -626,4 +637,35 @@ fn consecutive_surface_commits_repaint_the_same_private_output() {
             Ok(false)
         );
     }
+}
+
+#[test]
+fn full_mode_capture_preserves_exact_source_pitch_allocation_and_packing() {
+    use mrml_kernel::{FramebufferError, FramebufferLayout, PixelFormat};
+
+    let extent = PhysicalExtent::new(2, 2).unwrap();
+    let mode = FramebufferLayout::new(16, 2, 2, 2, PixelFormat::BlueGreenRedReserved).unwrap();
+    let descriptor = |pitch, bytes, format| {
+        GraphicsBufferDescriptor::new(ObjectId(3), 7, extent, pitch, bytes, format).unwrap()
+    };
+    for (packing, expected) in [
+        (GraphicsFormat::Bgra8Srgb, PixelFormat::BlueGreenRedReserved),
+        (GraphicsFormat::Rgba8Srgb, PixelFormat::RedGreenBlueReserved),
+    ] {
+        // Two 12-byte rows plus five spare bytes. Only eight bytes per row are visible.
+        let source = capture_layout(descriptor(12, 29, packing), mode).unwrap();
+        assert_eq!(source, FramebufferLayout::new(29, 2, 2, 3, expected).unwrap());
+    }
+
+    // Legal byte-pitched graphics storage; nine bytes cannot be a whole pixel stride.
+    let byte_pitched = descriptor(9, 18, GraphicsFormat::Bgra8Srgb);
+    assert_eq!(
+        capture_layout(byte_pitched, mode),
+        Err(FramebufferError::InvalidStride)
+    );
+    let tall = FramebufferLayout::new(16, 1, 4, 1, PixelFormat::BlueGreenRedReserved).unwrap();
+    assert_eq!(
+        capture_layout(descriptor(8, 16, GraphicsFormat::Bgra8Srgb), tall),
+        Err(FramebufferError::InvalidDimensions)
+    );
 }

@@ -7,7 +7,7 @@ use mrml_kernel::{
 
 #[path = "scanout_readback.rs"]
 mod readback;
-pub use readback::{PreparedScanoutReadback, prepare_scanout_readback};
+pub use readback::{FullModeSurfacePlan, PreparedScanoutReadback, prepare_scanout_readback};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootScanoutError {

@@ -51,6 +51,7 @@ struct Options {
     reader: bool,
     voice: bool,
     check: bool,
+    check_region: Option<presentation::CheckRegion>,
     images: Option<std::path::PathBuf>,
     cells: usize,
 }
@@ -62,7 +63,7 @@ fn main() {
 }
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "mrml-desktop-vmm SIGNED_VM INDEPENDENT_PUBLIC_KEY [--screen] [--reader] [--voice] [--inspect-only | --agent] [--cells 1..80] [--check]";
+    let usage = "mrml-desktop-vmm SIGNED_VM INDEPENDENT_PUBLIC_KEY [--screen] [--reader] [--voice] [--inspect-only | --agent] [--cells 1..80] [--check [--check-region LEFT TOP RIGHT BOTTOM]]";
     let path = args.next().ok_or(usage)?;
     #[cfg(windows)]
     if matches!(
@@ -90,6 +91,7 @@ fn run() -> Result<()> {
         reader: false,
         voice: false,
         check: false,
+        check_region: None,
         images: None,
         cells: 40,
     };
@@ -99,12 +101,18 @@ fn run() -> Result<()> {
             "--screen" => options.screen = true,
             "--voice" => options.voice = true,
             "--check" => options.check = true,
+            "--check-region" if options.check_region.is_none() => {
+                options.check_region = Some(presentation::CheckRegion::parse(&mut args)?);
+            }
             "--check-images" => options.images = Some(args.next().ok_or(usage)?.into()),
             "--inspect-only" => options.inspect_only = true,
             "--agent" => options.agent = true,
             "--cells" => options.cells = checked(args.next().ok_or(usage)?.parse())?,
             _ => return Err(usage.into()),
         }
+    }
+    if options.check_region.is_some() && (!options.check || options.reader) {
+        return Err("--check-region requires the desktop --check frame path".into());
     }
     if (options.inspect_only || options.agent) && (options.screen || options.check) {
         return Err("inspection mode accepts only semantic and local reader options".into());
@@ -246,6 +254,9 @@ fn run() -> Result<()> {
         raster::WIDTH as u32,
         PixelFormat::BlueGreenRedReserved,
     ))?;
+    let selection = mrml_compositor::hosted_readout::Selection::new(display, geometry);
+    let mut report = mrml_compositor::hosted_readout::HostedReadout::new(selection);
+    let mut sequence = 0_u64;
     let result = session(&options, |cmd, revision, max| {
         if !route.is_live_in(&admission) {
             return Err("desktop route withdrawn".into());
@@ -263,21 +274,46 @@ fn run() -> Result<()> {
             video_address,
             &mut private,
         ))?;
+        let control = output.ok_or("no virtual display grant")?;
         let mut screen = vec![0; raster::FRAME_BYTES];
-        checked(mrml_compositor::publish_total_guest_scanout(
-            &admission,
-            &route,
-            spec,
-            &output_caps,
-            output.ok_or("no virtual display grant")?,
-            display,
-            display,
-            geometry,
-            geometry,
-            mrml_compositor::BootProjection::ExactTopLeft,
-            |_| Some(&private),
-            &mut screen,
-        ))?;
+        if options.check {
+            sequence = sequence.checked_add(1).ok_or("hosted frame counter exhausted")?;
+            let frame = selection.frame(sequence);
+            let full = checked(report.publish_frame(
+                frame, selection, &admission, &route, spec, &output_caps, control,
+                geometry, &private, &mut screen,
+            ))?;
+            let prepare = || checked(mrml_compositor::prepare_scanout_readback(
+                &admission,
+                &route,
+                spec,
+                &output_caps,
+                control,
+                display,
+                display,
+                geometry,
+                geometry,
+                |_| Some(&private),
+            ));
+            presentation::check_projection(
+                std::io::stdout().lock(), &mut report, frame, full, prepare, &screen, options.check_region,
+            )?;
+        } else {
+            checked(mrml_compositor::publish_total_guest_scanout(
+                &admission,
+                &route,
+                spec,
+                &output_caps,
+                control,
+                display,
+                display,
+                geometry,
+                geometry,
+                mrml_compositor::BootProjection::ExactTopLeft,
+                |_| Some(&private),
+                &mut screen,
+            ))?;
+        }
         Ok(screen)
     });
     drop(guest);

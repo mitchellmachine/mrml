@@ -1,7 +1,7 @@
 #![no_std]
 
-#[cfg(test)]
-mod hosted_readout;
+#[cfg(any(test, target_os = "windows", target_os = "linux"))]
+pub mod hosted_readout;
 
 mod boot_panel;
 mod boot_scanout;
@@ -14,7 +14,7 @@ mod scanout_probe;
 mod transport;
 
 pub use boot_scanout::{
-    BootProjection, BootScanoutError, PreparedScanoutReadback, prepare_scanout_readback,
+    BootProjection, BootScanoutError, FullModeSurfacePlan, PreparedScanoutReadback, prepare_scanout_readback,
     publish_total_guest_scanout, render_private_boot_frame,
 };
 

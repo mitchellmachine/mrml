@@ -2,11 +2,13 @@
 //! The broker supplies the authenticated application route, its original
 //! capability table, and a compositor-private registry. A caller receives the
 //! commit serial. It never receives the compositor's buffer-read capability.
-use crate::{GraphicsObjectRegistry, RegisteredGraphicsObject};
+use crate::{BootScanoutError, GraphicsObjectRegistry, RegisteredGraphicsObject};
 use mrml_interface_gui_surface_v1 as abi;
 use mrml_kernel::{
-    Capability, CapabilitySpace, GraphicsProtocolError, IsolationAdmissionTable, IsolationMode,
-    IsolationPlacement, ObjectId, Rights, RoutedIsolationApplication, SurfaceDataPlaneBinding,
+    Capability, CapabilitySpace, DisplayOutputIdentity, FramebufferError, FramebufferLayout,
+    GraphicsBufferDescriptor, GraphicsFormat, GraphicsProtocolError, IsolationAdmissionTable,
+    IsolationMode, IsolationPlacement, ObjectId, PixelFormat, Rights, RoutedIsolationApplication,
+    SurfaceDataPlaneBinding,
 };
 
 #[derive(Clone, Copy)]
@@ -232,6 +234,66 @@ impl<'a, A> SurfacePresentEndpoint<'a, A> {
         }
         Ok(binding)
     }
+}
+
+/// Describe the source for an unscaled, full-mode snapshot of a current attachment.
+/// The returned layout contains no buffer address, capture, or output authority.
+pub fn full_mode_capture_layout(
+    binding: &SurfaceDataPlaneBinding,
+    selected: DisplayOutputIdentity,
+    mode: FramebufferLayout,
+) -> Result<FramebufferLayout, BootScanoutError> {
+    if binding.output() != selected {
+        return Err(BootScanoutError::StaleOutput);
+    }
+    capture_layout(binding.buffer(), mode).map_err(BootScanoutError::Framebuffer)
+}
+
+/// Prepare a readback from the buffer identified by a current surface attachment.
+/// The owner resolves the binding to its immutable snapshot. No pixels are mapped here.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_attachment_readback<'a, E, const N: usize, const D: usize>(
+    binding: &SurfaceDataPlaneBinding,
+    selected: DisplayOutputIdentity,
+    mode: FramebufferLayout,
+    admission: &'a IsolationAdmissionTable<D>,
+    route: &'a mrml_kernel::RoutedIsolationService<E>,
+    expected: mrml_kernel::IsolationServiceSpec,
+    capabilities: &'a CapabilitySpace<N>,
+    control: Capability,
+    capture: impl FnOnce(&E, &SurfaceDataPlaneBinding) -> Option<&'a [u8]>,
+) -> Result<crate::PreparedScanoutReadback<'a>, BootScanoutError> {
+    let source = full_mode_capture_layout(binding, selected, mode)?;
+    crate::prepare_scanout_readback(
+        admission, route, expected, capabilities, control, binding.output(), selected,
+        source, mode, |endpoint| capture(endpoint, binding),
+    )
+}
+
+
+fn capture_layout(
+    buffer: GraphicsBufferDescriptor,
+    mode: FramebufferLayout,
+) -> Result<FramebufferLayout, FramebufferError> {
+    let extent = buffer.extent();
+    if (extent.width(), extent.height()) != (mode.width(), mode.height()) {
+        return Err(FramebufferError::InvalidDimensions);
+    }
+    // Graphics descriptors count bytes per row. FramebufferLayout counts whole pixels.
+    if !buffer.stride().is_multiple_of(4) {
+        return Err(FramebufferError::InvalidStride);
+    }
+    let format = match buffer.format() {
+        GraphicsFormat::Bgra8Srgb => PixelFormat::BlueGreenRedReserved,
+        GraphicsFormat::Rgba8Srgb => PixelFormat::RedGreenBlueReserved,
+    };
+    FramebufferLayout::new(
+        buffer.byte_length(),
+        extent.width(),
+        extent.height(),
+        buffer.stride() / 4,
+        format,
+    )
 }
 
 #[cfg(test)]

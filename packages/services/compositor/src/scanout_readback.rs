@@ -5,6 +5,87 @@ use super::{
     output_pixel, validate_output, validate_route,
 };
 
+/// Metadata for publishing and then comparing one complete, unscaled virtual output.
+/// Constructing a plan does not resolve a buffer, reserve memory or authorize a capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FullModeSurfacePlan {
+    selected: DisplayOutputIdentity,
+    source: FramebufferLayout,
+    output: FramebufferLayout,
+}
+
+impl FullModeSurfacePlan {
+    /// Check the proposed views, including any padding and allocation tails in their layouts.
+    pub fn new(
+        selected: DisplayOutputIdentity,
+        source: FramebufferLayout,
+        source_bytes: usize,
+        output: FramebufferLayout,
+        output_bytes: usize,
+    ) -> Result<Self, BootScanoutError> {
+        check_full_extent(source, output)?;
+        if source_bytes != source.byte_length() as usize
+            || output_bytes != output.byte_length() as usize
+        {
+            return Err(BootScanoutError::Framebuffer(
+                FramebufferError::InvalidLength,
+            ));
+        }
+        Ok(Self {
+            selected,
+            source,
+            output,
+        })
+    }
+
+    /// Publish into the owner's private output and retain the very same source snapshot
+    /// for a one-use comparison. Runtime route, selection, grant and lengths are rechecked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_for_readback<'a, E, const N: usize, const D: usize>(
+        &self,
+        admission: &'a IsolationAdmissionTable<D>,
+        route: &'a RoutedIsolationService<E>,
+        expected: IsolationServiceSpec,
+        capabilities: &'a CapabilitySpace<N>,
+        control: Capability,
+        current: DisplayOutputIdentity,
+        capture: impl FnOnce(&E) -> Option<&'a [u8]>,
+        destination: &mut [u8],
+    ) -> Result<PreparedScanoutReadback<'a>, BootScanoutError> {
+        if destination.len() != self.output.byte_length() as usize {
+            return Err(BootScanoutError::Framebuffer(
+                FramebufferError::InvalidLength,
+            ));
+        }
+        let sample = prepare_scanout_readback(
+            admission,
+            route,
+            expected,
+            capabilities,
+            control,
+            self.selected,
+            current,
+            self.source,
+            self.output,
+            capture,
+        )?;
+        super::copy_visible_pixels(self.source, sample.frame, self.output, destination)?;
+        Ok(sample)
+    }
+}
+
+fn check_full_extent(
+    source: FramebufferLayout,
+    output: FramebufferLayout,
+) -> Result<(), BootScanoutError> {
+    if (source.width(), source.height()) != (output.width(), output.height()) {
+        return Err(BootScanoutError::Framebuffer(
+            FramebufferError::InvalidDimensions,
+        ));
+    }
+    Ok(())
+}
+
 /// One comparison while the admission and grant tables remain borrowed.
 #[must_use]
 pub struct PreparedScanoutReadback<'a> {
@@ -31,11 +112,7 @@ pub fn prepare_scanout_readback<'a, E, const N: usize, const D: usize>(
 ) -> Result<PreparedScanoutReadback<'a>, BootScanoutError> {
     validate_route(admission, route, expected)?;
     validate_output(capabilities, control, binding, current)?;
-    if (source.width(), source.height()) != (output.width(), output.height()) {
-        return Err(BootScanoutError::Framebuffer(
-            FramebufferError::InvalidDimensions,
-        ));
-    }
+    check_full_extent(source, output)?;
     let frame = capture(route.endpoint()).ok_or(BootScanoutError::CaptureUnavailable)?;
     if frame.len() != source.byte_length() as usize {
         return Err(BootScanoutError::Framebuffer(
@@ -51,6 +128,16 @@ pub fn prepare_scanout_readback<'a, E, const N: usize, const D: usize>(
 }
 
 impl PreparedScanoutReadback<'_> {
+    /// Identity stamped on this prepared capture.
+    pub fn output_identity(&self) -> DisplayOutputIdentity {
+        self.identity
+    }
+
+    /// Layout of the immutable captured bytes, including original pitch and packing.
+    pub fn source_layout(&self) -> FramebufferLayout {
+        self.source
+    }
+
     /// Compare canonical visible pixels in a private snapshot. Row padding and
     /// spare allocation bytes carry no image data. Success conveys no ownership.
     pub fn matches(
@@ -58,6 +145,19 @@ impl PreparedScanoutReadback<'_> {
         current: DisplayOutputIdentity,
         layout: FramebufferLayout,
         observed: &[u8],
+    ) -> Result<bool, BootScanoutError> {
+        self.matches_region(current, layout, observed, 0..layout.width(), 0..layout.height())
+    }
+
+    /// Compare a nonempty rectangle in two complete snapshots. Coordinates are
+    /// half-open ranges in visible output pixels. A match applies only to that rectangle.
+    pub fn matches_region(
+        self,
+        current: DisplayOutputIdentity,
+        layout: FramebufferLayout,
+        observed: &[u8],
+        columns: core::ops::Range<u32>,
+        rows: core::ops::Range<u32>,
     ) -> Result<bool, BootScanoutError> {
         if self.identity != current || self.output != layout {
             return Err(BootScanoutError::StaleOutput);
@@ -67,17 +167,23 @@ impl PreparedScanoutReadback<'_> {
                 FramebufferError::InvalidLength,
             ));
         }
-        let visible = layout.width() as usize * 4;
+        if columns.is_empty() || rows.is_empty()
+            || columns.end > layout.width() || rows.end > layout.height()
+        {
+            return Err(BootScanoutError::Framebuffer(FramebufferError::OutOfBounds));
+        }
+        let visible = columns.start as usize * 4..columns.end as usize * 4;
         let swap = self.source.format() != layout.format();
-        let mut rows = self
+        let mut selected_rows = self
             .frame
             .chunks_exact(self.source.stride() as usize * 4)
             .zip(observed.chunks_exact(layout.stride() as usize * 4))
-            .take(layout.height() as usize);
-        Ok(rows.all(|(src, dst)| {
-            src[..visible]
+            .skip(rows.start as usize)
+            .take((rows.end - rows.start) as usize);
+        Ok(selected_rows.all(|(src, dst)| {
+            src[visible.clone()]
                 .chunks_exact(4)
-                .zip(dst[..visible].chunks_exact(4))
+                .zip(dst[visible.clone()].chunks_exact(4))
                 .all(|(pixel, observed)| output_pixel(pixel, swap) == observed)
         }))
     }
@@ -310,6 +416,149 @@ mod tests {
             ),
             Err(BootScanoutError::WrongAuthority)
         ));
+    }
+
+    #[test]
+    fn full_mode_surface_plan_publishes_and_compares_one_snapshot() {
+        use core::cell::Cell;
+
+        let pixels = [
+            1, 2, 3, 90, 4, 5, 6, 91, 70, 71, 72, 73, 8, 9, 10, 92, 80, 81, 82, 83, 84, 85, 86, 87,
+            88,
+        ];
+        let mut admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1),
+            ObjectId(2),
+            1,
+            1,
+            1,
+            1,
+            TotalMicrovmClass::MicrovmEligible,
+            IsolationPlacement::Microvm,
+        )
+        .unwrap();
+        let route = prepare_isolation_service_route(&mut admission, spec)
+            .unwrap()
+            .commit(&mut admission, &pixels)
+            .unwrap();
+        let output_id = DisplayOutputIdentity::new(ObjectId(3), 7).unwrap();
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(output_id.object(), Rights::CONTROL).unwrap();
+        for (stride, source_len, out_stride, out_len, output_format, expected) in [
+            (
+                1,
+                8,
+                1,
+                8,
+                PixelFormat::RedGreenBlueReserved,
+                &[1, 2, 3, 0, 4, 5, 6, 0][..],
+            ),
+            (
+                3,
+                25,
+                2,
+                17,
+                PixelFormat::BlueGreenRedReserved,
+                &[3, 2, 1, 0, 55, 55, 55, 55, 10, 9, 8, 0, 55, 55, 55, 55, 55][..],
+            ),
+        ] {
+            let source =
+                FramebufferLayout::new(source_len, 1, 2, stride, PixelFormat::RedGreenBlueReserved)
+                    .unwrap();
+            let output = FramebufferLayout::new(out_len, 1, 2, out_stride, output_format).unwrap();
+            let plan = FullModeSurfacePlan::new(
+                output_id,
+                source,
+                source_len as usize,
+                output,
+                out_len as usize,
+            )
+            .unwrap();
+            let captures = Cell::new(0);
+            let mut storage = [55; 18];
+            let sample = plan
+                .publish_for_readback(
+                    &admission,
+                    &route,
+                    spec,
+                    &caps,
+                    control,
+                    output_id,
+                    |bytes| {
+                        captures.set(captures.get() + 1);
+                        Some(&bytes[..source_len as usize])
+                    },
+                    &mut storage[..out_len as usize],
+                )
+                .unwrap();
+            assert_eq!(&storage[..out_len as usize], expected);
+            assert_eq!(
+                sample.matches(output_id, output, &storage[..out_len as usize]),
+                Ok(true)
+            );
+            assert_eq!(captures.get(), 1);
+            assert_eq!(storage[out_len as usize], 55);
+
+            // The ordinary publication adapter must produce the same complete output view.
+            let mut ordinary = [55; 18];
+            crate::publish_total_guest_scanout(
+                &admission,
+                &route,
+                spec,
+                &caps,
+                control,
+                output_id,
+                output_id,
+                source,
+                output,
+                crate::BootProjection::ExactTopLeft,
+                |bytes| Some(&bytes[..source_len as usize]),
+                &mut ordinary[..out_len as usize],
+            )
+            .unwrap();
+            assert_eq!(ordinary, storage);
+
+            let successor = DisplayOutputIdentity::new(output_id.object(), 8).unwrap();
+            let before = storage;
+            assert!(matches!(
+                plan.publish_for_readback(
+                    &admission,
+                    &route,
+                    spec,
+                    &caps,
+                    control,
+                    successor,
+                    |_| panic!("a replacement selection requires a new plan"),
+                    &mut storage[..out_len as usize],
+                ),
+                Err(BootScanoutError::StaleOutput)
+            ));
+            assert_eq!(storage, before);
+        }
+    }
+
+    #[test]
+    fn full_mode_surface_plan_requires_a_common_extent_and_exact_views() {
+        let id = DisplayOutputIdentity::new(ObjectId(3), 7).unwrap();
+        let format = PixelFormat::RedGreenBlueReserved;
+        let small = FramebufferLayout::new(8, 1, 2, 1, format).unwrap();
+        let wide = FramebufferLayout::new(16, 2, 2, 2, format).unwrap();
+        assert_eq!(
+            FullModeSurfacePlan::new(id, small, 8, wide, 16),
+            Err(BootScanoutError::Framebuffer(
+                FramebufferError::InvalidDimensions
+            ))
+        );
+        for (source_bytes, output_bytes) in [(12, 16), (16, 12), (16, 20)] {
+            assert_eq!(
+                FullModeSurfacePlan::new(id, wide, source_bytes, wide, output_bytes),
+                Err(BootScanoutError::Framebuffer(
+                    FramebufferError::InvalidLength
+                ))
+            );
+        }
     }
 
     #[test]
