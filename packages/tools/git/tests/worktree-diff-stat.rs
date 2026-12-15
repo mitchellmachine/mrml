@@ -1183,6 +1183,84 @@ fn staged_raw_fixture(
         println!("PASS {format}: the raw exact matcher accepts 128 pairs and refuses either side at 129");
     }    println!("PASS {format}: {comparisons} exact staged raw comparisons and {refusals} empty-output refusals");
 }
+fn status_linked_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("a");
+    let linked = scope.join("b");
+    let nested = linked.join("sub");
+    let xdg = scope.join("xdg");
+    fs::create_dir_all(primary.join("sub")).unwrap();
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        command(exe, cwd, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .stdin(std::process::Stdio::null())
+            .output().unwrap()
+    };
+    let git = |cwd: &Path, args: &[&str]| checked(invoke(stock, cwd, args));
+    let id = |args: &[&str]| String::from_utf8(git(&primary, args)).unwrap().trim_end().to_owned();
+    git(&primary, &["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&primary, &["config", "--local", "core.autocrlf", "false"]);
+    fs::write(primary.join("old name.txt"), b"rename contents\n").unwrap();
+    fs::write(primary.join("sub/a-edit.txt"), b"base\n").unwrap();
+    git(&primary, &["add", "--", "old name.txt", "sub/a-edit.txt"]);
+    let tree = id(&["write-tree"]);
+    let tip = id(&["-c", "commit.gpgSign=false", "commit-tree", &tree, "-m", "Linked rename status"]);
+    git(&primary, &["update-ref", "refs/heads/main", &tip]);
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    git(&linked, &["mv", "--", "old name.txt", "sub/new name.txt"]);
+    fs::write(nested.join("a-edit.txt"), b"unstaged change\n").unwrap();
+
+    let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(pointer.trim_end().strip_prefix("gitdir: ").unwrap());
+    let observed = [
+        primary.join(".git/index"), primary.join(".git/refs/heads/main"),
+        linked.join(".git"), admin.join("HEAD"), admin.join("index"),
+        nested.join("a-edit.txt"), nested.join("new name.txt"),
+    ];
+    let snapshot = || observed.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
+    let before = snapshot();
+    let modified = id(&["rev-parse", "HEAD:sub/a-edit.txt"]);
+    let renamed = id(&["rev-parse", "HEAD:old name.txt"]);
+    let rows = format!(
+        "1 .M N... 100644 100644 100644 {modified} {modified} sub/a-edit.txt\0\
+         2 R. N... 100644 100644 100644 {renamed} {renamed} R100 sub/new name.txt\0old name.txt\0"
+    );
+    let with_branch = format!("# branch.oid {tip}\0# branch.head (detached)\0{rows}");
+    let branch_text = format!(
+        "# branch.oid {tip}\n# branch.head (detached)\n\
+         1 .M N... 100644 100644 100644 {modified} {modified} a-edit.txt\n\
+         2 R. N... 100644 100644 100644 {renamed} {renamed} R100 new name.txt\t../old name.txt\n"
+    );
+    for (branch, nul, expected) in [
+        (false, true, rows),
+        (true, true, with_branch),
+        (true, false, branch_text),
+    ] {
+        let mut args = vec!["status", "--porcelain=v2", "--find-renames=100%", "-uno"];
+        if branch {
+            args.extend(["--branch", "--no-ahead-behind"]);
+        }
+        if nul {
+            args.push("-z");
+        }
+        for exe in [stock, native] {
+            let result = invoke(exe, &nested, &args);
+            assert!(result.status.success() && result.stderr.is_empty(), "{format}: {result:?}");
+            assert_eq!(result.stdout, expected.as_bytes(), "{format}: {exe:?} {args:?}");
+            assert_eq!(snapshot(), before, "{format}: status changed fixture state");
+            assert!(!linked.join("old name.txt").exists(), "{format}: old path reappeared");
+        }
+    }
+}
+
 fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let repo = root.join(format);
     fs::create_dir(&repo).unwrap();
@@ -1911,6 +1989,73 @@ fn status_show_stash_fixture(stock: &Path, native: &Path, root: &Path, format: &
     refuse(&["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--show-stash", "-z", "--find-renames=100%", "-uno"]);
 
     println!("{format}: 16 stash status byte comparisons and 8 empty-output refusals passed with unchanged metadata");
+}
+
+fn status_v2_linked_text_path_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("main");
+    let linked = scope.join("side");
+    let nested = linked.join("nested");
+    let xdg = scope.join("xdg");
+    fs::create_dir_all(primary.join("nested")).unwrap();
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        command(exe, cwd, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .stdin(std::process::Stdio::null())
+            .output().unwrap()
+    };
+    let git = |cwd: &Path, args: &[&str]| checked(invoke(stock, cwd, args));
+    let id = |args: &[&str]| String::from_utf8(git(&primary, args)).unwrap().trim_end().to_owned();
+    git(&primary, &["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&primary, &["config", "--local", "core.autocrlf", "false"]);
+    fs::write(primary.join("nested/edit.txt"), b"base\n").unwrap();
+    git(&primary, &["add", "--", "nested/edit.txt"]);
+    let tree = id(&["write-tree"]);
+    let tip = id(&["-c", "commit.gpgSign=false", "commit-tree", &tree, "-m", "Linked status"]);
+    git(&primary, &["update-ref", "refs/heads/main", &tip]);
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    fs::write(nested.join("edit.txt"), b"staged\n").unwrap();
+    git(&linked, &["add", "--", "nested/edit.txt"]);
+    fs::write(nested.join("edit.txt"), b"working edit\n").unwrap();
+    fs::write(nested.join("untracked.txt"), b"local\n").unwrap();
+    fs::write(linked.join("outside.txt"), b"outside\n").unwrap();
+
+    let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(pointer.trim_end().strip_prefix("gitdir: ").unwrap());
+    let files = [
+        primary.join(".git/index"), primary.join(".git/refs/heads/main"),
+        linked.join(".git"), admin.join("HEAD"), admin.join("index"),
+        nested.join("edit.txt"), nested.join("untracked.txt"), linked.join("outside.txt"),
+    ];
+    let snapshot = || files.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
+    let original = snapshot();
+    let head_blob = id(&["rev-parse", "HEAD:nested/edit.txt"]);
+    let staged_blob = String::from_utf8(git(&linked, &["rev-parse", ":nested/edit.txt"])).unwrap();
+    let row = format!("1 MM N... 100644 100644 100644 {head_blob} {}", staged_blob.trim_end());
+    for (cwd, args, expected) in [
+        (&nested, &["status", "--porcelain=v2"][..],
+            format!("{row} edit.txt\n? untracked.txt\n? ../outside.txt\n")),
+        (&linked, &["status", "--porcelain=v2"][..],
+            format!("{row} nested/edit.txt\n? nested/untracked.txt\n? outside.txt\n")),
+        (&nested, &["status", "--porcelain=v2", "-z"][..],
+            format!("{row} nested/edit.txt\0? nested/untracked.txt\0? outside.txt\0")),
+    ] {
+        let oracle = invoke(stock, cwd, args);
+        let actual = invoke(native, cwd, args);
+        assert!(oracle.status.success() && oracle.stderr.is_empty(), "{format}: {oracle:?}");
+        assert!(actual.status.success() && actual.stderr.is_empty(), "{format}: {actual:?}");
+        assert_eq!(oracle.stdout, expected.as_bytes(), "{format}: stock {args:?}");
+        assert_eq!(actual.stdout, oracle.stdout, "{format}: MRML {args:?}");
+        assert_eq!(snapshot(), original, "{format}: status changed fixture state");
+    }
 }
 
 fn status_unmerged_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
@@ -4731,6 +4876,15 @@ fn main() {
         return;
     }
 
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-linked-exact-rename" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_linked_exact_rename_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--ls-files-index" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -4819,6 +4973,15 @@ fn main() {
         return;
     }
 
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-v2-linked-text-path" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_v2_linked_text_path_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--status-unmerged" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

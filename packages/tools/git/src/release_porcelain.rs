@@ -656,15 +656,22 @@ impl Repository {
             | StatusOutput::V1Literal { nul: true, .. } | StatusOutput::V2 { nul: true, .. });
         #[cfg(windows)]
         let mut status_directory_pins = Vector::new();
-        let (repo, prefix) = if short_branch {
-            let directory = canonical_path(start)?;
+        let linked_text_v2 = matches!(output, StatusOutput::V2 {
+            nul: false, renames: StatusRenames::Conservative | StatusRenames::Exact, ..
+        });
+        let (repo, prefix) = if short_branch || linked_text_v2 {
+            let resolved = canonical_path(start)?;
             #[cfg(windows)]
-            require_local_worktree_path(&directory)?;
-            if !path_is_directory(&directory) {
+            require_local_worktree_path(&resolved)?;
+            let directory = if path_is_directory(&resolved) {
+                resolved
+            } else if short_branch {
                 return Err(RepositoryError::UnsupportedLayout);
-            }
+            } else {
+                parent_path(&resolved).ok_or(RepositoryError::NotRepository)?.into()
+            };
             let repo = Self::discover_from_directory(directory.clone(), true)?;
-            let prefix = if directory == repo.worktree {
+            let prefix = if directory == repo.worktree || (!short_branch && repo.linked_admin.is_none()) {
                 Text::new()
             } else {
                 let separator = if cfg!(windows) { '\\' } else { '/' };
@@ -973,11 +980,22 @@ impl Repository {
             }
             if x != ' ' || y != ' ' {
                 if v2 {
-                    let mut row = tracked_v2(repo.object_format, (x, y), (h, i), worktree_mode, path);
+                    let relative;
+                    let display_path = if prefix.is_empty() {
+                        path.as_str()
+                    } else {
+                        relative = short_status_path(&prefix, path)?;
+                        relative.as_str()
+                    };
+                    let mut row = tracked_v2(repo.object_format, (x, y), (h, i), worktree_mode, display_path);
                     if x == 'R' && !nul {
                         let source = h.ok_or(RepositoryError::UnsupportedLayout)?;
                         row.push('\t');
-                        row.push_str(&source.path);
+                        if prefix.is_empty() {
+                            row.push_str(&source.path);
+                        } else {
+                            row.push_str(&short_status_path(&prefix, &source.path)?);
+                        }
                     }
                     append_v2(&mut out, row, nul)?;
                     if x == 'R' && nul {
@@ -1030,6 +1048,7 @@ impl Repository {
             unknown.sort_unstable_by(|a,b| a.as_bytes().cmp(b.as_bytes()));
             for path in unknown {
                 if v2 {
+                    let path = if prefix.is_empty() { path } else { short_status_path(&prefix, &path)? };
                     append_v2(&mut out, mrml_runtime::mrml_format!("? {path}"), nul)?;
                 } else {
                     record(&mut out, '?', '?', &path, &prefix, nul)?;
