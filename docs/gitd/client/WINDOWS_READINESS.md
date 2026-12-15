@@ -452,6 +452,30 @@ checkout, the root is that checkout's root and the prefix is relative
 to it. The pair follows the same checkout and configuration restrictions
 as the prefix query.
 
+For this pair, two leading `-C` options can select a subdirectory in one
+invocation. Give an absolute directory first and a nonempty, slash-separated
+relative path second. On Windows, use an absolute local drive path first.
+A `.` component in the second path is normalized by checkout discovery.
+The second path uses ordinary components without parent traversal.
+
+```text
+mrml-git -C "ABSOLUTE_LINKED_CHECKOUT" -C "nested space/./café" rev-parse --show-toplevel --show-prefix
+```
+
+The prefix for this example is `nested space/café/`. An empty `-C` also
+acts as a no-op before or after one absolute directory for this pair:
+
+```text
+mrml-git -C "" -C "ABSOLUTE_LINKED_CHECKOUT/nested space/café" rev-parse --show-toplevel --show-prefix
+mrml-git -C "ABSOLUTE_LINKED_CHECKOUT/nested space/café" -C "" rev-parse --show-toplevel --show-prefix
+```
+
+The pair requires an absolute anchor. Two empty arguments and an empty
+first argument followed by a relative path are refused. Stock Git can
+reset the location with a second nonempty absolute path after checking the
+first directory. This profile refuses that reset and parent traversal.
+Other invocations retain the existing global option handling.
+
 ## Listing cached index entries
 
 From the root of an ordinary primary or registered linked checkout,
