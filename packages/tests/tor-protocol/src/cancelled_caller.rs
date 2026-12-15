@@ -386,6 +386,15 @@ fn wrapper_distinguishes_drain_quarantine_and_fresh_provider_unavailability() {
         assert_eq!(original.poll_retire(), Ok(Poll::Ready(())));
         drop(original);
 
+        let other_isolation = Connect {
+            isolation: Isolation(NonZeroU64::new(2).unwrap()),
+            ..next
+        };
+        assert!(matches!(
+            try_admit_next(&slot, other_isolation, unexpected_allocation),
+            Err(Error::Unauthorized)
+        ));
+
         let provider_called = Cell::new(false);
         assert!(matches!(
             try_admit_next(&slot, next, |request| -> Result<Circuit<'_>, Error> {

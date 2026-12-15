@@ -231,6 +231,28 @@ withdraws it before acknowledging drain. The caller handles three events:
    `new!` response under its own retirement. The old result is unavailable
    throughout the successor request.
 
+#### Decide when to retry
+
+The [portable caller example](../../packages/libraries/tor/examples/deferred_delivery.rs)
+uses `try_admit_next` to make one decision per invocation. A wrapper checks
+the slot separately from the result retained by a retirement handle.
+
+| Slot and attempt result | Caller action |
+| --- | --- |
+| `Reserved` yields `WaitForDrain` | Keep the original handle. Poll its retirement on owner progress, including after the application deadline. The wrapper does not call the allocator. |
+| `Quarantined` yields `Stop` | End retry on this slot. An abandoned or failed drain requires owner recovery. |
+| `Available` and admission returns `Error::Unavailable` | Return unavailability for this attempt. A later attempt requires a fresh provider availability event and remaining retry budget and time. |
+| `Available` and admission returns another error | End the attempt and report the refusal or failure. Keep the route and scope unchanged. |
+| `Available` and admission yields `Admitted(stream)` | Drive `poll_open` with the fresh owner and original deadline of the new request. Start application I/O only after opening succeeds. |
+
+Set a finite retry budget and deadline for the application. When either is
+exhausted, stop requesting new circuits and let the original owner finish
+any outstanding retirement. Neither a slot snapshot nor drain completion
+supplies permission to send Tor traffic. Fresh admission and the retained
+owner's authorization checks provide that permission for the exact
+destination, isolation, deadline and circuit. The in-memory example
+demonstrates caller decisions without granting installed authority.
+
 #### Retry a read-only fetch after temporary owner loss
 
 In the in-memory HTTPS/Git fixture, use the fake authority
