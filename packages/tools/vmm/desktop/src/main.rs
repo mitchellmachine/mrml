@@ -345,6 +345,16 @@ impl Console<'_> {
         self.refresh()
     }
     fn command(&mut self, line: &str) -> Result<bool> {
+        // A local geometry change presents the retained cells just like a cells query.
+        let line = if let Some(count) = line.strip_prefix("cells ") {
+            if let Err(error) = checked(count.parse()).and_then(|n| self.braille.set_width(n)) {
+                println!("{error}");
+                return Ok(true);
+            }
+            "cells"
+        } else {
+            line
+        };
         match line {
             "quit" => return Ok(false),
             "tree" => {
@@ -638,7 +648,7 @@ fn session(
         return Ok(());
     }
     println!(
-        "tree, focus ID, activate ID, history, cells, pan next/prev, route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
+        "tree, focus ID, activate ID, history, cells [N], pan next/prev, route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
     );
     if c.window.is_some() || c.reader.is_some() {
         loop {

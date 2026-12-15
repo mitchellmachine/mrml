@@ -4,7 +4,6 @@ use super::Result;
 use mrml_desktop::{Control, semantics::Snapshot};
 
 pub struct Braille {
-    width: usize,
     revision: u32,
     epoch: u64,
     drawn_view: Option<Snapshot>,
@@ -14,12 +13,16 @@ pub struct Braille {
     mapped: usize,
 }
 impl Braille {
-    pub fn new(width: usize) -> Result<Self> {
+    fn check_width(width: usize) -> Result<()> {
         if !(1..=80).contains(&width) {
             return Err("cell count must be 1 to 80".into());
         }
+        Ok(())
+    }
+
+    pub fn new(width: usize) -> Result<Self> {
+        Self::check_width(width)?;
         Ok(Self {
-            width,
             revision: 0,
             epoch: 0,
             drawn_view: None,
@@ -29,6 +32,17 @@ impl Braille {
             mapped: 0,
         })
     }
+    pub fn set_width(&mut self, width: usize) -> Result<()> {
+        Self::check_width(width)?;
+        if self.cells.len() != width {
+            self.cells.resize(width, 0);
+            if let Some(view) = self.drawn_view {
+                self.draw(view, self.revision);
+            }
+        }
+        Ok(())
+    }
+
     pub fn update(&mut self, view: Snapshot, revision: u32) {
         let keep_page = self.revision.checked_add(1) == Some(revision)
             && self.drawn_view.is_some_and(|old| {
@@ -77,7 +91,7 @@ impl Braille {
         let line = self.label(view);
         self.cells.fill(0);
         let visible = &line.as_bytes()[self.offset..];
-        self.mapped = visible.len().min(self.width);
+        self.mapped = visible.len().min(self.cells.len());
         for (cell, byte) in self.cells.iter_mut().zip(visible) {
             *cell = dots(*byte);
         }
@@ -94,10 +108,11 @@ impl Braille {
             .iter()
             .position(|&n| n == self.review)
             .ok_or("retired braille object")?;
-        if forward && self.offset + self.width < self.label(view).len() {
-            self.offset += self.width;
+        let width = self.cells.len();
+        if forward && self.offset + width < self.label(view).len() {
+            self.offset += width;
         } else if !forward && self.offset != 0 {
-            self.offset = self.offset.saturating_sub(self.width);
+            self.offset = self.offset.saturating_sub(width);
         } else {
             self.review = order[if forward {
                 (index + 1) % order.len()
@@ -107,7 +122,7 @@ impl Braille {
             self.offset = if forward {
                 0
             } else {
-                (self.label(view).len() - 1) / self.width * self.width
+                (self.label(view).len() - 1) / width * width
             };
         }
         self.draw(view, revision);
@@ -129,7 +144,7 @@ impl Braille {
     }
     pub fn description(&self, view: Snapshot) -> String {
         let label = self.label(view);
-        label[self.offset..(self.offset + self.width).min(label.len())].into()
+        label[self.offset..(self.offset + self.cells.len()).min(label.len())].into()
     }
     pub fn cells(&self) -> &[u8] {
         &self.cells

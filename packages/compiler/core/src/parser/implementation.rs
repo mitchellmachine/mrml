@@ -4301,6 +4301,7 @@ pub enum ParseErrorKind {
     ExpectedSemicolon,
     ExpectedColon,
     ExpectedBody,
+    ExpectedFunctionBody,
     UnsupportedTraitBody,
     ExpectedFor,
     TypeParameterUsedAsTrait,
@@ -7207,7 +7208,8 @@ impl<'source> Parser<'source> {
         };
         let (where_predicates, where_predicate_count) =
             self.where_predicates(ParseErrorKind::ExpectedType, None)?;
-        let body = self.body()?;
+        let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedFunctionBody)?;
+        let body = self.delimited_group(open)?;
         let untrimmed = &self.source[body.start + 1..body.end - 1];
         let body_expression = untrimmed.trim();
         let body_expression_start =

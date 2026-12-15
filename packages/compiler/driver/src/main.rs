@@ -3528,6 +3528,28 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_missing_function_body_at_eof() {
+        let complete = "// caf\u{e9}\r\n/* \u{03bb} */ fn ready() {}";
+        let incomplete = complete.strip_suffix(" {}").unwrap();
+        let inspect = |source| {
+            inspect_source_item_count::<1, 1>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+
+        assert_eq!(inspect(complete).unwrap(), 1);
+        assert_eq!(
+            inspect(incomplete).unwrap_err().as_str(),
+            "example.rs:2:19: expected `{` to start the function body at bytes 29..29",
+        );
+    }
+
+    #[test]
     fn formats_aggregate_errors_with_file_line_column_and_action() {
         let source = "// Café\r\n/* é */ pub enum Color { Red(u8) }";
         let span = mrml_rustc::Parser::new(source)

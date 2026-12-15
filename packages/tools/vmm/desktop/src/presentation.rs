@@ -120,6 +120,70 @@ mod tests {
     }
 
     #[test]
+    fn console_resize_retains_text_position_and_focus_across_refresh() {
+        use crate::Console;
+        use mrml_desktop::Control;
+
+        let mut desktop = Desktop::new(960, 520).unwrap();
+        let before = desktop.public_snapshot(None);
+        let mut reader = Reader::default();
+        event_batch(&mut reader, before, 1);
+        desktop.event(Event::SuperEnter, &mut Dummy).unwrap();
+        assert!(desktop.focus_node(Control::OpenTerminal, 0));
+        let after = desktop.public_snapshot(None);
+        assert_ne!(before, after);
+        let batch = event_batch(&mut reader, after, 2);
+        let mut exchange = |cmd: [u8; 4], revision: u32, _: usize| -> Result<Vec<u8>> {
+            assert_eq!(revision, 2);
+            match cmd {
+                [5, 0, 0, 0] => Ok(batch.to_vec()),
+                [1, 0, 0, 0] => Ok(after.bytes().to_vec()),
+                _ => panic!("unexpected desktop action"),
+            }
+        };
+        let mut c = Console {
+            exchange: &mut exchange,
+            revision: 1,
+            last_announcement: 1,
+            view: before,
+            braille: Braille::new(14).unwrap(),
+            window: None,
+            reader: None,
+            voice: None,
+        };
+        c.braille.update(c.view, 1);
+        c.command("pan next").unwrap();
+        assert_eq!(c.braille.description(c.view), "button focused");
+        let initial = c.braille.epoch();
+
+        c.command("cells 8").unwrap();
+        let narrow = c.braille.epoch();
+        assert!(narrow > initial);
+        assert_eq!(c.braille.description(c.view), "button f");
+        assert_eq!(c.braille.cells(), &[3, 37, 30, 30, 21, 29, 0, 11]);
+        c.command("cells 20").unwrap();
+        let wide = c.braille.epoch();
+        assert!(wide > narrow);
+        let expected = [3, 37, 30, 30, 21, 29, 0, 11, 21, 9, 37, 14, 17, 25, 0, 0, 0, 0, 0, 0];
+        assert_eq!(c.braille.cells(), &expected);
+        c.command("cells 20").unwrap();
+        assert!(c.refresh().unwrap().is_empty());
+        assert_eq!(c.braille.epoch(), wide);
+        assert_eq!(c.view, before);
+        assert_eq!(c.revision, 1);
+
+        // A newly visible terminal changes the public view, with focus still on Open terminal.
+        c.revision = 2;
+        assert!(c.refresh().unwrap().is_empty());
+        assert_eq!(c.view, after);
+        assert_eq!(c.view.focus(), Control::OpenTerminal);
+        assert_eq!(c.braille.description(c.view), "button focused");
+        assert_eq!(c.braille.cells(), &expected);
+        assert!(c.braille.epoch() > wide);
+        assert_eq!(c.braille.route(2, c.braille.epoch(), 13).unwrap(), [4, 4, 0, 0]);
+    }
+
+    #[test]
     fn reverse_pan_returns_to_the_focused_labels_last_text_page() {
         let desktop = Desktop::new(960, 520).unwrap();
         let view = desktop.public_snapshot(None);

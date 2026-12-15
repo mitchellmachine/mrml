@@ -544,6 +544,9 @@ impl CompileError {
                 "type parameter cannot be used as a trait"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedSemicolon) => "expected `;`",
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedFunctionBody) => {
+                "expected `{` to start the function body"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructFieldColon) => {
                 "expected `:` after the struct field name"
             }
