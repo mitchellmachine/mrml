@@ -153,7 +153,19 @@ fn exact_completion_requires_route_closure_guest_teardown_and_every_release() {
     let cpu = plan.vcpus();
     let ram = owner.memory_object;
     owner.route.retire_in(&mut owner.admission).unwrap();
+    assert!(!owner.route.is_live_in(&owner.admission));
     let retired = owner.retire_guest();
+    assert_eq!(retired.endpoint(), endpoint);
+    assert_eq!(owner.backend.active(), None);
+    // Closing ingress and logically retiring the unit guest do not release
+    // this owner's original projection or its in-memory resource charges.
+    assert!(owner.plan.is_some());
+    assert!(owner.capabilities.authorize(cap, Rights::SIGNAL).is_ok());
+    assert!(owner.memory.object_backing(ram).is_ok());
+    assert!(owner
+        .cpu
+        .inspect_vcpu_reservation(cpu, owner.cpu_capability, &owner.capabilities)
+        .is_ok());
     let proof = owner.finish(retired).unwrap();
 
     assert_eq!(proof.guest.endpoint(), endpoint);

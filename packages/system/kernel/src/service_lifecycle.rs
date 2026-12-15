@@ -4629,6 +4629,56 @@ mod tests {
     }
 
     #[test]
+    fn normal_exit_status_tracks_supervisor_cleanup_without_proving_backing_release() {
+        let object = ObjectId(0x7e);
+        let mut runtime = TaskRuntime::<1, 0>::new(1_000, 1).unwrap();
+        let task = runtime
+            .create(Priority::NORMAL, context(0x20_0000, 0x40_0000))
+            .unwrap();
+        runtime.start();
+        let mut supervisor = ServiceSupervisor::<1>::new();
+        let service = supervisor
+            .register_in_runtime(object, task, &runtime)
+            .unwrap();
+        let mut management = CapabilitySpace::<1>::new();
+        let read = management.insert(object, Rights::READ).unwrap();
+
+        let running = supervisor
+            .status_authorized(service, &management, read)
+            .unwrap();
+        assert_eq!(running.state(), ServiceState::Running);
+        assert!(!running.cleanup_pending());
+
+        let retirement = supervisor.exit_current(&mut runtime).unwrap();
+        assert_eq!(retirement.service, service);
+        let pending = supervisor
+            .status_authorized(service, &management, read)
+            .unwrap();
+        assert_eq!(pending.state(), ServiceState::Exited);
+        assert!(pending.cleanup_pending());
+        assert_eq!(
+            supervisor.status_authorized(service, &management, read),
+            Ok(pending)
+        );
+
+        let mut eraser = TestEraser::default();
+        supervisor
+            .complete_cleanup(retirement.cleanup, &mut eraser)
+            .unwrap();
+        assert_eq!(eraser.erased, Some((task, retirement.cleanup.context())));
+        let clean = supervisor
+            .status_authorized(service, &management, read)
+            .unwrap();
+        assert_eq!(clean.state(), ServiceState::Exited);
+        assert!(!clean.cleanup_pending());
+        assert_eq!(
+            supervisor.status_authorized(service, &management, read),
+            Ok(clean)
+        );
+        assert_eq!(supervisor.pending_cleanup(service), Ok(None));
+    }
+
+    #[test]
     fn deadline_cancellation_requires_both_exact_service_control_and_wait_owner() {
         let receiver_object = ObjectId(0x7c);
         let sender_object = ObjectId(0x7d);

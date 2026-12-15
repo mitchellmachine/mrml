@@ -140,3 +140,27 @@ not attest that KVM/WHPX projections, private backing, translations, or
 devices were released. The installed owner must provide that same-launch
 release observation before an operator can treat the resources as reusable
 or publish a Doors terminal result.
+
+An operator with exact service READ authority can interpret the normal
+supervisor sequence as follows. There is no status snapshot before a service
+is registered; a copied service ID does not grant a query. Registration starts
+at `Running` with `cleanup_pending == false`, which does not establish that a
+task was dispatched. An ordinary `exit_current` changes that same service to
+`Exited` with `cleanup_pending == true`. Successful `complete_cleanup` clears
+the ticket, leaving `Exited` with `cleanup_pending == false`; repeated reads
+leave these states unchanged. The last observation confirms only the
+supervisor's eraser callback completed. It is neither the original owner's
+reservation-return receipt nor proof of backing or translation retirement.
+The hosted `normal_exit_status_tracks_supervisor_cleanup_without_proving_backing_release`
+test covers those caller-visible reads; no installed Config status consumer
+currently calls `status_authorized`.
+
+Config's existing `ServiceStateAuthorizer::query_state` and
+`dispatch_supervision_query_envelope` carry only `ServiceState` into a
+`SupervisionResponse`; the successful reply's `detail` is zero. Both pending
+and cleared supervisor cleanup therefore appear as `Exited` there. A rejected
+query also carries `Exited`, but with `ResponseStatus::Rejected`, so a caller
+must check the response status first. The query envelope cannot present the
+cleanup ticket or an original-owner release receipt. Exposing the former
+would require a current supervisor-backed, exact-READ Config adapter; the
+latter still requires the separate backing owner.

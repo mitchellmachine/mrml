@@ -81,3 +81,47 @@ fn interleaved_reads_and_output_keep_independent_counts() {
         })
     );
 }
+
+#[test]
+fn drains_short_writes_and_forwards_only_the_final_short_read() {
+    const INPUT: &[u8] = b"abcd\n";
+    let mut input = FiniteInput::new(INPUT);
+    let mut buffer = [b'.'; 4];
+    let mut sink = [b'.'; 8];
+    let mut occupied = 0;
+    let mut read_counts = [-1; 3];
+    let mut write_counts = [-1; 3];
+    let mut write_index = 0;
+
+    for read in &mut read_counts {
+        *read = input.read_into(&mut buffer).get();
+        if *read == 0 {
+            break;
+        }
+        let mut pending = &buffer[..usize::try_from(*read).unwrap()];
+
+        // The modeled stdout sink accepts at most two bytes per write.
+        while !pending.is_empty() {
+            let before = occupied;
+            let accepted = pending.len().min(2);
+            occupied = append(&mut sink, before, INPUT.len(), &pending[..accepted]).unwrap();
+            let count = WriteByteCount::from_prefix_growth(
+                pending.len() as u64,
+                before as u64,
+                occupied as u64,
+            )
+            .unwrap()
+            .get();
+            assert!(count > 0);
+            write_counts[write_index] = count;
+            write_index += 1;
+            pending = &pending[usize::try_from(count).unwrap()..];
+        }
+    }
+
+    assert_eq!(read_counts, [4, 1, 0]);
+    assert_eq!(write_counts, [2, 2, 1]);
+    assert_eq!(&buffer, b"\nbcd");
+    assert_eq!(occupied, INPUT.len());
+    assert_eq!(&sink, b"abcd\n...");
+}
