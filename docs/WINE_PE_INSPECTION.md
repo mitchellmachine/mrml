@@ -29,6 +29,20 @@ The [headless readiness matrix](WINE_HEADLESS_READINESS.md) compares the
 exact no-CRT image with a build-only standard-Rust sample and records the
 current profile, ABI, and launch requirements.
 
+## Inspect the accepted import profile
+
+`ConsolePePlan::import_summary` reports the selected
+`Kernel32NamedConsole` profile and its three admitted imports as values.
+The caller does not need file bytes, IAT addresses, or startup state to read
+the summary. `check_named_imports` compares local (module, function)
+requirements to those bindings. The module name is ASCII case-insensitive
+and the function name is exact, following the existing resolver. A refusal
+reports the first unmet request index, starting at zero.
+
+An empty requirements list succeeds without changing the summary. An image
+with no declared imports remains outside the three-import console profile.
+These hosted checks leave inspection, mapping, and execution policy unchanged.
+
 ## Test-only console-text import
 
 A hosted PE unit test substitutes the named `kernel32.dll!WriteConsoleW`
@@ -74,6 +88,39 @@ has no logical coverage. The query refuses an out-of-image or unaligned page
 and refuses overlapping coverage before returning any spans. Access intent
 is available separately through `page_intent`.
 
+## Read-only hosted startup pairing
+
+`ConsolePePlan::bind_hosted_startup` pairs an already inspected file plan
+with one caller-selected `StartupSession`. The exact payload must match
+the inspected bytes, including bytes outside the import tables. A mismatch
+leaves the image and the startup session unchanged. The view exposes the
+original entry RVA, image size and symbolic import bindings alongside
+read-only startup state. It creates no installed identity. The immutable
+image loan remains in the [application owner checklist](../packages/doors/LIFECYCLE.md#installed-application-byte-handoff).
+
+The hosted composition test pairs one checked image with two separate
+startup sessions. The ordinary caller writes and supplies a full-width exit
+to one session, then checks that only that session reports the output and
+exit. The peer stays pending with an untouched output buffer. Retirement
+still uses the session's local capture operation. The image view performs
+neither authenticated terminal ingress nor installed retirement.
+
+The [external inspection caller](../packages/doors/pe/fixtures/hosted_inspection.rs)
+uses `HostedConsolePlan::import_summary` on the paired view. Build the
+first-party console image as described below, then run the hosted caller
+from the repository root. It opens `target/doors/reference/console.exe`
+as inert data and checks its exact 7,680-byte length and the SHA-256
+listed below before PE inspection. The caller refuses mismatched bytes
+and selects two independent local startup sessions in turn. Its only
+output is the typed profile and count.
+
+~~~text
+Kernel32NamedConsole: 3 imports
+~~~
+
+Neither the pairing nor this report supplies the authenticated installed
+image loan, same-launch terminal delivery, or retirement evidence.
+
 ## Hosted qualification
 
 Use Oracle 6 at `725c06fe9f32c87125361fadd06faa19be82ee0a`. Run
@@ -101,6 +148,8 @@ output path in the workspace. Windows executable output should use `.exe`.
 
 ~~~text
 rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib packages/doors/pe/fixtures/inspect_console.rs -o INSPECTOR
+rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_windows_compat=ARTIFACTS/libmrml_windows_compat.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib --extern mrml_crypto=ARTIFACTS/libmrml_crypto__core.rlib packages/doors/pe/fixtures/hosted_inspection.rs -o HOSTED_INSPECTOR
+HOSTED_INSPECTOR
 INSPECTOR target/doors/reference/console.exe
 INSPECTOR --page-references target/doors/reference/console.exe
 INSPECTOR --layout target/doors/reference/console.exe

@@ -6,9 +6,11 @@
 use mrml_kernel::{PeError, PeFileInspection};
 use mrml_windows_compat::{ConsoleImport, resolve_named_import};
 
+mod hosted_startup;
 mod launch;
 mod layout;
 mod page_references;
+pub use hosted_startup::{HostedConsolePlan, HostedConsolePlanError};
 pub use launch::{ConsoleLaunchError, ConsoleLaunchImage, ConsoleMainImageQuery, MAX_MODULE_FILE_NAME_UNITS};
 pub use layout::{
     ConsoleCoverageKind, ConsolePageCoverageSpan, ConsolePageIntent, ConsolePeLayout,
@@ -44,6 +46,25 @@ impl From<PeError> for ConsolePeError {
 pub struct ConsoleImportBinding {
     pub iat_rva: u32,
     pub operation: ConsoleImport,
+}
+
+/// The accepted named-import profile of the offline Windows console fixture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleImportProfile {
+    Kernel32NamedConsole,
+}
+
+/// Summary of an accepted import plan, with no reference to its image bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsoleImportSummary {
+    pub profile: ConsoleImportProfile,
+    pub import_count: usize,
+}
+
+/// The first local requirement that this plan cannot satisfy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsoleImportRefusal {
+    pub index: usize,
 }
 
 /// An inert, image-bound plan. An IAT slot describes an RVA, never a host
@@ -101,6 +122,33 @@ impl<'a> ConsolePePlan<'a> {
 
     pub const fn bindings(&self) -> &[ConsoleImportBinding; IMPORT_COUNT] {
         &self.bindings
+    }
+
+    pub const fn import_summary(&self) -> ConsoleImportSummary {
+        ConsoleImportSummary {
+            profile: ConsoleImportProfile::Kernel32NamedConsole,
+            import_count: self.bindings.len(),
+        }
+    }
+
+    /// Checks local requirements in order as (module, function) byte names.
+    ///
+    /// An empty list has no requirements. Refusal identifies the first
+    /// unmet request index. The check only reads this plan's bindings.
+    pub fn check_named_imports(
+        &self,
+        requested: &[(&[u8], &[u8])],
+    ) -> Result<(), ConsoleImportRefusal> {
+        for (index, &(module, function)) in requested.iter().enumerate() {
+            if !resolve_named_import(module, function).is_some_and(|operation| {
+                self.bindings
+                    .iter()
+                    .any(|binding| binding.operation == operation)
+            }) {
+                return Err(ConsoleImportRefusal { index });
+            }
+        }
+        Ok(())
     }
 }
 

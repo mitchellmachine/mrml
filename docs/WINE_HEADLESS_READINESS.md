@@ -93,12 +93,13 @@ Keep the published no-CRT PE as the first launch target.
 | Tested hosted handoff | The original payload yields 25 stdout bytes and exit 37. A separate synthetic control carries `0x01020325`. The collector checks the exact modeled live endpoint, event sequence and byte budget, then validates the staged result after ingress closure and synthetic guest retirement. [Result boundary](WINE_APPLICATION_RESULT.md) |
 | Installed guest | The ordinary PE loader refuses imports. An installed image loan, application projection, authenticated console and terminal delivery, and observed same-launch projection and backing retirement remain unverified for this sample. [Doors lifecycle](../packages/doors/LIFECYCLE.md) |
 
-The smallest distinct hosted preflight would select the typed operations
-from the original PE's three recorded IAT slot RVAs before feeding the
-existing replay frames. The current replay takes bindings in semantic
-order. The PE tests cover slot lookup on synthetic images. This proposed
-control would connect the original image's slots to the same bounded
-25-byte output, DWORD count and exit 37 using only hosted data.
+The hosted replay's `--iat-slots` mode selects the typed operations from
+the original PE's checked IAT slots before using the existing synthetic
+frames. It checks the same exact 25-byte stdout, DWORD write count and
+exit 37. The default replay keeps semantic ordering. A separate
+`--iat-slot-refusal` control refuses an unbound slot and a slot whose
+operation differs from the requested role while preserving caller output.
+[Replay commands](WINE_X64_OFFLINE_REPLAY.md#original-iat-slot-replay)
 
 The installed bring-up still requires the following owner transitions in
 order.
@@ -151,6 +152,50 @@ assignment, or callback execution in this path. The default Doors
 inspection still refuses the same image with `ImportShape`.
 [Microsoft PE/COFF TLS directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)
 
+### Startup declarations and support
+
+Run the same reporter with `--startup` to compare the digest-pinned image's
+checked declarations with the actual default console admission decision.
+The checked entry RVA is `0x13b0` in a file-backed executable, read-only
+section. The import directory `[0x40490, 0x405a8)`, IAT
+`[0x40938, 0x40cc8)`, and TLS directory `[0x40440, 0x40468)` all occupy
+file-backed read-only extents. The reporter checks these extents through
+the existing PE inspection view and observes `ImportShape` from the
+default plan on the same bytes.
+
+The PE records describe where startup metadata lives. A later runtime
+would still need a thread TLS owner to initialize the template and index,
+and a CRT contract for startup and exit, including the wider runtime
+imports listed above. The report measures neither import calls nor a
+working CRT or TLS implementation. Trusted Launcher still owns any
+installed image handoff.
+
+A separate hosted test verifies that the exact sample's x64 exception
+directory occupies the complete file-backed read-only `.pdata` extent
+`[0x47000, 0x483e0)`. It checks the directory range through the same PE
+inspection view. It interprets no unwind records.
+
+### Hosted TLS scratch lifecycle
+
+Run the reporter with `--tls-template` to initialize caller-owned byte
+scratch from the same digest-checked template used by the TLS inventory.
+The checked section and file range bind the declaration to the immutable
+input bytes. The initializer checks the full required capacity before
+writing, copies only the initialized range, and zeros exactly the declared
+tail. The local layout reports the initialized length, zero-fill length, and
+declared alignment. The alignment is PE metadata. Scratch is an ordinary
+byte slice with no address or placement contract.
+
+One hosted test checks an unchanged short buffer and guards, then retries
+with the exact 96-byte extent from the published sample. That sample has
+zero declared tail bytes. Two sessions from the same sample verify
+independent scratch ownership. Explicit release clears the full local
+extent and ends the borrow so that the caller can reuse the buffer. The
+peer's scratch and both buffers' surrounding bytes stay intact. A separate
+synthetic byte-only test covers a three-byte zero-fill tail. This gives no
+installed TLS slot, callback execution, or image handoff. Trusted Launcher
+still owns the installed image handoff.
+
 After the comparison build below, use pinned `mrml build` for
 `org.mrml.library.windows-compat-pe --target PLATFORM --release`.
 Substitute the corresponding `target/mrml-native/PLATFORM/release`
@@ -161,6 +206,8 @@ from the repository root. Use an `.exe` suffix on Windows.
 ~~~text
 rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib --extern mrml_crypto=ARTIFACTS/libmrml_crypto__core.rlib packages/doors/pe/fixtures/inspect_std_tls.rs -o REPORTER
 REPORTER
+REPORTER --startup
+REPORTER --tls-template
 ~~~
 
 ## Reproduce the data-only comparison

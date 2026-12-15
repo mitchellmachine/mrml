@@ -127,3 +127,23 @@ mappings and prepared stack with the matching `ActiveMicrovmProjectionPlan`
 before transferring control. Publication also requires authenticated
 ingress and owner-confirmed retirement of that same projection.
 [Owner and handoff details](../packages/doors/LIFECYCLE.md)
+
+## Original IAT slot replay
+
+Pass `--iat-slots` after the original PE path to the hosted Rust replay.
+The fixture selects `GetStdHandle` at RVA `0x21d8`, `WriteFile` at
+`0x21e0`, and `ExitProcess` at `0x21d0`, then checks the exact capture,
+DWORD count and full-width terminal value with the existing result collector.
+With no mode argument the replay continues using semantic order.
+
+Pass `--iat-slot-refusal` to check the same selection path with the unbound
+terminator slot and with two known slots in the wrong roles. Both cases
+return before touching the caller's sentinel-filled output slice. The
+ordinary image is still read as data, and all calls and retirement in
+this replay are synthetic.
+
+Pass `--iat-missing-terminal` to stage the same 25 stdout bytes at the
+selected endpoint without supplying an `ExitProcess` event. The fixture
+checks the DWORD write count, closes local ingress, and separately retires
+that endpoint in the hosted model. Validation returns `MissingTermination`
+and a repeat returns `Finished`. The staged output is unavailable as a result.

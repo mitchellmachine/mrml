@@ -17,7 +17,8 @@ use mrml_windows_compat::x64::{
     CallFrame, CallOutcome, CallRefusal, ConsoleGuestBytes, ConsoleX64, RefusalReason,
 };
 use mrml_windows_compat::{
-    ConsoleFixture, ConsoleImport, ConsoleOutputCodePage, FixtureError, STD_OUTPUT_HANDLE,
+    ConsoleFixture, ConsoleImport, ConsoleOutputCodePage, FixtureError, GuestResultEvent,
+    STD_OUTPUT_HANDLE,
 };
 use mrml_windows_compat_pe::{ConsolePePlan, MAX_CONSOLE_PE_BYTES};
 use mrml_windows_compat_result::launch_plan::ApplicationLaunchPlan;
@@ -44,6 +45,23 @@ const CONSOLE_TEXT_UTF8: &[u8] = "Aé😃".as_bytes();
 const READOUT_PROGRAM: &str = "C:\\fixture \u{e9}\u{1f642}\\console.exe";
 const READOUT_COMMAND_LINE: &str =
     "\"C:\\fixture \u{e9}\u{1f642}\\console.exe\"\t\"wide exit\" \"--stdout\"  ";
+
+const ORIGINAL_IAT_SLOTS: [u32; 3] = [0x21d8, 0x21e0, 0x21d0];
+const CONSOLE_CAPTURE_CAPACITY: usize = FIXTURE_STDOUT.len() + READOUT_COMMAND_LINE.len();
+
+#[derive(Clone, Copy)]
+enum IatReplay {
+    Original,
+    RefusalControls,
+    MissingTermination,
+}
+
+#[derive(Clone, Copy)]
+enum ExpectedResult {
+    Complete(u32),
+    OutputLimit,
+    MissingTermination,
+}
 
 #[derive(Clone, Copy)]
 enum WriteSample<'a> {
@@ -84,8 +102,35 @@ fn replay(
     sample: WriteSample<'_>,
     command_line: &[u16],
     console_limit: usize,
-    expected_exit: Option<u32>,
+    expected_result: ExpectedResult,
+    iat_slots: Option<[u32; 3]>,
+    console_bytes: &mut [u8],
 ) -> Result<(), String> {
+    let bindings = plan.bindings();
+    let [get, write, exit] = if let Some([get_rva, write_rva, exit_rva]) = iat_slots {
+        // The digest-pinned PE declares ExitProcess, GetStdHandle, and WriteFile
+        // in successive slots starting at 0x21d0.
+        let at_slot = |rva| {
+            bindings
+                .iter()
+                .find(|binding| binding.iat_rva == rva)
+                .copied()
+                .ok_or_else(|| format!("missing original IAT slot {rva:#x}"))
+        };
+        [at_slot(get_rva)?, at_slot(write_rva)?, at_slot(exit_rva)?]
+    } else {
+        *bindings
+    };
+    if [get.operation, write.operation, exit.operation]
+        != [
+            ConsoleImport::GetStdHandle,
+            ConsoleImport::WriteFile,
+            ConsoleImport::ExitProcess,
+        ]
+    {
+        return Err("unexpected fixture imports".into());
+    }
+
     let spec = IsolationApplicationSpec::new(
         ObjectId(1),
         ObjectId(2),
@@ -96,17 +141,6 @@ fn replay(
         IsolationPlacement::Microvm,
     )
     .map_err(|error| format!("fixture spec: {error:?}"))?;
-
-    let [get, write, exit] = plan.bindings();
-    if [get.operation, write.operation, exit.operation]
-        != [
-            ConsoleImport::GetStdHandle,
-            ConsoleImport::WriteFile,
-            ConsoleImport::ExitProcess,
-        ]
-    {
-        return Err("unexpected fixture imports".into());
-    }
 
     let console_text = matches!(sample, WriteSample::ConsoleText { .. });
     let byte_mode = matches!(sample, WriteSample::FixtureBytesWithMode(_));
@@ -192,9 +226,11 @@ fn replay(
     let budget = prepared.stdout_budget().ok_or("missing planned stdout budget")?;
     let mut collector = ApplicationResultCollector::new(route, budget);
 
-    let mut console_bytes = [0; FIXTURE_STDOUT.len() + READOUT_COMMAND_LINE.len()];
     let capacity = payload.len().max(FIXTURE_STDOUT.len());
-    let console = ConsoleFixture::with_command_line(Some(&mut console_bytes[..capacity]), command_line)
+    let console_output = console_bytes
+        .get_mut(..capacity)
+        .ok_or("short fixture output buffer")?;
+    let console = ConsoleFixture::with_command_line(Some(console_output), command_line)
         .map_err(|error| format!("fixture startup: {error:?}"))?;
     let expected_program = match sample {
         WriteSample::ConsoleText { command_line_readout: true } => READOUT_PROGRAM,
@@ -367,9 +403,22 @@ fn replay(
         return Err("second WriteFile did not return the expected stdout fragment".into());
     }
     let event = result.event().ok_or("missing console event")?;
+    if matches!(expected_result, ExpectedResult::MissingTermination)
+        && event != GuestResultEvent::Stdout(payload)
+    {
+        return Err("the original slot write produced unexpected staged output".into());
+    }
     let staged = collector.record(&admission, endpoint, sequence, event);
-    if expected_exit.is_some() {
+    if matches!(expected_result, ExpectedResult::OutputLimit) {
+        if staged != Err(ResultRefusal::OutputLimit) {
+            return Err(format!(
+                "expected the planned console limit to refuse the write: {staged:?}"
+            ));
+        }
+    } else {
         staged.map_err(|error| format!("console result: {error:?}"))?;
+    }
+    if matches!(expected_result, ExpectedResult::Complete(_)) {
         if stderr_refusal {
             let outcome = abi.dispatch(
                 get.operation,
@@ -423,8 +472,6 @@ fn replay(
                 terminal.event().ok_or("missing terminal event")?,
             )
             .map_err(|error| format!("terminal result: {error:?}"))?;
-    } else if staged != Err(ResultRefusal::OutputLimit) {
-        return Err(format!("expected the planned console limit to refuse the write: {staged:?}"));
     }
     let last_written = u32::from_le_bytes(
         stack[COUNT_OFFSET..COUNT_OFFSET + 4]
@@ -468,14 +515,28 @@ fn replay(
         .retire_guest(&endpoint)
         .map_err(|error| format!("synthetic fixture teardown: {error:?}"))?;
     let validated = collector.validate_after_teardown(&retired);
-    let Some(expected_exit) = expected_exit else {
-        if validated != Err(ResultRefusal::Rejected) {
-            return Err("over-limit replay produced a usable result".into());
+    let expected_exit = match expected_result {
+        ExpectedResult::Complete(code) => code,
+        ExpectedResult::OutputLimit => {
+            if validated != Err(ResultRefusal::Rejected) {
+                return Err("over-limit replay produced a usable result".into());
+            }
+            println!(
+                "console_limit={console_limit} attempted_stdout_bytes={written} result=output_limit"
+            );
+            return Ok(());
         }
-        println!(
-            "console_limit={console_limit} attempted_stdout_bytes={written} result=output_limit"
-        );
-        return Ok(());
+        ExpectedResult::MissingTermination => {
+            if validated != Err(ResultRefusal::MissingTermination)
+                || collector.validate_after_teardown(&retired) != Err(ResultRefusal::Finished)
+            {
+                return Err(
+                    "a replay without a terminal event did not finish without a result".into(),
+                );
+            }
+            println!("iat_stdout_bytes={written} result=missing_termination repeat=finished");
+            return Ok(());
+        }
     };
     let validated = validated.map_err(|error| format!("fixture result: {error:?}"))?;
     if validated.endpoint() != endpoint
@@ -501,6 +562,15 @@ fn replay(
         validated.guest_exit_code(),
         validated.stdout().len(),
     );
+    if iat_slots.is_some() {
+        println!(
+            "iat_get_std_handle={:#x} iat_write_file={:#x} iat_exit_process={:#x} result_order=stdout@{sequence},exit@{}",
+            get.iat_rva,
+            write.iat_rva,
+            exit.iat_rva,
+            sequence + 1,
+        );
+    }
     if byte_mode {
         println!("console_mode=0x00000003 mode_and_count_slots=exact");
     }
@@ -514,6 +584,37 @@ fn replay(
             "stderr_handle=refused stderr_write=refused count_slot=unchanged result_order=stdout@0,exit@1"
         );
     }
+    Ok(())
+}
+
+fn check_iat_refusals(
+    plan: &ConsolePePlan<'_>,
+    digest: [u8; 64],
+    payload: &[u8],
+    command_line: &[u16],
+) -> Result<(), String> {
+    let [get, write, exit] = ORIGINAL_IAT_SLOTS;
+    let untouched = [0xa5; CONSOLE_CAPTURE_CAPACITY];
+    let mut output = untouched;
+    for (slots, expected) in [
+        ([0x21e8, write, exit], "missing original IAT slot 0x21e8"),
+        ([get, exit, write], "unexpected fixture imports"),
+    ] {
+        let result = replay(
+            plan,
+            digest,
+            WriteSample::FixtureBytes(payload),
+            command_line,
+            payload.len(),
+            ExpectedResult::Complete(37),
+            Some(slots),
+            &mut output,
+        );
+        if result.err().as_deref() != Some(expected) || output != untouched {
+            return Err(format!("expected {expected} with unchanged caller output"));
+        }
+    }
+    println!("iat_unknown_slot=refused iat_mismatched_slot=refused caller_output=unchanged");
     Ok(())
 }
 
@@ -602,18 +703,29 @@ fn check_startup_queries(plan: &ConsolePePlan<'_>) -> Result<(), String> {
 fn main() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let path = args.next().ok_or("expected the original first-party PE path")?;
-    let (sample, byte_mode) = match args.next() {
-        None => (None, false),
-        Some(flag) if flag == "--console-mode" && args.next().is_none() => (None, true),
+    let (sample, byte_mode, iat_mode) = match args.next() {
+        None => (None, false, None),
+        Some(flag) if flag == "--iat-slots" && args.next().is_none() => {
+            (None, false, Some(IatReplay::Original))
+        }
+        Some(flag) if flag == "--iat-slot-refusal" && args.next().is_none() => {
+            (None, false, Some(IatReplay::RefusalControls))
+        }
+        Some(flag) if flag == "--iat-missing-terminal" && args.next().is_none() => {
+            (None, false, Some(IatReplay::MissingTermination))
+        }
+        Some(flag) if flag == "--console-mode" && args.next().is_none() => (None, true, None),
         Some(flag) if flag == "--console-text" && args.next().is_none() => (
             Some(WriteSample::ConsoleText { command_line_readout: false }),
             false,
+            None,
         ),
         Some(flag) if flag == "--command-line-readout" && args.next().is_none() => (
             Some(WriteSample::ConsoleText { command_line_readout: true }),
             false,
+            None,
         ),
-        _ => return Err("expected the original PE path with optional --console-mode, --console-text or --command-line-readout".into()),
+        _ => return Err("expected the original PE path with optional --iat-slots, --iat-slot-refusal, --iat-missing-terminal, --console-mode, --console-text or --command-line-readout".into()),
     };
     let mut encoded = Vec::new();
     File::open(path)
@@ -629,7 +741,9 @@ fn main() -> Result<(), String> {
     }
     let plan = ConsolePePlan::from_bytes(&encoded)
         .map_err(|error| format!("fixture admission plan: {error:?}"))?;
-    check_startup_queries(&plan)?;
+    if iat_mode.is_none() {
+        check_startup_queries(&plan)?;
+    }
     let image = PeFileInspection::parse(&encoded, MAX_CONSOLE_PE_BYTES)
         .map_err(|error| format!("fixture layout: {error:?}"))?;
     let payload = image
@@ -641,22 +755,38 @@ fn main() -> Result<(), String> {
     let ordinary = r#"console.exe "ordinary exit" --stdout"#;
     let wide = r#"console.exe "wide exit" --stdout"#;
     let original = WriteSample::FixtureBytes(payload);
+    let ordinary_sample = (
+        ordinary,
+        original,
+        payload.len(),
+        ExpectedResult::Complete(37),
+    );
     let byte_samples = [
-        (ordinary, original, payload.len(), Some(37)),
-        (wide, original, payload.len(), Some(0x0102_0325)),
+        ordinary_sample,
+        (
+            wide,
+            original,
+            payload.len(),
+            ExpectedResult::Complete(0x0102_0325),
+        ),
         (
             wide,
             WriteSample::FixtureBytesSplit(payload),
             payload.len(),
-            Some(0x0102_0325),
+            ExpectedResult::Complete(0x0102_0325),
         ),
         (
             wide,
             WriteSample::FixtureBytesWithStderrRefusal(payload),
             payload.len(),
-            Some(0x0102_0325),
+            ExpectedResult::Complete(0x0102_0325),
         ),
-        (ordinary, original, payload.len() - 1, None),
+        (
+            ordinary,
+            original,
+            payload.len() - 1,
+            ExpectedResult::OutputLimit,
+        ),
     ];
     let optional_sample;
     let samples = if byte_mode {
@@ -664,7 +794,7 @@ fn main() -> Result<(), String> {
             ordinary,
             WriteSample::FixtureBytesWithMode(payload),
             payload.len(),
-            Some(37),
+            ExpectedResult::Complete(37),
         );
         std::slice::from_ref(&optional_sample)
     } else if let Some(sample) = sample {
@@ -674,12 +804,22 @@ fn main() -> Result<(), String> {
             }
             _ => (wide, CONSOLE_TEXT_UTF8.len()),
         };
-        optional_sample = (command, sample, limit, Some(0x0102_0325));
+        optional_sample = (command, sample, limit, ExpectedResult::Complete(0x0102_0325));
         std::slice::from_ref(&optional_sample)
+    } else if matches!(iat_mode, Some(IatReplay::MissingTermination)) {
+        optional_sample = (
+            ordinary,
+            original,
+            payload.len(),
+            ExpectedResult::MissingTermination,
+        );
+        std::slice::from_ref(&optional_sample)
+    } else if iat_mode.is_some() {
+        std::slice::from_ref(&ordinary_sample)
     } else {
         &byte_samples
     };
-    for &(line, sample, console_limit, expected_exit) in samples {
+    for &(line, sample, console_limit, expected_result) in samples {
         let mut command_line = [0; MAX_COMMAND_LINE_UNITS];
         let length = line.encode_utf16().count();
         if length >= command_line.len() {
@@ -688,13 +828,20 @@ fn main() -> Result<(), String> {
         for (unit, value) in command_line[..length].iter_mut().zip(line.encode_utf16()) {
             *unit = value;
         }
+        let command_line = &command_line[..=length];
+        if matches!(iat_mode, Some(IatReplay::RefusalControls)) {
+            return check_iat_refusals(&plan, digest, payload, command_line);
+        }
+        let mut output = [0; CONSOLE_CAPTURE_CAPACITY];
         replay(
             &plan,
             digest,
             sample,
-            &command_line[..=length],
+            command_line,
             console_limit,
-            expected_exit,
+            expected_result,
+            iat_mode.map(|_| ORIGINAL_IAT_SLOTS),
+            &mut output,
         )?;
     }
     Ok(())

@@ -485,3 +485,5 @@ fn refuses_inexact_entry_and_stack_addresses() {
 
 
 mod console_text;
+mod hosted_startup;
+mod import_profile;
