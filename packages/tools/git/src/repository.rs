@@ -976,7 +976,7 @@ impl Repository {
         }
 
         #[cfg(windows)]
-        let directory = directory.replace("\\", "/");
+        let directory = Text::from(directory).replace("\\", "/");
         #[cfg(windows)]
         let (directory, target) = {
             require_local_worktree_path(&directory)?;
