@@ -11,6 +11,14 @@ pub enum PathTransport {
     Encapsulated,
 }
 
+/// Deprecation of a source observed before dialing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceDeprecation {
+    Unknown,
+    Preferred,
+    Deprecated,
+}
+
 /// The source the route owner already selected for a destination. This
 /// observation affects ordering only. It neither binds a socket nor admits
 /// a route, and is never inferred from DNS.
@@ -18,12 +26,28 @@ pub enum PathTransport {
 pub struct SelectedSource {
     address: IpAddr,
     prefix_len: u8,
-    deprecated: bool,
+    deprecation: SourceDeprecation,
     path_transport: Option<PathTransport>,
 }
 
 impl SelectedSource {
+    /// Use when the owner knows whether the source is deprecated.
     pub fn new(address: IpAddr, prefix_len: u8, deprecated: bool) -> Option<Self> {
+        let deprecation = if deprecated {
+            SourceDeprecation::Deprecated
+        } else {
+            SourceDeprecation::Preferred
+        };
+        Self::new_with_deprecation(address, prefix_len, deprecation)
+    }
+
+    /// An owner with no deprecation observation can still supply its source
+    /// address and prefix for the independent ranking rules.
+    pub fn new_with_deprecation(
+        address: IpAddr,
+        prefix_len: u8,
+        deprecation: SourceDeprecation,
+    ) -> Option<Self> {
         let width = if address.is_ipv4() { 32 } else { 128 };
         if prefix_len > width
             || address.is_unspecified()
@@ -36,7 +60,12 @@ impl SelectedSource {
         Some(Self {
             address,
             prefix_len,
-            deprecated: deprecated && address.is_ipv6() && !address.is_loopback(),
+            // RFC 6724 sections 3.2 and 3.4 define these as preferred.
+            deprecation: if address.is_ipv4() || address.is_loopback() {
+                SourceDeprecation::Preferred
+            } else {
+                deprecation
+            },
             path_transport: None,
         })
     }
@@ -46,6 +75,10 @@ impl SelectedSource {
     pub fn with_path_transport(mut self, transport: PathTransport) -> Self {
         self.path_transport = Some(transport);
         self
+    }
+
+    pub(super) fn has_known_deprecation(self) -> bool {
+        self.deprecation != SourceDeprecation::Unknown
     }
 
     pub(super) fn has_path_transport(self) -> bool {
@@ -77,7 +110,8 @@ impl DestinationPreference {
         let source = source.and_then(|source| source.for_family(destination));
         Self {
             scope_matches: source.is_some_and(|source| scope(source.address) == destination_scope),
-            preferred_source: source.is_some_and(|source| !source.deprecated),
+            preferred_source: source
+                .is_some_and(|source| source.deprecation == SourceDeprecation::Preferred),
             label_matches: source.is_some_and(|source| policy(source.address).1 == label),
             precedence,
             native_transport: source.is_some_and(|source| {
@@ -90,9 +124,10 @@ impl DestinationPreference {
         }
     }
 
-    pub(super) fn without_path_transport(self) -> Self {
+    pub(super) fn with_observed_fields(self, deprecation: bool, path_transport: bool) -> Self {
         Self {
-            native_transport: false,
+            preferred_source: self.preferred_source && deprecation,
+            native_transport: self.native_transport && path_transport,
             ..self
         }
     }

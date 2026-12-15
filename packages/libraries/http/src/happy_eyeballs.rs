@@ -4,7 +4,7 @@
 use crate::address_selection::DestinationPreference;
 pub use crate::direct_socket::{DirectSocketProvider, DirectSocketPurpose};
 use crate::direct_socket::SocketRoute;
-pub use crate::address_selection::{PathTransport, SelectedSource};
+pub use crate::address_selection::{PathTransport, SelectedSource, SourceDeprecation};
 #[path = "direct_network_snapshot.rs"]
 mod direct_network_snapshot;
 pub use direct_network_snapshot::{
@@ -63,7 +63,8 @@ pub trait DirectRoutePolicy {
     /// Copy an already selected source from this network's route snapshot.
     /// The endpoint is the unsynthesized destination used for ordering.
     /// Return None if the source is unknown or the snapshot has no such input.
-    /// Include the path type only when the current owner observed it.
+    /// Use unknown deprecation or omit the path type when the current owner
+    /// has no observation of that attribute.
     fn selected_source(
         &self,
         _endpoint: SocketAddr,
@@ -710,12 +711,13 @@ impl Plan {
                 }
 
                 let mut best_default = [None; 2];
-                let mut best_with_source = [None; 2];
-                let mut best_with_path = [None; 2];
-                // Drop source-dependent comparison for the whole group while any
-                // eligible candidate lacks that information. This keeps the order
-                // transitive and avoids promoting a partially observed path.
+                // Index by whether to use deprecation, then path type, then
+                // address family. Keep one order for the entire service group
+                // and compare each optional attribute only if it is known for
+                // every eligible candidate.
+                let mut best_with_source = [[[None; 2]; 2]; 2];
                 let mut sources_complete = true;
+                let mut deprecation_complete = true;
                 let mut paths_complete = true;
                 let addresses_with_expiry = (0..2).flat_map(|family| {
                     let expiry = target.answers[family].as_ref().and_then(|answer| answer.expires);
@@ -749,6 +751,8 @@ impl Plan {
                         let source =
                             selected_source(candidate).and_then(|source| source.for_family(ip));
                         sources_complete &= source.is_some();
+                        deprecation_complete &=
+                            source.is_some_and(SelectedSource::has_known_deprecation);
                         paths_complete &= source.is_some_and(SelectedSource::has_path_transport);
                         let observed = DestinationPreference::of(ip, source);
                         prefer(
@@ -756,18 +760,22 @@ impl Plan {
                             candidate,
                             DestinationPreference::of(ip, None),
                         );
-                        prefer(
-                            &mut best_with_source[family],
-                            candidate,
-                            observed.without_path_transport(),
-                        );
-                        prefer(&mut best_with_path[family], candidate, observed);
+                        for (use_deprecation, by_path) in best_with_source.iter_mut().enumerate() {
+                            for (use_path, by_family) in by_path.iter_mut().enumerate() {
+                                prefer(
+                                    &mut by_family[family],
+                                    candidate,
+                                    observed.with_observed_fields(
+                                        use_deprecation != 0,
+                                        use_path != 0,
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
-                let best = if paths_complete {
-                    best_with_path
-                } else if sources_complete {
-                    best_with_source
+                let best = if sources_complete {
+                    best_with_source[usize::from(deprecation_complete)][usize::from(paths_complete)]
                 } else {
                     best_default
                 };
@@ -1331,6 +1339,52 @@ mod tests {
             plan.next(Duration::ZERO, partial, |_| true).unwrap().endpoint.ip(),
             near
         );
+    }
+
+    #[test]
+    fn unknown_source_deprecation_leaves_other_destination_rules_active() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        let near: IpAddr = "2001:db8:1::2".parse().unwrap();
+        let far: IpAddr = "2001:db8:2::2".parse().unwrap();
+        let source: IpAddr = "2001:db8:1::1".parse().unwrap();
+        let mut service = without_https(1, 443, 0);
+        service.hints[0] = [far, near].into();
+        plan.services.push(service);
+
+        let choose = |far_deprecation, observed_paths| {
+            plan.next(
+                Duration::ZERO,
+                |candidate| {
+                    let is_near = candidate.endpoint.ip() == near;
+                    let status = if is_near {
+                        SourceDeprecation::Deprecated
+                    } else {
+                        far_deprecation
+                    };
+                    let selected = SelectedSource::new_with_deprecation(source, 64, status).unwrap();
+                    Some(if observed_paths {
+                        let path = if is_near {
+                            PathTransport::Encapsulated
+                        } else {
+                            PathTransport::Native
+                        };
+                        selected.with_path_transport(path)
+                    } else {
+                        selected
+                    })
+                },
+                |_| true,
+            )
+            .unwrap()
+            .endpoint
+            .ip()
+        };
+
+        assert_eq!(choose(SourceDeprecation::Unknown, false), near);
+        assert_eq!(choose(SourceDeprecation::Preferred, false), far);
+        assert_eq!(choose(SourceDeprecation::Unknown, true), far);
     }
 
     #[test]
