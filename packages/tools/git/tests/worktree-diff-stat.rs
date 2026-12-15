@@ -1991,6 +1991,158 @@ fn status_show_stash_fixture(stock: &Path, native: &Path, root: &Path, format: &
     println!("{format}: 16 stash status byte comparisons and 8 empty-output refusals passed with unchanged metadata");
 }
 
+fn status_v2_linked_detached_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("a");
+    let linked = scope.join("b");
+    let nested = linked.join("sub");
+    let xdg = scope.join("xdg");
+    fs::create_dir_all(primary.join("sub")).unwrap();
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        command(exe, cwd, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .stdin(std::process::Stdio::null())
+            .output().unwrap()
+    };
+    let git = |args: &[&str]| checked(invoke(stock, &primary, args));
+    let id = |args: &[&str]| String::from_utf8(git(args)).unwrap().trim_end().to_owned();
+
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&["config", "--local", "core.autocrlf", "false"]);
+    fs::write(primary.join("sub/keep.txt"), b"detached revision\n").unwrap();
+    git(&["add", "--", "sub/keep.txt"]);
+    let tree = id(&["write-tree"]);
+    let detached = id(&["-c", "commit.gpgSign=false", "commit-tree", &tree, "-m", "Detached fixture"]);
+    git(&["update-ref", "refs/heads/main", &detached]);
+    git(&["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), &detached]);
+
+    fs::write(primary.join("sub/keep.txt"), b"advanced primary\n").unwrap();
+    git(&["add", "--", "sub/keep.txt"]);
+    let tree = id(&["write-tree"]);
+    let advanced = id(&[
+        "-c", "commit.gpgSign=false", "commit-tree", &tree, "-p", &detached, "-m", "Advance primary",
+    ]);
+    assert_ne!(advanced, detached);
+    git(&["update-ref", "refs/heads/main", &advanced]);
+    git(&["update-ref", "refs/heads/upstream", &detached]);
+    git(&["config", "--local", "branch.main.remote", "."]);
+    git(&["config", "--local", "branch.main.merge", "refs/heads/upstream"]);
+
+    let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(pointer.trim_end().strip_prefix("gitdir: ").unwrap());
+    assert_eq!(fs::read_to_string(admin.join("HEAD")).unwrap().trim_end(), detached);
+    let paths = [
+        primary.join(".git/HEAD"), primary.join(".git/index"), primary.join(".git/config"),
+        primary.join(".git/refs/heads/main"), primary.join(".git/refs/heads/upstream"),
+        primary.join("sub/keep.txt"), linked.join(".git"), admin.join("HEAD"), admin.join("index"),
+        admin.join("commondir"), admin.join("gitdir"), nested.join("keep.txt"),
+    ];
+    let snapshot = || paths.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
+    let before = snapshot();
+    let text = format!("# branch.oid {detached}\n# branch.head (detached)\n");
+    let nul = format!("# branch.oid {detached}\0# branch.head (detached)\0");
+    for (flags, expected) in [
+        (&["--branch"][..], text.as_bytes()),
+        (&["--branch", "-z"][..], nul.as_bytes()),
+        (&[][..], b"".as_slice()),
+        (&["-z"][..], b"".as_slice()),
+    ] {
+        let mut args = vec!["status", "--porcelain=v2", "-uno"];
+        args.extend_from_slice(flags);
+        for exe in [stock, native] {
+            let output = invoke(exe, &nested, &args);
+            assert!(output.status.success() && output.stderr.is_empty(), "{format}: {output:?}");
+            assert_eq!(output.stdout, expected, "{format}: {exe:?} {args:?}");
+            assert_eq!(snapshot(), before, "{format}: status changed fixture state");
+        }
+    }
+}
+
+fn status_v2_linked_local_upstream_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("a");
+    let linked = scope.join("b");
+    let nested = linked.join("sub");
+    let xdg = scope.join("xdg");
+    fs::create_dir_all(primary.join("sub")).unwrap();
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        command(exe, cwd, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .stdin(std::process::Stdio::null())
+            .output().unwrap()
+    };
+    let git = |args: &[&str]| checked(invoke(stock, &primary, args));
+    let id = |args: &[&str]| String::from_utf8(git(args)).unwrap().trim_end().to_owned();
+
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&["config", "--local", "core.autocrlf", "false"]);
+    fs::write(primary.join("sub/keep.txt"), b"shared content\n").unwrap();
+    git(&["add", "--", "sub/keep.txt"]);
+    let tree = id(&["write-tree"]);
+    let common = id(&["-c", "commit.gpgSign=false", "commit-tree", &tree, "-m", "Common fixture"]);
+    let child = |tree: &str, message: &str| {
+        id(&["-c", "commit.gpgSign=false", "commit-tree", tree, "-p", &common, "-m", message])
+    };
+    let topic = child(&tree, "Linked topic");
+    let upstream = child(&tree, "Linked upstream");
+    git(&["update-ref", "refs/heads/main", &common]);
+    git(&["update-ref", "refs/heads/linked-upstream", &upstream]);
+    git(&["worktree", "add", "-q", "-b", "topic", linked.to_str().unwrap(), &topic]);
+    git(&["config", "--local", "branch.topic.remote", "."]);
+    git(&["config", "--local", "branch.topic.merge", "refs/heads/linked-upstream"]);
+
+    fs::write(primary.join("sub/keep.txt"), b"advanced primary\n").unwrap();
+    git(&["add", "--", "sub/keep.txt"]);
+    let main = child(&id(&["write-tree"]), "Advance primary");
+    git(&["update-ref", "refs/heads/main", &main]);
+    git(&["update-ref", "refs/heads/primary-upstream", &common]);
+    git(&["config", "--local", "branch.main.remote", "."]);
+    git(&["config", "--local", "branch.main.merge", "refs/heads/primary-upstream"]);
+
+    let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(pointer.trim_end().strip_prefix("gitdir: ").unwrap());
+    assert_eq!(fs::read_to_string(admin.join("HEAD")).unwrap().trim_end(), "ref: refs/heads/topic");
+    let paths = [
+        primary.join(".git/HEAD"), primary.join(".git/index"), primary.join(".git/config"),
+        primary.join(".git/refs/heads/main"), primary.join(".git/refs/heads/primary-upstream"),
+        primary.join(".git/refs/heads/topic"), primary.join(".git/refs/heads/linked-upstream"),
+        primary.join("sub/keep.txt"), linked.join(".git"), admin.join("HEAD"), admin.join("index"),
+        admin.join("commondir"), admin.join("gitdir"), nested.join("keep.txt"),
+    ];
+    let snapshot = || paths.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
+    let before = snapshot();
+    for (flags, delimiter) in [(&[][..], '\n'), (&["-z"][..], '\0')] {
+        let mut args = vec!["status", "--porcelain=v2", "--branch", "-uno"];
+        args.extend_from_slice(flags);
+        let expected = format!(
+            "# branch.oid {topic}{delimiter}# branch.head topic{delimiter}\
+             # branch.upstream linked-upstream{delimiter}# branch.ab +1 -1{delimiter}"
+        );
+        for exe in [stock, native] {
+            let output = invoke(exe, &nested, &args);
+            assert!(output.status.success() && output.stderr.is_empty(), "{format}: {output:?}");
+            assert_eq!(output.stdout, expected.as_bytes(), "{format}: {exe:?} {args:?}");
+            assert_eq!(snapshot(), before, "{format}: status changed fixture state");
+        }
+    }
+}
+
 fn status_v2_linked_text_path_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let primary = scope.join("main");
@@ -4973,6 +5125,26 @@ fn main() {
         return;
     }
 
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-v2-linked-detached-head" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_v2_linked_detached_head_fixture(stock, native, root, format);
+        }
+        println!("linked detached HEAD: eight isolated status comparisons passed");
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-v2-linked-local-upstream" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_v2_linked_local_upstream_fixture(stock, native, root, format);
+        }
+        println!("linked local upstream: four isolated status comparisons passed");
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--status-v2-linked-text-path" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

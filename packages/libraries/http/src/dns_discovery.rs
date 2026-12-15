@@ -473,6 +473,59 @@ mod tests {
     }
 
     #[test]
+    fn discovery_reports_terminal_https_alias_alongside_address_answers() {
+        use core::net::Ipv4Addr;
+
+        let origin = Url::parse("https://origin.example:8443/resource").unwrap();
+        let mut discovery =
+            DnsDiscovery::start_with(&origin, None, |question| {
+                match (question.record_type(), question.name().wire()) {
+                    (RecordType::Https, b"\x05_8443\x06_https\x06origin\x07example\0") => {
+                        Ok(answer(question, &[b"\0\0\x04edge\x07example\0"]))
+                    }
+                    (RecordType::Https, b"\x04edge\x07example\0") => {
+                        Ok(answer(question, &[b"\0\0\0"]))
+                    }
+                    (RecordType::Aaaa, b"\x06origin\x07example\0") => Ok(answer(question, &[])),
+                    (RecordType::A, b"\x06origin\x07example\0") => {
+                        Ok(answer(question, &[&[192, 0, 2, 9]]))
+                    }
+                    _ => panic!("unexpected lookup after terminal HTTPS alias"),
+                }
+            })
+            .unwrap();
+
+        let mut reported = [false; QUESTION_COUNT];
+        for _ in 0..QUESTION_COUNT {
+            let DnsObservation { question, answer } = discovery.next_answer().unwrap().unwrap();
+            let index = match (question.record_type(), answer.unwrap()) {
+                (RecordType::Https, DiscoveryAnswer::ServiceUnavailable) => {
+                    assert_eq!(question.name(), &DnsName::parse("edge.example").unwrap());
+                    0
+                }
+                (RecordType::Aaaa, DiscoveryAnswer::Reply(reply)) => {
+                    assert!(!reply.is_nxdomain());
+                    assert!(reply.records().next().is_none());
+                    1
+                }
+                (RecordType::A, DiscoveryAnswer::Reply(reply)) => {
+                    let mut records = reply.records();
+                    assert_eq!(
+                        records.next(),
+                        Some(DnsRecord::A(Ipv4Addr::new(192, 0, 2, 9)))
+                    );
+                    assert!(records.next().is_none());
+                    2
+                }
+                _ => panic!("unexpected discovery outcome"),
+            };
+            assert!(!core::mem::replace(&mut reported[index], true));
+        }
+        assert!(discovery.next_answer().unwrap().is_none());
+        discovery.stop_and_join().unwrap();
+    }
+
+    #[test]
     fn https_alias_replaces_the_qname_without_reapplying_the_origin_port() {
         let origin = Url::parse("https://www.example:8443/").unwrap();
         let mut question = DnsQuestion::for_https_origin(&origin).unwrap();

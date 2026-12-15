@@ -84,16 +84,38 @@ Every name in these twelve descriptors is unsupported.
 
 ## Next headless slice
 
-Keep the published no-CRT PE as the first launch target. Its required
-imports already fit the checked profile, and the offline replay specifies
-the original 25-byte output and full unsigned exit status. The next
-dependency is an application-only owner at `ApplicationMicrovmFactory`
-that can bind the measured image, its checked entry and stack, and the
-bounded console/exit capability to the exact `ApplicationMicrovmEndpoint`.
-Before publishing output, the backend owners also need authenticated
-ingress and observed retirement of that same guest and projection.
-The [Doors lifecycle inventory](../packages/doors/LIFECYCLE.md) tracks
-the separate Gigakernel, KVM and WHPX ownership prerequisites.
+Keep the published no-CRT PE as the first launch target.
+
+| Phase | What the current source and evidence establish |
+| --- | --- |
+| Declared image imports | `ConsolePePlan::from_bytes` inspects the exact image as data and pairs each of its three named imports with its checked IAT slot RVA. The plan describes the imports and layout. [PE inspection](WINE_PE_INSPECTION.md) |
+| Modeled console calls | The hosted replay takes typed operations from that plan and supplies Rust-owned x64 call frames. A separate stdout grant supplies the synthetic handle. `WriteFile` checks the caller's counted bytes and reports a DWORD count, and `ExitProcess` carries a `u32`. [Hosted replay](WINE_X64_OFFLINE_REPLAY.md) |
+| Tested hosted handoff | The original payload yields 25 stdout bytes and exit 37. A separate synthetic control carries `0x01020325`. The collector checks the exact modeled live endpoint, event sequence and byte budget, then validates the staged result after ingress closure and synthetic guest retirement. [Result boundary](WINE_APPLICATION_RESULT.md) |
+| Installed guest | The ordinary PE loader refuses imports. An installed image loan, application projection, authenticated console and terminal delivery, and observed same-launch projection and backing retirement remain unverified for this sample. [Doors lifecycle](../packages/doors/LIFECYCLE.md) |
+
+The smallest distinct hosted preflight would select the typed operations
+from the original PE's three recorded IAT slot RVAs before feeding the
+existing replay frames. The current replay takes bindings in semantic
+order. The PE tests cover slot lookup on synthetic images. This proposed
+control would connect the original image's slots to the same bounded
+25-byte output, DWORD count and exit 37 using only hosted data.
+
+The installed bring-up still requires the following owner transitions in
+order.
+
+1. The installed application owner must retain the selected Storage file
+   identity and version, then lend the exact verified immutable payload
+   for the current application generation to `ConsolePePlan::from_bytes`.
+   [Installed byte handoff](../packages/doors/LIFECYCLE.md#installed-application-byte-handoff)
+2. The backend owner at `ApplicationMicrovmFactory::prepare` must bind
+   that measured image, checked entry and stack, and the granted console
+   endpoint to the same retained launch before activation.
+   [Backend owner handoffs](../packages/doors/LIFECYCLE.md#backend-owner-handoffs)
+3. The ingress owner must authenticate and record bounded stdout and the
+   full terminal value against that live launch before closing ingress.
+4. The result owner must confirm that the guest, projection and private
+   backing retired on that same launch before publishing the result.
+   [Launcher owner sequence](platform/LAUNCHER_APPLICATION_RESULT_OWNER.md#required-owner-sequence)
 
 The [static TLS inventory](#static-tls-inventory) describes the exact
 standard-Rust sample's initialized storage, index slot, and callback-list

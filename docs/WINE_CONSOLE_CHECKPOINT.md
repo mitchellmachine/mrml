@@ -29,13 +29,13 @@ implementation. There is no imported source, upstream test data, or Wine,
 gVisor, Windows runtime binary, or guest OS dependency in the MRML crate.
 The Windows reference calls the system APIs through documented imports.
 
-The typed fixture accepts already decoded import names. Actual PE import
-admission, ordinals, forwarded and delay imports, Windows ABI entry stubs,
-guest-pointer validation, error codes, asynchronous writes and all I/O other
-than stdout and exit are unsupported. The existing `PeImage` parser rejects
-imports for the current loader. A later application-only policy must reuse
-its checked PE layout, ranges and relocations and leave boot-image admission
-unchanged.
+The original typed fixture accepted already decoded import names. The later
+[PE inspector](WINE_PE_INSPECTION.md) reads the declared names and IAT
+slots from the exact reference image. The [hosted x64 replay](WINE_X64_OFFLINE_REPLAY.md)
+dispatches those typed operations with synthetic call frames and checked
+byte windows. The ordinary `PeImage` loader still refuses imports. The
+data-only inspection and hosted replay establish neither installed PE
+admission nor execution through a guest ABI entry stub.
 
 ## Replay and evidence
 

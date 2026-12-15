@@ -221,6 +221,30 @@ prefixes, or enable the full [Happy Eyeballs v3 draft](
 https://datatracker.ietf.org/doc/html/draft-ietf-happy-happyeyeballs-v3-06).
 It does not change default DNS, Tor, or capability-scoped routes.
 
+Choose `EncryptedResolver::Https` or `EncryptedResolver::Quic` from the
+caller's configured resolver policy. Construct it with the configured
+resolver identity and an explicit bootstrap `SocketAddr` that the caller is
+allowed to use. The resolver identity and origin URL are separate inputs.
+Use `DnsQuestion::new` for validated, bounded ASCII DNS names and
+`DnsQuestion::for_https_origin` to apply the HTTPS port prefix when needed.
+`DnsDiscovery::start` bounds the batch and alias traversal. It has no
+caller-supplied deadline. Use the opt-in direct client entry points when an
+existing route policy and caller deadline govern connection establishment.
+
+Each `DnsObservation` carries its question and an independent result. For
+HTTPS AliasMode the question reflects the final lookup name.
+
+| Observation | Meaning |
+| --- | --- |
+| `Ok(DiscoveryAnswer::Reply(reply))` with records | Parsed answer for this question. An HTTPS ServiceMode record still needs a compatibility check. |
+| `Ok(DiscoveryAnswer::Reply(reply))` with no records | `reply.is_nxdomain()` distinguishes a missing name from a successful reply with no matching records. |
+| `Ok(DiscoveryAnswer::ServiceUnavailable)` | HTTPS AliasMode returned the root target. A and AAAA observations may still be reported independently. The opt-in direct client treats this HTTPS result as terminal. |
+| `Err(DnsError)` in the observation | This lookup failed. Start and worker failures are reported separately as `DiscoveryError`. |
+
+`next_answer` returns `None` after the batch is consumed. `poll_answer`
+distinguishes `Pending` from `Finished`. An address observation alone does
+not authorize a connection or a fallback through another resolver or route.
+
 ## HTTPS ServiceMode compatibility checkpoint
 
 `service_binding::ServiceBinding::https_service_protocols` checks one parsed
