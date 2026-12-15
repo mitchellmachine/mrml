@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 0db6bf24681905ef183984efcf3946cf6bdc26ad (committed 2026-12-15T10:58:48-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 4b5b234e85eee9f8af18d9edab23bb4f1be107bd (committed 2026-12-15T11:14:36-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 220112 | 8023965 | 8023969 | 1604793–4011983 | 80.240–200.599 | Uncalibrated |
-| High | 668 | 518938 | 19711972 | 19712088 | 3942395–9855986 | 197.120–492.799 | Uncalibrated |
+| High | 671 | 520143 | 19758937 | 19759054 | 3951788–9879469 | 197.589–493.973 | Uncalibrated |
 | Medium | 218 | 110884 | 3961325 | 3961800 | 792265–1980663 | 39.613–99.033 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 215 | 60192 | 2457854 | 2458345 | 491571–1228927 | 24.579–61.446 | Uncalibrated |
+| Very Low | 223 | 60863 | 2482791 | 2483358 | 496559–1241396 | 24.828–62.070 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1340 | 911425 | 34196879 | 34198032 | 6839376–17098440 | 341.969–854.922 | Uncalibrated |
+| **Total** | 1351 | 913301 | 34268781 | 34270011 | 6853757–17134391 | 342.688–856.720 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -47,7 +47,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Compiler and build integrity | 33 | 165210 | 1378948–3447368 | 68.947–172.368 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 40240 | 285516–713789 | 14.276–35.689 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 190 | 122071 | 919055–2297637 | 45.953–114.882 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 126 | 50821 | 355935–889837 | 17.797–44.492 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Runtime and host adapters | 129 | 52026 | 365328–913320 | 18.266–45.666 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38429 | 291681–729202 | 14.584–36.460 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 171 | 102167 | 711262–1778153 | 35.563–88.908 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 16094 | 112399–280997 | 5.620–14.050 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 87 | 69114 | 500427–1251067 | 25.021–62.553 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 212 | 59215 | 484480–1211200 | 24.224–60.560 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 220 | 59886 | 489468–1223668 | 24.473–61.183 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -81,13 +81,24 @@ None.
 - <code>packages/doors/common/src/launch_layout.rs</code>
 - <code>packages/doors/common/src/lib.rs</code>
 - <code>packages/doors/core/fixtures/console.rs</code>
+- <code>packages/doors/core/fixtures/hosted_capture_retirement.rs</code>
 - <code>packages/doors/core/fixtures/hosted_console_input.rs</code>
 - <code>packages/doors/core/fixtures/hosted_console_streams.rs</code>
+- <code>packages/doors/core/fixtures/hosted_current_directory.rs</code>
+- <code>packages/doors/core/fixtures/hosted_exit_readiness.rs</code>
+- <code>packages/doors/core/fixtures/hosted_output_close.rs</code>
+- <code>packages/doors/core/fixtures/hosted_process_startup.rs</code>
+- <code>packages/doors/core/fixtures/hosted_startup_environment.rs</code>
+- <code>packages/doors/core/fixtures/hosted_startup_sessions.rs</code>
+- <code>packages/doors/core/fixtures/hosted_stdin_close.rs</code>
 - <code>packages/doors/core/fixtures/hosted_stdout_prefix.rs</code>
 - <code>packages/doors/core/fixtures/replay_x64_calls.rs</code>
 - <code>packages/doors/core/src/command_line.rs</code>
+- <code>packages/doors/core/src/current_directory.rs</code>
 - <code>packages/doors/core/src/hosted.rs</code>
+- <code>packages/doors/core/src/hosted_startup.rs</code>
 - <code>packages/doors/core/src/lib.rs</code>
+- <code>packages/doors/core/src/startup_session.rs</code>
 - <code>packages/doors/core/src/tests.rs</code>
 - <code>packages/doors/core/src/x64/mod.rs</code>
 - <code>packages/doors/core/src/x64/tests.rs</code>
