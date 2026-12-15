@@ -420,11 +420,41 @@ fn read_status_line(
         state,
         authenticator,
     )?;
-    let (account_phase, account_generation) = account
-        .map(|(record, _)| (record.phase as u8, record.account_generation))
-        .unwrap_or((0, 0));
+    Ok(format_status_line(
+        config,
+        account.map(|(record, _)| record),
+        renewal.map(|(schedule, _)| schedule),
+        revocation.map(|(record, _)| record),
+    ))
+}
+
+fn format_status_line(
+    config: &AcmedConfig,
+    account: Option<AcmedAccountRecord>,
+    renewal: Option<RenewalSchedule>,
+    revocation: Option<AcmedRevocationRecord>,
+) -> String {
+    let (account_phase, account_generation, durable_account_identity, durable_account_binding) =
+        match account {
+            Some(record) => {
+                let binding = if record.require_policy(config).is_err() {
+                    "policy-mismatch"
+                } else if record.phase == AcmedAccountPhase::Active {
+                    "active"
+                } else {
+                    "pending"
+                };
+                (
+                    record.phase as u8,
+                    record.account_generation,
+                    hex(&record.account_identity),
+                    binding,
+                )
+            }
+            None => (0, 0, String::from("none"), "absent"),
+        };
     let (identity_generation, renew_at, failures, health) = renewal
-        .map(|(schedule, _)| {
+        .map(|schedule| {
             (
                 schedule.identity_generation,
                 schedule.renew_at_unix,
@@ -439,11 +469,16 @@ fn read_status_line(
         })
         .unwrap_or((0, 0, 0, "unavailable"));
     let (revocation_phase, revocation_generation) = revocation
-        .map(|(record, _)| (record.phase as u8, record.revocation_generation))
+        .map(|record| (record.phase as u8, record.revocation_generation))
         .unwrap_or((0, 0));
-    Ok(format!(
-        "account_phase={account_phase} account_generation={account_generation} identity_generation={identity_generation} renew_at_unix={renew_at} renewal_failures={failures} health={health} revocation_phase={revocation_phase} revocation_generation={revocation_generation}"
-    ))
+    format!(
+        "account_phase={account_phase} account_generation={account_generation} identity_generation={identity_generation} renew_at_unix={renew_at} renewal_failures={failures} health={health} revocation_phase={revocation_phase} revocation_generation={revocation_generation} \
+         configured_account_identity={} configured_certificate_profile={} \
+         durable_account_identity={durable_account_identity} durable_account_binding={durable_account_binding} \
+         certificate_profile_evidence=configuration-only",
+        hex(&config.account_identity),
+        config.certificate_profile.name()
+    )
 }
 
 fn acmed_health(
@@ -3126,16 +3161,8 @@ mod renewal_observation_tests {
         "ari_requery_max_seconds": 43200
     }"#;
 
-    #[test]
-    fn status_reopens_replacement_schedule_with_the_same_account() {
-        let path = std::env::temp_dir().join(format!("mrml-acmed-status-{}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        let root = FixtureDirectory(path);
-        let config = parse_acmed_config(CONFIG).unwrap();
-        let mut state = HostedDurableStateStore::open(&root.0).unwrap();
-        let mut authenticator = HmacSha256DurableAuthenticator::new([0x42; 32]);
-
-        let account = AcmedAccountRecord {
+    fn fixture_active_account(config: &AcmedConfig) -> AcmedAccountRecord {
+        AcmedAccountRecord {
             phase: AcmedAccountPhase::Active,
             directory_generation: config.directory_generation,
             account_generation: config.account_generation,
@@ -3146,7 +3173,65 @@ mod renewal_observation_tests {
             account_url: Some(
                 AcmeUrl::parse("https://issuer.example.invalid/acct/1", true).unwrap(),
             ),
+        }
+    }
+
+    #[test]
+    fn status_distinguishes_configured_account_profile_and_durable_binding() {
+        let config = parse_acmed_config(CONFIG).unwrap();
+        let active = fixture_active_account(&config);
+        let schedule = RenewalSchedule {
+            identity: TlsIdentityId(config.identity),
+            identity_generation: 7,
+            policy_generation: config.policy_generation,
+            certificate_id: AriCertificateId::derive(&[1], &[1]).unwrap(),
+            source: RenewalSource::LifetimeFallback,
+            renew_at_unix: 2_000_000,
+            requery_ari_at_unix: 1_900_000,
+            not_after_unix: 3_500_000,
+            failure_count: 0,
+            health: ExpiryHealth::Healthy,
         };
+        let selected = "22222222222222222222222222222222";
+        let different = "33333333333333333333333333333333";
+        let pending = AcmedAccountRecord {
+            phase: AcmedAccountPhase::RolloverMayHaveBeenSent,
+            ..active
+        };
+        let mismatched = AcmedAccountRecord {
+            account_identity: [0x33; 16],
+            ..active
+        };
+
+        for (record, phase, generation, identity, binding) in [
+            (None, 0, 0, "none", "absent"),
+            (Some(active), 2, 4, selected, "active"),
+            (Some(pending), 3, 4, selected, "pending"),
+            (Some(mismatched), 2, 4, different, "policy-mismatch"),
+        ] {
+            assert_eq!(
+                format_status_line(&config, record, Some(schedule), None),
+                format!(
+                    "account_phase={phase} account_generation={generation} identity_generation=7 \
+                     renew_at_unix=2000000 renewal_failures=0 health=healthy revocation_phase=0 \
+                     revocation_generation=0 configured_account_identity={selected} \
+                     configured_certificate_profile=classic durable_account_identity={identity} \
+                     durable_account_binding={binding} certificate_profile_evidence=configuration-only"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn status_reopens_replacement_schedule_with_the_same_account() {
+        let path = std::env::temp_dir().join(format!("mrml-acmed-status-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let root = FixtureDirectory(path);
+        let config = parse_acmed_config(CONFIG).unwrap();
+        let mut state = HostedDurableStateStore::open(&root.0).unwrap();
+        let mut authenticator = HmacSha256DurableAuthenticator::new([0x42; 32]);
+
+        let account = fixture_active_account(&config);
         let mut payload = [0; MAX_DURABLE_PAYLOAD];
         let length = account.encode(&mut payload).unwrap();
         let record = DurableRecord::prepare(
@@ -3180,7 +3265,10 @@ mod renewal_observation_tests {
         assert_eq!(
             status,
             "account_phase=2 account_generation=4 identity_generation=7 renew_at_unix=2000000 \
-             renewal_failures=0 health=healthy revocation_phase=0 revocation_generation=0"
+             renewal_failures=0 health=healthy revocation_phase=0 revocation_generation=0 \
+             configured_account_identity=22222222222222222222222222222222 configured_certificate_profile=classic \
+             durable_account_identity=22222222222222222222222222222222 durable_account_binding=active \
+             certificate_profile_evidence=configuration-only"
         );
 
         // Model the schedule persisted after a new active certificate is observed.
@@ -3218,7 +3306,10 @@ mod renewal_observation_tests {
         assert_eq!(
             status,
             "account_phase=2 account_generation=4 identity_generation=8 renew_at_unix=4000000 \
-             renewal_failures=0 health=healthy revocation_phase=0 revocation_generation=0"
+             renewal_failures=0 health=healthy revocation_phase=0 revocation_generation=0 \
+             configured_account_identity=22222222222222222222222222222222 configured_certificate_profile=classic \
+             durable_account_identity=22222222222222222222222222222222 durable_account_binding=active \
+             certificate_profile_evidence=configuration-only"
         );
     }
 }

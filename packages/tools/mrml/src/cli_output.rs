@@ -24,6 +24,7 @@ pub(super) fn print_help() {
     );
     println!("       mrml usb test OVMF_CODE OVMF_VARS QEMU");
     println!("       mrml cert caa <recommend|verify> ...");
+    println!("       mrml cert account-rollover-plan --request FILE");
     println!(
         "       mrml cert status (--snapshot FILE | --endpoint 127.0.0.1:PORT --session-capability FILE --identity HEX) [--output human|structured]"
     );

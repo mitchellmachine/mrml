@@ -72,11 +72,32 @@ fn parse(args: &[String]) -> Option<Declared> {
     })
 }
 
+fn scratch_margin(required: u64, declared: Option<u64>) -> String {
+    match declared {
+        Some(limit) if limit >= required => format!("remaining:{}", limit - required),
+        Some(limit) => format!("short:{}", required - limit),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn scratch_margins(
+    separator: &str,
+    required_bytes: u64,
+    required_slots: u64,
+    capacity: Option<(u64, u64)>,
+) -> String {
+    let (declared_bytes, declared_slots) = capacity.unzip();
+    let bytes = scratch_margin(required_bytes, declared_bytes);
+    let slots = scratch_margin(required_slots, declared_slots);
+    format!("{separator}scratch_bytes_margin={bytes}{separator}scratch_slots_margin={slots}")
+}
+
 fn report(
     input: Declared,
     transition: Option<DeclaredTransition>,
     separator: &str,
     all_deficits: bool,
+    show_scratch_margin: bool,
 ) -> Option<ExitCode> {
     let computed = assess(&input)?;
     let limits = computed.limits;
@@ -140,6 +161,10 @@ fn report(
             print!("{delimiter}{}:{}:{}", deficit.budget, deficit.required, deficit.limit);
         }
     }
+    if show_scratch_margin {
+        let margin = scratch_margins(separator, scratch_bytes, input.objects, input.scratch_capacity);
+        print!("{margin}");
+    }
     println!();
     Some(status)
 }
@@ -149,13 +174,17 @@ fn run(args: &[String], separator: &str) -> Option<ExitCode> {
         [flag, rest @ ..] if flag == "--all-deficits" => (true, rest),
         _ => (false, args),
     };
+    let (show_scratch_margin, args) = match args {
+        [flag, rest @ ..] if flag == "--scratch-margin" => (true, rest),
+        _ => (false, args),
+    };
     let (transition, budgets) = match args {
         [flag, expected, proposed, budgets @ ..] if flag == "--generations" => {
             (Some(DeclaredTransition::parse(expected, proposed)?), budgets)
         }
         _ => (None, args),
     };
-    report(parse(budgets)?, transition, separator, all_deficits)
+    report(parse(budgets)?, transition, separator, all_deficits, show_scratch_margin)
 }
 
 fn main() -> ExitCode {
@@ -175,4 +204,25 @@ fn main() -> ExitCode {
     }
     println!("mirror-intake-preflight-v1{separator}result=usage{separator}backing=unverified");
     ExitCode::from(64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scratch_margins;
+
+    #[test]
+    fn scratch_margin_distinguishes_spare_exact_short_and_unknown() {
+        assert_eq!(
+            scratch_margins("|", 42, 2, Some((43, 2))),
+            "|scratch_bytes_margin=remaining:1|scratch_slots_margin=remaining:0",
+        );
+        assert_eq!(
+            scratch_margins(" ", 42, 2, Some((0, 3))),
+            " scratch_bytes_margin=short:42 scratch_slots_margin=remaining:1",
+        );
+        assert_eq!(
+            scratch_margins("|", 42, 2, None),
+            "|scratch_bytes_margin=unknown|scratch_slots_margin=unknown",
+        );
+    }
 }

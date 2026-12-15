@@ -8,6 +8,27 @@ deployment record confirms rollover. Keep the verified migration predecessor
 and authenticated recovery state available through cutover. Public Gitd startup
 remains gated pending production signer qualification.
 
+## Inspect an account rollover request offline
+
+For an already supplied canonical Certd administration request, inspect its
+operation and generation fields before proceeding with owner review:
+
+```text
+mrml cert account-rollover-plan --request ./account-rollover.request
+```
+
+The readout names `account-rollover`, `scope=account-only`, and
+`certificate_renewal=out-of-scope`. An identity renewal or replacement request
+is rejected by this inspector. It reads the bounded envelope and prints its
+request and policy generations. The payload remains opaque and the result
+establishes the declared scope only. Owner authorization, signer custody,
+renewal exclusion, and rollback-resistant consumption need their own evidence.
+
+The offline inspector uses the canonical administration format. The separate
+account-only review tool built on the migration predecessor uses authenticated
+account state and an owner grant. The Compose account helper restarts the worker
+and Certd, and the immediate-renewal preview examines a certificate schedule.
+
 ## Existing ES256 accounts
 
 Stop before sending a production `keyChange` or an `onlyReturnExisting`

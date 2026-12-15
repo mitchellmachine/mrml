@@ -92,7 +92,8 @@ pub use acme_operation_journal::{
 pub use administration::{
     decode_administration_request, encode_administration_request, AdministrationClass,
     AdministrationCodecError, AdministrationRequest, CanonicalAdministrationProvider,
-    ADMINISTRATION_HEADER_BYTES, MAX_ADMINISTRATION_PAYLOAD_BYTES,
+    inspect_account_rollover_plan, AccountRolloverPlan, ADMINISTRATION_HEADER_BYTES,
+    MAX_ADMINISTRATION_PAYLOAD_BYTES,
 };
 pub use backup::{
     create_backup, create_recoverable_backup, prepare_sealed_key_record, restore_backup,

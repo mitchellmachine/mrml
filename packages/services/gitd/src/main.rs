@@ -30,6 +30,17 @@ const REQUEST_ID_LEASE_SIZE: u64 = 1 << 32;
 fn main() {
     let mut probe_args = std::env::args_os().skip(1);
     let command = probe_args.next();
+    if command.as_deref() == Some(OsStr::new("mirror-head-inventory-v1")) {
+        let options: Vec<_> = probe_args.collect();
+        match mirror_head_inventory(&options) {
+            Ok(report) => println!("{report}"),
+            Err((result, status)) => {
+                println!("mirror-head-inventory-v1 result={result} input=unverified object=unchecked");
+                std::process::exit(status);
+            }
+        }
+        return;
+    }
     if command.as_deref() == Some(OsStr::new("mirror-ref-counts-v1")) {
         let options: Vec<_> = probe_args.collect();
         if let [option] = options.as_slice()
@@ -177,6 +188,31 @@ fn mirror_compare_exit_code(
     let (report, status) = expected.report(observed);
     println!("{report}");
     status
+}
+
+fn mirror_head_inventory(
+    options: &[std::ffi::OsString],
+) -> Result<mrml_gitd::DeclaredHead, (&'static str, i32)> {
+    use mrml_git_core::ObjectFormat;
+
+    const USAGE: (&str, i32) = ("usage", 64);
+    const INVALID: (&str, i32) = ("invalid-input", 2);
+    let (format, refs, head) = match options {
+        [format, refs] => (format, refs, None),
+        [format, refs, head] => (format, refs, Some(head)),
+        _ => return Err(USAGE),
+    };
+    let format = match format.to_str() {
+        Some("sha1") => ObjectFormat::Sha1,
+        Some("sha256") => ObjectFormat::Sha256,
+        _ => return Err(USAGE),
+    };
+    let read = |path: &OsStr, limit| {
+        String::from_utf8(mirror_ingest::read_bytes(Path::new(path), limit).ok()?).ok()
+    };
+    let refs = read(refs, mirror_ingest::MAX_REFS_BYTES).ok_or(INVALID)?;
+    let head = head.map(|path| read(path, mirror_ingest::MAX_HEAD_BYTES).ok_or(INVALID)).transpose()?;
+    mrml_gitd::inspect_declared_head(format, &refs, head.as_deref()).map_err(|_| INVALID)
 }
 
 fn mirror_ref_counts(

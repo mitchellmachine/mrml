@@ -115,6 +115,18 @@ same deployment, account and TLS identity.
 | `event=renewal_failed` or `event=renewal_retry_limit` in the worker log | The first means the worker recorded an error while trying to create a replacement order. That error can occur before sending the request. The second means the retry limit blocked an attempt on that pass. |
 | A newer `identity_generation` with the same `account_generation` | The worker recorded a schedule for a newer active generation. To record completed renewal, tie the expected completed replacement order to the same account and confirm the authenticated Certd active descriptor matches the expected TLS identity, generation and chain. Compare against the known predecessor. |
 
+The worker's `configured_account_identity` is the public local account object
+identifier. `configured_certificate_profile` comes from policy configuration.
+`durable_account_identity` identifies the authenticated local record, or is
+`none` when the record is absent. `durable_account_binding` distinguishes
+`absent`, `pending`, `policy-mismatch` and `active`. An active binding means
+the stored active record matches the configured account and generations.
+`certificate_profile_evidence=configuration-only` describes the worker's view.
+Use the active descriptor in
+[`mrml cert status`](../../docs/ACME.md#rsa-only-https-cutover) to inspect the
+published certificate profile. Confirm issuer state through separately approved
+evidence.
+
 The worker status field `health` is the stored expiry assessment and can lag
 the current time. The Compose worker health check covers the local process,
 account, schedule and Certd peer. Certd's `lifecycle-health` can pass before a

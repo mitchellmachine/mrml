@@ -169,6 +169,36 @@ fn validate_request(request: AdministrationRequest<'_>) -> Result<(), Administra
     }
 }
 
+/// Local readout of a canonical request header, without dispatching the operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountRolloverPlan {
+    request_generation: u64,
+    policy_generation: u64,
+}
+
+impl core::fmt::Display for AccountRolloverPlan {
+    fn fmt(&self, output: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            output,
+            "operation=account-rollover scope=account-only certificate_renewal=out-of-scope request_generation={} policy_generation={}",
+            self.request_generation, self.policy_generation
+        )
+    }
+}
+
+pub fn inspect_account_rollover_plan(
+    input: &[u8],
+) -> Result<AccountRolloverPlan, AdministrationCodecError> {
+    let request = decode_administration_request(input)?;
+    if request.class != AdministrationClass::Account || request.operation != abi::ACCOUNT_ROLLOVER {
+        return Err(AdministrationCodecError::InvalidOperation);
+    }
+    Ok(AccountRolloverPlan {
+        request_generation: request.request_generation,
+        policy_generation: request.policy_generation,
+    })
+}
+
 pub struct CanonicalAdministrationProvider<P> {
     inner: P,
 }
@@ -274,6 +304,35 @@ mod tests {
             owner_authorization_digest: [0xa5; 32],
             payload,
         }
+    }
+
+    #[test]
+    fn account_rollover_plan_inspects_only_the_typed_account_request() {
+        extern crate std;
+
+        let mut encoded = [0u8; 256];
+        let rollover = request(
+            AdministrationClass::Account,
+            abi::ACCOUNT_ROLLOVER,
+            b"synthetic-account-plan",
+        );
+        let written = encode_administration_request(rollover, &mut encoded).unwrap();
+        let plan = inspect_account_rollover_plan(&encoded[..written]).unwrap();
+        assert_eq!(
+            std::format!("{plan}"),
+            "operation=account-rollover scope=account-only certificate_renewal=out-of-scope request_generation=11 policy_generation=7"
+        );
+
+        let renewal = request(
+            AdministrationClass::Identity,
+            abi::IDENTITY_RENEW,
+            b"synthetic-certificate-renewal",
+        );
+        let written = encode_administration_request(renewal, &mut encoded).unwrap();
+        assert_eq!(
+            inspect_account_rollover_plan(&encoded[..written]),
+            Err(AdministrationCodecError::InvalidOperation)
+        );
     }
 
     #[test]

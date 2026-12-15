@@ -18,8 +18,9 @@ mod listener;
 mod mirror_commit_policy;
 mod mirror_inventory;
 pub use mirror_inventory::{
-    ExpectedSnapshotTransition, RefChange, RefCounts, RefDelta, SnapshotComparison,
-    SnapshotComparisonError, SnapshotInventory, compare_snapshot_inventories, parse_snapshot_inventory,
+    DeclaredHead, ExpectedSnapshotTransition, RefChange, RefCounts, RefDelta, SnapshotComparison,
+    SnapshotComparisonError, SnapshotInventory, compare_snapshot_inventories, inspect_declared_head,
+    parse_snapshot_inventory,
 };
 mod mirror_read;
 pub use mirror_commit_policy::{MIRROR_FRONTIER_FILE, verify_mirror_commit_transition};

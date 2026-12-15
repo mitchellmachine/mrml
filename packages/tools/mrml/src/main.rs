@@ -325,14 +325,42 @@ fn cert_command(args: &[String]) -> Result<(), String> {
         #[cfg(not(mrml_stage_zero))]
         Some("status") => cert_status_command(&args[1..]),
         #[cfg(not(mrml_stage_zero))]
+        Some("account-rollover-plan") => cert_account_rollover_plan(&args[1..]),
+        #[cfg(not(mrml_stage_zero))]
         Some("backup") => cert_backup_command(&args[1..]),
         #[cfg(not(mrml_stage_zero))]
         Some("restore") => cert_restore_command(&args[1..]),
         Some(operation) => Err(format!(
             "CertificateOperationUnavailable {{ operation: {operation}, status: REMAINS_OPEN }}"
         )),
-        None => Err("CertificateUsageError { expected: caa|status|backup|restore }".into()),
+        None => Err(
+            "CertificateUsageError { expected: caa|status|account-rollover-plan|backup|restore }".into(),
+        ),
     }
+}
+
+#[cfg(not(mrml_stage_zero))]
+fn cert_account_rollover_plan(args: &[String]) -> Result<(), String> {
+    use mrml_certificate::{
+        ADMINISTRATION_HEADER_BYTES, MAX_ADMINISTRATION_PAYLOAD_BYTES, inspect_account_rollover_plan,
+    };
+
+    let [flag, path] = args else {
+        return Err("CertificateAccountPlanUsage { expected: --request FILE }".into());
+    };
+    if flag != "--request" {
+        return Err("CertificateAccountPlanUsage { expected: --request FILE }".into());
+    }
+    let bytes = repository_text::read_regular_bytes(
+        Path::new(path),
+        ADMINISTRATION_HEADER_BYTES as u64 + 1,
+        (ADMINISTRATION_HEADER_BYTES + MAX_ADMINISTRATION_PAYLOAD_BYTES) as u64,
+    )
+    .map_err(|error| format!("CertificateAccountPlanUnreadable {{ detail: {error:?} }}"))?;
+    let plan = inspect_account_rollover_plan(&bytes)
+        .map_err(|error| format!("CertificateAccountPlanRejected {{ detail: {error:?} }}"))?;
+    println!("{plan}");
+    Ok(())
 }
 
 #[cfg(not(mrml_stage_zero))]

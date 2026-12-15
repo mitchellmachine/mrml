@@ -11,6 +11,7 @@ active pointer or starts a listener.
 | --- | --- | --- |
 | Do the declared bounds fit? | [`mirror-intake-preflight`](#read-only-intake-preflight) | Arguments only. Exit 0 reports a logical fit and `backing=unverified`. Omitted scratch limits skip the corresponding comparisons. |
 | Did the supplied inventories or HEAD change? | [`mirror-ref-counts-v1`](#compare-two-exported-ref-inventories) | Four bounded local text inputs, two refs files and two HEAD files. The help path opens none. Every comparison is `input=unverified` and opens no pack or repository. |
+| What does the supplied HEAD say? | [mirror-head-inventory-v1](#inspect-supplied-head-metadata) | One bounded ref file and an optional HEAD file. Every observation is unverified and object availability is unchecked. |
 | What does the configured pointer select? | `mirror-status CONFIG` | The catalog, pointer, and layout metadata. SHA-1 parses the pack listing. SHA-256 checks repository config and the pack directory. Neither branch reads pack payloads or verifies snapshot admission. |
 | Does the selected snapshot pass admission now? | `mirror-check CONFIG`, including `--probe-v1`, `--metadata-v1` and `--compare-v1` | The catalog, selected export, retained proof and stored ref graph. Graph validation can open pack indexes and object data. Keep this outside a metadata-only inspection. |
 
@@ -160,6 +161,31 @@ the same successful record. Even if two branches resolve to the same
 tip, the branch name and the signed statement digest can differ. The
 metadata record carries `durability=unknown` and
 `capacity-release=not-authorized`.
+
+### Inspect supplied HEAD metadata
+
+Use the hosted Gitd CLI with a local ref inventory and optional HEAD file:
+
+    mrml-gitd mirror-head-inventory-v1 sha256 refs.txt HEAD
+
+Supply sorted canonical ref rows using the selected `sha1` or `sha256` format.
+An empty refs file supplies no rows. For symbolic HEAD, supply a full branch
+name or a Git HEAD line beginning with `ref: `. For detached HEAD, supply a
+full lowercase object ID. End a supplied HEAD line with LF.
+
+| `head_state` | What the supplied files describe |
+| --- | --- |
+| `symbolic-declared` | The named branch has a ref row. `head` and `tip` show its declared name and object ID. |
+| `symbolic-no-ref-row` | The named branch has no row in this inventory. `head` shows the branch. |
+| `detached` | The HEAD line contains an object ID, reported as `tip`. |
+| `absent` | The caller omitted the HEAD argument. |
+
+Each row above returns `result=ok input=unverified object=unchecked` and
+exit 0. An unreadable, oversized, empty or invalid supplied HEAD file
+returns `result=invalid-input` and exit 2, as does an unreadable or invalid
+ref inventory. Invalid arguments return `result=usage` and exit 64.
+The diagnostic reads only the named files. Object availability and
+publication eligibility still require the existing mirror admission check.
 
 ### Record metadata from a verified selection
 
@@ -335,7 +361,7 @@ Keep both artifacts outside the Gitd release bundle.
 
 Run the CLI with:
 
-    mirror-intake-preflight [--output structured] [--all-deficits] \
+    mirror-intake-preflight [--output structured] [--all-deficits] [--scratch-margin] \
       [--generations EXPECTED_ACTIVE PROPOSED] \
       FORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT \
       DECODER_WORK_UPPER STATIC_INDEX_EXPANDED_UPPER [SCRATCH_BYTES SCRATCH_FILE_SLOTS]
@@ -408,6 +434,23 @@ neither declared scratch-capacity comparison ran. Appending `68 4` checks
 an exact declared fit. Both reports keep `backing=unverified`. The Storage
 owner must independently hold the required bytes and inodes for the exact
 export, including metadata, retention and recovery, through the operation.
+
+To see how much declared scratch capacity is left after the estimate, add
+`--scratch-margin` after `--all-deficits` if supplied and before the
+generation and budget arguments:
+
+    mirror-intake-preflight --output structured --scratch-margin \
+      sha256 80 40 2 30 200 unused 43 2
+
+The record adds `scratch_bytes_margin=remaining:1` and
+`scratch_slots_margin=remaining:0`. Here one declared byte is spare and the
+file-slot declaration exactly fits. Use `short:N` to identify a shortfall of
+N bytes or slots. For example, declaring zero bytes for this estimate reports
+`scratch_bytes_margin=short:42`. Omitting both capacity arguments reports
+`unknown` for each margin. These fields describe just the two scratch
+declarations. Read `result` for the overall logical assessment and
+`backing=unverified` for the backing status. The extra fields appear only
+with `--scratch-margin`, and the exit status has the same meaning.
 
 ### Storage-owner handoff
 
