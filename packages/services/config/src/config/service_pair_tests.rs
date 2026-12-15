@@ -1338,6 +1338,102 @@ mod network_owning_fixture {
         });
     }
 
+    #[test]
+    fn prior_activation_withdrawal_does_not_release_the_new_issuer() {
+        let kind = ArtifactKind::ServiceImage;
+        let (peer_bytes, peer_root) =
+            hosted_recovery_probe::tests::signed_recovery_image_fixture(0xb1, kind);
+        let (network_bytes, network_root) =
+            hosted_recovery_probe::tests::signed_recovery_image_fixture(0xb2, kind);
+        let envelopes = [
+            (&peer_bytes[..], &peer_root),
+            (&network_bytes[..], &network_root),
+        ];
+        with_network_charge_fixture_members(
+            envelopes,
+            |images| signed_fixture_release(&fixture_pair_records(
+                33, images, RuntimeIsolationPlacement::Microvm,
+            )),
+            |prior_owner, prior_files, prior_members, prior_capacity, prior_scratch| {
+                let mut prior = with_owned_network_fixture(
+                    prior_owner,
+                    prior_capacity,
+                    prior_files,
+                    prior_members.map(|member| (member.binding, member.package)),
+                    prior_scratch,
+                    |original| original,
+                )
+                .unwrap();
+                let prior_activation = prior.activation;
+                let prior_ids = prior.registrations();
+                assert!(prior.charges_are_live());
+
+                with_network_charge_fixture_members(
+                    envelopes,
+                    |images| signed_fixture_release(&fixture_pair_records(
+                        34, images, RuntimeIsolationPlacement::Microvm,
+                    )),
+                    |current_owner, current_files, current_members, current_capacity, current_scratch| {
+                        let current_activation = current_owner
+                            .installed_admission()
+                            .release()
+                            .active_release();
+                        assert_ne!(prior_activation, current_activation);
+                        let roles = current_members.map(|member| (member.binding, member.package));
+                        let stale = ServicePairProvisionRequest {
+                            activation: prior_activation,
+                            policy: current_owner.policy(),
+                            domains: current_members.map(|member| ServiceDomainResources {
+                                domain: member.binding.domain(),
+                                vcpus: 1,
+                                total_pages: 2 * member.stopped_image_pages_per_copy(),
+                            }),
+                        };
+                        assert!(matches!(
+                            stale.check_images(current_owner, current_files, roles),
+                            Err(ServiceGuestPairError::RequestMismatch)
+                        ));
+                        assert_eq!(
+                            current_capacity.memory.ledger.usage(
+                                current_capacity.memory.pool,
+                                current_capacity.memory.allocate,
+                                current_capacity.memory.capabilities,
+                            ).unwrap().object_pages(),
+                            0,
+                        );
+
+                        let mut current = with_owned_network_fixture(
+                            current_owner,
+                            current_capacity,
+                            current_files,
+                            roles,
+                            current_scratch,
+                            |original| original,
+                        )
+                        .unwrap();
+                        let current_ids = current.registrations();
+                        // Both independent ledgers start with equal numeric IDs;
+                        // neither release identity nor ID equality transfers custody.
+                        assert_eq!(prior_ids, current_ids);
+                        assert!(current.charges_are_live());
+                        drop(prior);
+                        for (stage, ram, vcpu) in prior_ids {
+                            assert!(prior_capacity.memory.ledger.object_pool(stage).is_err());
+                            assert!(prior_capacity.memory.ledger.object_pool(ram).is_err());
+                            assert!(prior_capacity.cpu.table.inspect_vcpu_reservation(
+                                vcpu,
+                                prior_capacity.cpu.capability,
+                                prior_capacity.cpu_issuer,
+                            ).is_err());
+                        }
+                        assert!(current.charges_are_live());
+                        drop(current);
+                    },
+                );
+            },
+        );
+    }
+
     use mrml_kernel::{
         Endpoint, FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError,
         FixedPeerReceipt, LauncherReceiptRoute, PhysAddr, Priority, ReceivedMessage,
