@@ -4,6 +4,16 @@
 #[cfg(all(feature = "owner-pci-policy", not(feature = "production-policy")))]
 compile_error!("owner-pci-policy requires the authenticated production boot path");
 
+#[cfg(all(feature = "boot-table-custody-v5-prototype", not(feature = "production-policy")))]
+compile_error!("the v5 custody prototype requires the stopped production path");
+
+// Passive marker inside the signed PE image. It declares only prototype
+// compatibility; the v4 entry below remains unchanged and cannot take owner
+// custody. The loader refuses this opt-in before entering the kernel.
+#[cfg(feature = "boot-table-custody-v5-prototype")]
+#[used]
+static KERNEL_V5_CUSTODY_MARKER: [u8; 32] = mrml_kernel::KERNEL_V5_IMAGE_MARKER;
+
 #[cfg(all(feature = "ahci-service-manager-probe", not(feature = "service-probe")))]
 compile_error!("ahci-service-manager-probe requires service-probe");
 
@@ -3291,6 +3301,8 @@ pub unsafe extern "efiapi" fn kernel_entry(
     double_fault_stack_top: u64,
     #[cfg(feature = "production-policy")] expected_root: u64,
 ) -> usize {
+    #[cfg(feature = "boot-table-custody-v5-prototype")]
+    let _ = core::hint::black_box(&KERNEL_V5_CUSTODY_MARKER);
     unsafe { install_descriptor_tables(entry_stack_top, double_fault_stack_top) };
     #[cfg(feature = "fault-probe")]
     unsafe {

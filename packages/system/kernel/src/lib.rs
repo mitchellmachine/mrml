@@ -12,6 +12,7 @@ mod application_microvm;
 pub mod arch;
 mod artifact;
 mod boot;
+mod boot_table_abi_v5;
 mod boot_service;
 mod boot_recovery;
 mod boot_recovery_syscall;
@@ -77,6 +78,10 @@ pub use artifact::{
     VerifiedExecutable, VerifiedRelease, artifact_statement, executable_image_limit,
 };
 pub use boot::{BootEvidence, BootPolicy, BootValidationError, ValidatedBoot};
+pub use boot_table_abi_v5::{
+    CARRIER_V5_BYTES, KERNEL_V5_IMAGE_MARKER, PassiveV5Carrier, PassiveV5Error,
+    check_authenticated_kernel_v5_marker, check_passive_v5_carrier,
+};
 pub use boot_service::{
     BOOT_SUPERVISOR_SELECTION_BYTES, BootServiceImage, BootServiceImageError, BootSupervisorError,
     BootSupervisorImageTables, BootSupervisorMemoryError, BootSupervisorSelection,

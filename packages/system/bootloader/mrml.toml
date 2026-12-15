@@ -74,6 +74,9 @@ name = "preemption-probe"
 name = "production-policy"
 
 [[feature]]
+name = "boot-table-custody-v5-prototype"
+
+[[feature]]
 name = "normal-boot-observation"
 
 [[feature]]
@@ -245,6 +248,11 @@ targets = ["UEFI"]
 [[feature_profile]]
 features = ["production-policy"]
 name = "normal_boot"
+targets = ["UEFI"]
+
+[[feature_profile]]
+features = ["production-policy", "boot-table-custody-v5-prototype"]
+name = "normal_boot_v5_prototype"
 targets = ["UEFI"]
 
 [[feature_profile]]

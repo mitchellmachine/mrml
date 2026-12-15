@@ -57,6 +57,9 @@ name = "q35-mmio-probe"
 name = "retained-envelope-boot"
 
 [[feature]]
+name = "boot-table-custody-v5-prototype"
+
+[[feature]]
 name = "processor-census"
 
 [[feature]]
@@ -143,6 +146,11 @@ targets = ["UEFI"]
 [[feature_profile]]
 features = ["uefi-image", "package-boot", "retained-envelope-boot"]
 name = "package_boot_normal"
+targets = ["UEFI"]
+
+[[feature_profile]]
+features = ["uefi-image", "package-boot", "retained-envelope-boot", "boot-table-custody-v5-prototype"]
+name = "package_boot_normal_v5_prototype"
 targets = ["UEFI"]
 
 [[feature_profile]]

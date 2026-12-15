@@ -19,6 +19,9 @@ use boot_table_records::BootTableRecords;
 ))]
 compile_error!("retained-envelope-boot requires normal package boot without native probes");
 
+#[cfg(all(feature = "boot-table-custody-v5-prototype", not(feature = "retained-envelope-boot")))]
+compile_error!("the v5 custody prototype requires the retained normal package path");
+
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write as _};
@@ -905,6 +908,13 @@ unsafe fn boot(
             )
             .map_err(|_| LOAD_ERROR)?
     };
+    // This opt-in only checks a declaration inside an authenticated kernel
+    // image. No current entry ABI can move the original table owner. Refuse
+    // before materialization, ExitBootServices, or the non-returning jump.
+    if cfg!(feature = "boot-table-custody-v5-prototype") {
+        mrml_kernel::check_authenticated_kernel_v5_marker(&verified).map_err(|_| LOAD_ERROR)?;
+        return Err(LOAD_ERROR);
+    }
     #[cfg(feature = "kernel-ibt-entry-check")]
     {
         trace.at("verify linked kernel IBT entry");
