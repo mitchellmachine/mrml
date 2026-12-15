@@ -29,7 +29,7 @@ enum State {
     Reading,
     ReturnPending,
     Drained,
-    Returned,
+    Returned(Returned),
 }
 
 struct Provider {
@@ -45,9 +45,26 @@ struct AcceptedRead<'a> {
     provider: &'a Provider,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Returned(Identity);
 
+/// Fixture-only retained owner reference acquired while holding the original lease.
+struct ReceiptLookup<'a> {
+    provider: &'a Provider,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ReturnStatus {
+    Unknown,
+    Pending,
+    Complete(Returned),
+}
+
+impl<'a> Lease<'a> {
+    fn receipt_lookup(&self) -> ReceiptLookup<'a> {
+        ReceiptLookup { provider: self.provider }
+    }
+}
 enum ReturnRequest<'a> {
     Pending(Lease<'a>),
     RefusedWithOriginal(Lease<'a>),
@@ -89,6 +106,18 @@ impl Provider {
         Some(AcceptedRead { provider: self })
     }
 
+    fn lookup_return(&self, owner: &ReceiptLookup<'_>, exact: Identity) -> ReturnStatus {
+        if !ptr::eq(self, owner.provider) || exact != self.identity {
+            return ReturnStatus::Unknown;
+        }
+        match self.state.get() {
+            State::Unissued => ReturnStatus::Unknown,
+            State::Returned(receipt) => ReturnStatus::Complete(receipt),
+            State::Ready | State::Reading | State::ReturnPending | State::Drained => {
+                ReturnStatus::Pending
+            }
+        }
+    }
     fn request_return<'a>(&self, lease: Lease<'a>) -> ReturnRequest<'a> {
         if !ptr::eq(self, lease.provider) {
             return ReturnRequest::RefusedWithOriginal(lease);
@@ -99,10 +128,11 @@ impl Provider {
                 ReturnRequest::Pending(lease)
             }
             State::Ready | State::Drained => {
-                self.state.set(State::Returned);
-                ReturnRequest::Complete(Returned(self.identity))
+                let receipt = Returned(self.identity);
+                self.state.set(State::Returned(receipt));
+                ReturnRequest::Complete(receipt)
             }
-            State::Unissued | State::Returned => ReturnRequest::RefusedWithOriginal(lease),
+            State::Unissued | State::Returned(_) => ReturnRequest::RefusedWithOriginal(lease),
         }
     }
 }
@@ -151,6 +181,48 @@ fn description_return_keeps_original_until_its_provider_finishes_the_read() {
         panic!("the originating provider can settle after finishing its read");
     };
     assert_eq!(receipt, Returned(identity));
-    assert_eq!(provider.state.get(), State::Returned);
+    assert_eq!(provider.state.get(), State::Returned(receipt));
+    assert!(provider.issue(&authority).is_none());
+}
+
+#[test]
+fn lost_description_return_response_is_recovered_without_reissuing() {
+    let mut authority = StorageAuthorityTable::<1>::new();
+    let principal = StoragePrincipal::new(1).unwrap();
+    let file = StorageObjectId::new(VolumeId::new([102; 16]).unwrap(), 2).unwrap();
+    let grant = authority.insert(file, StorageObjectKind::File, StorageRights::READ, principal)
+        .unwrap();
+    let identity = Identity {
+        grant, principal, file, metadata_generation: 2, mount_generation: 3,
+        provider_generation: 4, provider_file: 5, activation: 6, task: 7,
+        description: 8, lease_sequence: 9,
+    };
+    let provider = Provider { identity, state: Cell::new(State::Unissued) };
+    let other = Provider { identity, state: Cell::new(State::Unissued) };
+    let lease = provider.issue(&authority).unwrap();
+    let owner = lease.receipt_lookup();
+    let read = provider.start_read(&lease, &authority).unwrap();
+    let ReturnRequest::Pending(lease) = provider.request_return(lease) else {
+        panic!("the accepted read must keep the return pending");
+    };
+    assert_eq!(provider.lookup_return(&owner, identity), ReturnStatus::Pending);
+
+    read.finish();
+    assert_eq!(provider.lookup_return(&owner, identity), ReturnStatus::Pending);
+    assert!(matches!(provider.request_return(lease), ReturnRequest::Complete(_)));
+
+    authority.revoke(grant, principal).unwrap();
+    let stale = Identity { provider_generation: identity.provider_generation - 1, ..identity };
+    assert_eq!(provider.lookup_return(&owner, stale), ReturnStatus::Unknown);
+    assert_eq!(other.lookup_return(&owner, identity), ReturnStatus::Unknown);
+    for _ in 0..2 {
+        assert_eq!(
+            provider.lookup_return(&owner, identity),
+            ReturnStatus::Complete(Returned(identity))
+        );
+    }
+    assert_eq!(provider.state.get(), State::Returned(Returned(identity)));
+    assert_eq!(other.state.get(), State::Unissued);
+    assert!(authority.authorize(grant, principal, StorageObjectKind::File, StorageRights::READ).is_err());
     assert!(provider.issue(&authority).is_none());
 }
