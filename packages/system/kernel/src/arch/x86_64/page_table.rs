@@ -396,6 +396,49 @@ impl<S> RetainedFreshTableStore<S> {
     }
 }
 
+/// A fully built, still inactive mapping set. A partially built store is
+/// returned on refusal instead of exposing this candidate's root.
+pub struct CompleteInactiveTableSet<S> {
+    builder: PageTableBuilder<S>,
+}
+
+impl<S: PageTableStore> CompleteInactiveTableSet<S> {
+    /// This numeric root is only a completed inactive candidate.
+    pub const fn root(&self) -> PhysAddr {
+        self.builder.root()
+    }
+
+    pub fn into_store(self) -> S {
+        self.builder.into_store()
+    }
+}
+
+impl<S: PageTableStore> PageTableBuilder<S> {
+    /// Build an entire bounded inactive set before exposing its candidate
+    /// root. Refusal returns the owned store, including partial writes.
+    pub fn prepare_inactive_set(
+        store: S,
+        mappings: &[Mapping],
+    ) -> Result<CompleteInactiveTableSet<S>, RetainedFreshTableStore<S>> {
+        if mappings.is_empty() || mappings.len() > 8 {
+            return Err(RetainedFreshTableStore {
+                store,
+                error: PageTableBuildError::Storage,
+            });
+        }
+        let mut builder = PageTableBuilder::new_retaining(store)?;
+        for &mapping in mappings {
+            if let Err(error) = builder.map(mapping) {
+                return Err(RetainedFreshTableStore {
+                    store: builder.into_store(),
+                    error,
+                });
+            }
+        }
+        Ok(CompleteInactiveTableSet { builder })
+    }
+}
+
 /// An unlinked boot MMIO subtree built in the caller's page-table store. This
 /// descriptor neither publishes the branch nor confers register authority.
 #[derive(Debug, Eq, PartialEq)]
@@ -2562,6 +2605,64 @@ mod tests {
         assert_eq!(original.used, 8);
         assert_eq!(original.pages[0][0], 0xdef);
         assert_eq!(loader_bytes[0][0], 0xabc);
+    }
+
+    #[test]
+    fn inactive_fresh_set_exposes_only_complete_root_and_retains_partial_store() {
+        let mut loader_bytes = [[0u64; 512]; 8];
+        loader_bytes[0][0] = 0xabc;
+        let mapping = |virtual_address, physical_address| {
+            Mapping::new(
+                VirtAddr::new(virtual_address).unwrap(),
+                PhysAddr::new(physical_address).unwrap(),
+                1,
+                PagePermissions::USER_READ,
+            )
+            .unwrap()
+        };
+        let first = mapping(0x4000, 0x90_000);
+        let second = mapping(0x80_0000_0000, 0x91_000);
+        let exact_last = mapping(0x20_0000, 0x92_000);
+        let exhausted_last = mapping(0x100_0000_0000, 0x93_000);
+        let fresh_store = || Tables {
+            pages: [[0; 512]; 8],
+            used: 0,
+        };
+
+        let complete = match PageTableBuilder::prepare_inactive_set(
+            fresh_store(),
+            &[first, second, exact_last],
+        ) {
+            Ok(complete) => complete,
+            Err(_) => panic!("exactly eight owned tables must fit"),
+        };
+        assert_eq!(complete.root(), PhysAddr::new(PAGE_SIZE).unwrap());
+        let complete_store = complete.into_store();
+        assert_eq!(complete_store.used, 8);
+        assert_eq!(loader_bytes[0][0], 0xabc);
+
+        let refused = match PageTableBuilder::prepare_inactive_set(
+            fresh_store(),
+            &[first, second, exhausted_last],
+        ) {
+            Ok(_) => panic!("partial third mapping must not publish a root"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.error(), PageTableBuildError::Storage);
+        let partial_store = refused.into_store();
+        assert_eq!(partial_store.used, 8);
+        assert_ne!(partial_store.pages[0][0], 0);
+        assert_ne!(partial_store.pages[0][1], 0);
+        assert_ne!(partial_store.pages[0][2], 0);
+        assert_eq!(loader_bytes[0][0], 0xabc);
+
+        let over_bound = [first; 9];
+        let refused = match PageTableBuilder::prepare_inactive_set(fresh_store(), &over_bound) {
+            Ok(_) => panic!("mapping count must stay bounded"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.error(), PageTableBuildError::Storage);
+        assert_eq!(refused.into_store().used, 0);
     }
 
     #[test]

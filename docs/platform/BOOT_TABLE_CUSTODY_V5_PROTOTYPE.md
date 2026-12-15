@@ -62,3 +62,18 @@ method neither opens the loader hierarchy nor changes the default builder or
 boot entry. The native `PreallocatedPageTableStore` still requires a real
 exclusive physical arena and mapping lifetime; the normal entry does not
 receive that owner. No new root is installed or made runnable by this step.
+
+The inactive builder can now prepare a bounded set of at most eight mappings
+in its supplied store. Only completion returns a candidate root. Exhaustion
+after one or more mappings returns the original store with its partial table
+writes for explicit owner cleanup; it does not roll back the store or expose a
+publishable root. The exact-fit hosted control uses eight owned table pages
+and leaves the separate loader array untouched.
+
+The loader's 256-page `BootHostTables` arena is a different reservation. Its
+identity-map check and the supervisor, ECAM, and remapper slice checks establish
+structural bounds and selected mappings, not a free, exclusive slice for this
+fresh hierarchy. No slice is assigned here. A future native owner must retain
+and prove a disjoint allocation, exclusive writer lifetime, and the remaining
+runtime protection and quiescence facts before any root could be considered for
+installation.
