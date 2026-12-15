@@ -346,6 +346,27 @@ mod tests {
     }
 
     #[test]
+    fn exact_scratch_fit_prepares_only_an_owner_request() {
+        let expected = request();
+        let binding = expected.binding();
+        let input = Declared { scratch_capacity: Some((42, 2)), ..handoff_input() };
+        let Handoff::Prepared { request, required } = plan_handoff(
+            &input,
+            binding,
+            Some(selected(binding)),
+            expected.additional_space(),
+            8,
+        )
+        .unwrap() else {
+            panic!("advancing a declared selection should prepare a request");
+        };
+
+        assert_eq!(request, expected);
+        assert_eq!(required, Space { bytes: 258, inodes: 10 });
+        assert_eq!(compare_record(request, &record(request), 12, 20), Ok(required));
+    }
+
+    #[test]
     fn handoff_reports_unchanged_only_for_the_same_statement() {
         let request = request();
         let binding = PublicationBinding { expected_active: Some(8), ..request.binding() };
