@@ -136,6 +136,7 @@ pub(super) mod tests {
         Echo(&'a Cell<Option<[u8; 4]>>),
         AtDeadline,
         Pending,
+        OwnerStopping(&'a Cell<bool>, &'a Cell<Option<NonZeroU64>>),
         DataThenEof { data_sent: bool },
     }
 
@@ -220,6 +221,13 @@ pub(super) mod tests {
                         (2, b"late reply")
                     }
                     Reply::Pending => return Ok(Poll::Pending),
+                    Reply::OwnerStopping(stopping, _) => {
+                        return if stopping.get() {
+                            Err(Error::Cancelled)
+                        } else {
+                            Ok(Poll::Pending)
+                        };
+                    }
                     Reply::Echo(mailbox) => {
                         let Some(queued) = mailbox.take() else {
                             return Ok(Poll::Pending);
@@ -257,6 +265,14 @@ pub(super) mod tests {
             assert!(self.fenced);
             let calls = self.drain_calls.get();
             self.drain_calls.set(calls + 1);
+            if let Reply::OwnerStopping(_, drain_ack) = self.reply {
+                let (scope, _) = self.owner_scope.expect("test circuit has a scope");
+                return if drain_ack.get() == Some(scope.binding.circuit) {
+                    Ok(Poll::Ready(()))
+                } else {
+                    Ok(Poll::Pending)
+                };
+            }
             if calls == 0 {
                 Ok(Poll::Pending)
             } else if self.drain_error.get() {
@@ -1124,6 +1140,65 @@ pub(super) mod tests {
         let stream = slot.connect_owner(replacement, Some(&mut fresh)).unwrap();
         exchange(stream, b"new!");
         assert_eq!((fences[2].get(), drains[2].get()), (1, 2));
+    }
+
+    #[test]
+    fn owner_shutdown_before_reply_waits_for_original_circuit_drain() {
+        use crate::StreamStatus;
+
+        let scope = fixture_scope();
+        let request = stream_request(scope).unwrap();
+        let slot = ConsumerSlot::new(request.destination, request.isolation);
+        let now = Cell::new(2);
+        let current = Cell::new(Some(scope.binding.operation.provider_generation));
+        let stopping = Cell::new(false);
+        let drain_ack = Cell::new(None);
+        let fence_calls = Cell::new(0);
+        let drain_calls = Cell::new(0);
+        let drain_error = Cell::new(false);
+        let mut proof = OwnerAdmission::fixture(
+            scope,
+            now.get(),
+            FixtureOwner {
+                owner_scope: Some((scope, &current)),
+                request,
+                now: &now,
+                connected: false,
+                fenced: false,
+                reply: Reply::OwnerStopping(&stopping, &drain_ack),
+                fence_calls: &fence_calls,
+                drain_error: &drain_error,
+                drain_calls: &drain_calls,
+            },
+        );
+        let mut stream = slot.connect_owner(scope, Some(&mut proof)).unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(stream.poll_write(b"request"), Ok(Poll::Ready(7)));
+
+        let mut output = [0xa5; 4];
+        assert_eq!(stream.poll_read(&mut output), Ok(Poll::Pending));
+        assert_eq!(output, [0xa5; 4]);
+        assert_eq!(stream.status(), StreamStatus::Open);
+
+        stopping.set(true);
+        assert_eq!(stream.poll_read(&mut output), Err(Error::Cancelled));
+        assert_eq!(output, [0xa5; 4]);
+        assert_eq!(stream.status(), StreamStatus::Draining);
+        assert!(!stream.observation().peer_eof);
+        assert_eq!((fence_calls.get(), drain_calls.get()), (1, 0));
+        assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+
+        // The adapter has observed another circuit's completion, not this one's.
+        drain_ack.set(NonZeroU64::new(scope.binding.circuit.get() + 1));
+        assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_read(&mut output), Err(Error::Cancelled));
+        assert_eq!(output, [0xa5; 4]);
+
+        drain_ack.set(Some(scope.binding.circuit));
+        assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+        assert_eq!(stream.status(), StreamStatus::Retired);
+        assert_eq!((fence_calls.get(), drain_calls.get()), (1, 3));
     }
 
     #[test]

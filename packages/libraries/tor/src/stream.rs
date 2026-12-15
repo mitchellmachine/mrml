@@ -200,8 +200,9 @@ pub trait CircuitTransport {
 
     /// Ready supplies one complete, authenticated relay body for this circuit
     /// and exit hop. The owner processes circuit control and flow-control cells.
-    /// Pending delivers no body. Keep pending state and buffers on the owner
-    /// side, without retaining the caller's scratch borrow across polls.
+    /// Pending or an error transfers no body. If the owner stops a receive,
+    /// retain this adapter for drain. Keep pending state and buffers on the
+    /// owner side, without retaining the caller's scratch borrow across polls.
     fn poll_receive(
         &mut self,
         deadline: Self::Time,
