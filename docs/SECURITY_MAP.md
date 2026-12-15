@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 8a37fd40d1bc4f8a28a50effc064151fc99b116f (committed 2026-12-15T00:40:40-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision b136a36d452c2a9a551d0380890374a86a5f82c4 (committed 2026-12-15T01:16:25-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,13 +28,13 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 233 | 218934 | 7966522 | 7966526 | 1593305–3983261 | 79.665–199.163 | Uncalibrated |
-| High | 654 | 512740 | 19453577 | 19453761 | 3890716–9726789 | 194.536–486.339 | Uncalibrated |
+| Critical | 233 | 218980 | 7968066 | 7968070 | 1593614–3984033 | 79.681–199.202 | Uncalibrated |
+| High | 654 | 513018 | 19465954 | 19466138 | 3893191–9732977 | 194.660–486.649 | Uncalibrated |
 | Medium | 213 | 109487 | 3907108 | 3907583 | 781422–1953554 | 39.071–97.678 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 198 | 57784 | 2355571 | 2356047 | 471115–1177786 | 23.556–58.889 | Uncalibrated |
+| Very Low | 199 | 57939 | 2360774 | 2361250 | 472155–1180387 | 23.608–59.019 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1304 | 900244 | 33724541 | 33725747 | 6744909–16862271 | 337.245–843.114 | Uncalibrated |
+| **Total** | 1305 | 900723 | 33743665 | 33744871 | 6748733–16871833 | 337.437–843.592 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -43,11 +43,11 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Boot trust and recovery | 30 | 32920 | 248068–620168 | 12.403–31.008 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
 | Critical | Hypervisor and platform execution | 37 | 36830 | 277335–693337 | 13.867–34.667 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 72 | 95118 | 674223–1685556 | 33.711–84.278 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
-| Critical | Signing and release authority | 94 | 54066 | 393681–984201 | 19.684–49.210 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
+| Critical | Signing and release authority | 94 | 54112 | 393989–984973 | 19.699–49.249 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164900 | 1376479–3441198 | 68.824–172.060 | Uncalibrated | Generated code and build inputs shared by trusted software |
-| High | Cryptographic and identity primitives | 82 | 39989 | 283386–708464 | 14.169–35.423 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
+| High | Cryptographic and identity primitives | 82 | 40149 | 284715–711786 | 14.236–35.589 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 186 | 119408 | 896290–2240724 | 44.815–112.036 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 121 | 49315 | 344433–861082 | 17.222–43.054 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Runtime and host adapters | 121 | 49433 | 345579–863948 | 17.279–43.197 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38429 | 291681–729202 | 14.584–36.460 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 166 | 100699 | 698449–1746121 | 34.922–87.306 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 15236 | 105465–263661 | 5.273–13.183 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 195 | 56807 | 464024–1160058 | 23.201–58.003 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 196 | 56962 | 465064–1162660 | 23.253–58.133 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -256,6 +256,7 @@ None.
 - <code>packages/tests/gitd-offline-intake/src/lib.rs</code>
 - <code>packages/tests/gitd-offline-intake/src/ref_counts_cli.rs</code>
 - <code>packages/tests/gitd-offline-intake/src/reopen.rs</code>
+- <code>packages/tests/http-localhost-fixture.rs</code>
 - <code>packages/tests/kernel-bench/src/linux_ipc/inline_analysis.rs</code>
 - <code>packages/tests/tls-rsa-cutover/src/lib.rs</code>
 - <code>packages/tests/tor-git-readback/src/lib.rs</code>
