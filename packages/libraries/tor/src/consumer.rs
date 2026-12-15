@@ -2,10 +2,16 @@ use crate::wire::{RELAY_BODY_LEN, RelayMessage};
 use crate::{CircuitTransport, Connect, Destination, Error, Isolation, OutboundStream};
 use core::{cell::Cell, task::Poll};
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Slot {
+/// Local reservation state for a [ConsumerSlot].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsumerSlotStatus {
+    /// The slot has no reservation. A new request still needs a fresh
+    /// circuit and must pass admission.
     Available,
-    Owned,
+    /// An allocation, stream, or drain still holds the reservation.
+    Reserved,
+    /// The reservation ended without confirmed drain. This slot cannot
+    /// admit another request.
     Quarantined,
 }
 
@@ -15,7 +21,7 @@ enum Slot {
 pub struct ConsumerSlot<'a> {
     allowed: Destination<'a>,
     isolation: Isolation,
-    state: Cell<Slot>,
+    state: Cell<ConsumerSlotStatus>,
 }
 
 impl<'a> ConsumerSlot<'a> {
@@ -23,8 +29,14 @@ impl<'a> ConsumerSlot<'a> {
         Self {
             allowed,
             isolation,
-            state: Cell::new(Slot::Available),
+            state: Cell::new(ConsumerSlotStatus::Available),
         }
+    }
+
+    /// Observe the local reservation without attempting admission or polling
+    /// the owner. This snapshot says nothing about owner availability.
+    pub fn status(&self) -> ConsumerSlotStatus {
+        self.state.get()
     }
 
     /// Check scope and reserve the one stream slot before asking the platform
@@ -38,10 +50,10 @@ impl<'a> ConsumerSlot<'a> {
         if request.destination != self.allowed || request.isolation != self.isolation {
             return Err(Error::Unauthorized);
         }
-        if self.state.get() != Slot::Available {
+        if self.state.get() != ConsumerSlotStatus::Available {
             return Err(Error::Unavailable);
         }
-        self.state.set(Slot::Owned);
+        self.state.set(ConsumerSlotStatus::Reserved);
         let mut reservation = Reservation(Some(&self.state));
         match allocate(request) {
             Ok(inner) => Ok(OutboundStream::new(
@@ -56,12 +68,12 @@ impl<'a> ConsumerSlot<'a> {
     }
 }
 
-struct Reservation<'a>(Option<&'a Cell<Slot>>);
+struct Reservation<'a>(Option<&'a Cell<ConsumerSlotStatus>>);
 
 impl Reservation<'_> {
     fn release(&mut self) {
         if let Some(slot) = self.0.take() {
-            slot.set(Slot::Available);
+            slot.set(ConsumerSlotStatus::Available);
         }
     }
 }
@@ -69,7 +81,7 @@ impl Reservation<'_> {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         if let Some(slot) = self.0.take() {
-            slot.set(Slot::Quarantined);
+            slot.set(ConsumerSlotStatus::Quarantined);
         }
     }
 }
@@ -797,6 +809,57 @@ pub(super) mod tests {
         assert_eq!(completed.status(), RetirementStatus::Delivered);
         assert_eq!(completed.poll_complete(), Err(Error::Cancelled));
         assert_eq!((fences.get(), drains.get()), (2, 2));
+    }
+
+    #[test]
+    fn slot_status_distinguishes_pending_drain_from_quarantine() {
+        use crate::ConsumerSlotStatus::{Available, Quarantined, Reserved};
+        use core::num::NonZeroU16;
+
+        let request = Connect {
+            destination: Destination::new("offline.example", NonZeroU16::MIN).unwrap(),
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 5,
+        };
+        for (confirm_drain, after_drop) in [(true, Available), (false, Quarantined)] {
+            let slot = ConsumerSlot::new(request.destination, request.isolation);
+            let now = Cell::new(1);
+            let fence_calls = Cell::new(0);
+            let drain_calls = Cell::new(0);
+            let drain_error = Cell::new(false);
+            assert_eq!(slot.status(), Available);
+            let mut stream = slot
+                .connect(request, |request| {
+                    assert_eq!(slot.status(), Reserved);
+                    Ok(FixtureOwner {
+                        owner_scope: None,
+                        request,
+                        now: &now,
+                        connected: false,
+                        fenced: false,
+                        reply: Reply::Pending,
+                        fence_calls: &fence_calls,
+                        drain_error: &drain_error,
+                        drain_calls: &drain_calls,
+                    })
+                })
+                .unwrap();
+            assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+            assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+
+            stream.cancel();
+            assert_eq!(slot.status(), Reserved);
+            assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+            assert_eq!(slot.status(), Reserved);
+            assert_eq!(drain_calls.get(), 1);
+
+            if confirm_drain {
+                assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+                assert_eq!(slot.status(), Available);
+            }
+            drop(stream);
+            assert_eq!(slot.status(), after_drop);
+        }
     }
 
     #[test]

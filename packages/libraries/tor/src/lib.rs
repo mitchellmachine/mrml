@@ -20,8 +20,11 @@
 //! Report confirmed close only after retirement is ready, even if the original
 //! request deadline elapsed during teardown. [OutboundStream::status] reports
 //! the last observed stream phase without driving I/O or retirement. Before a
-//! stream exists, allocation reports owner availability. The Network update
-//! lease remains specific to the updater.
+//! stream exists, allocation reports owner availability. Use
+//! [ConsumerSlot::status] to distinguish a held reservation
+//! from a quarantined slot after the stream handle is gone. An available slot
+//! still requires fresh admission before opening. The Network update lease
+//! remains specific to the updater.
 //!
 //! [`Destination::new`] selects [`ExitAddressFamily::Default`] for DNS names
 //! and IP literals. Use [`Destination::with_exit_address_family`] to select an
@@ -90,7 +93,7 @@ pub mod sendme;
 mod stream;
 pub mod wire;
 pub use admission::{OwnerAdmission, OwnerCircuit, ScopedCircuitTransport};
-pub use consumer::{ConsumerSlot, OwnedCircuit};
+pub use consumer::{ConsumerSlot, ConsumerSlotStatus, OwnedCircuit};
 pub use stream::{
     CircuitTransport, Connect, Destination, Error, ExitAddressFamily, Isolation, OutboundStream,
     RetirementStatus, RetiringStream, StreamObservation, StreamStatus,
