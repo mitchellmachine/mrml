@@ -586,6 +586,7 @@ impl Plan {
         final_question: &DnsQuestion,
         reply: &DnsReply,
         now: Duration,
+        choose_equal_priority: impl FnMut(usize) -> Result<usize, DnsError>,
     ) -> Result<(), HappyEyeballsError> {
         let expires_at = reply.discovery_expires_at();
         if expires_at.is_some_and(|expiry| now >= expiry) {
@@ -646,7 +647,7 @@ impl Plan {
         }
         // Shuffle only the services published at each equal priority. The
         // address groups for each service move together before racing starts.
-        shuffle_equal_priority(&mut self.services, sample_record_index)?;
+        shuffle_equal_priority(&mut self.services, choose_equal_priority)?;
         if final_question.name() != lookup.name() {
             let target = self.target(reply.canonical_name().clone())?;
             self.services
@@ -1109,7 +1110,14 @@ fn connect<R: DirectRoutePolicy>(
                     let record_type = question.record_type();
                     match answer {
                         Ok(DiscoveryAnswer::Reply(reply)) if record_type == RecordType::Https => {
-                            plan.https_answer(origin, &https_lookup, &question, &reply, now)?;
+                            plan.https_answer(
+                                origin,
+                                &https_lookup,
+                                &question,
+                                &reply,
+                                now,
+                                sample_record_index,
+                            )?;
                             for index in 1..plan.targets.len() {
                                 for family in [RecordType::Aaaa, RecordType::A] {
                                     let question = DnsQuestion::at_name(
