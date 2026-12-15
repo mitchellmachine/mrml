@@ -4200,6 +4200,8 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
 pub enum ParseErrorKind {
     Lexical(LexError),
     ExpectedItem,
+    ExpectedFunctionName,
+    ExpectedTraitName,
     ExpectedStructName,
     ExpectedEnumName,
     ExpectedStructBody,
@@ -4295,6 +4297,8 @@ pub enum ParseErrorKind {
     ExpectedIdentifier,
     ExpectedAssignmentTarget,
     ExpectedParameterSeparator,
+    ExpectedFunctionParameterListOpen,
+    ExpectedFunctionParameterListClose,
     ExpectedType,
     ExpectedEquals,
     ExpectedInitializer,
@@ -4302,6 +4306,7 @@ pub enum ParseErrorKind {
     ExpectedColon,
     ExpectedBody,
     ExpectedFunctionBody,
+    ExpectedFunctionReturnType,
     UnsupportedTraitBody,
     ExpectedFor,
     TypeParameterUsedAsTrait,
@@ -6696,6 +6701,15 @@ impl<'source> Parser<'source> {
         terminator_kinds: &[TokenKind],
         terminator_text: &str,
     ) -> Result<TypeRef<'source>, ParseError> {
+        self.scan_type_until(terminator_kinds, terminator_text, false)
+    }
+
+    fn scan_type_until(
+        &mut self,
+        terminator_kinds: &[TokenKind],
+        terminator_text: &str,
+        allow_eof: bool,
+    ) -> Result<TypeRef<'source>, ParseError> {
         let Some(first) = self.peek()? else {
             return Err(self.error(ParseErrorKind::ExpectedType, None));
         };
@@ -6708,6 +6722,9 @@ impl<'source> Parser<'source> {
         let mut delimiter_depth = 0usize;
         loop {
             let Some(token) = self.peek()? else {
+                if allow_eof && angle_depth == 0 && delimiter_depth == 0 {
+                    break;
+                }
                 return Err(self.error(ParseErrorKind::UnterminatedDelimiter, None));
             };
             if angle_depth == 0
@@ -7160,11 +7177,12 @@ impl<'source> Parser<'source> {
         no_mangle: bool,
         naked: bool,
     ) -> Result<Function<'source, MAX_PARAMETERS>, ParseError> {
+        self.require_declaration_name(TokenKind::OpenParen, ParseErrorKind::ExpectedFunctionName)?;
         let name = self.value_identifier()?;
         let generic_parameters = self.function_generic_parameters()?;
         self.expect_kind(
             TokenKind::OpenParen,
-            ParseErrorKind::ExpectedParameterSeparator,
+            ParseErrorKind::ExpectedFunctionParameterListOpen,
         )?;
         let mut parameters = [None; MAX_PARAMETERS];
         let mut parameter_count = 0usize;
@@ -7199,10 +7217,18 @@ impl<'source> Parser<'source> {
         }
         self.expect_kind(
             TokenKind::CloseParen,
-            ParseErrorKind::ExpectedParameterSeparator,
+            ParseErrorKind::ExpectedFunctionParameterListClose,
         )?;
         let return_type = if self.take_text("->")?.is_some() {
-            Some(self.type_until_kind_or_text(TokenKind::OpenBrace, "where")?)
+            Some(
+                self.scan_type_until(&[TokenKind::OpenBrace], "where", true)
+                    .map_err(|mut error| {
+                        if error.kind == ParseErrorKind::ExpectedType {
+                            error.kind = ParseErrorKind::ExpectedFunctionReturnType;
+                        }
+                        error
+                    })?,
+            )
         } else {
             None
         };
@@ -9156,6 +9182,7 @@ impl<'source> Parser<'source> {
     }
 
     fn trait_declaration(&mut self, public: bool) -> Result<TraitDeclaration<'source>, ParseError> {
+        self.require_declaration_name(TokenKind::OpenBrace, ParseErrorKind::ExpectedTraitName)?;
         let name = self.named_identifier()?;
         let mut generic_parameters = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
         let mut generic_parameter_defaults = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
@@ -10452,6 +10479,19 @@ impl<'source> Parser<'source> {
         token
             .and_then(Token::value_identifier)
             .ok_or_else(|| self.error(ParseErrorKind::ExpectedIdentifier, token))
+    }
+
+    // Distinguish an omitted name from a present token that is not a valid identifier.
+    fn require_declaration_name(
+        &mut self,
+        next_kind: TokenKind,
+        missing_name: ParseErrorKind,
+    ) -> Result<(), ParseError> {
+        let token = self.peek()?;
+        if token.is_none_or(|token| token.kind == next_kind) {
+            return Err(self.error(missing_name, token));
+        }
+        Ok(())
     }
 
     fn named_identifier(&mut self) -> Result<Token<'source>, ParseError> {

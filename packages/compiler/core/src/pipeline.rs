@@ -539,11 +539,26 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ConflictingExportName) => {
                 "conflicting export name attributes"
             }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedFunctionName) => {
+                "expected a name after `fn`"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedTraitName) => {
+                "expected a name after `trait`"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedIdentifier) => "expected an identifier",
             CompileErrorKind::Parse(ParseErrorKind::TypeParameterUsedAsTrait) => {
                 "type parameter cannot be used as a trait"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedSemicolon) => "expected `;`",
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedFunctionParameterListOpen) => {
+                "expected `(` to start the function parameter list"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedFunctionParameterListClose) => {
+                "expected `)` to close the function parameter list"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedFunctionReturnType) => {
+                "expected a return type after `->`"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedFunctionBody) => {
                 "expected `{` to start the function body"
             }

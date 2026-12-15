@@ -288,8 +288,14 @@ static WINDOWS_STACK_RESERVE: [u8; 16] = *b"/STACK:33554432 ";
 #[cfg_attr(test, allow(dead_code))]
 fn application_main() -> Result<()> {
     let arguments = mrml_runtime::command_arguments();
-    if arguments.get(1).is_some_and(|mode| mode == "--inspect-source") {
-        return inspect_source(&arguments[2..]);
+    match arguments.get(1).map(|mode| mode.as_str()) {
+        Some("--inspect-source") => {
+            return inspect_source(&arguments[2..], SourceInspectionOutput::Text);
+        }
+        Some("--inspect-source-json") => {
+            return inspect_source(&arguments[2..], SourceInspectionOutput::Json);
+        }
+        _ => {}
     }
     if arguments.len() >= 7
         && arguments[1] == "--link-coff"
@@ -476,7 +482,12 @@ fn application_main() -> Result<()> {
 }
 
 const SOURCE_INSPECTION_USAGE: &str =
-    "expected --inspect-source INPUT --target-os linux|windows --features [NAME ...]";
+    "expected --inspect-source or --inspect-source-json followed by INPUT --target-os linux|windows --features [NAME ...]";
+
+enum SourceInspectionOutput {
+    Text,
+    Json,
+}
 
 struct SourceInspection<'a> {
     input: &'a str,
@@ -519,32 +530,79 @@ fn parse_source_inspection<'a>(
     })
 }
 
+fn parse_inspected_source<const ITEMS: usize, const PARAMETERS: usize>(
+    request: &SourceInspection<'_>,
+    source: &str,
+) -> Result<usize, CompileError> {
+    Parser::new(source)
+        .inspect_module_item_count::<ITEMS, PARAMETERS>(request.target, request.features)
+        .map_err(|error| CompileError {
+            kind: CompileErrorKind::Parse(error.kind),
+            span: Some(error.span),
+        })
+}
+
 fn inspect_source_item_count<const ITEMS: usize, const PARAMETERS: usize>(
     request: SourceInspection<'_>,
     source: &str,
 ) -> Result<usize> {
-    Parser::new(source)
-        .inspect_module_item_count::<ITEMS, PARAMETERS>(request.target, request.features)
-        .map_err(|error| {
-            format_compile_error(
-                request.input,
-                source,
-                CompileError {
-                    kind: CompileErrorKind::Parse(error.kind),
-                    span: Some(error.span),
-                },
-            )
-        })
+    parse_inspected_source::<ITEMS, PARAMETERS>(&request, source)
+        .map_err(|error| format_compile_error(request.input, source, error))
+}
+
+fn source_inspection_json(
+    input: &str,
+    source: &str,
+    result: &Result<usize, CompileError>,
+) -> mrml_json::Value {
+    match result {
+        Ok(count) => mrml_json::object([
+            ("active_items", (*count).into()),
+            ("path", input.into()),
+            ("status", "ok".into()),
+        ]),
+        Err(error) => {
+            let span = error.span.map(|span| {
+                let (line, column) = source_position(source, span.start).unzip();
+                mrml_json::object([
+                    ("byte_end", span.end.into()),
+                    ("byte_start", span.start.into()),
+                    ("column", column.into()),
+                    ("line", line.into()),
+                ])
+            });
+            mrml_json::object([
+                (
+                    "diagnostic",
+                    mrml_json::object([("message", error.message().into()), ("span", span.into())]),
+                ),
+                ("path", input.into()),
+                ("status", "error".into()),
+            ])
+        }
+    }
 }
 
 #[cfg_attr(test, allow(dead_code))]
-fn inspect_source(arguments: &[Text]) -> Result<()> {
+fn inspect_source(arguments: &[Text], output: SourceInspectionOutput) -> Result<()> {
     let mut names = [""; SourceFeatures::MAX_NAMES];
     let request = parse_source_inspection(arguments, &mut names)?;
     let source = mrml_runtime::read_file_text_bounded(request.input, MAX_SOURCE_BYTES)?;
-    let count = inspect_source_item_count::<MAX_ITEMS, MAX_PARAMETERS>(request, &source)?;
-    println!("parsed {} active source items", count);
-    Ok(())
+    match output {
+        SourceInspectionOutput::Text => {
+            let count = inspect_source_item_count::<MAX_ITEMS, MAX_PARAMETERS>(request, &source)?;
+            println!("parsed {} active source items", count);
+            Ok(())
+        }
+        SourceInspectionOutput::Json => {
+            let result = parse_inspected_source::<MAX_ITEMS, MAX_PARAMETERS>(&request, &source);
+            let record = source_inspection_json(request.input, &source, &result);
+            let json = mrml_json::stringify(&record);
+            mrml_runtime::write_stdout(format_args!("{json}\n"))
+                .map_err(|_| anyhow!("could not write source inspection JSON"))?;
+            result.map(|_| ()).map_err(|_| anyhow!("source inspection failed"))
+        }
+    }
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -591,6 +649,13 @@ fn parse_external_declarations<'source, Declaration>(
     Ok(declarations)
 }
 
+fn source_position(source: &str, byte: usize) -> Option<(usize, usize)> {
+    let prefix = source.get(..byte)?;
+    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let line_start = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
+    Some((line, line_start.chars().count() + 1))
+}
+
 fn format_compile_error(input: &str, source: &str, error: CompileError) -> mrml_error::Error {
     if matches!(
         error.kind,
@@ -599,11 +664,8 @@ fn format_compile_error(input: &str, source: &str, error: CompileError) -> mrml_
             | CompileErrorKind::TraitDeclaration(_)
             | CompileErrorKind::TraitImplementation(_)
             | CompileErrorKind::TraitObligation(_)
-    ) && let Some(prefix) = error.span.and_then(|span| source.get(..span.start))
+    ) && let Some((line, column)) = error.span.and_then(|span| source_position(source, span.start))
     {
-        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
-        let line_start = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
-        let column = line_start.chars().count() + 1;
         return mrml_error::formatted(format_args!("{input}:{line}:{column}: {error}"));
     }
     mrml_error::message(error)
@@ -3483,6 +3545,52 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_json_preserves_path_and_source_span() {
+        let path = "fixtures\\quoted\"name.rs";
+        let request = SourceInspection {
+            input: path,
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let check = |source: &str| {
+            let result = parse_inspected_source::<1, 1>(&request, source);
+            let record = source_inspection_json(path, source, &result);
+            let serialized = mrml_json::stringify(&record);
+            assert!(!serialized.contains("private comment"));
+            let parsed = mrml_json::parse(&serialized).unwrap();
+            assert_eq!(
+                parsed.get("path").and_then(mrml_json::Value::as_str),
+                Some(path),
+            );
+            parsed
+        };
+
+        let valid = check("// private comment caf\u{e9}\r\n/* \u{03bb} */ struct Entry;");
+        assert_eq!(valid.get("status").and_then(mrml_json::Value::as_str), Some("ok"));
+        assert_eq!(valid.get("active_items").and_then(mrml_json::Value::as_u64), Some(1));
+        assert!(valid.get("diagnostic").is_none());
+
+        for (suffix, column, start, end) in [("\r\n", 21, 47, 47), (" =\r\n", 22, 48, 49)] {
+            let source =
+                std::format!("// private comment caf\u{e9}\r\n/* \u{03bb} */ struct Entry{suffix}");
+            let invalid = check(&source);
+            assert_eq!(invalid.get("status").and_then(mrml_json::Value::as_str), Some("error"));
+            assert!(invalid.get("active_items").is_none());
+            let diagnostic = invalid.get("diagnostic").unwrap();
+            assert_eq!(
+                diagnostic.get("message").and_then(mrml_json::Value::as_str),
+                Some("expected `{`, `(`, or `;` after the struct name"),
+            );
+            let span = diagnostic.get("span").unwrap();
+            for (field, expected) in
+                [("line", 2), ("column", column), ("byte_start", start), ("byte_end", end)]
+            {
+                assert_eq!(span.get(field).and_then(mrml_json::Value::as_u64), Some(expected));
+            }
+        }
+    }
+
+    #[test]
     fn source_inspection_supplies_only_explicit_target_and_features() {
         let source = "#[cfg(all(unix, feature = \"trace\"))] fn tracing() {} fn always() {}";
         for (os, feature, expected) in [
@@ -3547,6 +3655,126 @@ mod tests {
             inspect(incomplete).unwrap_err().as_str(),
             "example.rs:2:19: expected `{` to start the function body at bytes 29..29",
         );
+    }
+
+    #[test]
+    fn source_inspection_reports_missing_parameter_list_parentheses() {
+        let inspect = |source| {
+            inspect_source_item_count::<1, 1>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        assert_eq!(
+            inspect("// caf\u{e9}\r\n/* \u{03bb} */ fn ready(_value: u8) {}").unwrap(),
+            1
+        );
+        assert_eq!(
+            inspect("// caf\u{e9}\r\n/* \u{03bb} */ fn ready {}").unwrap_err().as_str(),
+            "example.rs:2:18: expected `(` to start the function parameter list at bytes 28..29",
+        );
+        assert_eq!(
+            inspect("// caf\u{e9}\r\n/* \u{03bb} */ fn ready(").unwrap_err().as_str(),
+            "example.rs:2:18: expected `)` to close the function parameter list at bytes 28..28",
+        );
+    }
+
+    #[test]
+    fn source_inspection_distinguishes_incomplete_return_signatures() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<1, 1>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ fn sample() -> ";
+        let valid = std::format!("{prefix}(u8, u8) {{ (1, 2) }}\t \r\n");
+        assert_eq!(inspect(&valid).unwrap(), 1);
+        for (suffix, expected) in [
+            (
+                "{}",
+                "example.rs:2:24: expected a return type after `->` at bytes 34..35",
+            ),
+            (
+                "where u8: Gate {}",
+                "example.rs:2:24: expected a return type after `->` at bytes 34..39",
+            ),
+            (
+                "\t\r\n ",
+                "example.rs:3:2: expected a return type after `->` at bytes 38..38",
+            ),
+            (
+                "u8\t\r\n ",
+                "example.rs:3:2: expected `{` to start the function body at bytes 40..40",
+            ),
+            (
+                "(u8, u8)\t\r\n ",
+                "example.rs:3:2: expected `{` to start the function body at bytes 46..46",
+            ),
+            (
+                "(u8, u8\r\n",
+                "example.rs:3:1: missing closing delimiter at bytes 43..43",
+            ),
+        ] {
+            let source = std::format!("{prefix}{suffix}");
+            assert_eq!(inspect(&source).unwrap_err().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn source_inspection_reports_missing_function_and_trait_names() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<1, 1>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ ";
+        for declaration in ["fn r#match() {}", "pub trait r#type {}"] {
+            let source = std::format!("{prefix}{declaration}");
+            assert_eq!(inspect(&source).unwrap(), 1);
+        }
+        for (declaration, expected) in [
+            (
+                "fn () {}",
+                "example.rs:2:12: expected a name after `fn` at bytes 22..23",
+            ),
+            (
+                "fn ",
+                "example.rs:2:12: expected a name after `fn` at bytes 22..22",
+            ),
+            (
+                "trait {}",
+                "example.rs:2:15: expected a name after `trait` at bytes 25..26",
+            ),
+            (
+                "trait ",
+                "example.rs:2:15: expected a name after `trait` at bytes 25..25",
+            ),
+            (
+                "fn loop() {}",
+                "example.rs:2:12: expected an identifier at bytes 22..26",
+            ),
+            (
+                "trait enum {}",
+                "example.rs:2:15: expected an identifier at bytes 25..29",
+            ),
+        ] {
+            let source = std::format!("{prefix}{declaration}");
+            assert_eq!(inspect(&source).unwrap_err().as_str(), expected);
+        }
     }
 
     #[test]

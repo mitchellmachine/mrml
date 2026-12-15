@@ -105,6 +105,7 @@ With the `mrml-rustc` driver on `PATH`, use this argument order.
 
 ```text
 mrml-rustc --inspect-source INPUT --target-os linux|windows --features [NAME ...]
+mrml-rustc --inspect-source-json INPUT --target-os linux|windows --features [NAME ...]
 ```
 
 | Input | Selection |
@@ -245,6 +246,53 @@ The byte range uses zero-based offsets in the original UTF-8 input. It
 includes the start and excludes the end. Both CRLF bytes count toward the
 offsets. A missing token at end of input can have an empty span at the
 input's byte length.
+
+For incomplete declarations, the message identifies the token expected
+at the reported location. These example fragments end at EOF.
+
+| Fragment | Message |
+| --- | --- |
+| `fn () {}` | ``expected a name after `fn` `` |
+| `trait {}` | ``expected a name after `trait` `` |
+| `fn ready {}` | ``expected `(` to start the function parameter list`` |
+| `fn ready(` | ``expected `)` to close the function parameter list`` |
+| `fn sample() ->` | ``expected a return type after `->` `` |
+| `fn sample() -> u8` | ``expected `{` to start the function body`` |
+| `fn sample() -> (u8, u8` | `missing closing delimiter` |
+
+A diagnostic anchored at EOF includes terminal whitespace in its location.
+A missing struct body can instead point immediately after the struct name,
+before any trailing whitespace.
+
+### Collect JSON diagnostics
+
+Use `--inspect-source-json` to collect one JSON record on standard output
+for a single file. Run it separately for each path in a multi-file check.
+It uses the same target, feature options and source limit as `--inspect-source`.
+
+```text
+mrml-rustc --inspect-source-json example.rs --target-os linux --features
+```
+
+For a file with one active item, the record is:
+
+```json
+{"active_items":1,"path":"example.rs","status":"ok"}
+```
+
+For an input containing `struct Entry` with no body or semicolon, the
+driver reports the failed inspection on standard error, exits with
+status 1, and writes this record to standard output:
+
+```json
+{"diagnostic":{"message":"expected `{`, `(`, or `;` after the struct name","span":{"byte_end":12,"byte_start":12,"column":13,"line":1}},"path":"example.rs","status":"error"}
+```
+
+The record keeps the path from the command line and contains no source
+excerpt. The span uses the same location rules as text output. A missing
+span, line or column is represented by `null`. Argument and file-read
+failures use the ordinary standard-error diagnostic without a JSON
+record. The default `--inspect-source` command keeps its text output.
 
 ## Single-module imports
 

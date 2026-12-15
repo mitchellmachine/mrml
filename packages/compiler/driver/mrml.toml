@@ -33,6 +33,12 @@ package = "org.mrml.library.error"
 scope = "compile"
 
 [[dependency]]
+alias = "mrml_json"
+compile_name = "mrml-json"
+package = "org.mrml.library.json"
+scope = "compile"
+
+[[dependency]]
 alias = "mrml_runtime"
 compile_name = "mrml-runtime"
 package = "org.mrml.library.runtime"
