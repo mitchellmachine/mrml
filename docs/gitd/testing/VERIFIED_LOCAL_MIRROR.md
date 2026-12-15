@@ -503,6 +503,26 @@ produced a record. Read `capacity_result` for the logical assessment,
 including `over-limit` and `indeterminate`. Invalid declarations return
 exit 64.
 
+#### Require an exact declared HEAD ref and tip
+
+The default preview reports the full branch name and the tip from its exact
+matching ref row. For a shell check that requires both values, prepend
+the expectation to the usual preview operands:
+
+    mrml-gitd mirror-intake-preview --expect-head-v1 EXPECTED_REF EXPECTED_TIP PREVIEW_OPERANDS...
+
+Provide a full local branch and a canonical nonzero object ID in the
+declared format. An exact symbolic match exits 0. A different branch or tip
+exits 1, even when another row has the expected tip. A missing ref row,
+detached HEAD, or omitted HEAD also exits 1 and reports an unresolved
+reason. Invalid operands exit 64.
+
+The expectation record reports the reason, logical capacity assessment, and
+required scratch bytes and slots without echoing ref names or object IDs.
+A HEAD match and a logical capacity shortfall can occur together. Selection
+and objects stay unchecked, backing stays unverified, and admission stays
+unassessed.
+
 #### Compare two expected declarations
 
 With `--compare-v1`, pass two sets of the same preview operands separated by
@@ -529,6 +549,22 @@ scratch bound differs from a supplied bound, including zero.
 Both sides are caller declarations. The record reports `selection=unchecked`,
 `object=unchecked`, `backing=unverified` and `admission=not-assessed`. Use
 `mrml-gitd mirror-intake-preview --compare-v1 --help` for the comparison synopsis.
+
+#### Explain logical scratch demand
+
+Prepend --explain-scratch-v1 to the usual preview operands to print one
+mirror-intake-preview-scratch-v1 record. Its requirement_source field
+describes a calculation from declarations, and limit_source describes the
+caller's supplied bounds. Required scratch bytes add one type byte per
+declared object to the declared decoded bytes. Each object needs one file
+slot.
+
+For example, 40 decoded bytes and two objects require 42 scratch bytes
+and two slots. Caller limits of 41 bytes and one slot report
+scratch_bytes_margin=short:1 and scratch_slots_margin=short:1 together.
+Omitting the limits leaves both margins unknown. The scratch explanation
+reports logical demand and both margins. Backing stays unverified, and
+admission stays unassessed.
 
 ### Keep the plan and the observation separate
 

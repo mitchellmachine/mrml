@@ -66,6 +66,20 @@ describes logical demand against the supplied bounds. It can report
 or
 .BR indeterminate .
 The preview supplies advice for planning. It makes no storage reservation.
+.SS Requiring the exact declared HEAD ref and tip
+Prepend
+.BR "\-\-expect-head-v1 EXPECTED_REF EXPECTED_TIP"
+to the normal preview operands. The expected ref is a full local branch name
+and the expected tip is a canonical nonzero object ID in the declared format.
+The
+.B mirror-intake-preview-expect-head-v1
+record exits 0 for an exact symbolic ref and tip match, 1 for a mismatch or
+unresolved HEAD, and 64 for invalid operands. A different branch with the same
+object ID cannot satisfy the expectation.
+The report includes logical capacity and required scratch bytes and slots.
+Selection and objects remain unchecked, backing remains unverified, and
+admission remains unassessed. The expectation synopsis is available with
+.BR "\-\-expect-head-v1 \-\-help" .
 .SS Comparing declarations
 Use
 .B mrml-gitd mirror-intake-preview \-\-compare-v1
@@ -80,6 +94,16 @@ inputs. An equal pair exits 0, a different pair exits 1, and invalid operands
 exit 64. A declared capacity bound differs from an omitted bound even when
 the declared value is zero. Selection and objects remain unchecked, backing
 remains unverified, and admission remains unassessed.
+.SS Explaining scratch demand
+Prepend
+.B \-\-explain-scratch-v1
+to the usual preview operands for a
+.B mirror-intake-preview-scratch-v1
+record. Calculated scratch bytes include one type byte per declared object
+in addition to the declared decoded bytes. Calculated file slots equal the
+object count. The report distinguishes these requirements from the caller's
+limits and shows each margin independently. Omitted limits stay unknown.
+Backing remains unverified, and admission remains unassessed.
 .SH EXIT STATUS
 .TP
 .B 0

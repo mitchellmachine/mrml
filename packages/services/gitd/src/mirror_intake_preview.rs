@@ -3,6 +3,9 @@
 use std::ffi::OsString;
 use std::fmt;
 
+use mrml_git::FullRefName;
+use mrml_git_core::ObjectId;
+
 #[path = "mirror_intake_arguments.rs"]
 mod mirror_intake_arguments;
 #[path = "mirror_intake_assessment.rs"]
@@ -45,6 +48,16 @@ struct IntakePreview {
     capacity: Assessment,
 }
 
+impl IntakePreview {
+    fn capacity_result(&self) -> &'static str {
+        match self.capacity.outcome {
+            Outcome::Fit(_) => "within-logical-limits",
+            Outcome::Over(..) => "over-limit",
+            Outcome::Indeterminate => "indeterminate",
+        }
+    }
+}
+
 impl fmt::Display for IntakePreview {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (declared_bytes, declared_slots) = match self.declared.scratch_capacity {
@@ -52,11 +65,7 @@ impl fmt::Display for IntakePreview {
             None => (Bound::Unknown, Bound::Unknown),
         };
         let expected = self.transition.expected_active.map_or_else(|| "none".to_owned(), |n| n.to_string());
-        let capacity_result = match self.capacity.outcome {
-            Outcome::Fit(_) => "within-logical-limits",
-            Outcome::Over(..) => "over-limit",
-            Outcome::Indeterminate => "indeterminate",
-        };
+        let capacity_result = self.capacity_result();
         write!(
             out,
             "mirror-intake-preview-v1 result=preview input=declared selection=unchecked \
@@ -182,11 +191,76 @@ fn render_comparison(args: impl Iterator<Item = OsString>) -> (String, u8) {
     ))
 }
 
+const EXPECT_HEAD_RECORD: &str = "mirror-intake-preview-expect-head-v1";
+const EXPECT_HEAD_SCOPE: &str =
+    "input=declared selection=unchecked object=unchecked backing=unverified admission=not-assessed";
+const EXPECT_HEAD_HELP: &str = concat!(
+    "usage: mrml-gitd mirror-intake-preview --expect-head-v1 EXPECTED_REF EXPECTED_TIP PREVIEW_OPERANDS...\n",
+    "Require the declared symbolic HEAD to name the expected branch and its exact ref row tip.\n",
+    "Exit 0 for agreement, 1 for disagreement or an unresolved symbolic row, 64 for usage.",
+);
+
+fn expect_preview_head(args: &[String]) -> Option<(String, u8)> {
+    let ([expected_ref, expected_tip], preview_args) = args.split_first_chunk::<2>()?;
+    let preview = parse_preview(preview_args)?;
+    let expected_ref = FullRefName::parse(expected_ref).ok()?;
+    if !expected_ref.as_str().starts_with("refs/heads/") {
+        return None;
+    }
+    let tip = ObjectId::parse_for(preview.declared.format, expected_tip)?;
+    if tip.is_zero() || tip.to_hex().as_str() != expected_tip {
+        return None;
+    }
+    let (result, reason, status) = match &preview.head {
+        DeclaredHead::Symbolic { branch, .. } if branch != &expected_ref => {
+            ("mismatch", "different-head-ref", 1)
+        }
+        DeclaredHead::Symbolic { tip: actual, .. } if *actual != tip => {
+            ("mismatch", "different-head-tip", 1)
+        }
+        DeclaredHead::Symbolic { .. } => ("match", "expected-ref-and-tip", 0),
+        DeclaredHead::SymbolicWithoutRef { .. } => ("unresolved", "missing-ref-row", 1),
+        DeclaredHead::Detached { .. } => ("unresolved", "detached-head", 1),
+        DeclaredHead::Absent => ("unresolved", "absent-head", 1),
+    };
+    Some((
+        format!(
+            "{EXPECT_HEAD_RECORD} result={result} reason={reason} {EXPECT_HEAD_SCOPE} \
+             format={} capacity_result={} scratch_bytes={} scratch_file_slots={}",
+            preview.declared.format.name(),
+            preview.capacity_result(),
+            preview.capacity.scratch_bytes,
+            preview.declared.objects,
+        ),
+        status,
+    ))
+}
+
+fn render_head_expectation(args: impl Iterator<Item = OsString>) -> (String, u8) {
+    // Two expectation operands, at most 14 preview operands, and one excess operand.
+    let args = args.take(17).map(|arg| arg.into_string().ok()).collect::<Option<Vec<_>>>();
+    if let Some([option]) = args.as_deref()
+        && option == "--help"
+    {
+        return (EXPECT_HEAD_HELP.to_owned(), 0);
+    }
+    args.as_deref().and_then(expect_preview_head).unwrap_or_else(|| (
+        format!("{EXPECT_HEAD_RECORD} result=usage {EXPECT_HEAD_SCOPE}"),
+        64,
+    ))
+}
+
 /// Returns the preview record and status for inline command operands.
 pub fn render(args: impl IntoIterator<Item = OsString>) -> (String, u8) {
     let mut args = args.into_iter().peekable();
+    if args.next_if(|arg| arg == "--expect-head-v1").is_some() {
+        return render_head_expectation(args);
+    }
     if args.next_if(|arg| arg == "--compare-v1").is_some() {
         return render_comparison(args);
+    }
+    if args.next_if(|arg| arg == "--explain-scratch-v1").is_some() {
+        return render_scratch_explanation(args);
     }
     let args = args.take(15).map(|arg| arg.into_string().ok()).collect::<Option<Vec<_>>>();
     if let Some([option]) = args.as_deref()
@@ -201,6 +275,45 @@ pub fn render(args: impl IntoIterator<Item = OsString>) -> (String, u8) {
         "mirror-intake-preview-v1 result=usage input=declared selection=unchecked \
          backing=unverified admission=not-assessed".to_owned(),
         64,
+    )
+}
+
+const SCRATCH_REPORT: &str = "mirror-intake-preview-scratch-v1";
+const SCRATCH_SCOPE: &str =
+    "input=declared selection=unchecked object=unchecked backing=unverified admission=not-assessed";
+const SCRATCH_HELP: &str = concat!(
+    "usage: mrml-gitd mirror-intake-preview --explain-scratch-v1 PREVIEW_OPERANDS...\n",
+    "Explain the calculated scratch bytes and file slots against caller-declared limits.\n",
+    "The record reports each margin independently. Omitted limits stay unknown.",
+);
+
+fn render_scratch_explanation(args: impl Iterator<Item = OsString>) -> (String, u8) {
+    let args = args.take(15).map(|arg| arg.into_string().ok()).collect::<Option<Vec<_>>>();
+    if let Some([option]) = args.as_deref()
+        && option == "--help"
+    {
+        return (SCRATCH_HELP.to_owned(), 0);
+    }
+    let Some(preview) = args.as_deref().and_then(parse_preview) else {
+        return (format!("{SCRATCH_REPORT} result=usage {SCRATCH_SCOPE}"), 64);
+    };
+    let (limit_bytes, limit_slots) = match preview.declared.scratch_capacity {
+        Some((bytes, slots)) => (Bound::Upper(bytes), Bound::Upper(slots)),
+        None => (Bound::Unknown, Bound::Unknown),
+    };
+    let decoded = preview.declared.decoded;
+    let slots = preview.declared.objects;
+    let required_bytes = preview.capacity.scratch_bytes;
+    let margins = scratch_margins(" ", required_bytes, slots, preview.declared.scratch_capacity);
+    (
+        format!(
+            "{SCRATCH_REPORT} result=explained {SCRATCH_SCOPE} \
+             requirement_source=calculated-from-declarations limit_source=caller-declaration \
+             decoded_bytes={decoded} type_bytes={slots} required_scratch_bytes={required_bytes} \
+             declared_scratch_bytes={limit_bytes} required_scratch_slots={slots} \
+             declared_scratch_slots={limit_slots}{margins}"
+        ),
+        0,
     )
 }
 

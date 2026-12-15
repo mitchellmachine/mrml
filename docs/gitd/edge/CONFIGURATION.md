@@ -35,6 +35,50 @@ must be replaced with the exact deployed catalog digests; a matching digest
 authenticates bytes selected by trusted configuration but does not itself grant
 repository authority.
 
+Before deployment, use the hosted declaration check with an absolute path to
+a local configuration file:
+
+    mrml-gitd validate-config --offline-v1 /home/operator/gitd.conf
+
+It uses the same bounded file loader and version-1 parser as ordinary
+validation. The command reads only the supplied configuration file and
+checks its file metadata. A successful result reports the parsed repository
+and object format, for example:
+
+    mirror-config-v1 result=declaration-valid repository=example/project format=sha256 network=disabled origin=unchecked ref_scope=unchecked backing=unverified admission=not-assessed
+
+Exit 0 means a mirror declaration passed the configuration checks. Exit 1
+means the file could not be loaded or validated, exit 2 means the file
+declares no mirror, and exit 64 means the invocation is invalid. Use
+validate-config --offline-v1 --help for the mode's syntax.
+
+The repository field describes the configured identity. The command opens
+no catalogs, export directories, credentials, or sockets. Before a live
+service can trust the selection, deployment still needs the authenticated
+repository catalog and verified snapshot. Any promotion also requires an
+authenticated storage-owner lease bound to the export directory, candidate
+generation and statement, with backing for bytes, inodes, retention and
+recovery.
+
+To compare the declaration to one supplied snapshot statement, pipe the
+canonical `MRML Gitd ... snapshot v1` record to the opt-in comparison:
+
+    mrml-gitd validate-config --offline-v1 /home/operator/gitd.conf --compare-statement-v1 < snapshot.statement
+
+The statement may be from an owned synthetic inventory. The command reads at
+most 1025 bytes to enforce a 1024-byte input limit. It checks the statement
+shape and compares its repository and object format with the configuration.
+The result reports each comparison without echoing input values:
+
+    mirror-config-statement-v1 result=match repository=match format=match statement=unauthenticated generation=unchecked pack=unchecked ref_scope=unchecked network=disabled origin=unchecked backing=unverified admission=not-assessed
+
+Exit 0 means the two declarations agree. Exit 3 identifies a repository or
+format mismatch, exit 64 rejects invalid statement shape or size, exit 1
+reports unavailable input, and exit 2 means no mirror is declared. The
+comparison does not inspect generation selection, pack contents, or refs.
+Operator-supplied statement bytes require separate authentication and an
+owner-issued lease before any promotion.
+
 The hosted loader opens an absolute config path with `O_NOFOLLOW`, requires one
 bounded regular file owned by root or the configured Gitd UID, and rejects
 group/world-writable modes. The native `mrml-gitd validate-config CONFIG`

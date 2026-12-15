@@ -1,3 +1,4 @@
+mod mirror_config_statement;
 mod mirror_head_inventory {
     pub(super) use mrml_gitd::{DeclaredHead, inspect_declared_head};
 }
@@ -34,6 +35,23 @@ const REQUEST_ID_LEASE_SIZE: u64 = 1 << 32;
 fn main() {
     let mut probe_args = std::env::args_os().skip(1);
     let command = probe_args.next();
+    if command.as_deref() == Some(OsStr::new("validate-config"))
+        && probe_args.next().as_deref() == Some(OsStr::new("--offline-v1"))
+    {
+        let config = probe_args.next();
+        let status = match (config.as_deref(), probe_args.next().as_deref()) {
+            (Some(path), Some(option))
+                if option == "--compare-statement-v1" && probe_args.next().is_none() =>
+            {
+                mirror_config_statement::compare(Path::new(path))
+            }
+            (path, extra) => offline_config_exit_code(path, extra.is_some()),
+        };
+        if status != 0 {
+            std::process::exit(status);
+        }
+        return;
+    }
     if command.as_deref() == Some(OsStr::new("mirror-intake-preview")) {
         let (record, status) = mirror_intake_preview::render(probe_args);
         println!("{record}");
@@ -110,6 +128,36 @@ fn main() {
 
 fn run() -> Result<(), ()> {
     run_arguments(std::env::args().collect())
+}
+
+fn offline_config_exit_code(config: Option<&OsStr>, extra: bool) -> i32 {
+    const SCOPE: &str =
+        "network=disabled origin=unchecked ref_scope=unchecked backing=unverified admission=not-assessed";
+    if config == Some(OsStr::new("--help")) && !extra {
+        println!(
+            "usage: mrml-gitd validate-config --offline-v1 CONFIG\n\
+             Check only the configuration file and report its declared mirror repository and format."
+        );
+        return 0;
+    }
+    let Some(path) = config.filter(|_| !extra) else {
+        println!("mirror-config-v1 result=usage {SCOPE}");
+        return 64;
+    };
+    let Ok(config) = load_gitd_config(Path::new(path)) else {
+        println!("mirror-config-v1 result=configuration-unavailable {SCOPE}");
+        return 1;
+    };
+    let Some((repository, _, format)) = config.mirror else {
+        println!("mirror-config-v1 result=no-mirror-declared {SCOPE}");
+        return 2;
+    };
+    println!(
+        "mirror-config-v1 result=declaration-valid repository={} format={} {SCOPE}",
+        repository.as_str(),
+        format.name()
+    );
+    0
 }
 
 struct MirrorSelection {
