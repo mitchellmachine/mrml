@@ -2,10 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroUsize;
 use mrml_doors_common::console_bytes::append;
 use mrml_doors_linux::{
+    LinuxTermination, LinuxWaitStatus,
     descriptor::WriteByteCount,
-    input::{FiniteInput, read_at},
+    input::{
+        ConsoleRead, ConsoleReadAvailability, ConsoleReadClose, ConsoleReadSession, FiniteInput,
+        read_at,
+    },
 };
 
 #[derive(Debug, Eq, PartialEq)]
@@ -52,8 +57,186 @@ fn run_example() -> Option<Counts> {
     })
 }
 
+fn run_read_lifecycle(
+    observe_wait: impl FnOnce() -> LinuxWaitStatus,
+) -> Result<LinuxWaitStatus, &'static str> {
+    let mut input = FiniteInput::new(b"abc");
+    let mut session = ConsoleReadSession::new(&mut input);
+    let mut output = *b"....";
+    let one = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::new(4).unwrap());
+    let blocked = ConsoleReadAvailability::WouldBlock;
+
+    if !matches!(
+        session.read_into(&mut output[..3], one),
+        ConsoleRead::Progress(count) if count.get() == 1
+    ) || output != *b"a..."
+    {
+        return Err("expected one byte from the ready input window");
+    }
+    if session.read_into(&mut output[1..3], blocked) != ConsoleRead::WouldBlock
+        || output != *b"a..."
+    {
+        return Err("unavailable input changed the destination");
+    }
+    if !matches!(
+        session.read_into(&mut output[1..], ready),
+        ConsoleRead::Progress(count) if count.get() == 2
+    ) || output != *b"abc."
+    {
+        return Err("resumed read did not copy the remaining input");
+    }
+    if session.read_into(&mut output[3..], ready) != ConsoleRead::Eof
+        || session.read_into(&mut output[3..], blocked) != ConsoleRead::Eof
+        || output != *b"abc."
+    {
+        return Err("terminal EOF was not stable");
+    }
+    if session.close() != ConsoleReadClose::Closed
+        || session.close() != ConsoleReadClose::AlreadyClosed
+        || session.read_into(&mut output[3..], ready) != ConsoleRead::Closed
+        || output != *b"abc."
+    {
+        return Err("close changed the destination or reopened the reader");
+    }
+    Ok(observe_wait())
+}
+
+#[cfg(not(test))]
+fn print_read_lifecycle() -> Result<(), &'static str> {
+    let wait = run_read_lifecycle(|| LinuxWaitStatus::from_raw(7 << 8).unwrap())?;
+    let LinuxWaitStatus::Terminated(LinuxTermination::Exited(code)) = wait else {
+        return Err("read lifecycle example did not observe a normal modeled exit");
+    };
+    println!("Read lifecycle: short 1, would block, resumed 2, EOF, closed, wait exited {code}");
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LineStep {
+    Complete(usize),
+    Partial(usize),
+    Full(usize),
+    WouldBlock(usize),
+    Eof(usize),
+    Closed(usize),
+}
+
+/// The example's borrowed byte buffer. A complete line includes its LF.
+struct LineBuffer<'a> {
+    storage: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> LineBuffer<'a> {
+    fn new(storage: &'a mut [u8]) -> Option<Self> {
+        if storage.is_empty() {
+            return None;
+        }
+        Some(Self { storage, len: 0 })
+    }
+
+    fn buffered(&self) -> &[u8] {
+        &self.storage[..self.len]
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn boundary(&self) -> Option<LineStep> {
+        if self.buffered().ends_with(b"\n") {
+            Some(LineStep::Complete(self.len))
+        } else if self.len == self.storage.len() {
+            Some(LineStep::Full(self.len))
+        } else {
+            None
+        }
+    }
+
+    fn advance(
+        &mut self,
+        reader: &mut ConsoleReadSession<'_, '_>,
+        availability: ConsoleReadAvailability,
+    ) -> LineStep {
+        if let Some(step) = self.boundary() {
+            return step;
+        }
+        // At most one byte enters the buffer, so the next line stays unread.
+        match reader.read_into(&mut self.storage[self.len..self.len + 1], availability) {
+            ConsoleRead::Progress(_) => {
+                self.len += 1;
+                self.boundary().unwrap_or(LineStep::Partial(self.len))
+            }
+            ConsoleRead::WouldBlock => LineStep::WouldBlock(self.len),
+            ConsoleRead::Eof => LineStep::Eof(self.len),
+            ConsoleRead::Closed => LineStep::Closed(self.len),
+            ConsoleRead::NoRequest => unreachable!("the line reader offered one byte"),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn print_line_example(capacity: usize) -> Result<(), &'static str> {
+    let mut storage = [0; 8];
+    let mut line = storage
+        .get_mut(..capacity)
+        .and_then(LineBuffer::new)
+        .ok_or("line buffer capacity must be between 1 and 8")?;
+    let mut source = FiniteInput::new(b"red\nblue");
+    let mut reader = ConsoleReadSession::new(&mut source);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+    let mut paused = false;
+    loop {
+        match line.advance(&mut reader, ready) {
+            LineStep::Partial(count) if !paused => {
+                if line.advance(&mut reader, ConsoleReadAvailability::WouldBlock)
+                    != LineStep::WouldBlock(count)
+                {
+                    return Err("the unavailable input changed the partial line");
+                }
+                println!("line input: paused (buffered byte count {count})");
+                paused = true;
+            }
+            LineStep::Partial(_) => {}
+            LineStep::Complete(count) => {
+                println!("line input: complete (byte count {count})");
+                line.clear();
+            }
+            LineStep::Full(count) => {
+                println!("line input: buffer full (byte count {count})");
+                line.clear();
+            }
+            LineStep::Eof(trailing) => {
+                println!("line input: EOF (trailing byte count {trailing})");
+                return Ok(());
+            }
+            LineStep::WouldBlock(_) | LineStep::Closed(_) => {
+                return Err("the ready line input could not advance");
+            }
+        }
+    }
+}
+
 #[cfg(not(test))]
 fn main() -> Result<(), &'static str> {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(mode) = args.next() {
+        if mode == "--read-lifecycle" && args.next().is_none() {
+            return print_read_lifecycle();
+        }
+        if mode == "--line-buffer" {
+            let capacity = args
+                .next()
+                .and_then(|argument| argument.to_str()?.parse().ok())
+                .ok_or("line buffer capacity must be between 1 and 8")?;
+            if args.next().is_none() {
+                return print_line_example(capacity);
+            }
+        }
+        return Err("usage: hosted_io_example [--read-lifecycle | --line-buffer N]");
+    }
+
     let counts = run_example().ok_or("Hosted I/O example produced unexpected bytes")?;
     println!(
         "Byte counts (sequential {}, empty {}, positional {}, accepted output {}, resumed {}, EOF {})",
@@ -152,4 +335,178 @@ fn reads_to_eof_and_observes_clean_exit_after_a_buffered_write() {
         Some(LinuxWaitStatus::Terminated(LinuxTermination::Exited(0)))
     );
     assert_eq!(&sink, b"ok\n..");
+}
+
+#[test]
+fn hosted_read_lifecycle_resumes_and_observes_supplied_wait() {
+    let result = run_read_lifecycle(|| LinuxWaitStatus::from_raw(23 << 8).unwrap());
+    assert_eq!(
+        result,
+        Ok(LinuxWaitStatus::Terminated(LinuxTermination::Exited(23)))
+    );
+}
+
+#[test]
+fn empty_read_request_is_distinct_from_temporary_unavailability_and_eof() {
+    let mut input = FiniteInput::new(b"");
+    let mut session = ConsoleReadSession::new(&mut input);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+    let blocked = ConsoleReadAvailability::WouldBlock;
+    let mut destination = [b'.'; 2];
+
+    assert_eq!(session.read_into(&mut [], ready), ConsoleRead::NoRequest);
+    assert_eq!(
+        session.read_into(&mut destination, blocked),
+        ConsoleRead::WouldBlock
+    );
+    assert_eq!(session.read_into(&mut destination, ready), ConsoleRead::Eof);
+    assert_eq!(session.read_into(&mut [], ready), ConsoleRead::NoRequest);
+    assert_eq!(
+        session.read_into(&mut destination, blocked),
+        ConsoleRead::Eof
+    );
+    assert_eq!(session.close(), ConsoleReadClose::Closed);
+    assert_eq!(session.read_into(&mut [], ready), ConsoleRead::Closed);
+    assert_eq!(session.close(), ConsoleReadClose::AlreadyClosed);
+    assert_eq!(&destination, b"..");
+}
+
+#[test]
+fn closing_a_reader_preserves_unread_input_and_independent_peer_progress() {
+    let mut input = FiniteInput::new(b"abc");
+    let mut peer_input = FiniteInput::new(b"XY");
+    let mut peer = ConsoleReadSession::new(&mut peer_input);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+    let mut destination = [b'.'; 3];
+    let mut peer_destination = [b'.'; 3];
+
+    {
+        let mut session = ConsoleReadSession::new(&mut input);
+        assert!(matches!(
+            session.read_into(&mut destination, ready),
+            ConsoleRead::Progress(count) if count.get() == 1
+        ));
+        assert_eq!(session.close(), ConsoleReadClose::Closed);
+        assert!(matches!(
+            peer.read_into(&mut peer_destination, ready),
+            ConsoleRead::Progress(count) if count.get() == 1
+        ));
+        assert_eq!(session.close(), ConsoleReadClose::AlreadyClosed);
+        assert_eq!(
+            session.read_into(&mut destination, ready),
+            ConsoleRead::Closed
+        );
+    }
+    assert_eq!(&destination, b"a..");
+    assert_eq!(&peer_destination, b"X..");
+
+    let mut replacement = ConsoleReadSession::new(&mut input);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::new(3).unwrap());
+    assert!(matches!(
+        replacement.read_into(&mut destination, ready),
+        ConsoleRead::Progress(count) if count.get() == 2
+    ));
+    assert!(matches!(
+        peer.read_into(&mut peer_destination[1..], ready),
+        ConsoleRead::Progress(count) if count.get() == 1
+    ));
+    assert_eq!(&destination, b"bc.");
+    assert_eq!(&peer_destination, b"XY.");
+}
+
+#[test]
+fn fresh_reader_observes_repositioned_input_after_prior_eof() {
+    use mrml_doors_linux::input::{InputPosition, SeekFrom};
+
+    let mut input = FiniteInput::new_seekable(b"abcd");
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::new(4).unwrap());
+    let mut destination = *b".....";
+    {
+        let mut original = ConsoleReadSession::new(&mut input);
+        assert!(matches!(
+            original.read_into(&mut destination, ready),
+            ConsoleRead::Progress(count) if count.get() == 4
+        ));
+        assert_eq!(
+            original.read_into(&mut destination, ready),
+            ConsoleRead::Eof
+        );
+        assert_eq!(original.close(), ConsoleReadClose::Closed);
+    }
+    assert_eq!(&destination, b"abcd.");
+    assert_eq!(input.position(), InputPosition::Seekable { offset: 4 });
+    assert_eq!(input.seek(SeekFrom::Start(1)), Ok(1));
+
+    let mut destination = *b"...";
+    {
+        let mut replacement = ConsoleReadSession::new(&mut input);
+        let one = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+        assert!(matches!(
+            replacement.read_into(&mut destination, one),
+            ConsoleRead::Progress(count) if count.get() == 1
+        ));
+        assert_eq!(&destination, b"b..");
+        assert_eq!(replacement.close(), ConsoleReadClose::Closed);
+    }
+    assert_eq!(input.position(), InputPosition::Seekable { offset: 2 });
+}
+
+#[test]
+fn bounded_line_retains_partial_bytes_and_stops_at_lf() {
+    let mut storage = [0; 2];
+    let mut line = LineBuffer::new(&mut storage).unwrap();
+    let mut source = FiniteInput::new(b"a\nb");
+    let mut reader = ConsoleReadSession::new(&mut source);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Partial(1));
+    assert_eq!(
+        line.advance(&mut reader, ConsoleReadAvailability::WouldBlock),
+        LineStep::WouldBlock(1)
+    );
+    assert!(line.buffered() == b"a");
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Complete(2));
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Complete(2));
+    assert!(line.buffered() == b"a\n");
+    line.clear();
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Partial(1));
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Eof(1));
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Eof(1));
+    assert!(line.buffered() == b"b");
+}
+
+#[test]
+fn full_line_buffer_leaves_the_delimiter_for_the_next_chunk() {
+    let mut storage = [0; 2];
+    let mut line = LineBuffer::new(&mut storage).unwrap();
+    let mut source = FiniteInput::new(b"xy\nz");
+    let mut reader = ConsoleReadSession::new(&mut source);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Partial(1));
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Full(2));
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Full(2));
+    assert!(line.buffered() == b"xy");
+    line.clear();
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Complete(1));
+    assert!(line.buffered() == b"\n");
+    line.clear();
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Partial(1));
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Eof(1));
+    assert!(line.buffered() == b"z");
+}
+
+#[test]
+fn bounded_line_rejects_zero_capacity_and_keeps_empty_eof_distinct() {
+    assert!(LineBuffer::new(&mut []).is_none());
+    let mut storage = [0; 1];
+    let mut line = LineBuffer::new(&mut storage).unwrap();
+    let mut source = FiniteInput::new(b"");
+    let mut reader = ConsoleReadSession::new(&mut source);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Eof(0));
+    assert_eq!(reader.close(), ConsoleReadClose::Closed);
+    assert_eq!(line.advance(&mut reader, ready), LineStep::Closed(0));
+    assert!(line.buffered().is_empty());
 }

@@ -20,6 +20,8 @@ pub enum ConsoleDrive {
 pub enum ConsoleWriteError {
     Rejected,
     InvalidWriteCount,
+    /// This hosted write side was explicitly finished.
+    WriteFinished,
 }
 
 /// The supported x86-64 Linux errno values supplied by a hosted writer.
@@ -41,6 +43,41 @@ impl LinuxWriteErrno {
 pub enum ConsoleWriteStatusError {
     Refused(LinuxWriteErrno),
     InvalidWriteCount,
+    /// This hosted write side was explicitly finished.
+    WriteFinished,
+}
+
+/// Outcome of finishing one hosted write side after its input reaches EOF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleWriteFinish {
+    /// The drained write side was finished by this call.
+    Finished,
+    /// A previous call finished the write side.
+    AlreadyFinished,
+    /// These unwritten bytes remain available for another drive or cancellation.
+    PendingBytes(usize),
+    /// A drive still needs to observe input EOF.
+    AwaitingEof,
+}
+
+/// The local state of a hosted write side, without consulting its writer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleWriteState {
+    /// Active, without a `WouldBlock` result on the latest drive.
+    Open,
+    /// The latest drive returned `WouldBlock` after accepting no bytes.
+    LastDriveWouldBlock,
+    /// A drive observed input EOF after draining output.
+    EofObserved,
+    /// The caller explicitly finished the write side.
+    Finished,
+}
+
+/// A copy of the write state and the number of currently buffered bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsoleWriteSnapshot {
+    pub state: ConsoleWriteState,
+    pub pending_bytes: usize,
 }
 
 /// A cursor and pending output held by one hosted caller.
@@ -48,7 +85,7 @@ pub struct ConsoleSession<'session, 'input> {
     input: &'session mut FiniteInput<'input>,
     scratch: &'session mut [u8],
     pending: Range<usize>,
-    eof: bool,
+    state: ConsoleWriteState,
 }
 
 impl<'session, 'input> ConsoleSession<'session, 'input> {
@@ -64,8 +101,68 @@ impl<'session, 'input> ConsoleSession<'session, 'input> {
             input,
             scratch,
             pending: 0..0,
-            eof: false,
+            state: ConsoleWriteState::Open,
         })
+    }
+
+    /// Copies local status without reading input or calling the writer.
+    ///
+    /// A past `WouldBlock` does not predict the next writer call. An explicit
+    /// cancellation changes the buffered count without rewriting drive history.
+    /// Refusals remain outcomes of their drives. Process wait is separate.
+    pub fn status(&self) -> ConsoleWriteSnapshot {
+        ConsoleWriteSnapshot {
+            state: self.state,
+            pending_bytes: self.pending_write_len(),
+        }
+    }
+
+    /// Returns the number of buffered bytes that the writer has not accepted.
+    ///
+    /// Zero means no request is pending. The caller still drives the session
+    /// to observe EOF.
+    pub fn pending_write_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Cancels the currently buffered write and returns its unwritten bytes.
+    ///
+    /// The returned view borrows caller-owned scratch until the next mutable use
+    /// of this session. The caller may copy or discard it. Bytes already
+    /// accepted by the writer stay in that sink. Cancellation does not rewind
+    /// the input or invoke the writer. A later drive reads the next input bytes.
+    ///
+    /// Without pending bytes this returns `None`, including after EOF. The
+    /// result describes only the pending write; wait status is separate.
+    pub fn cancel_pending_write(&mut self) -> Option<&[u8]> {
+        let pending = core::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return None;
+        }
+        Some(&self.scratch[pending])
+    }
+
+    /// Finishes this hosted write side once a drive has reported EOF.
+    ///
+    /// Pending bytes stay buffered, and this call does not read or invoke the
+    /// writer. The caller can drain the pending bytes or cancel them explicitly
+    /// and continue driving to EOF. Finishing does not observe process wait.
+    pub fn finish_write(&mut self) -> ConsoleWriteFinish {
+        match self.state {
+            ConsoleWriteState::Finished => ConsoleWriteFinish::AlreadyFinished,
+            ConsoleWriteState::EofObserved => {
+                self.state = ConsoleWriteState::Finished;
+                ConsoleWriteFinish::Finished
+            }
+            ConsoleWriteState::Open | ConsoleWriteState::LastDriveWouldBlock
+                if !self.pending.is_empty() =>
+            {
+                ConsoleWriteFinish::PendingBytes(self.pending.len())
+            }
+            ConsoleWriteState::Open | ConsoleWriteState::LastDriveWouldBlock => {
+                ConsoleWriteFinish::AwaitingEof
+            }
+        }
     }
 
     /// Reads only when no bytes are pending and offers at most one write.
@@ -73,7 +170,8 @@ impl<'session, 'input> ConsoleSession<'session, 'input> {
     /// The caller supplies a writer for the same logical stream on each drive.
     /// Its return describes exactly the accepted prefix. A refusal must accept
     /// nothing. A zero count or refusal leaves the pending bytes available.
-    /// EOF is stable and does not invoke the writer. Wait status belongs to a
+    /// EOF is stable until the write side is finished. At EOF or after finishing,
+    /// the writer is never invoked. Wait status belongs to a
     /// separate lifecycle observer.
     pub fn drive(
         &mut self,
@@ -82,6 +180,7 @@ impl<'session, 'input> ConsoleSession<'session, 'input> {
         self.drive_result(
             |pending| write(pending).ok_or(ConsoleWriteError::Rejected),
             ConsoleWriteError::InvalidWriteCount,
+            ConsoleWriteError::WriteFinished,
         )
     }
 
@@ -97,6 +196,7 @@ impl<'session, 'input> ConsoleSession<'session, 'input> {
         self.drive_result(
             |pending| write(pending).map_err(ConsoleWriteStatusError::Refused),
             ConsoleWriteStatusError::InvalidWriteCount,
+            ConsoleWriteStatusError::WriteFinished,
         )
     }
 
@@ -104,15 +204,20 @@ impl<'session, 'input> ConsoleSession<'session, 'input> {
         &mut self,
         write: impl FnOnce(&[u8]) -> Result<WriteByteCount, E>,
         invalid_count: E,
+        write_finished: E,
     ) -> Result<ConsoleDrive, E> {
-        if self.eof {
-            return Ok(ConsoleDrive::Eof);
+        match self.state {
+            ConsoleWriteState::Finished => return Err(write_finished),
+            ConsoleWriteState::EofObserved => return Ok(ConsoleDrive::Eof),
+            ConsoleWriteState::Open | ConsoleWriteState::LastDriveWouldBlock => {
+                self.state = ConsoleWriteState::Open;
+            }
         }
         if self.pending.is_empty() {
             // FiniteInput bounds this count to the supplied scratch slice.
             let read = self.input.read_into(self.scratch).get() as usize;
             if read == 0 {
-                self.eof = true;
+                self.state = ConsoleWriteState::EofObserved;
                 return Ok(ConsoleDrive::Eof);
             }
             self.pending = 0..read;
@@ -127,6 +232,7 @@ impl<'session, 'input> ConsoleSession<'session, 'input> {
             return Err(invalid_count);
         }
         if written == 0 {
+            self.state = ConsoleWriteState::LastDriveWouldBlock;
             return Ok(ConsoleDrive::WouldBlock);
         }
         self.pending.start += written;

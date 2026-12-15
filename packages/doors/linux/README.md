@@ -190,6 +190,46 @@ Byte counts (sequential 3, empty 0, positional 1, accepted output 2, resumed 2, 
 The example uses a local scratch sink. The printed counts grant no access to
 an installed stdin or stdout endpoint.
 
+## Drive and close a hosted console reader
+
+`ConsoleReadSession` borrows a caller-owned `FiniteInput`. Use
+`ConsoleReadAvailability::Ready` with a positive byte budget or supply
+`WouldBlock` for an unavailable source. A ready request copies at most
+the budget and destination length. `Progress` carries the positive
+count. An unavailable request leaves the input position and destination
+unchanged, and an empty destination returns `NoRequest`.
+
+A ready nonempty read that copies nothing marks terminal `Eof`.
+Subsequent nonempty requests retain that outcome even when the caller
+supplies `WouldBlock`. Closing returns `Closed` once, and repeat calls
+return `AlreadyClosed`. Reads on that session return `Closed` without
+consuming any unread bytes. Once the borrow ends, the caller owns the
+unchanged remaining input and can lend it to another session. A peer's
+input and close state are independent. A lifecycle observer supplies any
+modeled wait word separately.
+
+Run the same hosted I/O example with `--read-lifecycle`. The no-argument
+invocation retains its original byte-count transcript. The new mode
+prints:
+
+~~~text
+Read lifecycle: short 1, would block, resumed 2, EOF, closed, wait exited 7
+~~~
+
+## Read bounded lines in the hosted example
+
+Run the ordinary hosted I/O example with `--line-buffer N`, where `N` is
+a caller-selected capacity from 1 through 8. The example lends that
+slice to a small line reader over the existing hosted byte reader.
+It retains partial bytes through temporary unavailability. LF completes
+a line and counts toward the capacity. A full buffer without LF yields
+a chunk and leaves the next source byte unread. The caller explicitly
+clears a reported line or chunk before continuing. EOF reports the
+number of trailing bytes, including zero if there are none.
+
+The mode prints status and byte counts only. The existing no-argument
+and `--read-lifecycle` modes keep their byte-stream behavior and output.
+
 ## Observe clean exit after buffered output and EOF
 
 The hosted fixture reads `ok\n` into a four-byte buffer and appends only
@@ -242,9 +282,9 @@ scratch storage. Each drive offers at most one write. `Progress` reports a
 positive accepted count. A short write leaves the unwritten suffix in
 scratch. `WouldBlock` reports a zero count on a nonempty request and leaves
 that suffix intact for a later drive with the same logical sink. The
-session reads again only after the pending bytes are accepted.
+session reads again after the pending bytes are accepted or cancelled.
 
-`Eof` reports a zero read after the pending output is drained. Later
+`Eof` reports a zero read after the pending output is drained or cancelled. Later
 drives keep returning `Eof` without calling the writer. The hosted client
 consults its separately supplied wait observer after that result. The
 session uses caller-owned I/O values and grants no console or lifecycle
@@ -286,16 +326,66 @@ writer refusal as `Rejected`. Neither entry point looks up a real
 descriptor or reads a native errno or wait status.
 [write(2)](https://man7.org/linux/man-pages/man2/write.2.html)
 
+## Cancel a pending hosted write
+
+`ConsoleSession::cancel_pending_write` detaches the unwritten suffix of the
+current request and returns a borrowed view of those bytes in the
+caller-owned scratch buffer. Copy or consume the view before the next
+mutable use of the session. Bytes already accepted stay in the sink.
+The canceled bytes will not be offered again by the session.
+
+Cancelling calls neither the reader nor the writer, and leaves the input
+cursor at its current position. A later drive can read the next input.
+Cancelling again without a pending request returns `None`. EOF is still
+observed by driving the session to an empty read. The caller separately
+supplies the wait status after EOF, as in the existing client.
+
+A caller that wants to retry can copy the cancelled suffix before ending the
+session borrow. Use those bytes as a new finite input and send them to the
+same sink before continuing the original unread input. Retry receives only
+the unwritten bytes, even if the retry itself writes in short steps. Ending
+the session borrow releases caller storage. EOF still comes from a drive of
+the input, and the wait word comes from the caller's lifecycle observer.
+
+Build the hosted console client test harness described above and run:
+
+~~~text
+REPLAY cancels_only_the_unwritten_tail_and_leaves_the_peer_usable --exact --test-threads=1
+REPLAY cancellation_after_zero_progress_keeps_eof_a_separate_drive_result --exact --test-threads=1
+REPLAY retries_cancelled_tail_once_before_draining_unread_input_and_observing_wait --exact --test-threads=1
+~~~
+
+## Finish a drained hosted write side
+
+After a drive reports `ConsoleDrive::Eof`, call
+`ConsoleSession::finish_write` to finish that session's write side.
+Before EOF, `AwaitingEof` asks the caller to drive again. If there are
+buffered bytes, `PendingBytes(n)` leaves the entire unwritten suffix
+in place so it can be drained or explicitly cancelled. Temporary
+backpressure (`WouldBlock`) leaves the write side open.
+
+The first successful finish returns `Finished`. Later finish calls
+return `AlreadyFinished`, and either drive method reports
+`WriteFinished` without invoking the writer. Another hosted session
+remains usable. Finishing records no process exit. The caller supplies
+the wait observation separately.
+
+~~~text
+REPLAY finish_preserves_backpressured_bytes_and_keeps_peer_writable --exact --test-threads=1
+REPLAY repeated_finish_preserves_accepted_bytes_and_separate_wait_observation --exact --test-threads=1
+~~~
+
 ## Run the standalone hosted console workload
 
 The [standalone workload](fixtures/hosted_console_workload.rs) starts at
 offset one of the synthetic input `#hello\n` and saves a position
 snapshot. Its bounded sink first accepts two of four offered bytes, then
-accepts zero. The next drive supplies a ready sink for the same stream and
-resumes with the retained suffix. The final drive reports EOF without
-offering a write. The workload then encodes the saved snapshot and the
-current position and consults a separate observer that supplies a clean
-wait status.
+accepts zero. The workload checks the pending byte count around the zero write. It
+then cancels that pending write and offers the returned suffix to the
+same sink before driving the remaining input. The final drive reports
+EOF without offering a write. The workload finishes its write side,
+encodes both input positions, and consults a separate observer for a
+clean wait status.
 
 Use the pinned MRML frontend to build this opt-in host tool. The build
 selects the Common and Linux libraries automatically. Run the resulting
@@ -331,3 +421,46 @@ The input, pause and wait value are supplied by the workload. It exercises
 the caller's use of the hosted library. Installed console delivery, host
 readiness, native syscall dispatch and authenticated termination require
 separate evidence.
+
+## Drive both hosted console directions
+
+Run the standalone console workload with `--duplex`. It uses separate
+caller-owned input and output sources. Both directions make short
+progress, then pause. The read-first case closes the read side before
+draining and finishing output. The write-first case finishes the write
+side before reading another byte and closing input. The caller then
+seeks and reopens its input, reads the exact suffix, and observes EOF.
+A separate observer supplies the modeled wait status for each case.
+
+The no-argument console workload retains its original transcript.
+The separate hosted I/O example also retains its original modes.
+
+## Inspect hosted console state between operations
+
+`ConsoleReadSession::status` copies its open, last-read-would-block,
+observed EOF, or closed state. An empty request leaves the last nonempty
+outcome alone. `ConsoleSession::status` copies the write side's open,
+last-drive-would-block, observed EOF, or finished state and the count of
+currently buffered bytes. Cancellation can reduce that count to zero
+while the last drive still records backpressure. A classified writer
+refusal is reported by its drive and is distinct from `WouldBlock`.
+
+Both methods observe only local state. They do not consult readiness, move
+cursors, offer pending output, or obtain a wait result. A past pause says
+nothing about availability for the next operation. The existing
+`--duplex` workload checks these observations before and after both
+closure orders and still takes wait status from its separate observer.
+
+## Collect a terminal result without input text
+
+Run the standalone workload with `--terminal-summary`. The hosted
+frontend collects the read and write statuses only after the read side
+is closed and the write side is finished. It then calls the caller's
+wait observer once and accepts only a terminating observation. An open
+direction causes refusal before the observer is called. A continued or
+stopped wait value does not imply termination.
+
+The result contains only the two direction statuses, the pending write
+count and the observed termination. The example prints those values
+without copying input or output bytes into the result. This local example
+does not establish any relationship to an installed process.

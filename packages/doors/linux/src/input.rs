@@ -1,6 +1,6 @@
 //! Bounded input values for the x86-64 Linux personality.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, num::NonZeroUsize};
 
 /// The nonnegative signed 64-bit byte count of one successful read.
 #[repr(transparent)]
@@ -133,6 +133,121 @@ impl<'a> FiniteInput<'a> {
         }
         self.position = next;
         Ok(next)
+    }
+}
+
+/// Readiness supplied by the owner of a hosted input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleReadAvailability {
+    /// A ready read may copy up to this many bytes.
+    Ready(NonZeroUsize),
+    /// No bytes are available for this attempt.
+    WouldBlock,
+}
+
+/// Outcome of one request on a caller-owned hosted reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleRead {
+    /// A positive count of bytes copied into the destination prefix.
+    Progress(ReadByteCount),
+    /// An empty destination did not request input.
+    NoRequest,
+    /// The caller should retry when input becomes available.
+    WouldBlock,
+    /// A ready read observed the end of input.
+    Eof,
+    /// The caller previously closed this reader.
+    Closed,
+}
+
+/// Outcome of closing a hosted reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleReadClose {
+    Closed,
+    AlreadyClosed,
+}
+
+/// The local state of a hosted read side, without consulting input or wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleReadState {
+    /// Active, without a `WouldBlock` result on the latest nonempty request.
+    Open,
+    /// The latest nonempty request returned `WouldBlock`.
+    LastReadWouldBlock,
+    /// A ready request observed the end of input.
+    EofObserved,
+    /// The caller explicitly closed this reader.
+    Closed,
+}
+
+/// A read side borrowing an already admitted, caller-owned input.
+pub struct ConsoleReadSession<'input, 'bytes> {
+    input: &'input mut FiniteInput<'bytes>,
+    state: ConsoleReadState,
+}
+
+impl<'input, 'bytes> ConsoleReadSession<'input, 'bytes> {
+    pub const fn new(input: &'input mut FiniteInput<'bytes>) -> Self {
+        Self {
+            input,
+            state: ConsoleReadState::Open,
+        }
+    }
+
+    /// Copies local status without reading or changing the cursor.
+    ///
+    /// An empty request does not replace the prior nonempty outcome. A past
+    /// `WouldBlock` does not predict availability on the next request.
+    pub const fn status(&self) -> ConsoleReadState {
+        self.state
+    }
+
+    /// Copies only the available prefix of a nonempty ready request.
+    ///
+    /// Closed readers always return `Closed`. Empty requests on other
+    /// readers return `NoRequest`. Once a ready read observes EOF,
+    /// subsequent nonempty requests return `Eof` regardless of readiness.
+    /// Outcomes other than progress leave the destination and cursor intact.
+    pub fn read_into(
+        &mut self,
+        destination: &mut [u8],
+        availability: ConsoleReadAvailability,
+    ) -> ConsoleRead {
+        if matches!(self.state, ConsoleReadState::Closed) {
+            return ConsoleRead::Closed;
+        }
+        if destination.is_empty() {
+            return ConsoleRead::NoRequest;
+        }
+        if matches!(self.state, ConsoleReadState::EofObserved) {
+            return ConsoleRead::Eof;
+        }
+        let ConsoleReadAvailability::Ready(available) = availability else {
+            self.state = ConsoleReadState::LastReadWouldBlock;
+            return ConsoleRead::WouldBlock;
+        };
+        let limit = available.get().min(destination.len());
+        let count = self.input.read_into(&mut destination[..limit]);
+        if count.get() == 0 {
+            self.state = ConsoleReadState::EofObserved;
+            ConsoleRead::Eof
+        } else {
+            self.state = ConsoleReadState::Open;
+            ConsoleRead::Progress(count)
+        }
+    }
+
+    /// Closes just this read side and preserves the caller's unread bytes.
+    ///
+    /// A subsequent close reports `AlreadyClosed`. The input becomes
+    /// available to the caller after the session borrow ends. Closing
+    /// does not read, seek, or obtain a process wait result.
+    pub fn close(&mut self) -> ConsoleReadClose {
+        if matches!(self.state, ConsoleReadState::Closed) {
+            return ConsoleReadClose::AlreadyClosed;
+        }
+        self.state = ConsoleReadState::Closed;
+        ConsoleReadClose::Closed
     }
 }
 
