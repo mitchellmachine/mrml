@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision f7601f44448458c04636e2281ef6fc7cc5d16ba0 (committed 2026-12-15T10:48:30-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 0db6bf24681905ef183984efcf3946cf6bdc26ad (committed 2026-12-15T10:58:48-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 220112 | 8023965 | 8023969 | 1604793–4011983 | 80.240–200.599 | Uncalibrated |
-| High | 663 | 518046 | 19674337 | 19674453 | 3934868–9837169 | 196.743–491.858 | Uncalibrated |
+| High | 668 | 518938 | 19711972 | 19712088 | 3942395–9855986 | 197.120–492.799 | Uncalibrated |
 | Medium | 218 | 110884 | 3961325 | 3961800 | 792265–1980663 | 39.613–99.033 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 215 | 60192 | 2457854 | 2458345 | 491571–1228927 | 24.579–61.446 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1335 | 910533 | 34159244 | 34160397 | 6831849–17079622 | 341.592–853.981 | Uncalibrated |
+| **Total** | 1340 | 911425 | 34196879 | 34198032 | 6839376–17098440 | 341.969–854.922 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -49,7 +49,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Network and repository inputs | 190 | 122071 | 919055–2297637 | 45.953–114.882 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 126 | 50821 | 355935–889837 | 17.797–44.492 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38429 | 291681–729202 | 14.584–36.460 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
-| High | Storage and devices | 166 | 101275 | 703735–1759336 | 35.187–87.967 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
+| High | Storage and devices | 171 | 102167 | 711262–1778153 | 35.563–88.908 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 16094 | 112399–280997 | 5.620–14.050 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 87 | 69114 | 500427–1251067 | 25.021–62.553 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
@@ -272,9 +272,14 @@ None.
 - <code>packages/services/graphics/src/firmware_image_stream.rs</code>
 - <code>packages/services/storage/examples/description_read_lease_fixture.rs</code>
 - <code>packages/services/storage/examples/gigafs_in_memory.rs</code>
+- <code>packages/services/storage/examples/gigafs_inspect.rs</code>
+- <code>packages/services/storage/examples/gigafs_profile_inventory.rs</code>
+- <code>packages/services/storage/examples/gigafs_range_check.rs</code>
 - <code>packages/services/storage/src/directory/gigafs_lifecycle_tests.rs</code>
 - <code>packages/services/storage/src/directory/gigafs_model.rs</code>
 - <code>packages/services/storage/src/directory/gigafs_nested.rs</code>
+- <code>packages/services/storage/src/directory/gigafs_profile.rs</code>
+- <code>packages/services/storage/src/gigafs_image_reader.rs</code>
 - <code>packages/services/tor-metadata/src/installed.rs</code>
 - <code>packages/system/kernel/src/microvm_projection/tests/retirement_reference.rs</code>
 - <code>packages/system/kernel/src/pe/file_inspection.rs</code>
