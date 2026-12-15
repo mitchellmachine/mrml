@@ -294,6 +294,12 @@ span and a transfer contract that preserves the cursor if the guest
 copy fails. A positioned read also needs the admitted seekable
 description and an explicit offset of its own.
 
+At finite EOF, a nonempty hosted read reports a successful count of zero
+with the position and destination preserved. An independently opened
+description keeps its own offset and can still return bytes. In a future
+adapter the zero count is a read result for the resolved description, while
+the position observation remains the offset for that description.
+
 The snapshot's modeled attribute is seekability. Status flags,
 file metadata, descriptor duplication, close and retirement require
 their own owner contracts. The hosted alias lifetime covers a

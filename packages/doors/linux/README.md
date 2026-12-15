@@ -104,8 +104,11 @@ still reports zero. The receiver identifies the description for each
 observation. Reading the snapshot or copying it does not change that
 description's cursor.
 
-The [position fixture](fixtures/input_position_hosted.rs) exercises this
-walkthrough on synthetic bytes, including the sequential-only case.
+The [position fixture](fixtures/input_position_hosted.rs) continues through
+the last byte and a nonempty read at EOF. The zero-byte result preserves the
+end offset on both aliases and leaves the destination unchanged. The
+independently opened description can still read its first byte. The same
+fixture also checks the sequential-only observation.
 
 ## Run the hosted I/O example
 
