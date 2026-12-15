@@ -274,8 +274,17 @@ order. A decoder deficit with `decoder_work_upper=unknown` means the computed
 floor alone exceeds the limit. `deficits=none` means none can be shown from
 the declarations. Unknown bounds remain unknown, so the result can still be
 indeterminate. The first exceeded budget and exit codes stay the same.
-The report remains a logical estimate with `backing=unverified`. A storage
-owner must separately establish backing capacity and reservation authority.
+For a sizing-only estimate, omit both scratch-capacity arguments:
+
+    mirror-intake-preflight --output structured --all-deficits sha256 128 64 4 32 320 unused
+
+This example exits 0 with `result=within-logical-limits` and `deficits=none`.
+Its logical requirement is `scratch_bytes=68` and `scratch_file_slots=4`.
+Both `declared_scratch_bytes` and `declared_scratch_slots` are `unknown`, so
+neither declared scratch-capacity comparison ran. Appending `68 4` checks
+an exact declared fit. Both reports keep `backing=unverified`. The Storage
+owner must independently hold the required bytes and inodes for the exact
+export, including metadata, retention and recovery, through the operation.
 
 ### Storage-owner handoff
 
