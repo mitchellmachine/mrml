@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 84dfcef12554dcd0538aa6d2ec5982ffa9152e46 (committed 2026-12-15T08:52:36-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision b8592ad22da8951c08e5715730966d90d2a016f4 (committed 2026-12-15T09:05:43-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 219340 | 7981918 | 7981922 | 1596384–3990959 | 79.819–199.548 | Uncalibrated |
-| High | 656 | 514831 | 19544095 | 19544279 | 3908819–9772048 | 195.441–488.602 | Uncalibrated |
+| High | 657 | 515015 | 19551731 | 19551915 | 3910347–9775866 | 195.517–488.793 | Uncalibrated |
 | Medium | 218 | 110026 | 3926652 | 3927127 | 785331–1963326 | 39.267–98.166 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 205 | 59319 | 2424993 | 2425480 | 484999–1212497 | 24.250–60.625 | Uncalibrated |
+| Very Low | 207 | 59742 | 2440297 | 2440788 | 488060–1220149 | 24.403–61.007 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1318 | 904815 | 33919421 | 33920638 | 6783885–16959711 | 339.194–847.986 | Uncalibrated |
+| **Total** | 1321 | 905422 | 33942361 | 33943582 | 6788473–16971181 | 339.424–848.559 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -46,8 +46,8 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Signing and release authority | 94 | 54196 | 394640–986598 | 19.732–49.330 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164927 | 1376700–3441750 | 68.835–172.088 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 40240 | 285516–713789 | 14.276–35.689 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 186 | 120556 | 906561–2266401 | 45.328–113.320 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 123 | 49828 | 348576–871439 | 17.429–43.572 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Network and repository inputs | 186 | 120634 | 907367–2268418 | 45.368–113.421 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Runtime and host adapters | 124 | 49934 | 349296–873240 | 17.465–43.662 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38429 | 291681–729202 | 14.584–36.460 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 166 | 100851 | 699787–1749468 | 34.989–87.473 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 15236 | 105465–263661 | 5.273–13.183 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 87 | 69114 | 500427–1251067 | 25.021–62.553 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 202 | 58342 | 477908–1194769 | 23.895–59.738 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 204 | 58765 | 480969–1202421 | 24.048–60.121 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -96,8 +96,10 @@ None.
 - <code>packages/doors/linux/fixtures/dirent64_listing_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/dirent64_page_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/dirent64_writer_hosted.rs</code>
+- <code>packages/doors/linux/fixtures/hosted_console_client.rs</code>
 - <code>packages/doors/linux/fixtures/hosted_io_example.rs</code>
 - <code>packages/doors/linux/fixtures/input_alias_lifetime_hosted.rs</code>
+- <code>packages/doors/linux/fixtures/input_position_bytes_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/input_position_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/open_description_alias_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/read_positional_hosted.rs</code>
@@ -114,6 +116,7 @@ None.
 - <code>packages/doors/linux/fixtures/write_byte_count.rs</code>
 - <code>packages/doors/linux/fixtures/write_progress_hosted.rs</code>
 - <code>packages/doors/linux/src/auxiliary.rs</code>
+- <code>packages/doors/linux/src/console.rs</code>
 - <code>packages/doors/linux/src/descriptor.rs</code>
 - <code>packages/doors/linux/src/directory.rs</code>
 - <code>packages/doors/linux/src/dirent.rs</code>
