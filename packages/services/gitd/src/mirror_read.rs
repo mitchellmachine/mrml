@@ -441,11 +441,64 @@ pub fn check_configured_mirror(
     config: &crate::GitdConfig,
     catalog: &crate::DeploymentCatalog,
 ) -> Result<(u64, mrml_git::FullRefName, mrml_git_core::ObjectId)> {
-    let (identity, _, _) = config.mirror.as_ref().ok_or("mirror is not configured")?;
+    let (_, _, selected) = check_configured_snapshot(config, catalog)?;
+    Ok((selected.generation, selected.head, selected.tip))
+}
+
+/// A versioned readout of one verified mirror selection.
+pub struct MirrorSelectionMetadata {
+    repository: RepositoryIdentity,
+    format: ObjectFormat,
+    generation: u64,
+    head: mrml_git::FullRefName,
+    tip: ObjectId,
+    statement: String,
+}
+
+impl std::fmt::Display for MirrorSelectionMetadata {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            output,
+            "mirror-metadata-v1 result=verified repository={} object_format={} generation={} \
+             head={} tip={} statement_sha256=",
+            self.repository.as_str(),
+            self.format.name(),
+            self.generation,
+            self.head.as_str(),
+            self.tip.to_hex(),
+        )?;
+        for byte in mrml_crypto::Sha256::digest(self.statement.as_bytes()) {
+            write!(output, "{byte:02x}")?;
+        }
+        output.write_str(" durability=unknown capacity-release=not-authorized")
+    }
+}
+
+/// Reports the exact statement from the same check used by `check_configured_mirror`.
+pub fn check_configured_mirror_metadata(
+    config: &crate::GitdConfig,
+    catalog: &crate::DeploymentCatalog,
+) -> Result<MirrorSelectionMetadata> {
+    let (repository, format, selected) = check_configured_snapshot(config, catalog)?;
+    Ok(MirrorSelectionMetadata {
+        repository: repository.clone(),
+        format,
+        generation: selected.generation,
+        head: selected.head,
+        tip: selected.tip,
+        statement: selected.statement,
+    })
+}
+
+fn check_configured_snapshot<'a>(
+    config: &'a crate::GitdConfig,
+    catalog: &crate::DeploymentCatalog,
+) -> Result<(&'a RepositoryIdentity, ObjectFormat, CheckedSnapshot)> {
+    let (identity, _, format) = config.mirror.as_ref().ok_or("mirror is not configured")?;
     check_catalog(identity, catalog)?;
     let policy = MirrorCommitPolicy::load(config)?;
     let selected = check_active_snapshot(config, policy.as_ref())?;
-    Ok((selected.generation, selected.head, selected.tip))
+    Ok((identity, *format, selected))
 }
 
 fn check_catalog(identity: &RepositoryIdentity, catalog: &crate::DeploymentCatalog) -> Result<()> {
@@ -459,6 +512,7 @@ pub(crate) struct CheckedSnapshot {
     pub(crate) generation: u64,
     head: mrml_git::FullRefName,
     tip: ObjectId,
+    statement: String,
     pub(crate) directory: DirectoryCapability,
     pub(crate) refs: Vector<(mrml_git::FullRefName, ObjectId)>,
 }
@@ -530,7 +584,7 @@ pub(crate) fn check_active_snapshot(
     {
         return Err("selected snapshot changed during check; retry".into());
     }
-    Ok(CheckedSnapshot { generation, head, tip: *tip, directory, refs })
+    Ok(CheckedSnapshot { generation, head, tip: *tip, statement, directory, refs })
 }
 
 fn open_file(snapshot: &Snapshot, target: Option<&str>) -> Option<File> {
@@ -591,3 +645,44 @@ mod tests;
 #[cfg(test)]
 #[path = "mirror_inventory_tests.rs"]
 mod inventory_tests;
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::{MirrorSelectionMetadata, snapshot_statement_for_digest};
+    use mrml_git::FullRefName;
+    use mrml_git_core::{ObjectFormat, ObjectId};
+    use mrml_gitd_edge::RepositoryIdentity;
+
+    #[test]
+    fn mirror_metadata_v1_reports_exact_selected_statement() {
+        let format = ObjectFormat::Sha256;
+        let tip = "1111111111111111111111111111111111111111111111111111111111111111";
+        let head = "refs/heads/main";
+        let statement = snapshot_statement_for_digest(
+            "owner/fixture",
+            format,
+            7,
+            [0x22; 32],
+            &format!("{head} {tip}\n"),
+            &format!("{head}\n"),
+        );
+        let metadata = MirrorSelectionMetadata {
+            repository: RepositoryIdentity::parse("owner/fixture").unwrap(),
+            format,
+            generation: 7,
+            head: FullRefName::parse(head).unwrap(),
+            tip: ObjectId::parse_for(format, tip).unwrap(),
+            statement,
+        };
+        assert_eq!(
+            format!("{metadata}\n"),
+            concat!(
+                "mirror-metadata-v1 result=verified repository=owner/fixture object_format=sha256 ",
+                "generation=7 head=refs/heads/main ",
+                "tip=1111111111111111111111111111111111111111111111111111111111111111 ",
+                "statement_sha256=28aea3b81023d259ae61b965766ad4a7fa62644cea50a59115bdd2361b072bdd ",
+                "durability=unknown capacity-release=not-authorized\n",
+            ),
+        );
+    }
+}

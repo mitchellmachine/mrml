@@ -12,7 +12,7 @@ active pointer or starts a listener.
 | Do the declared bounds fit? | [`mirror-intake-preflight`](#read-only-intake-preflight) | Arguments only. Exit 0 reports a logical fit and `backing=unverified`. Omitted scratch limits skip the corresponding comparisons. |
 | Did the supplied inventories or HEAD change? | [`mirror-ref-counts-v1`](#compare-two-exported-ref-inventories) | Four bounded local text inputs, two refs files and two HEAD files. The help path opens none. Every comparison is `input=unverified` and opens no pack or repository. |
 | What does the configured pointer select? | `mirror-status CONFIG` | The catalog, pointer, and layout metadata. SHA-1 parses the pack listing. SHA-256 checks repository config and the pack directory. Neither branch reads pack payloads or verifies snapshot admission. |
-| Does the selected snapshot pass admission now? | `mirror-check CONFIG`, including `--probe-v1` and `--compare-v1` | The catalog, selected export, retained proof and stored ref graph. Graph validation can open pack indexes and object data. Keep this outside a metadata-only inspection. |
+| Does the selected snapshot pass admission now? | `mirror-check CONFIG`, including `--probe-v1`, `--metadata-v1` and `--compare-v1` | The catalog, selected export, retained proof and stored ref graph. Graph validation can open pack indexes and object data. Keep this outside a metadata-only inspection. |
 
 The source paths are the [hosted dispatch](../../../packages/services/gitd/src/main.rs),
 [developer preflight](../../../packages/services/gitd/tests/mirror_intake_preflight.rs),
@@ -136,6 +136,30 @@ a changing selection, and failed snapshot or receipt verification. The
 expectation outcome requires a successfully authenticated selection. Failure
 records contain only the result code. The probe checks the selection
 without changing the active pointer or its admission receipt.
+
+### Record metadata from a verified selection
+
+Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the
+selection to a client. This uses the same catalog, signature, current
+commit policy, ref graph and selection recheck as the readiness probe.
+It may read installed object data. A successful check prints one
+LF-terminated record and exits 0.
+
+    mirror-metadata-v1 result=verified repository=OWNER/REPOSITORY object_format=FORMAT generation=DECIMAL head=FULL_BRANCH tip=HEX statement_sha256=HEX durability=unknown capacity-release=not-authorized
+
+Compare `statement_sha256` with the SHA-256 of the independently reviewed
+snapshot statement, including its final LF. The field hashes the exact
+statement bytes used for the successful check. It can distinguish two
+statements even when generation, HEAD and tip agree. It does not hash the
+original pack again. The existing `--probe-v1 --expect` remains the
+gate for checking the full expected generation, HEAD and tip tuple.
+
+Exit 1 prints `mirror-metadata-v1 result=unavailable` when the check cannot
+authenticate a stable selection. Extra arguments produce
+`mirror-metadata-v1 result=usage` and exit 64 before configuration access.
+Neither outcome emits partial metadata. The readout leaves owner
+reconciliation, durability and retention decisions to their existing
+boundaries. See [mirror lifecycle evidence](#mirror-lifecycle-evidence).
 
 After reboot, signature verification still needs a usable system clock
 and enforces the retained signature's expiration. When SHA-256 P-521

@@ -23,7 +23,11 @@ pub use mirror_inventory::{
 };
 mod mirror_read;
 pub use mirror_commit_policy::{MIRROR_FRONTIER_FILE, verify_mirror_commit_transition};
-pub use mirror_read::{check_configured_mirror, check_snapshot_ref_inventory, mirror_status, snapshot_statement_for_digest, validate_configured_mirror, verify_snapshot_statement};
+pub use mirror_read::{
+    MirrorSelectionMetadata, check_configured_mirror, check_configured_mirror_metadata,
+    check_snapshot_ref_inventory, mirror_status, snapshot_statement_for_digest,
+    validate_configured_mirror, verify_snapshot_statement,
+};
 mod production_receive;
 mod startup;
 mod tcp_admission;

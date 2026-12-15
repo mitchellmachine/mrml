@@ -65,6 +65,7 @@ fn main() {
                 let options: Vec<_> = probe_args.collect();
                 Some(mirror_probe_exit_code(config, &options))
             }
+            Some("--metadata-v1") => Some(mirror_metadata_exit_code(config, probe_args.next().is_some())),
             Some("--compare-v1") => Some(mirror_compare_exit_code(
                 config,
                 probe_args.next().as_deref(),
@@ -138,6 +139,24 @@ fn mirror_probe_exit_code(config: &Path, options: &[std::ffi::OsString]) -> i32 
         "mirror-check-v1 result=ready generation={} head={} tip={}",
         selected.generation, selected.head.as_str(), selected.tip,
     );
+    0
+}
+
+fn mirror_metadata_exit_code(config: &Path, extra_argument: bool) -> i32 {
+    if extra_argument {
+        println!("mirror-metadata-v1 result=usage");
+        return 64;
+    }
+    let result = (|| {
+        let config = load_gitd_config(config).ok()?;
+        let catalog = load_deployment_catalog(&config).ok()?;
+        mrml_gitd::check_configured_mirror_metadata(&config, &catalog).ok()
+    })();
+    let Some(metadata) = result else {
+        println!("mirror-metadata-v1 result=unavailable");
+        return 1;
+    };
+    println!("{metadata}");
     0
 }
 
@@ -685,7 +704,7 @@ fn run_arguments(arguments: Vec<String>) -> Result<(), ()> {
     ] = arguments.as_slice()
     else {
         eprintln!(
-            "usage: mrml-gitd mirror-ingest CONFIG GENERATION PACK REFS HEAD KEY SIGNATURE | mirror-ref-counts-v1 REPOSITORY FORMAT PREVIOUS CANDIDATE PREVIOUS_REFS PREVIOUS_HEAD CANDIDATE_REFS CANDIDATE_HEAD | mirror-status CONFIG | mirror-check CONFIG [--probe-v1] [--expect GENERATION HEAD TIP] | mirror-check CONFIG --compare-v1 PREVIOUS CANDIDATE | validate-config CONFIG | listener-health CONFIG | recovery-status CONFIG | initialize-repository CONFIG REPOSITORY | initialize-protected-policy CONFIG REPOSITORY OPENPGP_PUBLIC ML_DSA_PUBLIC VALID_FROM VALID_UNTIL | initialize-token-store TOKEN_STORE PEPPER EXPECTED_UID | issue-token TOKEN_STORE PEPPER EXPECTED_UID REPOSITORY SCOPES VALID_FROM EXPIRES_AT REVOCATION_GENERATION LABEL | revoke-token TOKEN_STORE PEPPER EXPECTED_UID < TOKEN | dependencies-health CONFIG SIGNER_IDENTITY_HEX | recover-safe CONFIG SIGNER_IDENTITY_HEX | serve-h2 CONFIG SIGNER_IDENTITY_HEX | serve CONFIG SIGNER_IDENTITY_HEX | authority-health SOCKET CAPABILITY OWN_UID OWN_GID AUTHORITY_UID AUTHORITY_GID SIGNER_IDENTITY_HEX REQUEST_ID"
+            "usage: mrml-gitd mirror-ingest CONFIG GENERATION PACK REFS HEAD KEY SIGNATURE | mirror-ref-counts-v1 REPOSITORY FORMAT PREVIOUS CANDIDATE PREVIOUS_REFS PREVIOUS_HEAD CANDIDATE_REFS CANDIDATE_HEAD | mirror-status CONFIG | mirror-check CONFIG [--probe-v1] [--expect GENERATION HEAD TIP] | mirror-check CONFIG --compare-v1 PREVIOUS CANDIDATE | mirror-check CONFIG --metadata-v1 | validate-config CONFIG | listener-health CONFIG | recovery-status CONFIG | initialize-repository CONFIG REPOSITORY | initialize-protected-policy CONFIG REPOSITORY OPENPGP_PUBLIC ML_DSA_PUBLIC VALID_FROM VALID_UNTIL | initialize-token-store TOKEN_STORE PEPPER EXPECTED_UID | issue-token TOKEN_STORE PEPPER EXPECTED_UID REPOSITORY SCOPES VALID_FROM EXPIRES_AT REVOCATION_GENERATION LABEL | revoke-token TOKEN_STORE PEPPER EXPECTED_UID < TOKEN | dependencies-health CONFIG SIGNER_IDENTITY_HEX | recover-safe CONFIG SIGNER_IDENTITY_HEX | serve-h2 CONFIG SIGNER_IDENTITY_HEX | serve CONFIG SIGNER_IDENTITY_HEX | authority-health SOCKET CAPABILITY OWN_UID OWN_GID AUTHORITY_UID AUTHORITY_GID SIGNER_IDENTITY_HEX REQUEST_ID"
         );
         std::process::exit(64);
     };

@@ -394,6 +394,31 @@ mod tests {
     }
 
     #[test]
+    fn uneven_cell_widths_keep_the_last_two_dot_patterns_separate() {
+        let mut cells = [0; 79];
+        cells[77] = 0x01; // Upper left dot.
+        cells[78] = 0x20; // Lower right dot.
+        let mut strip = vec![0; WIDTH * STRIP_HEIGHT * 4];
+        render_cells(&cells, &mut strip).unwrap();
+
+        let border = [101, 83, 65, 0];
+        let bg = [20, 16, 12, 0];
+        let off = [52, 42, 36, 0];
+        let on = [183, 236, 228, 0];
+        // The last two cells occupy columns 389..394 and 394..400.
+        for (y, row) in strip.as_chunks::<4>().0.chunks_exact(WIDTH).enumerate() {
+            let expected = match y {
+                0 => [border; 11],
+                4 | 5 => [bg, on, on, off, off, bg, off, off, bg, off, off],
+                9 | 10 => [bg, off, off, off, off, bg, off, off, bg, off, off],
+                14 | 15 => [bg, off, off, off, off, bg, off, off, bg, on, on],
+                _ => [bg; 11],
+            };
+            assert_eq!(&row[389..], &expected, "strip row {y}");
+        }
+    }
+
+    #[test]
     fn forty_dot_cells_update_inside_the_separate_device_strip() {
         let mut strip = vec![0; WIDTH * STRIP_HEIGHT * 4];
         render_cells(&[0; 40], &mut strip).unwrap();
