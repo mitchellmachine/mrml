@@ -23,69 +23,90 @@ impl Table {
         let size = 1usize << accuracy;
         let mut symbols = Vector::with_capacity(size).map_err(|_| Error::Allocation)?;
         symbols.resize(size, u16::MAX);
-        let mut high = size;
-        for (symbol, probability) in probabilities.iter().enumerate() {
-            if *probability == -1 {
-                high = high.checked_sub(1).ok_or(Error::InvalidFseTable)?;
-                symbols[high] = symbol as u16;
-            }
-        }
-        let step = (size >> 1) + (size >> 3) + 3;
-        let mut position = 0usize;
-        for (symbol, probability) in probabilities.iter().enumerate() {
-            if *probability <= 0 {
-                continue;
-            }
-            for _ in 0..*probability as usize {
-                while symbols[position] != u16::MAX {
-                    position = (position + step) & (size - 1);
-                }
-                symbols[position] = symbol as u16;
-                position = (position + step) & (size - 1);
-            }
-        }
-        if symbols.iter().any(|symbol| *symbol == u16::MAX) {
-            return Err(Error::InvalidFseTable);
-        }
+        spread_symbols(probabilities, &mut symbols)?;
         let mut next = Vector::with_capacity(probabilities.len()).map_err(|_| Error::Allocation)?;
         next.resize(probabilities.len(), 0u32);
-        for (symbol, probability) in probabilities.iter().enumerate() {
-            next[symbol] = if *probability == -1 {
-                1
-            } else {
-                (*probability).max(0) as u32
-            };
-        }
         let mut entries = Vector::with_capacity(size).map_err(|_| Error::Allocation)?;
         entries.resize(size, Entry::default());
-        for state in 0..size {
-            let symbol = symbols[state] as usize;
-            if probabilities[symbol] == -1 {
-                entries[state] = Entry {
-                    symbol: symbol as u16,
-                    bits: accuracy,
-                    baseline: 0,
-                };
-                continue;
-            }
-            let value = next[symbol];
-            next[symbol] += 1;
-            if value == 0 {
-                return Err(Error::InvalidFseTable);
-            }
-            let bits = accuracy - (31 - value.leading_zeros()) as u8;
-            let baseline = (value << bits) as i32 - size as i32;
-            if !(0..size as i32).contains(&baseline) {
-                return Err(Error::InvalidFseTable);
-            }
-            entries[state] = Entry {
-                symbol: symbol as u16,
-                bits,
-                baseline: baseline as u16,
-            };
-        }
+        fill_entries(probabilities, accuracy, &symbols, &mut next, &mut entries)?;
         Ok(Self { accuracy, entries })
     }
+}
+
+fn spread_symbols(probabilities: &[i16], symbols: &mut [u16]) -> Result<()> {
+    let size = symbols.len();
+    let mut high = size;
+    for (symbol, probability) in probabilities.iter().enumerate() {
+        if *probability == -1 {
+            high = high.checked_sub(1).ok_or(Error::InvalidFseTable)?;
+            symbols[high] = symbol as u16;
+        }
+    }
+    let step = (size >> 1) + (size >> 3) + 3;
+    let mut position = 0usize;
+    for (symbol, probability) in probabilities.iter().enumerate() {
+        if *probability <= 0 {
+            continue;
+        }
+        for _ in 0..*probability as usize {
+            while symbols[position] != u16::MAX {
+                position = (position + step) & (size - 1);
+            }
+            symbols[position] = symbol as u16;
+            position = (position + step) & (size - 1);
+        }
+    }
+    if symbols.iter().any(|symbol| *symbol == u16::MAX) {
+        return Err(Error::InvalidFseTable);
+    }
+    Ok(())
+}
+
+fn fill_entries(
+    probabilities: &[i16],
+    accuracy: u8,
+    symbols: &[u16],
+    next: &mut [u32],
+    entries: &mut [Entry],
+) -> Result<()> {
+    let size = 1usize << accuracy;
+    if symbols.len() != size || entries.len() != size || next.len() != probabilities.len() {
+        return Err(Error::InvalidFseTable);
+    }
+    for (symbol, probability) in probabilities.iter().enumerate() {
+        next[symbol] = if *probability == -1 {
+            1
+        } else {
+            (*probability).max(0) as u32
+        };
+    }
+    for state in 0..size {
+        let symbol = symbols[state] as usize;
+        if probabilities[symbol] == -1 {
+            entries[state] = Entry {
+                symbol: symbol as u16,
+                bits: accuracy,
+                baseline: 0,
+            };
+            continue;
+        }
+        let value = next[symbol];
+        next[symbol] += 1;
+        if value == 0 {
+            return Err(Error::InvalidFseTable);
+        }
+        let bits = accuracy - (31 - value.leading_zeros()) as u8;
+        let baseline = (value << bits) as i32 - size as i32;
+        if !(0..size as i32).contains(&baseline) {
+            return Err(Error::InvalidFseTable);
+        }
+        entries[state] = Entry {
+            symbol: symbol as u16,
+            bits,
+            baseline: baseline as u16,
+        };
+    }
+    Ok(())
 }
 
 /// A deterministic inverse walk through an FSE decoding table.

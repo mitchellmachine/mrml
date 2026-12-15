@@ -349,6 +349,15 @@ owner. The hosted [Storage pagination fixtures](../../docs/gigafs/NAMESPACE_MODE
 cover the typed page result. Doors Linux has no directory descriptor,
 `getdents64` adapter, or directory cookie mapping yet.
 
+[`Dirent64Layout`](linux/src/dirent.rs) describes the fixed fields and
+record-relative extent for one x86-64 directory entry. Supply the validated
+name's byte length before its NUL. The layout reserves the terminator and
+rounds the total size to eight bytes within the 16-bit record length.
+The layout computes metadata only. The eventual owner validates names,
+supplies inode and stream-position values, and controls record delivery.
+[Linux v6.12 directory record](https://github.com/torvalds/linux/blob/v6.12/include/linux/dirent.h) ·
+[Linux v6.12 record sizing](https://github.com/torvalds/linux/blob/v6.12/fs/readdir.c)
+
 ### First-console admission evidence
 
 For the single-write fixture, record the exact expected output bytes and
