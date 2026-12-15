@@ -322,6 +322,23 @@ borrowed description during its use.
 [Linux lseek](https://man7.org/linux/man-pages/man2/lseek.2.html) ·
 [Linux read](https://man7.org/linux/man-pages/man2/read.2.html)
 
+#### Encode a copied position for a hosted caller
+
+`InputPosition::write_seek_offset_le` writes a seekable snapshot as eight
+little-endian bytes at the start of caller-owned storage. It preserves the
+unused suffix and leaves the destination untouched for a short buffer or
+an absent or negative offset. The caller can retry the same snapshot in
+a larger slice even if the underlying cursor has moved.
+
+Linux x86-64 LP64 `off_t` is a signed 64-bit quantity. The zero-displacement
+`SEEK_CUR` form observes the current offset, and `lseek` returns that value
+as a scalar. The byte encoding here is a hosted data format. The owner
+still resolves the description and its grant before taking a snapshot.
+The [hosted fixture](linux/fixtures/input_position_bytes_hosted.rs)
+checks byte order, a short-buffer retry, and an unchanged live cursor.
+[Linux v6.12 lseek](https://github.com/torvalds/linux/blob/adc218676eef25575469234709c2d87185ca223a/fs/read_write.c#L108) ·
+[glibc 2.40 x86 offset types](https://github.com/bminor/glibc/blob/3d1aed874918c466a4477af1da35983ab036690e/sysdeps/unix/sysv/linux/x86/bits/typesizes.h#L51)
+
 ### Directory enumeration and cursor ownership
 
 [`InputPosition`](linux/src/input.rs#L41) describes a byte-input offset

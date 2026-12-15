@@ -48,6 +48,24 @@ pub enum InputPosition {
     },
 }
 
+impl InputPosition {
+    /// Writes the copied seek offset as eight little-endian bytes for a hosted caller.
+    ///
+    /// Only the destination prefix changes on success. A sequential-only position,
+    /// a negative offset, or a short destination returns `None` without writing.
+    pub fn write_seek_offset_le(self, destination: &mut [u8]) -> Option<usize> {
+        let Self::Seekable { offset } = self else {
+            return None;
+        };
+        if offset < 0 {
+            return None;
+        }
+        let bytes = offset.to_le_bytes();
+        destination.get_mut(..bytes.len())?.copy_from_slice(&bytes);
+        Some(bytes.len())
+    }
+}
+
 /// One cursor over caller-supplied finite input.
 pub struct FiniteInput<'a> {
     source: &'a [u8],

@@ -463,7 +463,7 @@ for just the changed paths. Put `-z` immediately before the IDs for
 literal NUL-terminated paths. The same full-ID and checkout rules apply.
 Equal snapshots produce empty output. A moved file appears as two paths.
 
-The name-only command also accepts one literal file or directory after
+Both commands also accept one literal file or directory after
 `--`. The selector is relative to the current directory inside the checkout,
 including the effective directory selected by `-C`. Output paths remain
 checkout-relative. A selector with no changed paths produces empty output.
@@ -471,13 +471,18 @@ Use a slash-separated path, for example:
 
 ```text
 mrml-git diff --name-only --no-renames FROM_COMMIT TO_COMMIT -- nested/
-mrml-git -C nested diff --name-only --no-renames -z FROM_COMMIT TO_COMMIT -- "café.txt"
+mrml-git -C nested diff --name-status --no-renames -z FROM_COMMIT TO_COMMIT -- "café.txt"
 ```
 
 Replace both operands with full IDs. This form keeps the same tree limits
 and accepts a single file or directory selector up to 4,096 bytes. Patterns,
-pathspec magic, traversal, multiple selectors and status output with a
-selector are outside this profile.
+pathspec magic, traversal and multiple selectors are outside this profile.
+Name-status retains the status field followed by a tab in LF mode or a NUL
+in `-z` mode, followed by the checkout-relative path.
+A trailing slash selects descendants only. Without it, the selector also
+includes a file at that exact path if the path is a file in one commit and
+a directory in the other. A neighboring path that merely shares the same
+text prefix is excluded.
 
 ## Exporting a local ref inventory
 
@@ -676,8 +681,15 @@ encoded-file read limit. Up to 32 pack/index pairs are admitted, with a
 64 MiB read limit for each pack and index file. The command verifies
 every pair and shares a 64 MiB expansion limit across loose and packed
 objects per call. Bare and linked repositories, alternate object stores,
-revision and ref expressions, batch format strings, filters and mailmap
-are outside this profile.
+revision and ref expressions, arbitrary batch format strings, filters
+and mailmap are outside this profile.
+
+For scripts that need type and size without the ID on successful rows,
+use `mrml-git cat-file "--batch-check=%(objecttype) %(objectsize)"`.
+This exact format uses LF records. A found object emits `<type> <size>`
+and a missing object retains the usual `<input> missing` row. Full IDs,
+mixed local storage, and preflight and byte limits are the same as for
+the default metadata command.
 
 Use `mrml-git cat-file --batch` for the same full-ID selections when
 you also need the stored bytes. The default header is
@@ -700,6 +712,21 @@ at 4 MiB. The full batch is validated before stdout. The command
 accepts only the optional `-Z` argument. Custom formats, filters,
 mailmap, ref or revision resolution and follow-on batch commands are
 outside this profile.
+
+Use `mrml-git cat-file --batch-command` for mixed metadata and payload
+requests. Each stdin line is `info FULL_ID` or `contents FULL_ID`,
+with one separating space and a final LF. Use the repository's full native
+SHA-1 or SHA-256 IDs, then close stdin. The command validates the whole
+batch before stdout. Both commands emit the usual object header.
+`contents` adds exactly the declared raw bytes and one LF; `info`
+ends after its header. Missing objects emit only the usual missing row.
+
+The local object and checkout rules are the same as for batch reads.
+Up to 64 requests and 4,736 input bytes are accepted. The 1 MiB
+per-object payload limit applies to `contents` requests, and the total
+framed output limit is 4 MiB. Format overrides, buffering and flush
+commands, NUL framing, ref expressions and extra arguments are outside
+this profile.
 
 ## Listing direct entries of a single tree
 

@@ -46,7 +46,9 @@ fn checked(result: Output) -> Vec<u8> {
 
 fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
     let compare_names = mode == "--diff-two-commit-names";
-    let compare_path = mode == "--diff-two-commit-literal-path";
+    let path_boundary = mode == "--diff-two-commit-literal-boundary";
+    let status_path = path_boundary || mode == "--diff-two-commit-literal-status";
+    let compare_path = status_path || mode == "--diff-two-commit-literal-path";
     let compare_commits = compare_names || compare_path || mode == "--diff-two-commit-status";
     let name_status = mode == "--show-exact-name-status";
     let include_deletion = name_status || compare_commits;
@@ -79,6 +81,9 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     }
     if include_deletion {
         fs::write(primary.join("b drop.txt"), b"delete only\n").unwrap();
+    }
+    if path_boundary {
+        fs::write(primary.join("nested/shape"), b"file\n").unwrap();
     }
     git(&["add", "--", "."]);
     let initial_tree = id(&["write-tree"]);
@@ -144,6 +149,13 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
         fs::write(primary.join("nested/café.txt"), b"nested addition\n").unwrap();
         git(&["add", "--", "nested/café.txt"]);
     }
+    if path_boundary {
+        git(&["rm", "--", "nested/shape"]);
+        fs::create_dir(primary.join("nested/shape")).unwrap();
+        fs::write(primary.join("nested/shape/child.txt"), b"child\n").unwrap();
+        fs::write(primary.join("nested/shape-sibling.txt"), b"sibling\n").unwrap();
+        git(&["add", "--", "nested/shape", "nested/shape-sibling.txt"]);
+    }
     let child_tree = id(&["write-tree"]);
     let child = id(&[
         "-c", "commit.gpgSign=false", "commit-tree", &child_tree, "-p", &initial, "-m", "Changes",
@@ -166,15 +178,51 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     ];
     let snapshot = || files.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
     let before = snapshot();
+    if path_boundary {
+        let nested = linked.join("nested");
+        let before = ref_inventory_snapshot(&scope);
+        for (cwd, path, nul, expected) in [
+            (&primary, "nested/shape/", false, "A\tnested/shape/child.txt\n"),
+            (&nested, "shape", true, "D\0nested/shape\0A\0nested/shape/child.txt\0"),
+            (&nested, "shap", false, ""),
+        ] {
+            let mut args = vec!["diff", "--name-status", "--no-renames"];
+            if nul {
+                args.push("-z");
+            }
+            args.extend([initial.as_str(), unchanged.as_str(), "--", path]);
+            for exe in [stock, native] {
+                let result = invoke(exe, cwd, &args);
+                assert!(result.status.success() && result.stderr.is_empty(), "{format}: {result:?}");
+                assert_eq!(result.stdout, expected.as_bytes(), "{format}: {exe:?} {args:?}");
+                assert_eq!(ref_inventory_snapshot(&scope), before, "{format}: fixture changed");
+            }
+        }
+        println!("{format}: three literal file/directory boundary comparisons passed");
+        return;
+    }
     if compare_path {
         let nested = linked.join("nested");
-        for (cwd, from, to, path, nul, expected) in [
+        let name_cases = [
             (&primary, &initial, &unchanged, "nested/", false, "\"nested/caf\\303\\251.txt\"\nnested/edit.txt\n"),
             (&nested, &unchanged, &initial, "café.txt", true, "nested/café.txt\0"),
             (&primary, &initial, &unchanged, "nested/missing.txt", false, ""),
             (&nested, &child, &unchanged, "café.txt", true, ""),
-        ] {
-            let mut args = vec!["diff", "--name-only", "--no-renames"];
+        ];
+        let status_cases = [
+            (&primary, &initial, &unchanged, "nested/", false, "A\t\"nested/caf\\303\\251.txt\"\nM\tnested/edit.txt\n"),
+            (&nested, &initial, &unchanged, "café.txt", false, "A\t\"nested/caf\\303\\251.txt\"\n"),
+            (&nested, &unchanged, &initial, "café.txt", true, "D\0nested/café.txt\0"),
+            (&primary, &initial, &unchanged, "nested/missing.txt", false, ""),
+            (&nested, &child, &unchanged, "café.txt", true, ""),
+        ];
+        let (view, cases) = if status_path {
+            ("--name-status", &status_cases[..])
+        } else {
+            ("--name-only", &name_cases[..])
+        };
+        for &(cwd, from, to, path, nul, expected) in cases {
+            let mut args = vec!["diff", view, "--no-renames"];
             if nul {
                 args.push("-z");
             }
@@ -187,15 +235,15 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
             }
         }
         for args in [
-            &["diff", "--name-only", "--no-renames", &initial, &child, "--", "nested/*.txt"][..],
-            &["diff", "--name-only", "--no-renames", &initial, &child, "--", "../stay.txt"][..],
-            &["diff", "--name-only", "--no-renames", &initial, &child, "--", "nested", "stay.txt"][..],
+            &["diff", view, "--no-renames", &initial, &child, "--", "nested/*.txt"][..],
+            &["diff", view, "--no-renames", &initial, &child, "--", "../stay.txt"][..],
+            &["diff", view, "--no-renames", &initial, &child, "--", "nested", "stay.txt"][..],
         ] {
             let result = invoke(native, &linked, args);
             assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {result:?}");
             assert_eq!(snapshot(), before, "{format}: refusal changed fixture state");
         }
-        println!("{format}: four literal comparison path cases and three refusals passed");
+        println!("{format}: {} literal {view} comparison cases and three refusals passed", cases.len());
         return;
     }
     if compare_commits {
@@ -4020,7 +4068,10 @@ fn exact_tree_long_fixture(stock: &Path, native: &Path, root: &Path, format: &st
     println!("{format}: 7 long ls-tree stock comparisons; metadata unchanged");
 }
 
-fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format: &str, packed: bool, nul: bool) {
+fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
+    let packed = mode != "--cat-file-batch-check";
+    let nul = mode == "--cat-file-batch-check-packed-nul";
+    let type_size = mode == "--cat-file-batch-type-size";
     use std::{io::Write, process::Stdio};
 
     let scope = root.join(format);
@@ -4078,6 +4129,8 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
     let (args, terminator) = if nul {
         input = input.replace('\n', "\0");
         (&["cat-file", "--batch-check", "-Z"][..], '\0')
+    } else if type_size {
+        (&["cat-file", "--batch-check=%(objecttype) %(objectsize)"][..], '\n')
     } else {
         (&["cat-file", "--batch-check"][..], '\n')
     };
@@ -4104,28 +4157,41 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
     for (row, (id, kind)) in rows.iter().zip([
         (&blob, "blob"), (&tree, "tree"), (&commit, "commit"), (&tag, "tag")
     ]) {
-        let size = row.strip_prefix(&format!("{id} {kind} ")).unwrap();
+        let prefix = if type_size { format!("{kind} ") } else { format!("{id} {kind} ") };
+        let size = row.strip_prefix(&prefix).unwrap();
         assert!(size.parse::<usize>().is_ok(), "{row}");
     }
     assert_eq!(rows[4], format!("{absent} missing"));
     assert_eq!(rows[5], rows[0]);
     assert_eq!(rows[6], rows[0]);
     if let Some(loose) = loose_blob {
-        assert_eq!(rows[7], format!("{loose} blob 23"));
+        if type_size {
+            assert_eq!(rows[7], "blob 23");
+        } else {
+            assert_eq!(rows[7], format!("{loose} blob 23"));
+        }
         assert_eq!(rows[8], rows[7]);
         assert_eq!(rows[9], rows[7]);
     }
     assert_eq!(batch(native), expected, "{format}: exact batch stdout");
+    if type_size {
+        let refused = run_batch(native, format!("{blob}\nHEAD\n").as_bytes());
+        assert!(refused.status.code().is_some_and(|code| code != 0));
+        assert!(refused.stdout.is_empty(), "{format}: invalid ID wrote partial output");
+    }
     if nul {
         let refused = run_batch(native, &input.as_bytes()[..input.len() - 1]);
         assert!(refused.status.code().is_some_and(|code| code != 0));
         assert!(refused.stdout.is_empty(), "{format}: unterminated batch wrote output");
     }
     let framing = if nul { "NUL" } else { "LF" };
-    println!("{format}: one {storage} batch-check {framing} stock comparison, {} ordered rows; repository contents unchanged", rows.len());
+    println!("{format}: {mode} {storage} {framing} stock comparison, {} ordered rows; repository contents unchanged", rows.len());
 }
 
-fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, format: &str, nul: bool) {
+fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
+    let nul = mode == "--cat-file-binary-batch-nul";
+    let command_mode = mode == "--cat-file-batch-command";
+    let mixed = nul || command_mode;
     use std::{io::Write, process::Stdio};
 
     let scope = root.join(format);
@@ -4167,7 +4233,7 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
         (&tag, Some("tag")), (&empty, Some("blob")), (&missing, None), (&blob, Some("blob")),
     ];
     let loose;
-    if nul {
+    if mixed {
         git(&["repack", "-ad"]);
         let loose_payload = b"a\0b\n";
         fs::write(primary.join("new-loose.bin"), loose_payload).unwrap();
@@ -4182,7 +4248,17 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
 
     let mut framed = Vec::new();
     let mut metadata = Vec::new();
-    for (selector, kind) in records {
+    if command_mode {
+        requests.clear();
+        records.push((&missing, None));
+    }
+    for (index, (selector, kind)) in records.into_iter().enumerate() {
+        let contents = !command_mode || !matches!(index, 0 | 2 | 5);
+        if command_mode {
+            let verb = if contents { "contents" } else { "info" };
+            let request_id = if index == 6 { blob.to_ascii_uppercase() } else { selector.clone() };
+            requests.push_str(&format!("{verb} {request_id}\n"));
+        }
         if let Some(kind) = kind {
             let body = git(&["cat-file", kind, selector]);
             if selector == &blob {
@@ -4194,8 +4270,10 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
             let header = format!("{selector} {kind} {}{terminator}", body.len());
             metadata.extend_from_slice(header.as_bytes());
             framed.extend_from_slice(header.as_bytes());
-            framed.extend_from_slice(&body);
-            framed.push(terminator as u8);
+            if contents {
+                framed.extend_from_slice(&body);
+                framed.push(terminator as u8);
+            }
         } else {
             let header = format!("{selector} missing{terminator}");
             metadata.extend_from_slice(header.as_bytes());
@@ -4203,7 +4281,7 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
         }
     }
 
-    let storages = if nul { &["mixed"][..] } else { &["loose", "packed"][..] };
+    let storages = if mixed { &["mixed"][..] } else { &["loose", "packed"][..] };
     for &storage in storages {
         if storage == "packed" {
             git(&["repack", "-ad"]);
@@ -4225,7 +4303,8 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
         };
         let nul_cases = [(&["cat-file", "--batch", "-Z"][..], &framed)];
         let lf_cases = [(&["cat-file", "--batch"][..], &framed), (&["cat-file", "--batch-check"][..], &metadata)];
-        let cases = if nul { &nul_cases[..] } else { &lf_cases[..] };
+        let command_cases = [(&["cat-file", "--batch-command"][..], &framed)];
+        let cases = if command_mode { &command_cases[..] } else if nul { &nul_cases[..] } else { &lf_cases[..] };
         for &(args, expected) in cases {
             for exe in [stock, native] {
                 let result = run(exe, args, requests.as_bytes());
@@ -4234,7 +4313,16 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
                 assert_eq!(result.stdout, *expected, "{format} {storage} {args:?}: exact bytes");
             }
         }
-        if nul {
+        if command_mode {
+            let args = &["cat-file", "--batch-command"];
+            for invalid in [format!("info {blob}\nflush\n"), format!("info {blob}\ncontents HEAD\n"),
+                format!("info {blob}\ncontents {empty}")] {
+                let refused = run(native, args, invalid.as_bytes());
+                assert!(refused.status.code().is_some_and(|code| code != 0));
+                assert!(refused.stdout.is_empty(), "{format}: refused mixed batch wrote output");
+            }
+            println!("{format}: mixed batch-command matched stock Git; nine rows and three refusals, contents unchanged");
+        } else if nul {
             let refused = run(native, &["cat-file", "--batch", "-Z"], &requests.as_bytes()[..requests.len() - 1]);
             assert!(refused.status.code().is_some_and(|code| code != 0));
             assert!(refused.stdout.is_empty(), "{format}: unterminated batch wrote output");
@@ -5218,6 +5306,15 @@ fn ordered_directory_pair_fixture(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--cat-file-batch-type-size" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            cat_file_batch_check_fixture(stock, native, root, format, "--cat-file-batch-type-size");
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice()
         && matches!(mode.to_str(), Some("--staged-blob-size" | "--typed-blob-bytes"))
     {
@@ -5241,7 +5338,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -5249,13 +5346,10 @@ fn main() {
         for format in ["sha1", "sha256"] {
             if mode == "--ls-tree-quoted-text" {
                 quoted_tree_name_fixture(stock, native, root, format);
-            } else if matches!(mode.to_str(), Some("--cat-file-binary-batch" | "--cat-file-binary-batch-nul")) {
-                cat_file_binary_batch_fixture(stock, native, root, format, mode == "--cat-file-binary-batch-nul");
+            } else if matches!(mode.to_str(), Some("--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command")) {
+                cat_file_binary_batch_fixture(stock, native, root, format, mode.to_str().unwrap());
             } else if matches!(mode.to_str(), Some("--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul")) {
-                cat_file_batch_check_fixture(
-                    stock, native, root, format,
-                    mode != "--cat-file-batch-check", mode == "--cat-file-batch-check-packed-nul",
-                );
+                cat_file_batch_check_fixture(stock, native, root, format, mode.to_str().unwrap());
             } else {
                 if mode == "--ls-tree-long" {
                     exact_tree_long_fixture(stock, native, root, format);
@@ -5453,7 +5547,7 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--diff-two-commit-names" | "--diff-two-commit-literal-path" | "--show-first-parent"))
+        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--diff-two-commit-names" | "--diff-two-commit-literal-path" | "--diff-two-commit-literal-status" | "--diff-two-commit-literal-boundary" | "--show-first-parent"))
             = mode.to_str()
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);

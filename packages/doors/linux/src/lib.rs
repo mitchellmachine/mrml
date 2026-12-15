@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auxiliary;
+pub mod console;
 pub mod descriptor;
 pub mod dirent;
 pub mod directory;

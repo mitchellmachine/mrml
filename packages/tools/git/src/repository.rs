@@ -1210,7 +1210,7 @@ impl Repository {
         start: &str,
         revisions: &[&str],
     ) -> Result<Vector<(ObjectId, Option<(ObjectKind, usize)>)>, RepositoryError> {
-        let batch = Self::verified_object_batch(start, revisions, |kind, bytes| Ok((kind, bytes.len())))?;
+        let batch = Self::verified_object_batch(start, revisions, |_, kind, bytes| Ok((kind, bytes.len())))?;
         Ok(batch.order.into_iter().map(|slot| batch.objects[slot]).collect())
     }
 
@@ -1219,10 +1219,33 @@ impl Repository {
     pub fn exact_object_batch_bytes_at(
         start: &str, revisions: &[&str], nul: bool,
     ) -> Result<Vector<u8>, RepositoryError> {
+        Self::framed_exact_object_batch(start, revisions, nul, None)
+    }
+
+    /// Return ordered metadata or raw contents for each verified full ID.
+    pub fn exact_object_batch_commands_at(
+        start: &str, revisions: &[&str], contents: &[bool],
+    ) -> Result<Vector<u8>, RepositoryError> {
+        if revisions.len() != contents.len() {
+            return Err(RepositoryError::InvalidReference);
+        }
+        Self::framed_exact_object_batch(start, revisions, false, Some(contents))
+    }
+
+    fn framed_exact_object_batch(
+        start: &str, revisions: &[&str], nul: bool, contents: Option<&[bool]>,
+    ) -> Result<Vector<u8>, RepositoryError> {
         const MAX_OBJECT_OUTPUT: usize = 1 << 20;
         const MAX_BATCH_OUTPUT: usize = 4 << 20;
         let mut payload_budget = MAX_BATCH_OUTPUT;
-        let batch = Self::verified_object_batch(start, revisions, |kind, bytes| {
+        let batch = Self::verified_object_batch(start, revisions, |id, kind, bytes| {
+            let want_payload = contents.is_none_or(|commands| {
+                let hex = id.to_hex();
+                revisions.iter().zip(commands).any(|(selector, want)| *want && selector.eq_ignore_ascii_case(&hex))
+            });
+            if !want_payload {
+                return Ok((kind, bytes.len(), None));
+            }
             if bytes.len() > MAX_OBJECT_OUTPUT {
                 return Err(RepositoryError::BatchObjectLimit);
             }
@@ -1230,17 +1253,17 @@ impl Repository {
                 .ok_or(RepositoryError::BatchOutputLimit)?;
             let mut payload = Vector::new();
             payload.try_extend_from_slice(bytes).map_err(|_| RepositoryError::FileTooLarge)?;
-            Ok((kind, payload))
+            Ok((kind, bytes.len(), Some(payload)))
         })?;
 
         let terminator = if nul { '\0' } else { '\n' };
         let mut output = Vector::new();
-        for (selector, slot) in revisions.iter().zip(batch.order) {
+        for (index, (selector, slot)) in revisions.iter().zip(batch.order).enumerate() {
             let (id, object) = &batch.objects[slot];
             let (header, payload) = match object {
-                Some((kind, bytes)) => (
-                    mrml_runtime::mrml_format!("{id} {} {}{terminator}", kind.name(), bytes.len()),
-                    Some(&bytes[..]),
+                Some((kind, size, bytes)) => (
+                    mrml_runtime::mrml_format!("{id} {} {size}{terminator}", kind.name()),
+                    if contents.is_none_or(|commands| commands[index]) { bytes.as_deref() } else { None },
                 ),
                 None => (mrml_runtime::mrml_format!("{selector} missing{terminator}"), None),
             };
@@ -1261,7 +1284,7 @@ impl Repository {
     fn verified_object_batch<T>(
         start: &str,
         revisions: &[&str],
-        mut select: impl FnMut(ObjectKind, &[u8]) -> Result<T, RepositoryError>,
+        mut select: impl FnMut(ObjectId, ObjectKind, &[u8]) -> Result<T, RepositoryError>,
     ) -> Result<VerifiedObjectBatch<T>, RepositoryError> {
         if revisions.len() > Self::EXACT_OBJECT_BATCH_LIMIT {
             return Err(RepositoryError::TooManyFiles);
@@ -1296,7 +1319,7 @@ impl Repository {
         for (id, metadata) in &mut rows {
             if names.0.binary_search_by(|entry| entry.as_bytes().cmp(id.as_bytes())).is_ok() {
                 let object = repo.read_verified_loose_bounded(&root, *id, &mut remaining)?;
-                *metadata = Some(select(object.kind, &object.contents)?);
+                *metadata = Some(select(*id, object.kind, &object.contents)?);
             }
         }
         // Require complete pack verification even if all requested IDs were
@@ -1306,7 +1329,7 @@ impl Repository {
             for (id, metadata) in &mut rows {
                 if metadata.is_none() {
                     if let Some(object) = objects.iter().find(|object| object.id == *id) {
-                        *metadata = Some(select(object.kind, &object.contents)?);
+                        *metadata = Some(select(*id, object.kind, &object.contents)?);
                     }
                 }
             }

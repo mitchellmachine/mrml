@@ -209,3 +209,51 @@ bytes and a supplied wait value.
 Build the same example as a test harness by adding `--test
 -Zpanic-abort-tests` to the command above. Run just
 `REPLAY reads_to_eof_and_observes_clean_exit_after_a_buffered_write --exact --test-threads=1`.
+
+## Drain short writes before observing wait status
+
+The [hosted console client fixture](fixtures/hosted_console_client.rs) shows
+a four-byte read buffer and a caller-owned sink. A short write advances
+only the accepted prefix. The client drains the remaining bytes of that
+read before reading again. A zero return from a nonempty read on
+`FiniteInput` marks EOF. A zero return on a nonempty write leaves pending
+bytes, so this one-shot client stops, preserves output already accepted,
+and returns a stalled result. The resumable session below retains the suffix
+for callers that drive it again.
+
+After the client drains output and observes EOF, it asks the supplied
+lifecycle observer for a `LinuxWaitStatus`. In the clean-exit fixture, that
+observer supplies an ordinary zero wait word. EOF and write counts
+describe I/O progress. The wait status comes from the separate observer.
+
+Use the test-harness build command above with
+`packages/doors/linux/fixtures/hosted_console_client.rs` as the source.
+The focused selectors are shown below.
+
+~~~text
+REPLAY forwards_all_short_writes_before_observing_wait_status --exact --test-threads=1
+REPLAY stops_on_zero_write_progress_without_reading_more_or_observing_wait --exact --test-threads=1
+~~~
+
+## Resume a console session across drives
+
+[`ConsoleSession`](src/console.rs) borrows a finite input and nonempty
+scratch storage. Each drive offers at most one write. `Progress` reports a
+positive accepted count. A short write leaves the unwritten suffix in
+scratch. `WouldBlock` reports a zero count on a nonempty request and leaves
+that suffix intact for a later drive with the same logical sink. The
+session reads again only after the pending bytes are accepted.
+
+`Eof` reports a zero read after the pending output is drained. Later
+drives keep returning `Eof` without calling the writer. The hosted client
+consults its separately supplied wait observer after that result. The
+session uses caller-owned I/O values and grants no console or lifecycle
+authority.
+
+Run the resumable client controls from that same harness.
+
+~~~text
+REPLAY resumes_the_retained_tail_after_short_and_zero_writes --exact --test-threads=1
+REPLAY resumed_client_observes_wait_after_drained_eof --exact --test-threads=1
+REPLAY independent_console_sessions_keep_distinct_pending_bytes_and_eof --exact --test-threads=1
+~~~

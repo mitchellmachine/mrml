@@ -912,11 +912,11 @@ impl Repository {
         Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status: false, path: None })
     }
 
-    /// List changed paths under one literal path relative to the chosen checkout directory.
-    pub fn compare_commit_names_under_path_at(
-        start: &str, from: &str, to: &str, nul: bool, path: &Text,
+    /// List changed paths or statuses under one literal path relative to the checkout directory.
+    pub fn compare_commit_under_path_at(
+        start: &str, from: &str, to: &str, nul: bool, name_status: bool, path: &Text,
     ) -> Result<Text, RepositoryError> {
-        Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status: false, path: Some(path) })
+        Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status, path: Some(path) })
     }
 
     /// List changes in an exact two-parent commit relative to its first parent.

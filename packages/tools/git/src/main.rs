@@ -573,7 +573,7 @@ fn help() {
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-status {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff {--name-only|--name-status} --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID",
-        "[-C PATH] diff --name-only --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID -- PATH",
+        "[-C PATH] diff {--name-only|--name-status} --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID -- PATH",
         "[-C PATH] diff --cached --shortstat {--no-renames|--find-renames=100%} [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --no-renames [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --find-renames=100% [-- PATH...]",
@@ -659,8 +659,11 @@ fn help() {
         "[-C PATH] cat-file -e <full-object-id>",
         #[cfg(any(windows, target_os = "linux"))]
         "[-C PATH] cat-file --batch-check [-Z]  (full local object IDs on stdin)",
+        "[-C PATH] cat-file \"--batch-check=%(objecttype) %(objectsize)\"",
         #[cfg(any(windows, target_os = "linux"))]
         "[-C PATH] cat-file --batch [-Z]  (full local object IDs on stdin, raw bytes)",
+        #[cfg(any(windows, target_os = "linux"))]
+        "[-C PATH] cat-file --batch-command  (info or contents and a full local ID per stdin line)",
         "[-C PATH] cat-file blob <full-blob-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
@@ -901,6 +904,13 @@ fn show_ref_exclude_existing(repository: Option<&str>, prefix: &str) -> Result<(
 
 #[cfg(any(windows, target_os = "linux"))]
 fn cat_file_batch(repository: Option<&str>, include_payload: bool, nul: bool) -> Result<()> {
+    cat_file_batch_with_format(repository, include_payload, nul, false)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn cat_file_batch_with_format(
+    repository: Option<&str>, include_payload: bool, nul: bool, type_size: bool,
+) -> Result<()> {
     const MAX_ID_BYTES: usize = 64;
     const MAX_RECORDS: usize = Repository::EXACT_OBJECT_BATCH_LIMIT;
     const MAX_OUTPUT: usize = MAX_RECORDS * 96;
@@ -936,6 +946,7 @@ fn cat_file_batch(repository: Option<&str>, include_payload: bool, nul: bool) ->
     let mut output = Text::new();
     for (line, (id, metadata)) in lines.into_iter().zip(rows) {
         let row = match metadata {
+            Some((kind, size)) if type_size => format!("{} {size}{terminator}", kind.name()),
             Some((kind, size)) => format!("{id} {} {size}{terminator}", kind.name()),
             None => format!("{line} missing{terminator}"),
         };
@@ -947,6 +958,41 @@ fn cat_file_batch(repository: Option<&str>, include_payload: bool, nul: bool) ->
     }
     if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
         return Err(anyhow!("cat-file --batch-check output incomplete"));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn cat_file_batch_command(repository: Option<&str>) -> Result<()> {
+    const MAX_RECORDS: usize = Repository::EXACT_OBJECT_BATCH_LIMIT;
+    const MAX_ID_BYTES: usize = 64;
+    const MAX_REQUEST_BYTES: usize = "contents ".len() + MAX_ID_BYTES + 1;
+
+    check_exact_graph_query_environment()?;
+    let input = mrml_runtime::read_stdin_to_end_bounded(MAX_RECORDS * MAX_REQUEST_BYTES)
+        .map_err(|error| anyhow!("could not read bounded cat-file --batch-command stdin: {:?}", error))?;
+    if !input.is_empty() && !input.ends_with('\n') {
+        return Err(anyhow!("cat-file --batch-command requires LF-terminated requests"));
+    }
+    let mut revisions = Vector::new();
+    let mut contents = Vector::new();
+    for line in input.split_terminator('\n') {
+        let (command, id) = line.split_once(' ')
+            .ok_or_else(|| anyhow!("expected info or contents followed by a full local object ID"))?;
+        if revisions.len() == MAX_RECORDS || id.is_empty() || id.len() > MAX_ID_BYTES {
+            return Err(anyhow!("cat-file --batch-command input exceeds its record limits"));
+        }
+        contents.push(match command {
+            "info" => false,
+            "contents" => true,
+            _ => return Err(anyhow!("unsupported cat-file --batch-command request")),
+        });
+        revisions.push(id);
+    }
+    let output = Repository::exact_object_batch_commands_at(repository.unwrap_or("."), &revisions, &contents)
+        .map_err(|error| anyhow!("{}", error))?;
+    if !output.is_empty() && !mrml_runtime::write_stdout_bytes(&output) {
+        return Err(anyhow!("cat-file --batch-command output incomplete"));
     }
     Ok(())
 }
@@ -2832,9 +2878,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             if (view == "--name-only" || view == "--name-status") && renames == "--no-renames" && match operands {
                 [from, to] => !from.starts_with('-') && !to.starts_with('-'),
                 [nul, from, to] if nul == "-z" => !from.starts_with('-') && !to.starts_with('-'),
-                [from, to, sep, _] if view == "--name-only" && sep == "--" =>
+                [from, to, sep, _] if sep == "--" =>
                     !from.starts_with('-') && !to.starts_with('-'),
-                [nul, from, to, sep, _] if view == "--name-only" && nul == "-z" && sep == "--" =>
+                [nul, from, to, sep, _] if nul == "-z" && sep == "--" =>
                     !from.starts_with('-') && !to.starts_with('-'),
                 _ => false,
             }) =>
@@ -2849,7 +2895,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             check_worktree_query_environment()?;
             let start = repository.unwrap_or(".");
             let output = if let Some(path) = path {
-                Repository::compare_commit_names_under_path_at(start, from, to, nul, path)
+                Repository::compare_commit_under_path_at(start, from, to, nul, tail[0] == "--name-status", path)
             } else if tail[0] == "--name-only" {
                 Repository::compare_commit_names_at(start, from, to, nul)
             } else {
@@ -4495,12 +4541,21 @@ fn dispatch(cli: &Cli) -> Result<()> {
         "cat-file" if tail.first().is_some_and(|arg|
             arg == "--batch-check" || arg.starts_with("--batch-check=")
         ) => {
-            let nul = match tail {
-                [flag] if flag == "--batch-check" => false,
-                [flag, delimiter] if flag == "--batch-check" && delimiter == "-Z" => true,
-                _ => return Err(anyhow!("expected cat-file --batch-check [-Z]")),
-            };
-            cat_file_batch(repository, false, nul)
+            match tail {
+                [flag] if flag == "--batch-check" => cat_file_batch(repository, false, false),
+                [flag, delimiter] if flag == "--batch-check" && delimiter == "-Z" =>
+                    cat_file_batch(repository, false, true),
+                [flag] if flag == "--batch-check=%(objecttype) %(objectsize)" =>
+                    cat_file_batch_with_format(repository, false, false, true),
+                _ => Err(anyhow!("expected --batch-check [-Z] or the exact objecttype/objectsize format")),
+            }
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        "cat-file" if tail.first().is_some_and(|arg| arg == "--batch-command" || arg.starts_with("--batch-command=")) => {
+            if !matches!(tail, [flag] if flag == "--batch-command") {
+                return Err(anyhow!("expected cat-file --batch-command with no additional arguments"));
+            }
+            cat_file_batch_command(repository)
         }
         #[cfg(any(windows, target_os = "linux"))]
         "cat-file" if tail.first().is_some_and(|arg| arg == "--batch" || arg.starts_with("--batch=")) => {
