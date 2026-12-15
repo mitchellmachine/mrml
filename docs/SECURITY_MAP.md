@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 4b5b234e85eee9f8af18d9edab23bb4f1be107bd (committed 2026-12-15T11:14:36-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 6a2c1cdcfeab64d2b3bae30a5ecc3212915d0d96 (committed 2026-12-15T11:28:25-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 220112 | 8023965 | 8023969 | 1604793–4011983 | 80.240–200.599 | Uncalibrated |
-| High | 671 | 520143 | 19758937 | 19759054 | 3951788–9879469 | 197.589–493.973 | Uncalibrated |
+| High | 672 | 520372 | 19770385 | 19770502 | 3954077–9885193 | 197.704–494.260 | Uncalibrated |
 | Medium | 218 | 110884 | 3961325 | 3961800 | 792265–1980663 | 39.613–99.033 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 223 | 60863 | 2482791 | 2483358 | 496559–1241396 | 24.828–62.070 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1351 | 913301 | 34268781 | 34270011 | 6853757–17134391 | 342.688–856.720 | Uncalibrated |
+| **Total** | 1352 | 913530 | 34280229 | 34281459 | 6856046–17140115 | 342.802–857.006 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -47,7 +47,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Compiler and build integrity | 33 | 165210 | 1378948–3447368 | 68.947–172.368 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 40240 | 285516–713789 | 14.276–35.689 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 190 | 122071 | 919055–2297637 | 45.953–114.882 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 129 | 52026 | 365328–913320 | 18.266–45.666 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Runtime and host adapters | 130 | 52255 | 367618–919044 | 18.381–45.952 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38429 | 291681–729202 | 14.584–36.460 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 171 | 102167 | 711262–1778153 | 35.563–88.908 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 16094 | 112399–280997 | 5.620–14.050 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
@@ -327,6 +327,7 @@ None.
 - <code>packages/tools/mrml/src/cli_output.rs</code>
 - <code>packages/tools/mrml/src/hosted_fixture.rs</code>
 - <code>packages/tools/mrml/src/interface_cli.rs</code>
+- <code>packages/tools/mrml/src/launcher_observation.rs</code>
 - <code>packages/tools/mrml/src/manifest_cli.rs</code>
 - <code>packages/tools/mrml/src/manifest_input.rs</code>
 - <code>packages/tools/mrml/src/manifest_records.rs</code>
