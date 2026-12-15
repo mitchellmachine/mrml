@@ -1,13 +1,17 @@
 //! Release-policy entry. This path must never dispatch a bring-up fixture.
 
 use mrml_kernel::{
-    BootHandoff, BootPolicy, PhysAddr, RetainedBootEnvelope,
-    arch::x86_64::{ActivePageTables, DmarTopology, McfgTopology, check_boot_ram_write_back},
+    BootHandoff, BootPolicy, MemoryMap, PhysAddr, RetainedBootEnvelope,
+    arch::x86_64::{
+        ActivePageTables, DmarTopology, McfgTopology, PlatformMmioManifest,
+        check_boot_ram_write_back,
+    },
 };
 
 pub(super) fn enter(
     handoff: &BootHandoff,
     encoded: &[u8],
+    memory: &MemoryMap<'_>,
     active: &ActivePageTables,
     expected_root: PhysAddr,
 ) -> ! {
@@ -100,6 +104,14 @@ pub(super) fn enter(
         super::halt();
     }
     observe(b"MRML:BOOT:HOST-DMA:INVENTORY-CHECKED\n");
+    // Retain the decoded map from this exact boot and require it to classify
+    // every remapper and ECAM aperture as MMIO. Classification alone does not
+    // map registers, prove quiescence, or authorize DMA protection.
+    if PlatformMmioManifest::<24>::from_topology(&dmar, &mcfg, memory.regions()).is_err() {
+        observe(b"MRML:BOOT:HOST-DMA:MMIO-MAP-REJECTED\n");
+        super::halt();
+    }
+    observe(b"MRML:BOOT:HOST-DMA:MMIO-MAP-CHECKED\n");
     if check_retained_service(handoff, envelope) {
         observe(b"MRML:BOOT:SUPERVISOR:CHECKED\n");
     } else {

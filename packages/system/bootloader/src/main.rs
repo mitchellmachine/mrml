@@ -214,10 +214,10 @@ use mrml_kernel::{
 };
 #[cfg(not(feature = "fault-probe"))]
 use mrml_kernel::{BootHandoff, HANDOFF_HEADER_BYTES, MAX_HANDOFF_BYTES};
+#[cfg(not(feature = "fault-probe"))]
+use mrml_kernel::{MAX_HANDOFF_REGIONS, MemoryKind, MemoryRegion, PhysAddr};
 #[cfg(all(not(feature = "fault-probe"), not(feature = "production-policy")))]
-use mrml_kernel::{
-    EarlyKernelContext, MAX_HANDOFF_REGIONS, MemoryKind, MemoryRegion, PhysAddr,
-};
+use mrml_kernel::EarlyKernelContext;
 #[cfg(all(not(feature = "fault-probe"), feature = "gpu-benchmark"))]
 use mrml_kernel::{Color, FramebufferSurface};
 #[cfg(feature = "smp-ipi-probe")]
@@ -3327,8 +3327,19 @@ pub unsafe extern "efiapi" fn kernel_entry(
         };
         #[cfg(feature = "production-policy")]
         {
-            let handoff = BootHandoff::decode_envelope(encoded).unwrap_or_else(|_| halt());
-            normal_boot::enter(&handoff, encoded, &boot_tables.0, boot_tables.1)
+            // Keep the original decoded map alongside this handoff. Normal
+            // startup needs its firmware MMIO classifications before a
+            // remapper register range can even be considered for ownership.
+            let placeholder = MemoryRegion::new(
+                PhysAddr::new(0).unwrap_or_else(|_| halt()),
+                1,
+                MemoryKind::Reserved,
+            )
+            .unwrap_or_else(|_| halt());
+            let mut regions = [placeholder; MAX_HANDOFF_REGIONS];
+            let (handoff, memory) = BootHandoff::decode_envelope_memory(encoded, &mut regions)
+                .unwrap_or_else(|_| halt());
+            normal_boot::enter(&handoff, encoded, &memory, &boot_tables.0, boot_tables.1)
         }
         #[cfg(not(feature = "production-policy"))]
         {
