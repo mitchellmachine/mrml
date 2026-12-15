@@ -343,11 +343,41 @@ impl<'session, 'read_input, 'write_input>
         }
     }
 
+    /// Consumes a completed lifecycle, releasing both console borrows.
+    ///
+    /// The returned value is the first observed termination. If no result
+    /// has been recorded, returns the intact lifecycle for further I/O or
+    /// observation. This method does not drive I/O or invoke an observer.
+    ///
+    /// ```compile_fail,E0382
+    /// use mrml_doors_linux::console::HostedConsoleLifecycle;
+    ///
+    /// fn reuse_completed(lifecycle: HostedConsoleLifecycle<'_, '_, '_>) {
+    ///     let Ok(_completion) = lifecycle.into_completion() else { return };
+    ///     let _ = lifecycle.terminal_status();
+    /// }
+    /// ```
+    pub fn into_completion(self) -> Result<LinuxTermination, Self> {
+        match self.completion {
+            Some(termination) => Ok(termination),
+            None => Err(self),
+        }
+    }
+
     /// Consumes an unrecorded lifecycle and discards its buffered output.
     ///
     /// Accepted output stays with the sink. Unread input stays unread. This
     /// releases both borrows without driving I/O or supplying a wait result.
     /// If completion was already recorded, returns the intact lifecycle.
+    ///
+    /// ```compile_fail,E0382
+    /// use mrml_doors_linux::console::HostedConsoleLifecycle;
+    ///
+    /// fn reuse_cancelled(lifecycle: HostedConsoleLifecycle<'_, '_, '_>) {
+    ///     let Ok(_cancellation) = lifecycle.cancel() else { return };
+    ///     let _ = lifecycle.terminal_status();
+    /// }
+    /// ```
     pub fn cancel(self) -> Result<ConsoleCancellation, Self> {
         if self.completion.is_some() {
             return Err(self);

@@ -7,8 +7,9 @@ use mrml_doors_common::console_bytes::append;
 use mrml_doors_linux::{
     LinuxTermination, LinuxWaitStatus,
     console::{
-        ConsoleDrive, ConsoleSession, ConsoleWriteError, ConsoleWriteFinish, ConsoleWriteSnapshot,
-        ConsoleWriteState, ConsoleWriteStatusError,
+        ConsoleCancellation, ConsoleDrive, ConsoleSession, ConsoleTerminalError,
+        ConsoleTerminalState, ConsoleWriteError, ConsoleWriteFinish, ConsoleWriteSnapshot,
+        ConsoleWriteState, ConsoleWriteStatusError, HostedConsoleLifecycle,
     },
     descriptor::WriteByteCount,
     input::{
@@ -684,4 +685,117 @@ fn closed_duplex_direction_refuses_requests_while_its_peer_stays_open() {
             assert_eq!(writer.pending_write_len(), 1);
         }
     }
+}
+
+#[test]
+fn external_terminal_caller_takes_completion_and_reclaims_both_sides() {
+    let mut input = FiniteInput::new(b"q");
+    let mut output = FiniteInput::new(b"z");
+    let mut scratch = [0; 1];
+    let mut lifecycle = HostedConsoleLifecycle::new(
+        ConsoleReadSession::new(&mut input),
+        ConsoleSession::new(&mut output, &mut scratch).unwrap(),
+    );
+
+    lifecycle = match lifecycle.into_completion() {
+        Err(lifecycle) => lifecycle,
+        Ok(_) => panic!("pending drain returned a completion"),
+    };
+    assert_eq!(
+        lifecycle.terminal_status(),
+        ConsoleTerminalState::PendingDrain
+    );
+    assert_eq!(lifecycle.close_read(), ConsoleReadClose::Closed);
+    assert_eq!(
+        lifecycle.drive_write(|bytes| {
+            assert!(bytes == b"z");
+            WriteByteCount::new(1)
+        }),
+        progress(1)
+    );
+    assert_eq!(
+        lifecycle.drive_write(|_| unreachable!()),
+        Ok(ConsoleDrive::Eof)
+    );
+    assert_eq!(lifecycle.finish_write(), ConsoleWriteFinish::Finished);
+
+    lifecycle = match lifecycle.into_completion() {
+        Err(lifecycle) => lifecycle,
+        Ok(_) => panic!("no wait observation was recorded"),
+    };
+    assert_eq!(
+        lifecycle.terminal_status(),
+        ConsoleTerminalState::AwaitingObservation
+    );
+    let expected = LinuxWaitStatus::from_raw(15).unwrap();
+    lifecycle.observe_terminal(|| Some(expected)).unwrap();
+    assert_eq!(
+        lifecycle.observe_terminal(|| panic!("completed lifecycle invoked the observer")),
+        Err(ConsoleTerminalError::AlreadyRecorded)
+    );
+    let recorded = lifecycle.terminal_status();
+    let receipt = match lifecycle.into_completion() {
+        Ok(receipt) => receipt,
+        Err(_) => panic!("recorded completion was not returned"),
+    };
+    assert!(matches!(receipt, LinuxTermination::Signaled(signal) if signal.get() == 15));
+    assert_eq!(recorded, ConsoleTerminalState::Completed(receipt));
+
+    let mut unread = [0; 1];
+    assert_eq!(input.read_into(&mut unread).get(), 1);
+    assert!(unread == *b"q");
+    assert_eq!(output.read_into(&mut unread).get(), 0);
+    scratch.fill(0);
+    assert_eq!(scratch, [0]);
+}
+
+#[test]
+fn external_terminal_caller_reuses_cancelled_backing_in_a_fresh_lifecycle() {
+    let mut input = FiniteInput::new(b"");
+    let mut output = FiniteInput::new(b"abcd");
+    let mut scratch = [0; 2];
+    let mut lifecycle = HostedConsoleLifecycle::new(
+        ConsoleReadSession::new(&mut input),
+        ConsoleSession::new(&mut output, &mut scratch).unwrap(),
+    );
+    let mut sink = [0; 3];
+    let mut end = 0;
+    assert_eq!(
+        lifecycle.drive_write(|bytes| accept_prefix(bytes, 1, &mut sink, &mut end)),
+        progress(1)
+    );
+    let cancellation = match lifecycle.cancel() {
+        Ok(receipt) => receipt,
+        Err(_) => panic!("unfinished lifecycle was not cancelled"),
+    };
+    assert_eq!(
+        cancellation,
+        ConsoleCancellation {
+            discarded_pending_bytes: 1
+        }
+    );
+
+    let mut fresh = HostedConsoleLifecycle::new(
+        ConsoleReadSession::new(&mut input),
+        ConsoleSession::new(&mut output, &mut scratch).unwrap(),
+    );
+    assert_eq!(fresh.terminal_status(), ConsoleTerminalState::PendingDrain);
+    assert_eq!(
+        fresh.drive_write(|bytes| accept_prefix(bytes, bytes.len(), &mut sink, &mut end)),
+        progress(2)
+    );
+    assert!(sink == *b"acd");
+    assert_eq!(fresh.close_read(), ConsoleReadClose::Closed);
+    assert_eq!(fresh.drive_write(|_| unreachable!()), Ok(ConsoleDrive::Eof));
+    assert_eq!(fresh.finish_write(), ConsoleWriteFinish::Finished);
+    let expected = LinuxTermination::Exited(7);
+    fresh
+        .observe_terminal(|| Some(LinuxWaitStatus::Terminated(expected)))
+        .unwrap();
+    let receipt = match fresh.into_completion() {
+        Ok(receipt) => receipt,
+        Err(_) => panic!("fresh lifecycle did not return its own completion"),
+    };
+    assert_eq!(receipt, expected);
+    assert_eq!(cancellation.discarded_pending_bytes, 1);
 }

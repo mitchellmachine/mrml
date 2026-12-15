@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+mod hosted_console_workflow;
+
 use core::num::NonZeroUsize;
+use hosted_console_workflow::{HostedWorkflow, WorkflowResult};
 use mrml_doors_common::console_bytes::append;
 use mrml_doors_linux::{
     LinuxTermination, LinuxWaitStatus,
@@ -657,11 +660,170 @@ fn print_startup_metadata_copy() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct WorkflowSummary {
+    startup_bytes: usize,
+    output_bytes: usize,
+    result: WorkflowResult,
+}
+
+fn read_workflow_input(
+    console: &mut HostedConsoleLifecycle<'_, '_, '_>,
+    read: &mut [u8; 2],
+    expected: &[u8],
+) -> Result<(), &'static str> {
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::new(read.len()).unwrap());
+    if !matches!(
+        console.read_into(read, ready),
+        ConsoleRead::Progress(count) if count.get() as usize == expected.len()
+    ) || &read[..expected.len()] != expected
+        || console.close_read() != ConsoleReadClose::Closed
+    {
+        return Err("hosted workflow did not read and close its own input");
+    }
+    Ok(())
+}
+
+fn run_startup_to_result() -> Result<[WorkflowSummary; 2], &'static str> {
+    let first_request = HostedStartupRequest::new(&[b"tool", b"\xff"], &[b"MODE=\x80"], b"/one")
+        .map_err(|_| "first startup request was refused")?;
+    let peer_request = HostedStartupRequest::new(&[b"\xfe"], &[], b"/two")
+        .map_err(|_| "peer startup request was refused")?;
+
+    let mut first_input = FiniteInput::new(b"in");
+    let mut first_output = FiniteInput::new(b"abc");
+    let mut first_scratch = [0x53; 4];
+    let first_console = HostedConsoleLifecycle::new(
+        ConsoleReadSession::new(&mut first_input),
+        ConsoleSession::new(&mut first_output, &mut first_scratch[..3]).unwrap(),
+    );
+    let mut first = HostedWorkflow::prepare(&first_request, &[0; 48], first_console)
+        .map_err(|_| "first startup table did not fit")?;
+    let mut peer_input = FiniteInput::new(b"q");
+    let mut peer_output = FiniteInput::new(b"xyz");
+    let mut peer_scratch = [0x64; 3];
+    let peer_console = HostedConsoleLifecycle::new(
+        ConsoleReadSession::new(&mut peer_input),
+        ConsoleSession::new(&mut peer_output, &mut peer_scratch[..2]).unwrap(),
+    );
+    let mut peer = HostedWorkflow::prepare(&peer_request, &[0; 32], peer_console)
+        .map_err(|_| "peer startup table did not fit")?;
+
+    read_workflow_input(&mut first.console, &mut [0; 2], b"in")?;
+    read_workflow_input(&mut peer.console, &mut [0; 2], b"q")?;
+
+    let mut first_storage = [b'.'; 4];
+    let mut first_sink = BufferedOutput {
+        storage: &mut first_storage,
+        occupied: 0,
+    };
+    let first_startup_bytes = first.table.prefix().len();
+    let peer_before = (peer.console.terminal_status(), peer.console.write_status());
+    let first_writes = core::cell::Cell::new(0);
+    let first_result = first
+        .finish(
+            NonZeroUsize::new(4).unwrap(),
+            |bytes| {
+                let call = first_writes.get();
+                first_writes.set(call + 1);
+                let limit = [1, 0, 2].get(call).copied()?;
+                first_sink.offer(bytes, limit)
+            },
+            || {
+                if first_writes.get() == 3 {
+                    LinuxWaitStatus::from_raw(7 << 8)
+                } else {
+                    None
+                }
+            },
+        )
+        .map_err(|_| "first hosted workflow did not complete after retry")?;
+    if (peer.console.terminal_status(), peer.console.write_status()) != peer_before
+        || first_sink.bytes() != b"abc"
+        || first_sink.storage[3] != b'.'
+        || first_scratch[3] != 0x53
+    {
+        return Err("first hosted workflow changed peer state or copied the wrong output");
+    }
+
+    let mut peer_storage = [b'.'; 4];
+    let mut peer_sink = BufferedOutput {
+        storage: &mut peer_storage,
+        occupied: 0,
+    };
+    let peer_startup_bytes = peer.table.prefix().len();
+    let mut peer_writes = 0;
+    let peer_result = peer
+        .finish(
+            NonZeroUsize::new(2).unwrap(),
+            |bytes| {
+                let limit = [1, 0].get(peer_writes).copied()?;
+                peer_writes += 1;
+                peer_sink.offer(bytes, limit)
+            },
+            || panic!("budget cancellation must not invoke wait"),
+        )
+        .map_err(|_| "peer hosted workflow did not cancel at its budget")?;
+    let mut unread = [0];
+    if peer_writes != 2
+        || peer_sink.bytes() != b"x"
+        || peer_sink.storage[1..] != *b"..."
+        || peer_scratch[2] != 0x64
+        || peer_output.read_into(&mut unread).get() != 1
+        || unread != *b"z"
+        || first_input.read_into(&mut unread).get() != 0
+        || peer_input.read_into(&mut unread).get() != 0
+        || !first_request.arguments().eq([&b"tool"[..], &b"\xff"[..]])
+        || !peer_request.arguments().eq([&b"\xfe"[..]])
+    {
+        return Err("hosted workflow did not preserve the caller's independent backing");
+    }
+
+    Ok([
+        WorkflowSummary {
+            startup_bytes: first_startup_bytes,
+            output_bytes: first_sink.occupied,
+            result: first_result,
+        },
+        WorkflowSummary {
+            startup_bytes: peer_startup_bytes,
+            output_bytes: peer_sink.occupied,
+            result: peer_result,
+        },
+    ])
+}
+
+#[cfg(not(test))]
+fn print_startup_to_result() -> Result<(), &'static str> {
+    for (index, summary) in run_startup_to_result()?.into_iter().enumerate() {
+        let session = index + 1;
+        let WorkflowSummary {
+            startup_bytes,
+            output_bytes,
+            result,
+        } = summary;
+        match result {
+            WorkflowResult::Completed(LinuxTermination::Exited(code)) => println!(
+                "Hosted workflow {session}: startup bytes {startup_bytes}, output bytes {output_bytes}, exited {code}"
+            ),
+            WorkflowResult::Completed(LinuxTermination::Signaled(signal)) => println!(
+                "Hosted workflow {session}: startup bytes {startup_bytes}, output bytes {output_bytes}, signaled {}",
+                signal.get()
+            ),
+            WorkflowResult::Cancelled(receipt) => println!(
+                "Hosted workflow {session}: startup bytes {startup_bytes}, output bytes {output_bytes}, cancelled pending bytes {}",
+                receipt.discarded_pending_bytes
+            ),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(test))]
 fn main() -> Result<(), &'static str> {
     const USAGE: &str = concat!(
         "usage: hosted_console_workload ",
-        "[--duplex | --startup-sessions | --startup-copy | --terminal-summary [--signal]]"
+        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --terminal-summary [--signal]]"
     );
 
     let mut args = std::env::args_os().skip(1);
@@ -674,6 +836,9 @@ fn main() -> Result<(), &'static str> {
         }
         if mode == "--startup-copy" && args.next().is_none() {
             return print_startup_metadata_copy();
+        }
+        if mode == "--startup-to-result" && args.next().is_none() {
+            return print_startup_to_result();
         }
         if mode == "--terminal-summary" {
             let raw_wait = match args.next() {
@@ -693,6 +858,29 @@ fn main() -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn startup_to_result_completes_after_retry_and_cancels_only_its_peer() {
+        assert_eq!(
+            run_startup_to_result().unwrap(),
+            [
+                WorkflowSummary {
+                    startup_bytes: 48,
+                    output_bytes: 3,
+                    result: WorkflowResult::Completed(LinuxTermination::Exited(7)),
+                },
+                WorkflowSummary {
+                    startup_bytes: 32,
+                    output_bytes: 1,
+                    result: WorkflowResult::Cancelled(
+                        mrml_doors_linux::console::ConsoleCancellation {
+                            discarded_pending_bytes: 1
+                        },
+                    ),
+                },
+            ]
+        );
+    }
 
     #[test]
     fn terminal_result_observes_wait_only_after_both_directions_close() {

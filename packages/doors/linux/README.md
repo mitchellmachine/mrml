@@ -478,6 +478,22 @@ between two sessions with equal layout shapes copies each session's own
 record and preserves both windows outside the selected destination.
 The fixture never assigns guest addresses or places strings.
 
+## Drive a hosted startup request to a result
+
+The `--startup-to-result` mode plans the argument table for each already validated
+request, then drives two independent hosted consoles using caller-owned
+buffers. The first handles a short write and temporary backpressure before
+draining and taking the observed exit. The peer reaches its bounded drive
+limit and takes a cancellation receipt for its still-pending output.
+The mode prints only counts and typed results.
+
+The example chooses the drive limit and cancellation policy. A refused
+startup window returns the original console untouched. A refused write
+retains pending output. If the wait is absent after output finishes, the
+same workflow can retry the observation without driving the writer again.
+Startup planning does not place guest arguments or associate a wait with
+a process.
+
 ## Collect a terminal result without input text
 
 Run the standalone workload with `--terminal-summary`. The hosted
@@ -500,6 +516,13 @@ is recorded. Its cancellation receipt counts the discarded buffered output.
 Already accepted output stays with the sink and unread input stays unread.
 The call releases both sides without invoking I/O or observing wait. A
 lifecycle with recorded completion is returned intact.
+
+An external caller uses `into_completion` to take the first recorded
+Linux termination and release both console borrows. Before completion,
+the call returns the intact lifecycle so the caller can drain or wait for
+an observation. Successful completion and `cancel` both consume the
+lifecycle. The resulting values carry no I/O handles. Reusing the backing
+creates a fresh hosted lifecycle with its own observation.
 
 The result contains only the two direction statuses, the pending write
 count and the observed termination. The example prints those values
