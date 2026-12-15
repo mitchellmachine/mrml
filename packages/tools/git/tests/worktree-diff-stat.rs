@@ -4062,7 +4062,9 @@ fn exact_object_fixture(
     println!("{format}: 10 full-ID blob/tag comparisons; 14 refusals; metadata unchanged");
 }
 
-fn ordered_directory_pair_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn ordered_directory_pair_fixture(
+    stock: &Path, native: &Path, root: &Path, format: &str, late_format_only: bool,
+) {
     let scope = root.join(format);
     let primary = scope.join("primary checkout");
     let linked = scope.join("linked checkout");
@@ -4092,6 +4094,26 @@ fn ordered_directory_pair_fixture(stock: &Path, native: &Path, root: &Path, form
     let always_absolute = "--absolute-git-dir";
     let relative = "--path-format=relative";
     let absolute = "--path-format=absolute";
+    if late_format_only {
+        let before = ref_inventory_snapshot(&scope);
+        let cwd = linked_nested.to_str().unwrap();
+        let default_private = checked(run(stock, &primary, &scope, &["-C", cwd, "rev-parse", private]));
+        let default_path = std::str::from_utf8(&default_private).unwrap().strip_suffix('\n').unwrap();
+        assert!(Path::new(default_path).is_absolute());
+        let mut expected = default_private;
+        expected.extend_from_slice(b"../../primary checkout/.git\n");
+        let args = ["-C", cwd, "rev-parse", private, relative, both];
+        for binary in [stock, native] {
+            let result = run(binary, &primary, &scope, &args);
+            assert_eq!(result.status.code(), Some(0), "{format} {args:?}: {result:?}");
+            assert!(result.stderr.is_empty(), "{format} {args:?}: {result:?}");
+            assert_eq!(result.stdout, expected, "{format} {args:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 1 linked private-before-format stock comparison; metadata unchanged");
+        return;
+    }
+
     let cases = [
         &[relative, both, absolute, private][..],
         &[absolute, both, relative, private][..],
@@ -4309,12 +4331,16 @@ fn main() {
         return;
     }
 
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--rev-parse-directory-pair" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && matches!(mode.to_str(), Some("--rev-parse-directory-pair" | "--rev-parse-linked-private-before-format"))
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            ordered_directory_pair_fixture(stock, native, root, format);
+            ordered_directory_pair_fixture(
+                stock, native, root, format, mode == "--rev-parse-linked-private-before-format",
+            );
         }
         return;
     }
