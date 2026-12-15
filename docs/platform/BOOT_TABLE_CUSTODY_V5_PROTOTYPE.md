@@ -77,3 +77,15 @@ fresh hierarchy. No slice is assigned here. A future native owner must retain
 and prove a disjoint allocation, exclusive writer lifetime, and the remaining
 runtime protection and quiescence facts before any root could be considered for
 installation.
+
+`FrameAllocator::reserve_inactive_tables` now accounts a separate bounded
+contiguous run in the validated normalized memory map. It uses the allocator's
+existing monotonic cursor: an exact-fit success excludes the run from that
+same allocator's later allocations, while refusal restores its original
+cursor and available capacity. The returned noncopyable reservation reports
+base and page count only. `FrameAllocator` can still be independently created
+from the same map, and the loader's firmware allocator is a separate owner;
+neither is tied to this reservation by a native lifetime contract. No page is
+opened for writing, passed to `PreallocatedPageTableStore`, or installed by
+this step. The normal boot entry must first receive one retained allocation
+owner and prove exclusivity against every other allocator and writer.

@@ -256,8 +256,8 @@ pub use isolation_total_runtime::{
     TotalMicrovmInventoryEntry, TotalMicrovmRuntimeError, TotalMicrovmRuntimeProof,
 };
 pub use memory::{
-    BootDmaReservation, FrameAllocator, MemoryError, MemoryKind, MemoryMap, MemoryRegion,
-    PAGE_SIZE, PhysAddr,
+    BootDmaReservation, FrameAllocator, InactiveTableReservation, MemoryError, MemoryKind,
+    MemoryMap, MemoryRegion, PAGE_SIZE, PhysAddr,
 };
 pub use memory_resource::{
     MemoryBackingBackendRequest, MemoryBackingKind, MemoryBackingOperationError, MemoryMapping,

@@ -107,6 +107,26 @@ pub struct BootDmaReservation {
     pages: u16,
 }
 
+/// A disjoint, monotonic allocation for a future inactive page-table set.
+/// The reservation only accounts frames in its issuing allocator. It does not
+/// establish a writable mapping, exclusive system-wide ownership, or a root.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct InactiveTableReservation {
+    physical_base: PhysAddr,
+    pages: u16,
+}
+
+impl InactiveTableReservation {
+    pub const fn physical_base(&self) -> PhysAddr {
+        self.physical_base
+    }
+
+    pub const fn pages(&self) -> u16 {
+        self.pages
+    }
+}
+
 impl BootDmaReservation {
     /// Interprets one dedicated loader-owned region. The tag keeps it out
     /// of free RAM and is metadata, not proof of exclusive ownership or DMA
@@ -194,6 +214,26 @@ impl<'a> FrameAllocator<'a> {
             physical_base,
             pages,
         })
+    }
+
+    /// Reserves a separate bounded run from this allocator's free RAM.
+    /// Refusal leaves its cursor unchanged; success permanently excludes the
+    /// run from later allocations by this same allocator, even after drop.
+    pub fn reserve_inactive_tables(
+        &mut self,
+        pages: u16,
+    ) -> Result<InactiveTableReservation, MemoryError> {
+        if !(1..=256).contains(&pages) {
+            return Err(MemoryError::InvalidLength);
+        }
+        let original = (self.region_index, self.page_index);
+        match self.allocate_contiguous_in(u64::from(pages), 1, PAGE_SIZE, 1 << 52) {
+            Ok(physical_base) => Ok(InactiveTableReservation { physical_base, pages }),
+            Err(error) => {
+                (self.region_index, self.page_index) = original;
+                Err(error)
+            }
+        }
     }
 
     /// Allocates one physically contiguous run without crossing a normalized
@@ -348,6 +388,31 @@ mod tests {
             Err(MemoryError::OutOfMemory)
         );
         assert_eq!(allocator.allocate().unwrap().get(), 1 << 32);
+    }
+
+    #[test]
+    fn inactive_tables_reserve_exact_free_run_and_refusal_preserves_capacity() {
+        let regions = [
+            region(0x1000, 2, MemoryKind::BootHostTables),
+            region(0x3000, 4, MemoryKind::Free),
+            region(0x7000, 1, MemoryKind::Reserved),
+        ];
+        let map = MemoryMap::new(&regions).unwrap();
+        let mut allocator = FrameAllocator::new(map);
+        assert_eq!(allocator.reserve_inactive_tables(0), Err(MemoryError::InvalidLength));
+        assert_eq!(allocator.reserve_inactive_tables(5), Err(MemoryError::OutOfMemory));
+        {
+            let exact = allocator.reserve_inactive_tables(4).unwrap();
+            assert_eq!(exact.physical_base().get(), 0x3000);
+            assert_eq!(exact.pages(), 4);
+        }
+        assert_eq!(allocator.allocate(), Err(MemoryError::OutOfMemory));
+
+        let mut next = FrameAllocator::new(MemoryMap::new(&regions).unwrap());
+        let partial = next.reserve_inactive_tables(3).unwrap();
+        assert_eq!(partial.physical_base().get(), 0x3000);
+        assert_eq!(next.allocate().unwrap().get(), 0x6000);
+        assert_eq!(next.allocate(), Err(MemoryError::OutOfMemory));
     }
 
     #[test]
