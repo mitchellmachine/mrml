@@ -4,11 +4,14 @@
 use crate::address_selection::DestinationPreference;
 pub use crate::direct_socket::{DirectSocketProvider, DirectSocketPurpose};
 use crate::direct_socket::SocketRoute;
-pub use crate::address_selection::{PathTransport, SelectedSource, SourceDeprecation};
+pub use crate::address_selection::{
+    PathTransport, SelectedSource, SelectedSourceIdentity, SourceDeprecation,
+};
 #[path = "direct_network_snapshot.rs"]
 mod direct_network_snapshot;
 pub use direct_network_snapshot::{
     DirectNetworkChanges, DirectNetworkOwner, DirectNetworkSnapshot, ObservedDirectNetwork,
+    SourceDeprecationObservation,
 };
 use crate::dns::{
     DiscoveryAnswer, DnsDiscoveryPoll, DnsError, DnsName, DnsObservation, DnsQuestion, DnsRecord,

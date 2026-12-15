@@ -2,15 +2,31 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
-use mrml_runtime::{RouteChangeMonitor, Shared};
+use mrml_runtime::{Instant, RouteChangeMonitor, Shared};
 
 use crate::{Client, Url, dns::EncryptedResolver};
 use crate::direct_socket::{DirectSocketProvider, SocketRoute};
 
 use super::{
     DirectResponse, DirectRoutePolicy, DirectTransport, HappyEyeballsError, Nat64Prefix,
-    SelectedSource,
+    SelectedSource, SelectedSourceIdentity, SourceDeprecation,
 };
+
+/// An existing owner's pre-dial address-lifetime observation. The generation
+/// and address row must come from the same route view as the selected source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceDeprecationObservation<G> {
+    pub generation: G,
+    pub endpoint: SocketAddr,
+    pub transport: DirectTransport,
+    pub source: SelectedSourceIdentity,
+    pub deprecation: SourceDeprecation,
+    /// Sample at or before reading the address state, on the local monotonic clock.
+    pub observed_at: Instant,
+    /// Time for which the observation is current, measured from observed_at.
+    /// Bound this by address validity and any earlier deprecation transition.
+    pub valid_for: Duration,
+}
 
 /// Supplies the configured resolver and route observations for an existing
 /// direct admission policy. A generation identifies the network, resolver,
@@ -27,6 +43,17 @@ pub trait DirectNetworkOwner: DirectRoutePolicy {
         &self,
         generation: Self::Generation,
     ) -> Option<Shared<EncryptedResolver>>;
+
+    /// Return the independently observed address state for this route.
+    /// Leave it absent when the observed row or its lifetime is unavailable.
+    fn source_deprecation_for_generation(
+        &self,
+        _generation: Self::Generation,
+        _endpoint: SocketAddr,
+        _transport: DirectTransport,
+    ) -> Option<SourceDeprecationObservation<Self::Generation>> {
+        None
+    }
 
     /// Return a provider confined to the same generation as the resolver.
     /// The provider must report retirement from the worker threads as well.
@@ -197,14 +224,14 @@ impl<'a, O: DirectNetworkOwner> DirectNetworkSnapshot<'a, O> {
     }
 
     /// Read the owner's source and path selection. None means the current
-    /// owner supplied no observation. A stale generation returns an error.
+    /// owner supplied no source. Missing or stale address-lifetime evidence
+    /// leaves IPv6 deprecation unknown. A stale generation returns an error.
     pub fn selected_source(
         &self,
         endpoint: SocketAddr,
         transport: DirectTransport,
     ) -> Result<Option<SelectedSource>, HappyEyeballsError> {
-        self.route
-            .observe(|owner| owner.selected_source(endpoint, transport))
+        self.route.checked_selected_source(endpoint, transport, Instant::elapsed)
     }
 }
 
@@ -220,6 +247,33 @@ impl<O: DirectNetworkOwner> SnapshotRoute<'_, O> {
     fn generation_is_current(&self) -> bool {
         self.owner.active_generation() == Some(self.generation)
             && self.observation.is_none_or(ObservationStamp::is_current)
+    }
+
+    fn checked_selected_source(
+        &self,
+        endpoint: SocketAddr,
+        transport: DirectTransport,
+        age: impl FnOnce(Instant) -> Duration,
+    ) -> Result<Option<SelectedSource>, HappyEyeballsError> {
+        self.observe(|owner| {
+            let source = owner.selected_source(endpoint, transport)?;
+            let deprecation = source
+                .identity()
+                .and_then(|identity| {
+                    owner
+                        .source_deprecation_for_generation(self.generation, endpoint, transport)
+                        .filter(|observation| {
+                            observation.generation == self.generation
+                                && observation.endpoint == endpoint
+                                && observation.transport == transport
+                                && observation.source == identity
+                                && age(observation.observed_at) < observation.valid_for
+                        })
+                        .map(|observation| observation.deprecation)
+                })
+                .unwrap_or(SourceDeprecation::Unknown);
+            Some(source.with_deprecation(deprecation))
+        })
     }
 
     fn observe<T>(&self, read: impl FnOnce(&O) -> T) -> Result<T, HappyEyeballsError> {
@@ -261,7 +315,7 @@ impl<O: DirectNetworkOwner> DirectRoutePolicy for SnapshotRoute<'_, O> {
         endpoint: SocketAddr,
         transport: DirectTransport,
     ) -> Option<SelectedSource> {
-        self.observe(|owner| owner.selected_source(endpoint, transport))
+        self.checked_selected_source(endpoint, transport, Instant::elapsed)
             .ok()
             .flatten()
     }
@@ -329,6 +383,7 @@ impl Client {
 mod tests {
     use core::cell::Cell;
     use core::net::Ipv4Addr;
+    use core::num::NonZeroU64;
 
     use super::*;
     use crate::dns::DoqResolver;
@@ -341,6 +396,7 @@ mod tests {
         Never,
         Resolver,
         Source,
+        Deprecation,
         Admission,
     }
 
@@ -348,7 +404,9 @@ mod tests {
         active: &'a Cell<Option<u64>>,
         calls: Cell<usize>,
         resolver: Option<Shared<EncryptedResolver>>,
+        endpoint: SocketAddr,
         source: Option<SelectedSource>,
+        deprecation: Cell<Option<SourceDeprecationObservation<u64>>>,
         replace_on: ReplaceOn,
     }
 
@@ -359,7 +417,9 @@ mod tests {
                 active,
                 calls: Cell::new(0),
                 resolver: Some(Shared::new(EncryptedResolver::Quic(resolver))),
+                endpoint: ENDPOINT,
                 source: SelectedSource::new(Ipv4Addr::LOCALHOST.into(), 8, false),
+                deprecation: Cell::new(None),
                 replace_on: ReplaceOn::Never,
             }
         }
@@ -396,7 +456,7 @@ mod tests {
             transport: DirectTransport,
         ) -> Option<SelectedSource> {
             self.replace_on(ReplaceOn::Source);
-            if endpoint == ENDPOINT && transport == DirectTransport::Quic {
+            if endpoint == self.endpoint && transport == DirectTransport::Quic {
                 self.source
             } else {
                 None
@@ -419,6 +479,16 @@ mod tests {
             self.active.get()
         }
 
+        fn source_deprecation_for_generation(
+            &self,
+            _generation: Self::Generation,
+            _endpoint: SocketAddr,
+            _transport: DirectTransport,
+        ) -> Option<SourceDeprecationObservation<Self::Generation>> {
+            self.replace_on(ReplaceOn::Deprecation);
+            self.deprecation.get()
+        }
+
         fn resolver_for_generation(
             &self,
             generation: Self::Generation,
@@ -430,6 +500,84 @@ mod tests {
             self.replace_on(ReplaceOn::Resolver);
             self.resolver.clone()
         }
+    }
+
+    #[test]
+    fn source_deprecation_uses_only_the_current_matching_address_observation() {
+        let generation = Cell::new(Some(1));
+        let mut owner = Owner::new(&generation);
+        let interface = NonZeroU64::new(4).unwrap();
+        let selected = SelectedSource::new("2001:db8::1".parse().unwrap(), 64, false)
+            .unwrap()
+            .with_owner_interface(interface);
+        let endpoint = "[2001:db8::10]:8443".parse().unwrap();
+        owner.endpoint = endpoint;
+        owner.source = Some(selected);
+        let snapshot = DirectNetworkSnapshot::capture(&mut owner).unwrap();
+        let unknown = Ok(Some(selected.with_deprecation(SourceDeprecation::Unknown)));
+        let matched = SourceDeprecationObservation {
+            generation: 1,
+            endpoint,
+            transport: DirectTransport::Quic,
+            source: selected.identity().unwrap(),
+            deprecation: SourceDeprecation::Deprecated,
+            observed_at: Instant::now(),
+            valid_for: Duration::from_millis(20),
+        };
+        let read = |age| {
+            snapshot
+                .route
+                .checked_selected_source(endpoint, DirectTransport::Quic, |_| {
+                    Duration::from_millis(age)
+                })
+        };
+        assert_eq!(read(0), unknown);
+        snapshot.route.owner.deprecation.set(Some(matched));
+        assert_eq!(
+            read(19),
+            Ok(Some(selected.with_deprecation(SourceDeprecation::Deprecated)))
+        );
+        assert_eq!(read(20), unknown);
+
+        let other_source = SelectedSource::new("2001:db8::2".parse().unwrap(), 64, false)
+            .unwrap()
+            .with_owner_interface(interface);
+        let other_interface = selected.with_owner_interface(NonZeroU64::new(5).unwrap());
+        for mismatched in [
+            SourceDeprecationObservation {
+                generation: 2,
+                ..matched
+            },
+            SourceDeprecationObservation {
+                transport: DirectTransport::Tcp,
+                ..matched
+            },
+            SourceDeprecationObservation {
+                endpoint: SocketAddr::new(endpoint.ip(), 443),
+                ..matched
+            },
+            SourceDeprecationObservation {
+                source: other_source.identity().unwrap(),
+                ..matched
+            },
+            SourceDeprecationObservation {
+                source: other_interface.identity().unwrap(),
+                ..matched
+            },
+        ] {
+            snapshot.route.owner.deprecation.set(Some(mismatched));
+            assert_eq!(read(0), unknown);
+        }
+
+        snapshot.route.owner.deprecation.set(Some(matched));
+        snapshot.route.owner.replace_on = ReplaceOn::Deprecation;
+        assert_eq!(
+            snapshot.route.checked_selected_source(endpoint, DirectTransport::Quic, |_| {
+                Duration::ZERO
+            }),
+            Err(HappyEyeballsError::NetworkChanged)
+        );
+        assert_eq!(generation.get(), Some(2));
     }
 
     #[test]

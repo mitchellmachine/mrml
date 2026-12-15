@@ -3,6 +3,7 @@
 
 use core::cmp::Reverse;
 use core::net::{IpAddr, Ipv6Addr};
+use core::num::NonZeroU64;
 
 /// Transport reported by the owner for the selected path to a destination.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +20,14 @@ pub enum SourceDeprecation {
     Deprecated,
 }
 
+/// An address row within one owner's route generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectedSourceIdentity {
+    address: IpAddr,
+    prefix_len: u8,
+    owner_interface: NonZeroU64,
+}
+
 /// The source the route owner already selected for a destination. This
 /// observation affects ordering only. It neither binds a socket nor admits
 /// a route, and is never inferred from DNS.
@@ -28,6 +37,7 @@ pub struct SelectedSource {
     prefix_len: u8,
     deprecation: SourceDeprecation,
     path_transport: Option<PathTransport>,
+    owner_interface: Option<NonZeroU64>,
 }
 
 impl SelectedSource {
@@ -57,17 +67,42 @@ impl SelectedSource {
         {
             return None;
         }
-        Some(Self {
-            address,
-            prefix_len,
-            // RFC 6724 sections 3.2 and 3.4 define these as preferred.
-            deprecation: if address.is_ipv4() || address.is_loopback() {
-                SourceDeprecation::Preferred
-            } else {
-                deprecation
-            },
-            path_transport: None,
+        Some(
+            Self {
+                address,
+                prefix_len,
+                deprecation: SourceDeprecation::Unknown,
+                path_transport: None,
+                owner_interface: None,
+            }
+            .with_deprecation(deprecation),
+        )
+    }
+
+    /// Identify the already selected interface in this owner's generation.
+    /// Supply this only from the pre-dial source observation.
+    pub fn with_owner_interface(mut self, interface: NonZeroU64) -> Self {
+        self.owner_interface = Some(interface);
+        self
+    }
+
+    /// An unscoped source can still rank by address and prefix.
+    pub fn identity(self) -> Option<SelectedSourceIdentity> {
+        Some(SelectedSourceIdentity {
+            address: self.address,
+            prefix_len: self.prefix_len,
+            owner_interface: self.owner_interface?,
         })
+    }
+
+    pub(super) fn with_deprecation(mut self, deprecation: SourceDeprecation) -> Self {
+        // RFC 6724 sections 3.2 and 3.4 define these as preferred.
+        self.deprecation = if self.address.is_ipv4() || self.address.is_loopback() {
+            SourceDeprecation::Preferred
+        } else {
+            deprecation
+        };
+        self
     }
 
     /// Include an already observed path type in RFC 6724 destination ordering.
