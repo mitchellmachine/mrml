@@ -4305,6 +4305,104 @@ mod tests {
     }
 
     #[test]
+    fn delayed_cleanup_ticket_cannot_erase_replacement_generation() {
+        let object = ObjectId(0x72);
+        let mut runtime = TaskRuntime::<1, 0>::new(1_000, 1).unwrap();
+        let first_context = context(0x20_0000, 0x40_0000);
+        let first_task = runtime.create(Priority::NORMAL, first_context).unwrap();
+        runtime.start();
+        let mut supervisor = ServiceSupervisor::<1>::new();
+        let first = supervisor
+            .register_in_runtime(object, first_task, &runtime)
+            .unwrap();
+        let mut management = CapabilitySpace::<2>::new();
+        let control = management.insert(object, Rights::CONTROL).unwrap();
+        let read = management.insert(object, Rights::READ).unwrap();
+        let first_retirement = supervisor.exit_current(&mut runtime).unwrap();
+        let first_ticket = first_retirement.cleanup;
+        runtime
+            .consume_idle_dispatch(first_retirement.dispatch)
+            .unwrap();
+        let pending = supervisor
+            .status_authorized(first, &management, read)
+            .unwrap();
+        assert_eq!(pending.state(), ServiceState::Exited);
+        assert!(pending.cleanup_pending());
+
+        let replacement_context = context(0x30_0000, 0x50_0000);
+        assert_eq!(
+            supervisor.restart(
+                first,
+                &management,
+                control,
+                &mut runtime,
+                Priority::NORMAL,
+                replacement_context,
+            ),
+            Err(ServiceError::CleanupRequired)
+        );
+        let mut eraser = TestEraser::default();
+        supervisor
+            .complete_cleanup(first_ticket, &mut eraser)
+            .unwrap();
+        assert_eq!(eraser.erased, Some((first_task, first_context)));
+        let replacement = supervisor
+            .restart(
+                first,
+                &management,
+                control,
+                &mut runtime,
+                Priority::NORMAL,
+                replacement_context,
+            )
+            .unwrap();
+        let replacement_task = supervisor.task(replacement).unwrap().unwrap();
+        assert_ne!(replacement, first);
+        assert_ne!(replacement_task, first_task);
+        eraser.erased = None;
+
+        assert_eq!(
+            supervisor.complete_cleanup(first_ticket, &mut eraser),
+            Err(ServiceCleanupError::Service(ServiceError::InvalidService))
+        );
+        assert_eq!(eraser.erased, None);
+        assert_eq!(supervisor.task(replacement), Ok(Some(replacement_task)));
+        assert_eq!(runtime.context(replacement_task), Ok(&replacement_context));
+
+        runtime.start();
+        let replacement_retirement = supervisor.exit_current(&mut runtime).unwrap();
+        let replacement_ticket = replacement_retirement.cleanup;
+        assert_eq!(replacement_retirement.service, replacement);
+        drop(replacement_retirement);
+        assert_ne!(replacement_ticket, first_ticket);
+        assert_eq!(
+            supervisor.pending_cleanup(replacement),
+            Ok(Some(replacement_ticket))
+        );
+        assert!(
+            supervisor
+                .status_authorized(replacement, &management, read)
+                .unwrap()
+                .cleanup_pending()
+        );
+        assert_eq!(
+            supervisor.complete_cleanup(first_ticket, &mut eraser),
+            Err(ServiceCleanupError::Service(ServiceError::InvalidService))
+        );
+        assert_eq!(eraser.erased, None);
+        assert_eq!(
+            supervisor.pending_cleanup(replacement),
+            Ok(Some(replacement_ticket))
+        );
+
+        supervisor
+            .complete_cleanup(replacement_ticket, &mut eraser)
+            .unwrap();
+        assert_eq!(eraser.erased, Some((replacement_task, replacement_context)));
+        assert_eq!(supervisor.pending_cleanup(replacement), Ok(None));
+    }
+
+    #[test]
     fn recovery_withholds_peer_resume_until_cleanup_and_fresh_generation() {
         let object = ObjectId(0x75);
         let endpoint_object = ObjectId(0x76);

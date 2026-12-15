@@ -1359,6 +1359,26 @@ mod tests {
             Some(endpoint),
             "uncertain cleanup must retain the endpoint for exact retry"
         );
+        let pending = backend
+            .native
+            .substrate()
+            .supervisor()
+            .pending_cleanup(endpoint.service())
+            .unwrap()
+            .expect("failed erasure must retain the original cleanup ticket");
+        assert_eq!(pending.service(), endpoint.service());
+        assert_eq!(pending.task(), endpoint.task());
+        assert_eq!(pending.context(), context);
+        assert_eq!(backend.native.eraser().attempts, 1);
+        assert_eq!(backend.native.eraser().erased, None);
+        assert_eq!(
+            backend
+                .native
+                .substrate()
+                .runtime()
+                .context(endpoint.task()),
+            Err(TaskRuntimeError::MissingTask)
+        );
         backend.revoke(routed.endpoint()).unwrap();
         let (native, _) = backend.into_parts();
         assert_eq!(native.active(), None);
