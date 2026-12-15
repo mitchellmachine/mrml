@@ -1,6 +1,6 @@
 //! Request construction and consistency checks. No storage owner is implemented.
 
-use super::LogicalFit;
+use super::{Declared, LogicalFit, Outcome, assess};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectoryIdentity {
@@ -178,6 +178,82 @@ pub fn compare_record(
     Ok(required)
 }
 
+/// Caller data for the selected statement. This value carries no read proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeclaredSelection {
+    pub export: DirectoryIdentity,
+    /// None declares that the export has no active snapshot.
+    pub active: Option<SelectedStatement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectedStatement {
+    pub generation: u64,
+    pub statement_sha256: [u8; 32],
+}
+
+/// A dry-run outcome. Prepared means there is a request to give a storage
+/// owner. Neither outcome says that the storage or active pointer is durable.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Handoff {
+    Prepared { request: OwnerRequest, required: Space },
+    Unchanged,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HandoffDenial {
+    SelectionUnavailable,
+    ExportChanged,
+    SelectionChanged,
+    StatementChanged,
+    InvalidDeclaration,
+    Indeterminate,
+    OverLimit { budget: &'static str, required: u64, limit: u64 },
+    Request(Refusal),
+}
+
+/// Compare declarations and, for a new generation, prepare a logical demand.
+/// None for the whole observed selection means no observation was available.
+/// The caller must check the exact export and active snapshot independently.
+pub fn plan_handoff(
+    input: &Declared,
+    binding: PublicationBinding,
+    observed: Option<DeclaredSelection>,
+    extra: AdditionalSpace,
+    allocation_unit: u64,
+) -> Result<Handoff, HandoffDenial> {
+    let observed = observed.ok_or(HandoffDenial::SelectionUnavailable)?;
+    if observed.export != binding.export {
+        return Err(HandoffDenial::ExportChanged);
+    }
+    let active_generation = observed.active.map(|active| active.generation);
+    if binding.generation == 0 || active_generation == Some(0) {
+        return Err(HandoffDenial::Request(Refusal::Generation));
+    }
+    if active_generation != binding.expected_active {
+        return Err(HandoffDenial::SelectionChanged);
+    }
+    if let Some(active) = observed.active
+        && active.generation == binding.generation
+    {
+        if active.statement_sha256 == binding.statement_sha256 {
+            return Ok(Handoff::Unchanged);
+        }
+        return Err(HandoffDenial::StatementChanged);
+    }
+
+    let logical = match assess(input).ok_or(HandoffDenial::InvalidDeclaration)?.outcome {
+        Outcome::Fit(logical) => logical,
+        Outcome::Indeterminate => return Err(HandoffDenial::Indeterminate),
+        Outcome::Over(budget, required, limit) => {
+            return Err(HandoffDenial::OverLimit { budget, required, limit });
+        }
+    };
+    let request = OwnerRequest::new(binding, logical, extra).map_err(HandoffDenial::Request)?;
+    let required = request.required(allocation_unit).map_err(HandoffDenial::Request)?;
+    Ok(Handoff::Prepared { request, required })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +301,117 @@ mod tests {
             starts: 10,
             expires: 30,
         }
+    }
+
+    fn handoff_input() -> Declared {
+        Declared {
+            format: ObjectFormat::Sha256,
+            pack: 80,
+            decoded: 40,
+            objects: 2,
+            largest: 30,
+            decoder: Bound::Upper(200),
+            index: Bound::Unused,
+            scratch_capacity: None,
+        }
+    }
+
+    fn selected(binding: PublicationBinding) -> DeclaredSelection {
+        DeclaredSelection {
+            export: binding.export,
+            active: Some(SelectedStatement { generation: 7, statement_sha256: [41; 32] }),
+        }
+    }
+
+    #[test]
+    fn handoff_prepares_demand_only_for_the_expected_selection() {
+        let request = request();
+        let binding = request.binding();
+        let extra = request.additional_space();
+        let observed = selected(binding);
+        assert_eq!(
+            plan_handoff(&handoff_input(), binding, Some(observed), extra, 8),
+            Ok(Handoff::Prepared { request, required: Space { bytes: 258, inodes: 10 } }),
+        );
+        let genesis = PublicationBinding { expected_active: None, generation: 1, ..binding };
+        let empty = DeclaredSelection { active: None, ..observed };
+        assert!(matches!(
+            plan_handoff(&handoff_input(), genesis, Some(empty), extra, 8),
+            Ok(Handoff::Prepared { .. }),
+        ));
+        assert_eq!(
+            plan_handoff(&handoff_input(), genesis, None, extra, 8),
+            Err(HandoffDenial::SelectionUnavailable),
+        );
+    }
+
+    #[test]
+    fn handoff_reports_unchanged_only_for_the_same_statement() {
+        let request = request();
+        let binding = PublicationBinding { expected_active: Some(8), ..request.binding() };
+        let extra = request.additional_space();
+        let active = SelectedStatement { generation: 8, statement_sha256: binding.statement_sha256 };
+        let observed = DeclaredSelection { export: binding.export, active: Some(active) };
+        let input = Declared { decoder: Bound::Unknown, ..handoff_input() };
+        assert_eq!(plan_handoff(&input, binding, Some(observed), extra, 8), Ok(Handoff::Unchanged));
+
+        let changed = SelectedStatement { statement_sha256: [43; 32], ..active };
+        let observed = DeclaredSelection { active: Some(changed), ..observed };
+        assert_eq!(
+            plan_handoff(&input, binding, Some(observed), extra, 8),
+            Err(HandoffDenial::StatementChanged),
+        );
+    }
+
+    #[test]
+    fn handoff_denies_a_different_export_or_active_selection() {
+        let request = request();
+        let binding = request.binding();
+        let extra = request.additional_space();
+        let observed = selected(binding);
+        let wrong_export = DirectoryIdentity { inode: 4, ..observed.export };
+        assert_eq!(
+            plan_handoff(
+                &handoff_input(),
+                binding,
+                Some(DeclaredSelection { export: wrong_export, ..observed }),
+                extra,
+                8,
+            ),
+            Err(HandoffDenial::ExportChanged),
+        );
+        assert_eq!(
+            plan_handoff(
+                &handoff_input(),
+                binding,
+                Some(DeclaredSelection { active: None, ..observed }),
+                extra,
+                8,
+            ),
+            Err(HandoffDenial::SelectionChanged),
+        );
+    }
+
+    #[test]
+    fn handoff_distinguishes_declared_shortfall_from_unknown_work() {
+        let request = request();
+        let binding = request.binding();
+        let observed = Some(selected(binding));
+        let extra = request.additional_space();
+        let short = Declared { scratch_capacity: Some((41, 2)), ..handoff_input() };
+        assert_eq!(
+            plan_handoff(&short, binding, observed, extra, 8),
+            Err(HandoffDenial::OverLimit { budget: "scratch-bytes", required: 42, limit: 41 }),
+        );
+        let unknown = Declared { decoder: Bound::Unknown, ..handoff_input() };
+        assert_eq!(
+            plan_handoff(&unknown, binding, observed, extra, 8),
+            Err(HandoffDenial::Indeterminate),
+        );
+        assert_eq!(
+            plan_handoff(&handoff_input(), binding, observed, extra, 3),
+            Err(HandoffDenial::Request(Refusal::AllocationUnit)),
+        );
     }
 
     #[test]

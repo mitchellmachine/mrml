@@ -364,6 +364,28 @@ cleanup. In a future integration, acquire the lease before the first write in
 lease under the publisher lock before creating the candidate. Stop writes
 before expiry. Neither the comparison nor the CLI acquires or consumes a lease.
 
+For a dry-run handoff, the development model exposes
+`owner::plan_handoff` over the declarations and a separate observation.
+An unavailable observation differs from a declaration that the same export
+has no active snapshot. Obtain the observation independently. The model
+cannot verify it. The request's expected active generation must match the
+observation, including an explicit empty selection.
+
+- **Prepared** yields the existing owner request and its checked byte and
+  inode demand for the declared allocation unit. The storage owner still
+  has to verify and reserve backing.
+- **Unchanged** means the supplied selection matches the proposed
+  generation and exact statement digest. It prepares no new request and
+  computes no new demand.
+- **Denied** means the declarations could not be reconciled or costed.
+  Unavailable or changed selection, an export mismatch, a conflicting
+  statement, a known shortfall and an unknown bound stay distinct.
+
+The ordinary preflight CLI retains its current output and exit codes.
+This handoff compares values without opening a directory, verifying a
+signature, reserving capacity, changing the active selection, or issuing
+recovery or release instructions.
+
 ### Mirror lifecycle evidence
 
 The hosted comparison authenticates the selected snapshot at the time of
