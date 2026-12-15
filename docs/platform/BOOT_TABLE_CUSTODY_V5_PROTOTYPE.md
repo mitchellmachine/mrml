@@ -34,5 +34,20 @@ old-loader behavior. Neither a serialized address nor these prototype bytes
 can satisfy those requirements. See the private owner-ABI design checkpoint
 for the proposed migration order.
 
+The producer now also has a compiled, private final-map acceptance sequence.
+`FirmwarePageTables` and `PageTableBuilder` write before `into_store` moves the
+original allocation list into `BootTableRecords`; the firmware-services writer
+is not a post-exit capability. Only the successful `ExitBootServices` attempt
+produces `FinalFirmwareMap` metadata. The opt-in branch can consume the same
+original records after checking every frame against that exact final map;
+refusal returns the original records and acceptance stops in the loader. The
+earlier opt-in refusal still prevents this branch from running in an installed
+boot. The hosted tests exercise the sequence with inert maps, including a
+rejected first attempt and a final map missing one original frame. They do not
+exercise firmware or establish an exclusive writer. An accepted record list is
+not pinned across the image jump and cannot be reused as a v4 or v5 write
+grant. A reviewed resident carrier and proof that no other table writer exists
+remain prerequisites for any actual cross-image move.
+
 No installed uncached remapper mapping, requester quiescence, DMA exclusion,
 guest start, or physical hardware validation follows from this prototype.

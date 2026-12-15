@@ -3,8 +3,10 @@
 
 #[cfg(feature = "retained-envelope-boot")]
 mod boot_table_records;
+mod final_firmware_map;
 #[cfg(feature = "retained-envelope-boot")]
 use boot_table_records::BootTableRecords;
+use final_firmware_map::FinalFirmwareMap;
 
 #[cfg(all(
     feature = "retained-envelope-boot",
@@ -1335,12 +1337,11 @@ unsafe fn boot(
     } else {
         None
     };
-    let (map_size, descriptor_size) = unsafe { exit_boot_services(image, services, trace) }?;
+    let final_map = unsafe { exit_boot_services(image, services, trace) }?;
     paint_boot_stage(framebuffer, b"MRML EFI END PASS");
     unsafe {
         launch_after_exit(
-            map_size,
-            descriptor_size,
+            final_map,
             transition,
             kernel_entry,
             kernel_version,
@@ -1532,12 +1533,10 @@ fn probe_dxe_resource_coverage(
 /// # Safety
 ///
 /// The caller must have successfully exited boot services with the memory-map
-/// snapshot stored in `MEMORY_MAP`, and `map_size` must describe initialized
-/// bytes in that buffer using the supplied nonzero `descriptor_size`.
+/// snapshot stored in `MEMORY_MAP`, as described by `final_map`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn launch_after_exit(
-    map_size: usize,
-    descriptor_size: usize,
+    final_map: FinalFirmwareMap,
     transition: Transition,
     kernel_entry: u64,
     kernel_version: u64,
@@ -1561,6 +1560,8 @@ unsafe fn launch_after_exit(
     #[cfg(feature = "q35-mmio-probe")]
     q35_dxe: Option<mrml_kernel::BootDxeDiagnostic>,
 ) -> ! {
+    let map_size = final_map.size;
+    let descriptor_size = final_map.descriptor_size;
     #[cfg(feature = "retained-envelope-boot")]
     if !transition.table_records.matches(
         transition.root,
@@ -1614,7 +1615,10 @@ unsafe fn launch_after_exit(
             halt();
         });
     }
-    #[cfg(feature = "retained-envelope-boot")]
+    #[cfg(all(
+        feature = "retained-envelope-boot",
+        not(feature = "boot-table-custody-v5-prototype")
+    ))]
     if transition
         .table_records
         .check_retained_backing(
@@ -1628,6 +1632,25 @@ unsafe fn launch_after_exit(
         .is_err()
     {
         paint_boot_stage(framebuffer, b"MRML ROOT TABLE BACKING FAIL");
+        halt();
+    }
+    // The opt-in loader currently refuses before reaching this point. Keep
+    // the producer acceptance compiled at the real final-map boundary, but
+    // never pass an accepted record list to the existing v4 kernel jump.
+    #[cfg(feature = "boot-table-custody-v5-prototype")]
+    if cfg!(feature = "boot-table-custody-v5-prototype") {
+        let accepted = match transition.table_records.accept_final_map(
+            transition.root,
+            transition.boot_host_tables.map(|base| (base, BOOT_HOST_TABLE_PAGES)),
+            service.envelope().version(),
+            &final_map,
+            map_bytes,
+            &regions[..region_count],
+        ) {
+            Ok(accepted) => accepted,
+            Err((_records, _error)) => halt(),
+        };
+        debug_assert_eq!(accepted.root(), transition.root);
         halt();
     }
     loader_trace(0xb1);
@@ -3176,7 +3199,7 @@ unsafe fn exit_boot_services(
     image: Handle,
     services: &BootServices,
     trace: &mut ConsoleTrace,
-) -> Result<(usize, usize), Status> {
+) -> Result<FinalFirmwareMap, Status> {
     let map = MEMORY_MAP.0.get().cast::<MemoryDescriptor>();
     let mut last_status = LOAD_ERROR;
     for _ in 0..3 {
@@ -3205,7 +3228,7 @@ unsafe fn exit_boot_services(
         trace.active = false;
         last_status = unsafe { (services.exit_boot_services)(image, map_key) };
         if !status_is_error(last_status) {
-            return Ok((map_size, descriptor_size));
+            return FinalFirmwareMap::from_exit_attempt(last_status, map_size, descriptor_size);
         }
     }
     Err(last_status)
