@@ -378,6 +378,24 @@ pub struct PageTableBuilder<S> {
     root: PhysAddr,
 }
 
+/// Refusal to start a fresh hierarchy returns its original store. This does
+/// not validate physical ownership; the store's issuer remains responsible
+/// for that prerequisite.
+pub struct RetainedFreshTableStore<S> {
+    store: S,
+    error: PageTableBuildError,
+}
+
+impl<S> RetainedFreshTableStore<S> {
+    pub const fn error(&self) -> PageTableBuildError {
+        self.error
+    }
+
+    pub fn into_store(self) -> S {
+        self.store
+    }
+}
+
 /// An unlinked boot MMIO subtree built in the caller's page-table store. This
 /// descriptor neither publishes the branch nor confers register authority.
 #[derive(Debug, Eq, PartialEq)]
@@ -407,6 +425,16 @@ impl<S: PageTableStore> PageTableBuilder<S> {
     pub fn new(mut store: S) -> Result<Self, PageTableBuildError> {
         let root = store.allocate_zeroed()?;
         Ok(Self { store, root })
+    }
+
+    /// Start a fresh root using the supplied store. Actual disjoint backing
+    /// is the issuer's responsibility. On failure, return the supplied store
+    /// in the state left by its allocator; this does not open an active root.
+    pub fn new_retaining(mut store: S) -> Result<Self, RetainedFreshTableStore<S>> {
+        match store.allocate_zeroed() {
+            Ok(root) => Ok(Self { store, root }),
+            Err(error) => Err(RetainedFreshTableStore { store, error }),
+        }
     }
 
     /// Creates a fresh lower half while sharing only the current kernel's
@@ -2492,6 +2520,48 @@ mod tests {
                 .ok_or(PageTableBuildError::Storage)? = value;
             Ok(())
         }
+    }
+
+    #[test]
+    fn fresh_owned_host_arena_retains_capacity_refusal_and_leaves_loader_bytes_untouched() {
+        // These two arrays own distinct hosted memory. Their numeric frames
+        // model page-table indices, not native physical authority.
+        let mut loader_bytes = [[0u64; 512]; 8];
+        loader_bytes[0][0] = 0xabc;
+        let fresh_store = Tables {
+            pages: [[0; 512]; 8],
+            used: 0,
+        };
+        let mut fresh = match PageTableBuilder::new_retaining(fresh_store) {
+            Ok(builder) => builder,
+            Err(_) => panic!("owned fresh arena has root capacity"),
+        };
+        assert_eq!(fresh.root(), PhysAddr::new(PAGE_SIZE).unwrap());
+        fresh
+            .map_page(
+                VirtAddr::new(0x4000).unwrap(),
+                PhysAddr::new(0x9000).unwrap(),
+                PagePermissions::USER_READ,
+            )
+            .unwrap();
+        let owned_store = fresh.into_store();
+        assert_eq!(owned_store.used, 4);
+        assert_eq!(loader_bytes[0][0], 0xabc);
+
+        let mut full = Tables {
+            pages: [[0; 512]; 8],
+            used: 8,
+        };
+        full.pages[0][0] = 0xdef;
+        let refused = match PageTableBuilder::new_retaining(full) {
+            Ok(_) => panic!("full arena cannot issue a new root"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.error(), PageTableBuildError::Storage);
+        let original = refused.into_store();
+        assert_eq!(original.used, 8);
+        assert_eq!(original.pages[0][0], 0xdef);
+        assert_eq!(loader_bytes[0][0], 0xabc);
     }
 
     #[test]

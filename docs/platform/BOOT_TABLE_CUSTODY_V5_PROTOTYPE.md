@@ -51,3 +51,14 @@ remain prerequisites for any actual cross-image move.
 
 No installed uncached remapper mapping, requester quiescence, DMA exclusion,
 guest start, or physical hardware validation follows from this prototype.
+
+The fresh-kernel-table prototype uses the existing generic `PageTableBuilder`
+and a safe `new_retaining` constructor. A first root-allocation refusal now
+returns the supplied store. Its hosted fixture uses a noncopyable store and
+an inline, bounded eight-table arena to build a separate root in that
+owned array, and checks that a separate loader array remains untouched. The
+numeric hosted frames are model indices, not native physical addresses. This
+method neither opens the loader hierarchy nor changes the default builder or
+boot entry. The native `PreallocatedPageTableStore` still requires a real
+exclusive physical arena and mapping lifetime; the normal entry does not
+receive that owner. No new root is installed or made runnable by this step.
