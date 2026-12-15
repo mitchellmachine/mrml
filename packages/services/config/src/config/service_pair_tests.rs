@@ -1417,6 +1417,16 @@ mod network_owning_fixture {
                         assert_eq!(prior_ids, current_ids);
                         assert!(current.charges_are_live());
                         drop(prior);
+                        let prior_terminal = observe_original_charge(
+                            prior_ids,
+                            &mut prior_capacity.memory,
+                            &mut prior_capacity.cpu,
+                            prior_capacity.cpu_issuer,
+                        );
+                        assert_eq!(
+                            prior_terminal,
+                            ChargeOnlyObservation::AbsentFromIssuerLedgers,
+                        );
                         for (stage, ram, vcpu) in prior_ids {
                             assert!(prior_capacity.memory.ledger.object_pool(stage).is_err());
                             assert!(prior_capacity.memory.ledger.object_pool(ram).is_err());
@@ -1427,7 +1437,25 @@ mod network_owning_fixture {
                             ).is_err());
                         }
                         assert!(current.charges_are_live());
+                        assert_eq!(
+                            observe_original_charge(
+                                current_ids,
+                                current.staging.pool(),
+                                &mut *current.cpu,
+                                current.issuer,
+                            ),
+                            ChargeOnlyObservation::Outstanding,
+                        );
                         drop(current);
+                        assert_eq!(
+                            observe_original_charge(
+                                current_ids,
+                                &mut current_capacity.memory,
+                                &mut current_capacity.cpu,
+                                current_capacity.cpu_issuer,
+                            ),
+                            ChargeOnlyObservation::AbsentFromIssuerLedgers,
+                        );
                     },
                 );
             },
