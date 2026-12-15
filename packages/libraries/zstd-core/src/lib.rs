@@ -1,6 +1,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(all(test, any(windows, unix)))]
+mod restricted_workspace;
+#[cfg(all(test, any(windows, unix)))]
+mod restricted_preflight;
+
 #[cfg(any(windows, unix))]
 mod bits;
 #[cfg(any(windows, unix))]

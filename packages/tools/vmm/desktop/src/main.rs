@@ -357,6 +357,9 @@ impl Console<'_> {
         };
         match line {
             "quit" => return Ok(false),
+            "status" => {
+                presentation::write_status(std::io::stdout().lock(), &self.braille, self.view)?;
+            }
             "tree" => {
                 for (i, n) in self.view.nodes().enumerate() {
                     let generation = if matches!(n, Control::Terminal | Control::CloseTerminal) {
@@ -480,7 +483,7 @@ impl Console<'_> {
                     self.action(key)?;
                 }
             }
-            _ => println!("Unknown command. Use tree, history, cells or quit."),
+            _ => println!("Unknown command. Use status, tree, history, cells or quit."),
         }
         Ok(true)
     }
@@ -648,7 +651,7 @@ fn session(
         return Ok(());
     }
     println!(
-        "tree, focus ID, activate ID, history, cells [N], pan next/prev, route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
+        "status, tree, focus ID, activate ID, history, cells [N], pan next/prev, route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
     );
     if c.window.is_some() || c.reader.is_some() {
         loop {

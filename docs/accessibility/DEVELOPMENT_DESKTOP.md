@@ -34,6 +34,8 @@ Host binaries are in `target/mrml-native/windows/release` or `target/mrml-native
 | F6 | Read the visible terminal's retained public history |
 | Escape or close the window | End the disposable session |
 
+Press Super+Enter to open or focus CLISHELL. From the terminal, press Tab to focus **Close terminal**, then Enter to close it. Focus returns to **Open terminal**. Press Tab again to focus **Task manager**. In the ordinary text console, enter `open`, `next`, `enter`, and `next` on separate lines. Use `tree` after any step to see which control has focus.
+
 Try opening CLISHELL, typing `status` and pressing Enter. The reader announces “Shell ready.” The `help` command gives the built-ins. Ordinary echo arguments and unknown command text remain private to the local visual session. The public history represents these submissions with “Private output.” Private input is never sent to speech, Braille, the event stream or the text tree.
 
 ## Use a host screen reader
@@ -100,6 +102,8 @@ Pass `--inspect-only` for a local session with semantic inspection only. Pass `-
 In the console, `tree` prints the parent, explicit reading order, slot and incarnation, role, name, focus, selection and public value. For example, `activate 4.0` opens the terminal. `focus 7.1` addresses its first incarnation. Closing and relaunching the terminal invalidates the old incarnation. Use the ID returned by the current tree. `history` shows up to six output rows, their sequence numbers and the guest-reported public output cursor. The editing buffer and private cursor stay in the guest.
 
 Local seat commands include `next`, `previous`, `enter`, `open`, `workspace 2`, `type status`, `backspace` and `quit`. The window displays the virtual device as a separate strip of six-dot cells below the guest image. Select between 1 and 80 virtual cells with `--cells N`; the default is 40. In the ordinary text console, `cells N` changes the virtual width during the session. The first visible character and keyboard focus stay in place. A changed width issues a fresh cell-routing generation. Repeating the same width keeps that generation. `cells` returns the current display generation, text window and Unicode rendering of the six-dot cell patterns. `pan next` and `pan prev` review labels and terminal history without changing desktop focus. `route CELL` routes a one-based cell in the current display. `route CELL GENERATION` rejects a press captured before a pan or refresh. Padding has no target.
+
+In the ordinary text console, `status` prints the virtual cell count and the control with keyboard focus on one line. It reads the current state without repainting or requesting speech. To check it from the initial **Open terminal** focus, enter `cells 20`, then `pan next` twice. Review now shows **Task manager**. Enter `status` and expect one line, `Virtual cells=20 | Keyboard focus=Open terminal (button)`. Enter `next`, then `status` again. The expected line is `Virtual cells=20 | Keyboard focus=Task manager (button)`.
 
 ## Device and event contracts
 

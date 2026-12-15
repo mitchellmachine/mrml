@@ -1,6 +1,21 @@
 use super::{Result, braille::Braille};
 use mrml_desktop::semantics::{Announcement, Snapshot};
 
+pub(super) fn write_status(
+    mut output: impl std::io::Write,
+    display: &Braille,
+    view: Snapshot,
+) -> Result<()> {
+    let focus = view.focus();
+    super::checked(writeln!(
+        output,
+        "Virtual cells={} | Keyboard focus={} ({})",
+        display.cells().len(),
+        focus.accessible_name(),
+        focus.role()
+    ))
+}
+
 pub(super) fn announce(
     events: &[Announcement],
     mut emit: impl FnMut(&str, bool) -> Result<()>,
@@ -67,6 +82,36 @@ mod tests {
         fn retire_terminal(&mut self, _: NonZeroU64) -> std::result::Result<(), RouteError> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn status_reports_keyboard_focus_while_review_is_elsewhere() {
+        let mut desktop = Desktop::new(960, 520).unwrap();
+        let view = desktop.public_snapshot(None);
+        let mut display = Braille::new(20).unwrap();
+        display.update(view, 1);
+        display.pan(view, 1, true).unwrap();
+        display.pan(view, 1, true).unwrap();
+        assert_eq!(display.description(view), "Task manager button");
+
+        let epoch = display.epoch();
+        let mut output = Vec::new();
+        write_status(&mut output, &display, view).unwrap();
+        assert_eq!(
+            output.as_slice(),
+            b"Virtual cells=20 | Keyboard focus=Open terminal (button)\n"
+        );
+        assert_eq!(display.epoch(), epoch);
+
+        desktop.event(Event::Tab, &mut Dummy).unwrap();
+        let next = desktop.public_snapshot(None);
+        display.update(next, 2);
+        output.clear();
+        write_status(&mut output, &display, next).unwrap();
+        assert_eq!(
+            output.as_slice(),
+            b"Virtual cells=20 | Keyboard focus=Task manager (button)\n"
+        );
     }
 
     #[test]
