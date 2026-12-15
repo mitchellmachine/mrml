@@ -21,7 +21,7 @@ pub enum SourceDeprecation {
 }
 
 /// An address row within one owner's route generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SelectedSourceIdentity {
     address: IpAddr,
     prefix_len: u8,
@@ -112,8 +112,8 @@ impl SelectedSource {
         self
     }
 
-    pub(super) fn has_known_deprecation(self) -> bool {
-        self.deprecation != SourceDeprecation::Unknown
+    pub(super) fn deprecation(self) -> SourceDeprecation {
+        self.deprecation
     }
 
     pub(super) fn has_path_transport(self) -> bool {

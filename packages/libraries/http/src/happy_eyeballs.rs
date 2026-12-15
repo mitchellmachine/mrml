@@ -30,7 +30,8 @@ use crate::{
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::time::Duration;
 use mrml_runtime::{
-    IoBudget, JoinHandle, Shared, Text, Vector, blocking_channel, sleep_millis, spawn_joinable,
+    IoBudget, JoinHandle, OrderedMap, Shared, Text, Vector, blocking_channel, sleep_millis,
+    spawn_joinable,
 };
 use mrml_tls::{QuicAlpn, TlsClientStream};
 
@@ -723,6 +724,7 @@ impl Plan {
                 let mut best_with_source = [[[None; 2]; 2]; 2];
                 let mut sources_complete = true;
                 let mut deprecation_complete = true;
+                let mut deprecation_by_source = OrderedMap::new();
                 let mut paths_complete = true;
                 let addresses_with_expiry = (0..2).flat_map(|family| {
                     let expiry = target.answers[family].as_ref().and_then(|answer| answer.expires);
@@ -756,8 +758,21 @@ impl Plan {
                         let source =
                             selected_source(candidate).and_then(|source| source.for_family(ip));
                         sources_complete &= source.is_some();
-                        deprecation_complete &=
-                            source.is_some_and(SelectedSource::has_known_deprecation);
+                        // Deprecation describes the address row, even when
+                        // several destinations share that row. If the owner
+                        // reports a conflict, skip this rule for the group.
+                        deprecation_complete = deprecation_complete
+                            && source.is_some_and(|source| {
+                                let status = source.deprecation();
+                                status != SourceDeprecation::Unknown
+                                    && source.identity().is_none_or(|row| {
+                                        deprecation_by_source
+                                            .try_insert(row, status)
+                                            .is_ok_and(|previous| {
+                                                previous.is_none_or(|previous| previous == status)
+                                            })
+                                    })
+                            });
                         paths_complete &= source.is_some_and(SelectedSource::has_path_transport);
                         let observed = DestinationPreference::of(ip, source);
                         prefer(
@@ -1390,6 +1405,77 @@ mod tests {
         assert_eq!(choose(SourceDeprecation::Unknown, false), near);
         assert_eq!(choose(SourceDeprecation::Preferred, false), far);
         assert_eq!(choose(SourceDeprecation::Unknown, true), far);
+    }
+
+    #[test]
+    fn conflicting_deprecation_for_the_same_source_leaves_prefix_order_active() {
+        use address_row_mapping::{
+            AddressLifetimes, AddressRowState, Ipv6AddressRow, LinuxIpv6AddressFlags, OwnerAddressRead,
+        };
+        use core::num::NonZeroU64;
+        use mrml_runtime::Instant;
+
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        let near: IpAddr = "2001:db8:1::2".parse().unwrap();
+        let far: IpAddr = "2001:db8:2::2".parse().unwrap();
+        let local: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
+        let mut service = without_https(1, 443, 0);
+        service.hints[0] = [far, near].into();
+        plan.services.push(service);
+        let sampled_at = Instant::now();
+
+        let choose = |far_interface| {
+            plan.next(
+                Duration::ZERO,
+                |candidate| {
+                    let deprecated = candidate.endpoint.ip() == near;
+                    let interface = if deprecated { 4 } else { far_interface };
+                    let interface = NonZeroU64::new(interface).unwrap();
+                    let source = SelectedSource::new_with_deprecation(
+                        local.into(),
+                        64,
+                        SourceDeprecation::Unknown,
+                    )
+                    .unwrap()
+                    .with_owner_interface(interface);
+                    let observation = OwnerAddressRead {
+                        generation: 1u64,
+                        endpoint: candidate.endpoint,
+                        transport: candidate.transport,
+                        source: source.identity().unwrap(),
+                        sampled_at,
+                        owner_freshness: Duration::from_secs(1),
+                    }
+                    .deprecation_observation(Ipv6AddressRow {
+                        generation: 1,
+                        address: local,
+                        prefix_len: 64,
+                        owner_interface: interface,
+                        state: AddressRowState::Linux(LinuxIpv6AddressFlags {
+                            deprecated,
+                            ..LinuxIpv6AddressFlags::default()
+                        }),
+                        lifetimes: Some(AddressLifetimes {
+                            preferred_seconds: if deprecated { 0 } else { 4 },
+                            valid_seconds: 20,
+                        }),
+                    })
+                    .unwrap();
+                    Some(source.with_deprecation(observation.deprecation))
+                },
+                |_| true,
+            )
+            .unwrap()
+            .endpoint
+            .ip()
+        };
+
+        // Conflicting reports for interface 4 cannot outrank a closer prefix.
+        assert_eq!(choose(4), near);
+        // The same address on distinct interfaces can legitimately differ.
+        assert_eq!(choose(5), far);
     }
 
     #[test]
