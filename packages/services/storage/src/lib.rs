@@ -33,6 +33,7 @@ mod read_only_block_image;
 mod recovery;
 mod recovery_journal;
 mod release_journal;
+mod session_volume_open;
 mod service_loop;
 mod storage_module;
 #[cfg(not(target_os = "uefi"))]
@@ -213,6 +214,7 @@ pub use recovery_journal::{
     AuthenticatedRecoveryJournal, RECOVERY_JOURNAL_SLOT_BYTES, RecoveryJournalBackend,
     RecoveryJournalError,
 };
+pub use session_volume_open::{SessionVolumeOpenError, SessionVolumeOpenScratch, SessionVolumeOwner};
 pub use release_journal::{
     AuthenticatedReleaseStateJournal, RELEASE_STATE_JOURNAL_SLOT_BYTES, ReleaseStateJournalBackend,
     ReleaseStateJournalError, encode_release_genesis_slot,

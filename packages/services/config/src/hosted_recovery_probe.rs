@@ -2661,6 +2661,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn storage_open_retains_one_live_session_through_reachable_root_selection() {
+        use mrml_storage::{
+            BlockRights, BlockServiceError, SessionVolumeOpenError, SessionVolumeOpenScratch,
+            SessionVolumeOwner,
+        };
+
+        let data = [0x42; BLOCK_BYTES];
+        let mut backend = build_reachable_device(14, 1, &data, 1, &data, None).unwrap();
+        let mut service = recovery_block_service().unwrap();
+        let session = service
+            .grant(recovery_device(), principal(), BlockRights::READ)
+            .unwrap();
+        let mut volume = [0; BLOCK_BYTES];
+        let mut primary = [0; BLOCK_BYTES];
+        let mut secondary = [0; BLOCK_BYTES];
+        let mut metadata = [0; BLOCK_BYTES];
+        let scratch = SessionVolumeOpenScratch {
+            volume: &mut volume,
+            primary: &mut primary,
+            secondary: &mut secondary,
+            metadata: &mut metadata,
+        };
+        let opened = SessionVolumeOwner::<_, 1, 1, 1, 7>::open::<24, 6>(
+            &service,
+            &mut backend,
+            session,
+            principal(),
+            scratch,
+        )
+        .unwrap();
+        let (observed_header, selected, file_count) = opened.status().unwrap();
+        assert_eq!(observed_header, header());
+        assert_eq!(selected.block(), header().primary_superblock());
+        assert_eq!(selected.superblock().generation(), 14);
+        assert_eq!(file_count, 6);
+        drop(opened);
+
+        backend.fail_block = Some(0);
+        let wrong_scratch = SessionVolumeOpenScratch {
+            volume: &mut volume,
+            primary: &mut primary,
+            secondary: &mut secondary,
+            metadata: &mut metadata,
+        };
+        assert!(matches!(
+            SessionVolumeOwner::<_, 1, 1, 1, 7>::open::<24, 6>(
+                &service,
+                &mut backend,
+                session,
+                StoragePrincipal::new(2).unwrap(),
+                wrong_scratch,
+            ),
+            Err(SessionVolumeOpenError::Session(BlockServiceError::Denied))
+        ));
+        service.revoke(session, principal()).unwrap();
+        let revoked_scratch = SessionVolumeOpenScratch {
+            volume: &mut volume,
+            primary: &mut primary,
+            secondary: &mut secondary,
+            metadata: &mut metadata,
+        };
+        assert!(matches!(
+            SessionVolumeOwner::<_, 1, 1, 1, 7>::open::<24, 6>(
+                &service,
+                &mut backend,
+                session,
+                principal(),
+                revoked_scratch,
+            ),
+            Err(SessionVolumeOpenError::Session(BlockServiceError::StaleHandle))
+        ));
+    }
+
+    #[test]
     fn installed_service_reader_verifies_the_exact_signed_executable() {
         use crate::InstalledServiceExecutableError as Error;
         let (signed, key) = signed_recovery_service_fixture(0x71);

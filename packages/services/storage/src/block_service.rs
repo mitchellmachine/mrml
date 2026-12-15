@@ -1593,6 +1593,11 @@ impl<'a, B: BlockServiceBackend, const DEVICES: usize, const SESSIONS: usize>
             owner,
         })
     }
+
+    /// Rechecks the original session without lending its device or grant.
+    pub fn validate_live(&self) -> Result<(), BlockServiceError<core::convert::Infallible>> {
+        self.service.validate_owner(self.handle, self.owner)
+    }
 }
 
 unsafe impl<B: BlockServiceBackend, const DEVICES: usize, const SESSIONS: usize> StorageBlockDevice
