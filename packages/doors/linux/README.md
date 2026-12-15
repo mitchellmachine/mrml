@@ -87,6 +87,26 @@ borrows. Descriptor allocation, native duplication and revocation belong
 to the future runtime owner.
 [Linux dup and shared offsets](https://man7.org/linux/man-pages/man2/dup.2.html)
 
+## Observe an admitted input position
+
+The [position query](src/input.rs) returns a read-only snapshot of the
+receiver's admitted description. Seekable input reports its current
+nonnegative signed 64-bit byte offset. Sequential-only input reports
+SequentialOnly even after a read, so callers can distinguish readable
+input with no exposed seek offset from a seekable input at offset zero.
+The snapshot is a value that stays fixed while the cursor advances.
+
+A caller can read the first two bytes through one alias, observe offset
+two through a second alias, then seek to offset three through the second.
+The first now observes offset three and its next read takes the byte at
+that offset. An independently opened description over the same bytes
+still reports zero. The receiver identifies the description for each
+observation. Reading the snapshot or copying it does not change that
+description's cursor.
+
+The [position fixture](fixtures/input_position_hosted.rs) exercises this
+walkthrough on synthetic bytes, including the sequential-only case.
+
 ## Run the hosted I/O example
 
 The [standalone example](fixtures/hosted_io_example.rs) starts a private
