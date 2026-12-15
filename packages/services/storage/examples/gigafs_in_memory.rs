@@ -703,6 +703,36 @@ mod tests {
     }
 
     #[test]
+    fn same_display_label_preserves_distinct_native_page_bindings() {
+        let mut model = GigaFsNestedModel::<1, 2>::new(VolumeId::new([117; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        let composed = name("\u{e9}");
+        let decomposed = name("e\u{301}");
+        let first = model.create(root, decomposed, file).unwrap();
+        let second = model.create(root, composed, file).unwrap();
+        assert_ne!(first, second);
+
+        let mut page = [(composed, second, file); 2];
+        assert_eq!(model.enumerate_page_typed(root, None, &mut page), Ok((2, None)));
+        assert_eq!(page, [(decomposed, first, file), (composed, second, file)]);
+
+        // This synthetic adapter assigns an equal label without changing
+        // either row. The label is never passed to the namespace as a name.
+        let display = page.map(|row| ("draft", row));
+        assert_eq!(display[0].0, display[1].0);
+        assert_ne!(display[0].1.0, display[1].1.0);
+        assert_eq!(model.lookup(root, display[0].1.0), Ok(first));
+        assert_eq!(model.lookup(root, display[1].1.0), Ok(second));
+        assert_eq!(focus_in_displayed_page(&model, root, first, &page), Ok(Some(first)));
+        assert_eq!(focus_in_displayed_page(&model, root, first, &page[1..]), Ok(None));
+
+        let mut counts = [GigaFsDepthCounts { directories: 0, files: 0 }];
+        assert_eq!(model.inventory(root, &mut counts), Ok(GigaFsInventory::Written(1)));
+        assert_eq!(counts, [GigaFsDepthCounts { directories: 0, files: 2 }]);
+    }
+
+    #[test]
     fn inventory_consumer_refinds_moved_subtree_by_stable_id() {
         let mut model = GigaFsNestedModel::<4, 2>::new(VolumeId::new([99; 16]).unwrap()).unwrap();
         let root = model.root();

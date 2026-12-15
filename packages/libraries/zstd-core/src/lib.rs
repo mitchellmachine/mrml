@@ -1142,3 +1142,43 @@ mod tests {
         assert_eq!(&*decode(&frame).unwrap(), b"xxxxx");
     }
 }
+
+
+#[cfg(all(test, any(windows, unix)))]
+mod bounded_record_fixture {
+    use super::{HttpEncodingProfile, decode_into, encode_http, inspect_frame};
+
+    const RAW: [u8; 16] = [b'A'; 16];
+    // RFC 8878 single segment, content size 16, final RLE block of 16 bytes.
+    const FRAME: [u8; 10] = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x10, 0x83, 0, 0, b'A'];
+
+    #[test]
+    fn fabricated_record_uncompressed_passthrough_preserves_bytes() {
+        // The fixture chooses uncompressed input out of band. No frame sniffing.
+        let mut output = [0xff; RAW.len() + 1];
+        let (record, tail) = output.split_at_mut(RAW.len());
+        record.copy_from_slice(&RAW);
+        assert_eq!(record, &RAW);
+        assert_eq!(tail, &[0xff]);
+    }
+
+    #[test]
+    fn fabricated_record_round_trips_through_bounded_raw_rle_frame() {
+        let encoded = encode_http(&RAW, HttpEncodingProfile::BoundedRawRleV1).unwrap();
+        assert_eq!(&encoded[..], &FRAME);
+
+        // Independent capacities for the accepted frame and decoded record.
+        let mut frame = [0u8; FRAME.len()];
+        frame.copy_from_slice(&encoded[..]);
+        let info = inspect_frame(&frame).unwrap();
+        assert_eq!(info.content_size, Some(RAW.len() as u64));
+        assert_eq!(info.window_size, RAW.len() as u64);
+        assert!(!info.checksum);
+
+        let mut output = [0xff; RAW.len() + 1];
+        let written = decode_into(&frame, &mut output[..RAW.len()]).unwrap();
+        assert_eq!(written, RAW.len());
+        assert_eq!(&output[..written], &RAW);
+        assert_eq!(output[written], 0xff);
+    }
+}
