@@ -564,7 +564,7 @@ fn session(
     if options.check {
         let first = c.frame()?;
         let sample = |frame: &[u8], window: &Option<ui::Screen>| -> Result<[u8; 3]> {
-            let at = (70 * raster::WIDTH + 16) * 4;
+            let at = (ui::CHECK_TILE_Y * raster::WIDTH + ui::CHECK_TILE_X) * 4;
             let expected: [u8; 3] = frame[at..at + 3].try_into().unwrap();
             if let Some(window) = window {
                 let presented = window.sample()?;

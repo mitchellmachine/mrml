@@ -164,8 +164,8 @@ mod platform {
                     return Err("SDL output size unavailable".into());
                 }
                 let rect = [
-                    (33 * w) / (2 * WIDTH as i32),
-                    (141 * h) / (2 * HEIGHT as i32),
+                    sample_axis(CHECK_TILE_X, WIDTH, w),
+                    sample_axis(CHECK_TILE_Y, HEIGHT, h),
                     1,
                     1,
                 ];
@@ -377,6 +377,23 @@ fn render_cells(cells: &[u8], strip: &mut [u8]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn check_tile_tracks_host_extent_with_the_strip_included() {
+        for (width, height, expected) in [
+            (400, 238, (16, 70)),
+            (800, 476, (33, 141)),
+            (997, 319, (41, 94)),
+        ] {
+            assert_eq!(
+                (
+                    sample_axis(CHECK_TILE_X, WIDTH, width),
+                    sample_axis(CHECK_TILE_Y, HEIGHT, height),
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn forty_dot_cells_update_inside_the_separate_device_strip() {
         let mut strip = vec![0; WIDTH * STRIP_HEIGHT * 4];
         render_cells(&[0; 40], &mut strip).unwrap();
@@ -402,4 +419,13 @@ pub(crate) fn key(scan: i32, modifier: u8) -> Option<Input> {
         }
         _ => return None,
     })
+}
+
+pub(super) const CHECK_TILE_X: usize = 16;
+pub(super) const CHECK_TILE_Y: usize = 70;
+
+// Map a source pixel's center into the current host output in one axis.
+// The native sampler has already checked that the destination extent is positive.
+fn sample_axis(pixel: usize, source: usize, destination: i32) -> i32 {
+    ((2 * pixel as i64 + 1) * i64::from(destination) / (2 * source as i64)) as i32
 }

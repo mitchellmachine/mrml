@@ -1,5 +1,5 @@
 //! Windows virtual screen and local SAPI voice. The window has no access
-//! to guest RAM. StretchDIBits consumes only a validated 120 by 70 BGRX copy.
+//! to guest RAM. StretchDIBits reads the fixed-size BGRX desktop and strip copy.
 use super::*;
 use std::ffi::c_void;
 type Handle = *mut c_void;
@@ -202,8 +202,8 @@ impl Screen {
             }
             let rgb = GetPixel(
                 dc,
-                (33 * i64::from(rect[2]) / (2 * WIDTH as i64)) as i32,
-                (141 * i64::from(rect[3]) / (2 * HEIGHT as i64)) as i32,
+                sample_axis(CHECK_TILE_X, WIDTH, rect[2]),
+                sample_axis(CHECK_TILE_Y, HEIGHT, rect[3]),
             );
             ReleaseDC(window, dc);
             if rgb == u32::MAX {

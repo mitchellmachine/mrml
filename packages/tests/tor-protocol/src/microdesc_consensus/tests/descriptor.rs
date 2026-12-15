@@ -123,3 +123,41 @@ fn exact_descriptor_for_unique_current_entry() {
         None
     );
 }
+
+#[test]
+fn matches_second_relay_during_consensus_refresh_window() {
+    let (body, signature) = fixture();
+    let legacy_id = "AQEBAQEBAQEBAQEBAQEBAQEBAQE";
+    let descriptor = concat!(
+        "onion-key\n",
+        "ntor-onion-key BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\n",
+        "id ed25519 FRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRU\n",
+    );
+    let digest = "8yi0acLBpJAqJkM6w9wVdBySC4N7KQFAmC8N/KrmF+o";
+    let first_digest = "qtxgF/uSsz/1iaMccnuDNf7T4fifV4BwiALdhBX7Nh8";
+    let second_relay = format!(
+        "r Second {legacy_id} 2026-01-01 00:00:00 192.0.2.3 443 0\nm {digest}\ns Running\n"
+    );
+    let doc = body
+        .replace("method 30", "method 37")
+        .replace(
+            &format!("m {}", "A".repeat(43)),
+            &format!("m {first_digest}"),
+        )
+        .replace(
+            "directory-footer\n",
+            &format!("{second_relay}directory-footer\n"),
+        )
+        + &signature;
+    let selected = Sha256::digest(parse(doc.as_bytes()).unwrap().signed_bytes);
+
+    // The consensus is due for refresh and the selected descriptor is still current.
+    let matched: Option<()> = matches_request(
+        doc.as_bytes(),
+        selected,
+        legacy_id,
+        "2026-01-01 01:30:00",
+        descriptor.as_bytes(),
+    );
+    assert_eq!(matched, Some(()));
+}
