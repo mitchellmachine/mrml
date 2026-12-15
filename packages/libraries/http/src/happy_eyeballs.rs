@@ -1363,6 +1363,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_preferred_family_reply_releases_ipv4_before_resolution_delay() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let reply = reply_from_answers(&lookup, &[b"\0\x01\0"]);
+        let mut plan = Plan::new(lookup.name().clone(), true, None).unwrap();
+        plan.https_answer(&origin, &lookup, &lookup, &reply, Duration::ZERO, |_| {
+            panic!("one service needs no shuffle")
+        })
+        .unwrap();
+
+        let ipv4 = Ipv4Addr::new(192, 0, 2, 30);
+        let a = DnsQuestion::at_name(lookup.name().clone(), RecordType::A);
+        let reply = reply_from_answers(&a, &[&ipv4.octets()]);
+        plan.addresses(0, a.record_type(), Ok(reply), Duration::from_millis(1))
+            .unwrap();
+        let before_delay = Duration::from_millis(5);
+        assert!(plan.next(before_delay, |_| None, |_| true).is_none());
+
+        let aaaa = DnsQuestion::at_name(lookup.name().clone(), RecordType::Aaaa);
+        let reply = reply_from_answers(&aaaa, &[]);
+        assert!(!reply.is_nxdomain());
+        assert_eq!(reply.records().count(), 0);
+        plan.addresses(0, aaaa.record_type(), Ok(reply), before_delay)
+            .unwrap();
+        let next = plan.next(before_delay, |_| None, |_| true).unwrap();
+        assert_eq!(plan.services[next.service].priority, 1);
+        assert_eq!(next.endpoint, SocketAddr::new(ipv4.into(), 443));
+    }
+
+    #[test]
     fn equal_priority_shuffle_preserves_service_priority_and_group_membership() {
         let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
         plan.https = true;
