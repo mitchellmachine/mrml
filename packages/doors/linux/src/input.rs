@@ -36,6 +36,18 @@ pub enum SeekError {
     PositionOverflow,
 }
 
+/// The position visible through an already-admitted finite input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputPosition {
+    /// The input permits sequential reads and exposes no seek offset.
+    SequentialOnly,
+    /// The input supports seeking.
+    Seekable {
+        /// The current nonnegative byte offset in the Linux signed 64-bit domain.
+        offset: i64,
+    },
+}
+
 /// One cursor over caller-supplied finite input.
 pub struct FiniteInput<'a> {
     source: &'a [u8],
@@ -59,6 +71,17 @@ impl<'a> FiniteInput<'a> {
             source: bytes,
             position: 0,
             seekable: true,
+        }
+    }
+
+    /// Observes the current seek position without advancing the cursor.
+    pub const fn position(&self) -> InputPosition {
+        if self.seekable {
+            InputPosition::Seekable {
+                offset: self.position,
+            }
+        } else {
+            InputPosition::SequentialOnly
         }
     }
 
@@ -120,6 +143,11 @@ pub struct InputAlias<'description, 'a> {
 }
 
 impl InputAlias<'_, '_> {
+    /// Observes the position of this alias's description without advancing it.
+    pub fn position(&self) -> InputPosition {
+        self.description.input.borrow().position()
+    }
+
     /// Reads and advances the cursor of the borrowed description.
     pub fn read_into(&self, destination: &mut [u8]) -> ReadByteCount {
         self.description.input.borrow_mut().read_into(destination)
