@@ -1709,6 +1709,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pref64_discovers_a_single_non96_prefix_from_matching_markers() {
+        // The first IPv4 octet is before the reserved octet in a /56.
+        // Keep the wire values independent of Nat64Prefix::synthesize.
+        let first: Ipv6Addr = "2001:db8:1234:56c0:0:aa::".parse().unwrap();
+        let second: Ipv6Addr = "2001:db8:1234:56c0:0:ab::".parse().unwrap();
+        let other_second: Ipv6Addr = "2001:db8:1234:57c0:0:ab::".parse().unwrap();
+        let incompatible = Nat64Prefix::from_resolver_answers([first, other_second].into_iter());
+        assert_eq!(incompatible, None);
+
+        let discovered =
+            Nat64Prefix::from_resolver_answers([other_second, second, first].into_iter());
+        let expected = Nat64Prefix::new("2001:db8:1234:5600::".parse().unwrap(), 56).unwrap();
+        assert_eq!(discovered, Some(expected));
+
+        let logical: SocketAddr = "192.0.2.33:8443".parse().unwrap();
+        let translated: SocketAddr = "[2001:db8:1234:56c0:0:221::]:8443".parse().unwrap();
+        assert_eq!(dial_endpoint(logical, false, incompatible), None);
+        assert_eq!(dial_endpoint(logical, false, discovered), Some(translated));
+        assert_eq!(dial_endpoint(logical, true, discovered), Some(logical));
+    }
+
+    #[test]
     fn newest_explicit_failure_advances_pacing_without_restarting_old_timer() {
         let mut pacing = Pacing::default();
         assert!(pacing.allows_start(Duration::ZERO));
