@@ -1307,6 +1307,62 @@ fn connect<R: DirectRoutePolicy>(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn late_ipv4_answer_interleaves_with_remaining_https_service_hints() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let edge = DnsName::parse("edge.example").unwrap();
+        let first_ipv6: Ipv6Addr = "2001:db8::21".parse().unwrap();
+        let second_ipv6: Ipv6Addr = "2001:db8::22".parse().unwrap();
+        let other_ipv6: Ipv6Addr = "2001:db8::11".parse().unwrap();
+        let ipv4 = Ipv4Addr::new(192, 0, 2, 20);
+
+        // Equal-priority records with IPv6 hints for different targets.
+        let mut origin_service = Vector::new();
+        origin_service
+            .try_extend_from_slice(b"\0\x01\0\0\x06\0\x10")
+            .unwrap();
+        origin_service.try_extend_from_slice(&other_ipv6.octets()).unwrap();
+        let mut edge_service = Vector::new();
+        edge_service
+            .try_extend_from_slice(b"\0\x01\x04edge\x07example\0\0\x06\0\x20")
+            .unwrap();
+        for address in [first_ipv6, second_ipv6] {
+            edge_service.try_extend_from_slice(&address.octets()).unwrap();
+        }
+        let mut reply = reply_from_answers(&lookup, &[&origin_service[..], &edge_service[..]]);
+        reply.stamp_discovery_receipt(Duration::ZERO);
+        let mut plan = Plan::new(lookup.name().clone(), true, None).unwrap();
+        plan.https_answer(&origin, &lookup, &lookup, &reply, Duration::ZERO, |count| {
+            assert_eq!(count, 2);
+            Ok(1)
+        })
+        .unwrap();
+
+        let first = plan.next(Duration::ZERO, |_| None, |_| true).unwrap();
+        assert_eq!(first.endpoint, SocketAddr::new(first_ipv6.into(), 443));
+        let target = plan.services[first.service].target;
+        assert_eq!(plan.targets[target].name, edge);
+        plan.examine(first).unwrap();
+        plan.record_start(first, 0);
+        let pending = plan.next(Duration::from_millis(9), |_| None, |_| true).unwrap();
+        assert_eq!(pending.endpoint, SocketAddr::new(second_ipv6.into(), 443));
+
+        let at = Duration::from_millis(10);
+        let question = DnsQuestion::at_name(edge, RecordType::A);
+        let mut reply = reply_from_answers(&question, &[&ipv4.octets()]);
+        reply.stamp_discovery_receipt(at);
+        plan.addresses(target, question.record_type(), Ok(reply), at).unwrap();
+        let next = plan.next(at, |_| None, |_| true).unwrap();
+        assert_eq!(next.service, first.service);
+        assert_eq!(next.endpoint, SocketAddr::new(ipv4.into(), 443));
+        plan.examine(next).unwrap();
+        plan.record_start(next, 1);
+        assert_eq!(plan.next(at, |_| None, |_| true), Some(pending));
+    }
+
+    #[test]
     fn equal_priority_shuffle_preserves_service_priority_and_group_membership() {
         let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
         plan.https = true;

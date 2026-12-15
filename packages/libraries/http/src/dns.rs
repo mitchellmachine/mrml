@@ -566,3 +566,6 @@ fn resource_at(packet: &[u8], offset: usize) -> Result<Resource, DnsError> {
 #[cfg(test)]
 #[path = "dns_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::reply_from_answers;
