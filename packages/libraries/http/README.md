@@ -283,6 +283,16 @@ ServiceMode address hint for the same selected response. The category carries
 no hostname, address, port, resolver identifier, or route capability. Reading
 it requires no additional lookups or connection attempts.
 
+`Client::get_happy_eyeballs_with_attempt_report` additionally returns a
+`DirectAttemptReport` on success or error. The last admitted start can be
+initial, timer-driven, or opened by a failure of the most recently started
+attempt. An older failure leaves the newer attempt's timer in force. An elapsed
+establishment deadline is recorded separately and can coexist with any start
+reason. An invalid budget does not count as elapsed, and a run that starts no
+attempt has no start reason. This summary describes scheduler decisions and can
+differ from the winning connection. Its fields contain no endpoints or elapsed
+times. This is an opt-in diagnostic for the draft's Section 6 pacing behavior.
+
 `Client::get_happy_eyeballs_on_snapshot` also accepts a
 `DirectNetworkSnapshot` captured from one `DirectNetworkOwner`. The owner
 supplies the configured resolver for its active network and admission

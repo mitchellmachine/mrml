@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 389
+compile_edges = 390
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 319
+package_edges = 320
 system_release_edges = 3
 
 [[package]]
@@ -1434,9 +1434,9 @@ isolation_default = "native-process"
 isolation_minimum = "native-process"
 isolation_maximum = "native-process"
 isolation_supported = ["native-process"]
-compile_dependencies = ["org.mrml.service.storage"]
+compile_dependencies = ["org.mrml.library.zstd-core", "org.mrml.service.storage"]
 
-static_runtime = ["org.mrml.service.storage"]
+static_runtime = ["org.mrml.library.zstd-core", "org.mrml.service.storage"]
 boot_bound = []
 system_release_bound = []
 

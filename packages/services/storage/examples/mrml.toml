@@ -25,6 +25,20 @@ name = "gigafs_inspect"
 kind = "bin"
 name = "gigafs_extent_report"
 
+[[artifact]]
+kind = "bin"
+name = "gigafs_zstd_capacity"
+
+[[artifact]]
+kind = "bin"
+name = "gigafs_child_inventory"
+
+[[feature]]
+name = "child_fixture"
+
+[[feature]]
+name = "zstd_fixture"
+
 [[feature]]
 name = "extent_fixture"
 
@@ -35,6 +49,16 @@ targets = ["WINDOWS", "LINUX"]
 [[feature_profile]]
 features = ["extent_fixture"]
 name = "extentfixture"
+targets = ["WINDOWS", "LINUX"]
+
+[[feature_profile]]
+features = ["zstd_fixture"]
+name = "zstdfixture"
+targets = ["WINDOWS", "LINUX"]
+
+[[feature_profile]]
+features = ["child_fixture"]
+name = "childfixture"
 targets = ["WINDOWS", "LINUX"]
 
 [rust]
@@ -60,4 +84,28 @@ feature = "extent_fixture"
 output = "gigafs_extent_report"
 self_extern = false
 source = "packages/services/storage/examples/gigafs_extent_report.rs"
+targets = ["WINDOWS", "LINUX"]
+
+[[dependency]]
+alias = "mrml_zstd_core"
+compile_name = "mrml-zstd-core"
+feature = "zstd_fixture"
+package = "org.mrml.library.zstd-core"
+scope = "compile"
+targets = ["WINDOWS", "LINUX"]
+
+[[binary]]
+crate_name = "gigafs_zstd_capacity"
+feature = "zstd_fixture"
+output = "gigafs_zstd_capacity"
+self_extern = false
+source = "packages/services/storage/examples/gigafs_zstd_capacity.rs"
+targets = ["WINDOWS", "LINUX"]
+
+[[binary]]
+crate_name = "gigafs_child_inventory"
+feature = "child_fixture"
+output = "gigafs_child_inventory"
+self_extern = false
+source = "packages/services/storage/examples/gigafs_child_inventory.rs"
 targets = ["WINDOWS", "LINUX"]

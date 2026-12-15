@@ -226,6 +226,26 @@ pub enum DirectAddressSource {
     HttpsHint,
 }
 
+/// Scheduling reason for a direct HTTPS connection attempt that actually started.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectAttemptReason {
+    /// The first admitted attempt in this request.
+    Initial,
+    /// The applicable pacing timer elapsed while a candidate could still start.
+    TimedFallback,
+    /// The most recently started attempt failed and opened pacing immediately.
+    CurrentAttemptFailure,
+}
+
+/// Value-only summary of opt-in direct HTTPS establishment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DirectAttemptReport {
+    /// Reason for the last admitted start, which may differ from the winner.
+    pub last_started: Option<DirectAttemptReason>,
+    /// Establishment returned an elapsed request deadline after accepting the budget.
+    pub deadline_exhausted: bool,
+}
+
 /// Winning HTTP response. HTTP/1.1 streams its body. HTTP/2 and HTTP/3 use
 /// their already bounded buffered response paths.
 pub enum DirectResponse {
@@ -422,6 +442,33 @@ impl Client {
         self.get_happy_eyeballs_via(url, headers, resolver, route, timeout, SocketRoute::Runtime)
     }
 
+    /// Run the same explicit GET and return a redacted attempt report on either outcome.
+    /// The report contains no endpoints, timing values, or authority. An invalid
+    /// timeout leaves the report empty even though the operation returns a deadline error.
+    pub fn get_happy_eyeballs_with_attempt_report(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        resolver: Shared<EncryptedResolver>,
+        route: &mut impl DirectRoutePolicy,
+        timeout: Duration,
+    ) -> (
+        Result<(DirectResponse, DirectAddressSource), HappyEyeballsError>,
+        DirectAttemptReport,
+    ) {
+        let mut report = DirectAttemptReport::default();
+        let outcome = self.get_happy_eyeballs_with_report_io(
+            url,
+            headers,
+            resolver,
+            route,
+            timeout,
+            SocketRoute::Runtime,
+            &mut report,
+        );
+        (outcome, report)
+    }
+
     pub(crate) fn get_happy_eyeballs_via(
         &self,
         url: &str,
@@ -443,32 +490,57 @@ impl Client {
         timeout: Duration,
         sockets: SocketRoute,
     ) -> Result<(I::Response, DirectAddressSource), HappyEyeballsError> {
+        self.get_happy_eyeballs_with_report_io(
+            url,
+            headers,
+            io,
+            route,
+            timeout,
+            sockets,
+            &mut DirectAttemptReport::default(),
+        )
+    }
+
+    fn get_happy_eyeballs_with_report_io<I: RaceIo>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        io: I,
+        route: &mut impl DirectRoutePolicy,
+        timeout: Duration,
+        sockets: SocketRoute,
+        report: &mut DirectAttemptReport,
+    ) -> Result<(I::Response, DirectAddressSource), HappyEyeballsError> {
         let origin = Url::parse(url)?;
         validate_request_head(&origin, &self.user_agent, headers)?;
         if timeout.is_zero() || timeout > MAX_BUDGET {
             return Err(HappyEyeballsError::Deadline);
         }
-        let budget = IoBudget::new(timeout);
-        let result = connect(&origin, &io, route, budget.clone(), &sockets);
-        if matches!(&sockets, SocketRoute::Owner(_))
-            && (!route.network_is_current() || !sockets.is_current())
-        {
-            return Err(HappyEyeballsError::NetworkChanged);
-        }
-        let (winner, connection) = result?;
-        if !route.network_is_current()
-            || !route.permits_endpoint(&origin, winner.endpoint, winner.transport)
-            || !route.network_is_current()
-            || !sockets.is_current()
-        {
-            return Err(HappyEyeballsError::NetworkChanged);
-        }
-        // Cleanup cancels the workers' shared signal. Elapsed time still
-        // measures the original deadline, including the final route check.
-        finish_establishment(budget.elapsed(), budget.duration(), Ok(()))?;
-        io.dispatch_get(self, &origin, headers, connection)
-            .map(|response| (response, winner.address_source))
-            .map_err(Into::into)
+        let outcome = (|| {
+            let budget = IoBudget::new(timeout);
+            let result = connect(&origin, &io, route, budget.clone(), &sockets, report);
+            if matches!(&sockets, SocketRoute::Owner(_))
+                && (!route.network_is_current() || !sockets.is_current())
+            {
+                return Err(HappyEyeballsError::NetworkChanged);
+            }
+            let (winner, connection) = result?;
+            if !route.network_is_current()
+                || !route.permits_endpoint(&origin, winner.endpoint, winner.transport)
+                || !route.network_is_current()
+                || !sockets.is_current()
+            {
+                return Err(HappyEyeballsError::NetworkChanged);
+            }
+            // Cleanup cancels the workers' shared signal. Elapsed time still
+            // measures the original deadline, including the final route check.
+            finish_establishment(budget.elapsed(), budget.duration(), Ok(()))?;
+            io.dispatch_get(self, &origin, headers, connection)
+                .map(|response| (response, winner.address_source))
+                .map_err(Into::into)
+        })();
+        report.deadline_exhausted = matches!(outcome, Err(HappyEyeballsError::Deadline));
+        outcome
     }
 }
 
@@ -1200,13 +1272,22 @@ struct Pacing {
 }
 
 impl Pacing {
+    fn start_reason(&self, now: Duration) -> Option<DirectAttemptReason> {
+        let Some((_, started)) = self.newest else {
+            return Some(DirectAttemptReason::Initial);
+        };
+        if self.immediate {
+            return Some(DirectAttemptReason::CurrentAttemptFailure);
+        }
+        let deadline = started
+            .saturating_add(ATTEMPT_DELAY.max(MIN_ATTEMPT_DELAY))
+            .max(self.tls_until);
+        (now >= deadline).then_some(DirectAttemptReason::TimedFallback)
+    }
+
+    #[cfg(test)]
     fn allows_start(&self, now: Duration) -> bool {
-        self.immediate
-            || self.newest.is_none_or(|(_, time)| {
-                now >= time
-                    .saturating_add(ATTEMPT_DELAY.max(MIN_ATTEMPT_DELAY))
-                    .max(self.tls_until)
-            })
+        self.start_reason(now).is_some()
     }
 
     fn started(&mut self, serial: usize, now: Duration) {
@@ -1335,6 +1416,7 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
     route: &mut R,
     budget: IoBudget,
     sockets: &SocketRoute,
+    report: &mut DirectAttemptReport,
 ) -> Result<(Candidate, I::Established), HappyEyeballsError> {
     if !route.network_is_current() || !sockets.is_current() {
         return Err(HappyEyeballsError::NetworkChanged);
@@ -1513,7 +1595,7 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
             )
         };
         let mut next = next_ready(&plan, route);
-        if workers.active < MAX_ACTIVE && pacing.allows_start(now) {
+        if let Some(reason) = pacing.start_reason(now).filter(|_| workers.active < MAX_ACTIVE) {
             while let Some(mut candidate) = next {
                 let logical_candidate = candidate;
                 let logical_family = usize::from(candidate.endpoint.is_ipv4());
@@ -1598,6 +1680,7 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
                 workers.active += 1;
                 plan.record_start(candidate, logical_family);
                 pacing.started(serial, started_at);
+                report.last_started = Some(reason);
                 break;
             }
         }
@@ -1814,6 +1897,176 @@ mod tests {
                 Duration::from_secs(10),
                 SocketRoute::Runtime,
             )
+        }
+
+        #[test]
+        fn client_reports_timed_and_failed_starts_separately_from_deadline() {
+            #[derive(Clone, Copy)]
+            enum Scenario {
+                Timer,
+                Failure,
+                Deadline,
+            }
+
+            #[derive(Clone)]
+            struct ReportIo {
+                scenario: Scenario,
+                initial: Receiver<DnsObservation>,
+                first_retired: Shared<AtomicBool>,
+            }
+
+            impl RaceIo for ReportIo {
+                type Established = ();
+                type Response = Text;
+
+                fn discover(
+                    &self,
+                    _: &Url,
+                    _: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsDiscovery, DiscoveryError> {
+                    Ok(DnsDiscovery::with_queued_answers_for_test(
+                        self.initial.clone(),
+                    ))
+                }
+
+                fn query(
+                    &self,
+                    _: &DnsQuestion,
+                    _: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsReply, DnsError> {
+                    panic!("the same-name service uses only the initial address lookup");
+                }
+
+                fn establish(
+                    &self,
+                    origin: &str,
+                    candidate: Candidate,
+                    budget: IoBudget,
+                    _: impl FnOnce(),
+                    _: &SocketRoute,
+                ) -> Result<(), HttpError> {
+                    assert_eq!(origin, "origin.example");
+                    assert_eq!(candidate.endpoint.port(), 8443);
+                    if candidate.endpoint.is_ipv4() {
+                        assert!(!matches!(self.scenario, Scenario::Deadline));
+                        return Ok(());
+                    }
+                    if !matches!(self.scenario, Scenario::Failure) {
+                        while budget.remaining_millis().is_some() {
+                            sleep_millis(1);
+                        }
+                    }
+                    self.first_retired.store(true, Ordering::Release);
+                    Err(HttpError::Io)
+                }
+
+                fn detach(&self, _: &mut ()) -> Result<(), HttpError> {
+                    Ok(())
+                }
+
+                fn dispatch_get(
+                    &self,
+                    _: &Client,
+                    origin: &Url,
+                    _: &[(&str, &str)],
+                    _: (),
+                ) -> Result<Text, HttpError> {
+                    assert!(self.first_retired.load(Ordering::Acquire));
+                    Ok(origin.authority())
+                }
+            }
+
+            let url = "https://origin.example:8443/";
+            let origin = Url::parse(url).unwrap();
+            let ipv6: Ipv6Addr = "2001:db8::42".parse().unwrap();
+            for (scenario, timeout, expected) in [
+                (
+                    Scenario::Timer,
+                    Duration::from_secs(5),
+                    DirectAttemptReason::TimedFallback,
+                ),
+                (
+                    Scenario::Failure,
+                    Duration::from_secs(5),
+                    DirectAttemptReason::CurrentAttemptFailure,
+                ),
+                (
+                    Scenario::Deadline,
+                    Duration::from_millis(800),
+                    DirectAttemptReason::Initial,
+                ),
+            ] {
+                let (sender, initial) = blocking_channel(3);
+                let question = DnsQuestion::for_https_origin(&origin).unwrap();
+                let reply = reply_from_answers(&question, &[]);
+                sender
+                    .try_send(DnsObservation {
+                        question,
+                        answer: Ok(DiscoveryAnswer::Reply(reply)),
+                    })
+                    .unwrap();
+                for family in [RecordType::A, RecordType::Aaaa] {
+                    let question = DnsQuestion::new(&origin.host, family).unwrap();
+                    let ipv6_bytes = ipv6.octets();
+                    let answers: &[&[u8]] = match family {
+                        RecordType::A if matches!(scenario, Scenario::Deadline) => &[],
+                        RecordType::A => &[&[192, 0, 2, 41]],
+                        _ => &[&ipv6_bytes],
+                    };
+                    let reply = reply_from_answers(&question, answers);
+                    sender
+                        .try_send(DnsObservation {
+                            question,
+                            answer: Ok(DiscoveryAnswer::Reply(reply)),
+                        })
+                        .unwrap();
+                }
+                let io = ReportIo {
+                    scenario,
+                    initial,
+                    first_retired: Shared::new(AtomicBool::new(false)),
+                };
+                let mut report = DirectAttemptReport::default();
+                let client = Client::new();
+                let rejected = client.get_happy_eyeballs_with_report_io(
+                    url,
+                    &[],
+                    io.clone(),
+                    &mut FixtureRoute,
+                    Duration::ZERO,
+                    SocketRoute::Runtime,
+                    &mut report,
+                );
+                assert_eq!(rejected.err(), Some(HappyEyeballsError::Deadline));
+                assert_eq!(report, DirectAttemptReport::default());
+
+                let result = client.get_happy_eyeballs_with_report_io(
+                    url,
+                    &[],
+                    io.clone(),
+                    &mut FixtureRoute,
+                    timeout,
+                    SocketRoute::Runtime,
+                    &mut report,
+                );
+                assert!(io.first_retired.load(Ordering::Acquire));
+                assert_eq!(report.last_started, Some(expected));
+                if matches!(scenario, Scenario::Deadline) {
+                    assert_eq!(result.err(), Some(HappyEyeballsError::Deadline));
+                    assert!(report.deadline_exhausted);
+                } else {
+                    assert_eq!(
+                        result.unwrap(),
+                        (
+                            Text::from("origin.example:8443"),
+                            DirectAddressSource::AddressRecord
+                        )
+                    );
+                    assert!(!report.deadline_exhausted);
+                }
+            }
         }
 
         #[test]

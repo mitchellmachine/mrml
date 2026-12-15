@@ -1,0 +1,287 @@
+//! List immediate children of an explicitly selected synthetic directory.
+#![no_std]
+
+use mrml_storage::{
+    DirectoryError, GigaFsModelError, GigaFsNestedModel, GigaFsPageCursor, StorageName, StorageObjectId,
+    StorageObjectKind, GigaFsProfileLookup, GigaFsProfileMetadata,
+};
+
+type Row = (StorageName, StorageObjectId, StorageObjectKind);
+
+#[derive(Debug)]
+pub enum SelectionError {
+    Unavailable,
+    Model(GigaFsModelError),
+}
+
+/// Read a page from a selected direct child with an in-memory continuation.
+///
+/// Keep the selected ID across a rename. A stale continuation requires a
+/// fresh listing from the beginning, discarding rows from the old generation.
+pub fn selected_children_page<const D: usize, const N: usize>(
+    model: &GigaFsNestedModel<D, N>,
+    parent: StorageObjectId,
+    selected: StorageObjectId,
+    cursor: Option<GigaFsPageCursor>,
+    output: &mut [Row],
+) -> Result<(usize, Option<GigaFsPageCursor>), SelectionError> {
+    match model.inspect_by_id(parent, selected) {
+        Ok((_, StorageObjectKind::Directory)) => model
+            .enumerate_page_typed(selected, cursor, output)
+            .map_err(SelectionError::Model),
+        Ok(_) | Err(GigaFsModelError::Directory(DirectoryError::NotFound)) => {
+            Err(SelectionError::Unavailable)
+        }
+        Err(error) => Err(SelectionError::Model(error)),
+    }
+}
+
+/// Read profile metadata for a selected direct child in a view already admitted
+/// by the caller. Absence of that view refuses the request before provider use.
+pub fn selected_child_profile<'a, const D: usize, const N: usize>(
+    model: &GigaFsNestedModel<D, N>,
+    parent: StorageObjectId,
+    child: StorageObjectId,
+    admitted_view: Option<StorageObjectId>,
+    provider: impl FnOnce(StorageObjectId) -> Option<GigaFsProfileMetadata<'a>>,
+) -> Result<GigaFsProfileLookup<'a>, SelectionError> {
+    let view = admitted_view.ok_or(SelectionError::Unavailable)?;
+    match model.inspect_by_id(parent, child) {
+        Ok(_) => {}
+        Err(GigaFsModelError::Directory(DirectoryError::NotFound)) => {
+            return Err(SelectionError::Unavailable);
+        }
+        Err(error) => return Err(SelectionError::Model(error)),
+    }
+
+    match model.lookup_profile_metadata_in_view(view, child, provider) {
+        Ok(GigaFsProfileLookup::NoVisibleBinding) => Err(SelectionError::Unavailable),
+        Ok(result) => Ok(result),
+        Err(error) => Err(SelectionError::Model(error)),
+    }
+}
+
+#[cfg(any(unix, windows))]
+extern crate std;
+
+#[cfg(any(unix, windows))]
+fn main() -> std::process::ExitCode {
+    use mrml_storage::{GigaFsPosixProfile, VolumeId};
+    use std::{eprintln, println, process::ExitCode};
+
+    let mut args = std::env::args().skip(1);
+    let selection = args.next();
+    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\nIn-memory fixture only. No image input or OS permission checks.\nDirectory 2, sibling directory 3, file 4.";
+    if selection.as_deref() == Some("--help") && args.next().is_none() {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+
+    let volume = VolumeId::new([42; 16]).unwrap();
+    let mut parse_id = || {
+        args.next()
+            .and_then(|value| value.parse().ok())
+            .and_then(|id| StorageObjectId::new(volume, id).ok())
+    };
+    let selected = parse_id();
+    let (mode, profile_child) = match selection.as_deref() {
+        Some("--select") => (true, None),
+        Some("--profile") => {
+            let child = parse_id();
+            (child.is_some(), child)
+        }
+        _ => (false, None),
+    };
+    let Some(selected) = selected.filter(|_| mode && args.next().is_none()) else {
+        eprintln!("{HELP}");
+        return ExitCode::FAILURE;
+    };
+    let mut model = GigaFsNestedModel::<3, 3>::new(volume).unwrap();
+    let root = model.root();
+    let name = |text| StorageName::new(text).unwrap();
+    let directory = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let reports = model.create(root, name("reports"), directory).unwrap();
+    let sibling = model.create(root, name("sibling"), directory).unwrap();
+    model.create(root, name("root-file"), file).unwrap();
+    model.create(reports, name("zeta"), file).unwrap();
+    let alpha = model.create(reports, name("alpha"), file).unwrap();
+    model.create(sibling, name("sibling-only"), file).unwrap();
+
+    if let Some(child) = profile_child {
+        let provider = |id| (id == alpha).then_some(GigaFsProfileMetadata {
+            posix: Some(GigaFsPosixProfile { uid: 1001, gid: 1002, mode: 0o640 }),
+            windows_acl: Some(b"synthetic-acl"),
+            selinux_label: Some(b"synthetic-label"),
+        });
+        // This fixture's host admits the reports view only. It supplies the
+        // view independently of the CLI's requested directory and child.
+        return match selected_child_profile(&model, selected, child, Some(reports), provider) {
+            Ok(GigaFsProfileLookup::Found(_)) => {
+                println!("in-memory fixture: profile metadata recorded");
+                ExitCode::SUCCESS
+            }
+            Ok(GigaFsProfileLookup::NoRecord) => {
+                println!("in-memory fixture: no profile metadata recorded");
+                ExitCode::SUCCESS
+            }
+            _ => {
+                eprintln!("gigafs_child_inventory: profile selection unavailable");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let mut rows = [(name("unused"), root, file); 2];
+    let listing = (|| {
+        let mut cursor = None;
+        let mut count = 0;
+        loop {
+            let remaining = &mut rows[count..];
+            let width = remaining.len().min(1);
+            let (written, next) =
+                selected_children_page(&model, root, selected, cursor, &mut remaining[..width])?;
+            count += written;
+            match next {
+                Some(continuation) => cursor = Some(continuation),
+                None => return Ok(count),
+            }
+        }
+    })();
+    match listing {
+        Ok(count) => {
+            println!("in-memory fixture: selected={} entries={count}", selected.local());
+            for (index, (_, object, kind)) in rows[..count].iter().enumerate() {
+                println!("entry={index} object={} kind={kind:?}", object.local());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(SelectionError::Unavailable) => {
+            eprintln!("gigafs_child_inventory: directory selection unavailable");
+            ExitCode::FAILURE
+        }
+        Err(SelectionError::Model(_)) => {
+            eprintln!("gigafs_child_inventory: inventory refused");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn child_listing_resumes_after_parent_rename_and_restarts_after_entry_rename() {
+    use mrml_storage::VolumeId;
+
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([42; 16]).unwrap()).unwrap();
+    let root = model.root();
+    let selected = model.create(root, name("reports"), dir).unwrap();
+    let sibling = model.create(root, name("sibling"), dir).unwrap();
+    let last = model.create(selected, name("zeta"), file).unwrap();
+    let first = model.create(selected, name("alpha"), file).unwrap();
+
+    let sentinel = (name("unused"), root, dir);
+    let mut page = [sentinel];
+    let (written, cursor) = selected_children_page(&model, root, selected, None, &mut page).unwrap();
+    assert_eq!((written, page), (1, [(name("alpha"), first, file)]));
+    let cursor = cursor.unwrap();
+
+    model.rename(root, name("reports"), selected, name("renamed")).unwrap();
+    page.fill(sentinel);
+    assert!(matches!(
+        selected_children_page(&model, root, sibling, Some(cursor), &mut page),
+        Err(SelectionError::Model(GigaFsModelError::Directory(DirectoryError::WrongDirectory)))
+    ));
+    assert_eq!(page, [sentinel]);
+    assert_eq!(
+        selected_children_page(&model, root, selected, Some(cursor), &mut page).unwrap(),
+        (1, None)
+    );
+    assert_eq!(page, [(name("zeta"), last, file)]);
+
+    model.rename(selected, name("alpha"), first, name("zulu")).unwrap();
+    page.fill(sentinel);
+    assert!(matches!(
+        selected_children_page(&model, root, selected, Some(cursor), &mut page),
+        Err(SelectionError::Model(GigaFsModelError::StaleCursor))
+    ));
+    assert_eq!(page, [sentinel]);
+
+    let (written, restarted) =
+        selected_children_page(&model, root, selected, None, &mut page).unwrap();
+    assert_eq!((written, page), (1, [(name("zeta"), last, file)]));
+    assert_eq!(
+        selected_children_page(&model, root, selected, restarted, &mut page).unwrap(),
+        (1, None)
+    );
+    assert_eq!(page, [(name("zulu"), first, file)]);
+}
+
+#[cfg(test)]
+#[test]
+fn profile_selection_stays_bound_to_id_after_paging_rename_and_label_reuse() {
+    use mrml_storage::{GigaFsPosixProfile, VolumeId};
+
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([42; 16]).unwrap()).unwrap();
+    let root = model.root();
+    let view = model.create(root, name("reports"), dir).unwrap();
+    let sibling = model.create(root, name("sibling"), dir).unwrap();
+    let original = model.create(view, name("draft"), file).unwrap();
+    let replacement = model.create(view, name("notes"), file).unwrap();
+    let hidden = model.create(sibling, name("draft"), file).unwrap();
+    let sentinel = (name("unused"), root, dir);
+    let mut page = [sentinel];
+
+    let (_, previous) = selected_children_page(&model, root, view, None, &mut page).unwrap();
+    assert_eq!(page, [(name("draft"), original, file)]);
+    model.rename(view, name("draft"), original, name("zeta")).unwrap();
+    model.rename(view, name("notes"), replacement, name("draft")).unwrap();
+    assert!(matches!(
+        selected_children_page(&model, root, view, previous, &mut page),
+        Err(SelectionError::Model(GigaFsModelError::StaleCursor))
+    ));
+    let (_, cursor) = selected_children_page(&model, root, view, None, &mut page).unwrap();
+    assert_eq!(page, [(name("draft"), replacement, file)]);
+    let public_before = page;
+
+    assert!(matches!(
+        selected_child_profile(&model, view, original, None, |_| panic!("no admitted view")),
+        Err(SelectionError::Unavailable)
+    ));
+    assert!(matches!(
+        selected_child_profile(&model, sibling, hidden, Some(view), |_| panic!("hidden child")),
+        Err(SelectionError::Unavailable)
+    ));
+    assert!(matches!(
+        selected_child_profile(&model, view, hidden, Some(view), |_| panic!("wrong parent")),
+        Err(SelectionError::Unavailable)
+    ));
+    selected_children_page(&model, root, view, None, &mut page).unwrap();
+    assert_eq!(page, public_before);
+
+    let record = GigaFsProfileMetadata {
+        posix: Some(GigaFsPosixProfile { uid: 1001, gid: 1002, mode: 0o640 }),
+        windows_acl: Some(b"original-acl"),
+        selinux_label: Some(b"original-label"),
+    };
+    let replacement_record = GigaFsProfileMetadata { windows_acl: Some(b"replacement-acl"), ..record };
+    let lookup = selected_child_profile(&model, view, original, Some(view), |id| {
+        Some(if id == original {
+            record
+        } else {
+            assert_eq!(id, replacement);
+            replacement_record
+        })
+    }).unwrap();
+    assert_eq!(lookup, GigaFsProfileLookup::Found(record));
+    assert_eq!(
+        selected_children_page(&model, root, view, cursor, &mut page).unwrap(),
+        (1, None)
+    );
+    assert_eq!(page, [(name("zeta"), original, file)]);
+}

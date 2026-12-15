@@ -16,6 +16,7 @@ mod block_provider_health;
 mod block_service;
 mod cow;
 mod create;
+mod decode_record;
 mod directory;
 mod extent;
 mod file;
@@ -44,6 +45,7 @@ pub use supervised_mount::{
 };
 mod transaction;
 
+pub use decode_record::{DecodeRecordError, decode_exact_record};
 pub use read_only_block_image::{ReadOnlyBlockDispatchError, ReadOnlyBlockImage};
 
 pub use allocation::{

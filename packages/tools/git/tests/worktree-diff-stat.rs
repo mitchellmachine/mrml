@@ -3086,6 +3086,7 @@ enum WorktreeLocationScope {
     InfoExcludePath,
     HeadLogPath,
     OrigHeadPath,
+    MergePaths,
 }
 
 fn worktree_location_fixture(
@@ -3359,7 +3360,7 @@ fn worktree_location_fixture(
     if matches!(
         test_scope, WorktreeLocationScope::All | WorktreeLocationScope::GitPath
             | WorktreeLocationScope::PackedRefsPath | WorktreeLocationScope::HeadLogPath
-            | WorktreeLocationScope::OrigHeadPath | WorktreeLocationScope::ShallowPath
+            | WorktreeLocationScope::OrigHeadPath | WorktreeLocationScope::MergePaths | WorktreeLocationScope::ShallowPath
             | WorktreeLocationScope::InfoExcludePath
     ) {
         let unborn = scope.join("unborn");
@@ -3436,6 +3437,44 @@ fn worktree_location_fixture(
             assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {result:?}");
             assert_eq!(ref_inventory_snapshot(&scope), before);
             println!("{format}: 18 info/exclude path stock comparisons; 1 empty-output refusal; fixture paths and bytes unchanged");
+            return;
+        }
+        if matches!(test_scope, WorktreeLocationScope::MergePaths) {
+            let names = ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"];
+            for name in names {
+                assert!(!primary_git.join(name).exists() && !admin.join(name).exists());
+                compare(&primary, &[], name);
+                compare(&linked_nested, &[], name);
+            }
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+
+            git(&primary, &["switch", "-qc", "merge-path-side"]);
+            fs::write(primary.join("side"), b"side fixture\n").unwrap();
+            git(&primary, &["add", "--", "side"]);
+            git(&primary, &["commit", "-qm", "Side fixture"]);
+            git(&primary, &["switch", "-q", "main"]);
+            git(&primary, &["merge", "-q", "--no-edit", "--no-commit", "--no-ff", "merge-path-side"]);
+            for name in names {
+                assert!(primary_git.join(name).is_file() && !admin.join(name).exists());
+            }
+            git(&linked, &["merge", "-q", "--no-edit", "--no-commit", "--no-ff", "merge-path-side"]);
+            let before = ref_inventory_snapshot(&scope);
+            for name in names {
+                assert!(admin.join(name).is_file());
+                compare(&primary_nested, &[], name);
+                compare(&linked, &[], name);
+                compare(&primary, &["-C", linked_nested.to_str().unwrap()], name);
+            }
+
+            for args in [
+                &["rev-parse", "--git-path", "MERGE_AUTOSTASH"][..],
+                &["rev-parse", "--git-path", "MERGE_HEAD", "--show-prefix"][..],
+            ] {
+                let result = run(native, &linked, &scope, args);
+                assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {result:?}");
+            }
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            println!("{format}: 45 merge path stock comparisons; 2 empty-output refusals; fixture paths and bytes unchanged");
             return;
         }
         if matches!(test_scope, WorktreeLocationScope::PackedRefsPath) {
@@ -5561,7 +5600,7 @@ fn main() {
             || mode == "--rev-parse-chained-root-prefix"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
-            || mode == "--rev-parse-packed-refs-path" || mode == "--rev-parse-shallow-path"
+            || mode == "--rev-parse-packed-refs-path" || mode == "--rev-parse-merge-paths" || mode == "--rev-parse-shallow-path"
             || mode == "--rev-parse-info-exclude-path"
             || mode == "--rev-parse-head-log-path" || mode == "--rev-parse-orig-head-path")
     {
@@ -5595,6 +5634,8 @@ fn main() {
                 WorktreeLocationScope::ShallowPath
             } else if mode == "--rev-parse-info-exclude-path" {
                 WorktreeLocationScope::InfoExcludePath
+            } else if mode == "--rev-parse-merge-paths" {
+                WorktreeLocationScope::MergePaths
             } else if mode == "--rev-parse-packed-refs-path" {
                 WorktreeLocationScope::PackedRefsPath
             } else if mode == "--rev-parse-head-log-path" {

@@ -321,3 +321,35 @@ EOF returns zero rows. Requests past EOF, arithmetic overflow and
 insufficient capacity leave all output intact. `Needed` gives the exact
 row count for an unchanged map and request. The operation uses at most
 two scans of the bounded map and allocates no memory.
+
+### Run the synthetic compression check
+
+The Windows and Linux Storage examples component has an explicit
+`zstdfixture` feature profile for this check.
+
+~~~sh
+mrml build org.mrml.tool.gigafs-inspect --feature-profile zstdfixture
+gigafs_zstd_capacity
+~~~
+
+Run the binary from the build output. It uses fabricated in-memory records
+to check exact-capacity decoding, short-scratch refusal, and scratch reuse
+between records. It takes no image input. The default inspector build omits
+this fixture and its codec dependency.
+
+### Inspect the in-memory child fixture
+
+The opt-in Storage examples component also builds the synthetic child
+inventory on Windows and Linux.
+
+~~~sh
+mrml build org.mrml.tool.gigafs-inspect --feature-profile childfixture
+gigafs_child_inventory --select 2
+gigafs_child_inventory --profile 2 6
+~~~
+
+Run the binary from the build output. The selection command pages through the
+selected synthetic directory and reports its immediate children by stable ID.
+The profile command requests metadata presence for one explicit child inside the
+fixture's admitted view. Ordinary listings contain no profile metadata. This
+example accepts no image input and evaluates no operating-system permissions.
