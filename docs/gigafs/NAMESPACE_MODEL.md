@@ -499,10 +499,10 @@ read-only execution, and the evidence for native access policy separately.
 
 | Target | Exact target linkage | Fabricated read-only execution | Native access policy |
 | --- | --- | --- | --- |
-| Linux | Pinned Debian x86_64 GNU hosted ordering library and Storage harness qualified. | Two ordering and three Storage selectors passed on fabricated rows and grants. The shared byte-read fixture is staged for hosted execution. Results are pending. | Linux credentials, POSIX access checks and SELinux translation require separate adapter evidence. |
-| Windows | Pinned x86_64 Windows gnullvm hosted ordering library and Storage harness qualified. | The same five selectors passed. The shared byte-read fixture is staged for hosted execution. Results are pending. | Windows tokens and NTFS access checks require separate adapter evidence. |
-| Gigakernel | An isolated x86_64-unknown-none fixture object is staged for compilation and inspection. Kernel linkage is unqualified. Keep Storage ownership in the service and preserve the kernel dependency direction. | A fabricated admitted-view run is pending. | Capability admission and lifecycle remain with the existing owners. Native adapter evidence is pending. |
-| UEFI | An isolated x86_64-unknown-uefi wrapper is staged for compile-and-inspect qualification. Application linkage is unqualified. | A fabricated admitted-view run is pending. | The proposed boot owner supplies an already-admitted bounded read-only source and caller-owned scratch. Firmware and post-exit admission require separate evidence. |
+| Linux | Pinned Debian x86_64 GNU hosted ordering library and Storage harness qualified. | Two ordering and three Storage selectors passed on fabricated rows and grants. The fabricated picker read fixture passed on the pinned host, covering exact fit, one-byte-short output, missing binding, and wrong ID. | Linux credentials, POSIX access checks and SELinux translation require separate adapter evidence. |
+| Windows | Pinned x86_64 Windows gnullvm hosted ordering library and Storage harness qualified. | The same five selectors passed. The fabricated picker read fixture passed on the pinned host, covering exact fit, one-byte-short output, missing binding, and wrong ID. | Windows tokens and NTFS access checks require separate adapter evidence. |
+| Gigakernel | The isolated x86_64-unknown-none fixture compiled to an AMD64 ELF64 relocatable and its fixture symbol was inspected. Runtime linkage remains unresolved. Keep Storage ownership in the service and preserve the kernel dependency direction. | No target execution was performed. | Capability admission and lifecycle remain with the existing owners. Native adapter evidence is pending. |
+| UEFI | The isolated x86_64-unknown-uefi wrapper linked as an AMD64 EFI application. Offline PE inspection confirmed format, subsystem, the efi_main entry point, and empty import directories. | No target execution was performed. | The proposed boot owner supplies an already-admitted bounded read-only source and caller-owned scratch. Firmware and post-exit admission require separate evidence. |
 
 Hosted no_std compilation establishes a library property on the host
 target. UEFI needs its own exact target linkage. The first proposed UEFI
@@ -520,7 +520,7 @@ It already demonstrates that an exact name can match distinct bindings
 inside the selected view while omitting a same-name binding outside it.
 The [private read fixture](../../packages/services/storage/src/filesystem_open/application_read_tests.rs#L125)
 separately exercises the exact open snapshot and live recipient boundary.
-Neither fixture executes the combined byte-read vector below.
+The separate shared fabricated picker fixture executes the combined byte-read vector on pinned Windows and non-root Debian. These checks establish no supported mount or native filesystem. The target artifacts were inspected offline without boot or firmware execution.
 
 Use a fabricated principal and a read-only grant for the synthetic
 `view` subtree. Use the existing distinct stable IDs from the fixture,
