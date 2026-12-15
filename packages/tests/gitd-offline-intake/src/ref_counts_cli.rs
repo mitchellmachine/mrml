@@ -59,12 +59,15 @@ fn main() -> Result<()> {
     let (cli, selector) = match args.as_slice() {
         [cli] => (cli, None),
         [cli, selector]
-            if selector == "--help-only" || selector == "--scope-only" || selector == "--head-only" =>
+            if selector == "--help-only"
+                || selector == "--scope-only"
+                || selector == "--head-only"
+                || selector == "--head-ref-only" =>
         {
             (cli, selector.to_str())
         }
         _ => return Err(
-            "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH [--help-only|--scope-only|--head-only]".into(),
+            "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH [--help-only|--scope-only|--head-only|--head-ref-only]".into(),
         ),
     };
     let cli = Path::new(cli);
@@ -104,6 +107,43 @@ fn main() -> Result<()> {
     }
 
     let [sha1, sha256] = stock::inventories();
+    if selector == Some("--head-ref-only") {
+        let files = [
+            ("sha256-new", sha256.candidate.as_str()),
+            ("main-head", stock::PREVIOUS_HEAD),
+            ("early-head", stock::CANDIDATE_HEAD),
+        ];
+        for (name, bytes) in files {
+            fs::write(scratch.0.join(name), bytes)?;
+        }
+        assert_inventory_inputs(&scratch.0, &files)?;
+        assert_case(
+            &cli,
+            &scratch.0,
+            "sha256-head-ref-membership",
+            &[
+                COMMAND,
+                "--show-ref",
+                "refs/heads/early",
+                "owner/fixture",
+                sha256.format,
+                "7",
+                "9",
+                "sha256-new",
+                "main-head",
+                "sha256-new",
+                "early-head",
+            ],
+            0,
+            concat!(
+                "mirror-ref-counts-v1 result=ok format=sha256 previous=7 candidate=9 ",
+                "previous_refs=4 candidate_refs=4 added=0 moved=0 removed=0 unchanged=4 ",
+                "head_changed=true ref=refs/heads/early previous_has_ref=true ",
+                "candidate_has_ref=true input=unverified",
+            ),
+        )?;
+        return assert_inventory_inputs(&scratch.0, &files);
+    }
     if selector == Some("--scope-only") {
         let (_, candidate) = sha256.candidate.split_once('\n').ok_or("empty stock inventory")?;
         let files = [

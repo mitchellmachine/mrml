@@ -228,6 +228,7 @@ test, and exact scope of the result.
 | [Verify every commit](docs/human/VERIFY_COMMITS.md) | Verify published GitHub main and the commit-signing key transition |
 | [Documentation map](docs/human/DOCUMENTATION.md) | Architecture, security, compiler, platform, and evidence records |
 | [Machine documentation](docs/machine/README.md) | Detailed technical records for maintainers, tools, and auditors |
+| [Embed the portable Tor library](docs/network/NETWORK_ADMINISTRATION.md#embedding-the-portable-tor-library) | Caller clocks, owned buffers, and offline stream retirement |
 
 ## Homepage, source, and contact
 

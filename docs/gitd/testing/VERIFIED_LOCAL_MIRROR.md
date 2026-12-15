@@ -1,5 +1,61 @@
 # Verified local mirror ingestion
 
+## Static maintenance inspection
+
+Start with the narrowest read that answers the question. The counts command
+and the developer preflight work with local inputs. The configured mirror
+checks read the selected export. None of these observations changes the
+active pointer or starts a listener.
+
+| Question | Use | What it can read |
+| --- | --- | --- |
+| Do the declared bounds fit? | [`mirror-intake-preflight`](#read-only-intake-preflight) | Arguments only. Exit 0 reports a logical fit and `backing=unverified`. Omitted scratch limits skip the corresponding comparisons. |
+| Did the supplied inventories or HEAD change? | [`mirror-ref-counts-v1`](#compare-two-exported-ref-inventories) | Four bounded local text inputs, two refs files and two HEAD files. The help path opens none. Every comparison is `input=unverified` and opens no pack or repository. |
+| What does the configured pointer select? | `mirror-status CONFIG` | The catalog, pointer, and layout metadata. SHA-1 parses the pack listing. SHA-256 checks repository config and the pack directory. Neither branch reads pack payloads or verifies snapshot admission. |
+| Does the selected snapshot pass admission now? | `mirror-check CONFIG`, including `--probe-v1` and `--compare-v1` | The catalog, selected export, retained proof and stored ref graph. Graph validation can open pack indexes and object data. Keep this outside a metadata-only inspection. |
+
+The source paths are the [hosted dispatch](../../../packages/services/gitd/src/main.rs),
+[developer preflight](../../../packages/services/gitd/tests/mirror_intake_preflight.rs),
+[mirror reader](../../../packages/services/gitd/src/mirror_read.rs), and
+[repository reader](../../../packages/tools/git/src/repository.rs).
+`recovery-status` is a separate journal inspection for admitted writable
+repositories. It also validates the configured mirror, which can reach
+the object graph when the optional commit policy is enabled.
+
+### Capacity observations and owner leases
+
+Keep a preflight `limit` with its units and origin. The developer preflight
+uses caller declarations, including any supplied scratch bytes and file
+slots. The distinct writable receive path samples available blocks times
+fragment size with `statvfs` on its quarantine path. Its byte guard compares
+that sample to a peak-space forecast plus the configured minimum free
+space. `PushDiskReservation` is the checked forecast returned by that
+comparison. The sample can change as other writers use the filesystem.
+This path neither reserves inode slots nor establishes capacity for a
+mirror export. See the [receive observation](../../../packages/services/gitd/src/production_receive.rs)
+and [quarantine forecast](../../../packages/tools/git/src/quarantine.rs).
+
+An enforceable lease requires an authenticated storage owner to hold both
+bytes and inodes on the actual backing filesystem. The owner binds the
+hold to the exact export capability, expected selection, proposed
+generation and statement digest. It covers the candidate, retained
+generations, and recovery headroom through the authorized window.
+The [owner handoff](#storage-owner-handoff) describes the request and proof.
+An observed free-space sample, an exact declared fit, and a successful
+post-reboot selection check each leave this owner obligation open.
+
+### Handoff for an offline check
+
+Send the coordinator the exact signed base and candidate tree, pinned
+host and compiler, linked provider identities, and one exact selector or
+argument vector using disposable synthetic input. Include expected exit
+code, stdout bytes, stderr, before and after input hashes, and expected
+directory contents. Retain existing results when selected inputs and
+provider identities match. Keep pack access, storage credentials, live
+traffic, and the hosted timeout fixture outside this handoff.
+
+## Configure a verified mirror
+
 Configure one of `sha1_mirror=OWNER/REPOSITORY|ABSOLUTE_EXPORT_ROOT` or
 `sha256_mirror=OWNER/REPOSITORY|ABSOLUTE_EXPORT_ROOT` and set
 `mirror_key_sha256=HEX` in Gitd's trusted configuration.
@@ -55,7 +111,8 @@ A concurrent change to the selected generation requires rerunning the check.
 
 For a release gate, run `mrml-gitd mirror-check CONFIG --expect GENERATION HEAD TIP`.
 Supply the independently reviewed canonical decimal generation, full symbolic
-branch name and lowercase object ID for the configured format. The command
+branch name and lowercase tip object ID. Use 40 hex digits for SHA-1 or 64
+for SHA-256, according to the trusted configuration. The command
 checks all three against the same authenticated selection. If any differ,
 it exits unsuccessfully without a success record. A publisher may still
 advance after the check returns.
@@ -79,6 +136,13 @@ a changing selection, and failed snapshot or receipt verification. The
 expectation outcome requires a successfully authenticated selection. Failure
 records contain only the result code. The probe checks the selection
 without changing the active pointer or its admission receipt.
+
+After reboot, signature verification still needs a usable system clock
+and enforces the retained signature's expiration. When SHA-256 P-521
+policy is configured, the probe also needs the configured frontier key
+and the selected snapshot's valid admission receipt. Missing or invalid
+prerequisites yield `unavailable`. An authenticated observation gives
+the selection visible to that read, with durability still unresolved.
 
 After an uncertain publication, use one
 `mrml-gitd mirror-check CONFIG --compare-v1 PREVIOUS CANDIDATE` invocation
@@ -169,6 +233,17 @@ These fields describe exact name membership in the supplied files. Equal
 row totals can still describe different selections. A missing name can be
 due to local filtering. Completeness and publication require separate proof.
 Split each record field at its first equals sign.
+
+The published fixtures separate two cases. The portable same-tip rename
+from `refs/heads/main` to `refs/heads/trunk` counts one addition and one
+removal, with no move. The CLI's `--head-only` fixture keeps four ref rows
+identical and moves HEAD from `refs/heads/main` to `refs/heads/early`.
+It reports `added=0 moved=0 removed=0 unchanged=4 head_changed=true`
+in each object format. With those same inputs, `--show-ref refs/heads/early`
+would report presence on both sides because the branch was already listed.
+Membership alone cannot identify the branch that HEAD selects or establish
+the corresponding tip. Use the supplied HEAD files for the former and
+the matching inventory row for the latter. All results remain unverified.
 
 Run the offline CLI fixture on Linux from the workspace root with the pinned
 native compiler:
@@ -645,10 +720,13 @@ it synchronizes the pending pointer, atomically replaces `active`, and
 synchronizes the export directory again. A process exit before replacing
 `active` leaves the prior generation selected. A fresh reader can see the
 admitted new generation after that rename, before the final directory
-sync returns. If the final sync fails, inspect the selected generation
-with `mirror-check` before retrying. An already-published orphan and a
-pending pointer can remain after an interrupted publisher. A new ingest
-uses a fresh generation number and keeps these files out of discovery.
+sync returns. If the final sync fails, keep both generations and their
+reservations. Follow [the uncertain-publication readout](#readouts-after-an-uncertain-publication)
+after restart as well. The storage owner must reconcile the exact attempt
+and its durability boundary before a retry or release. Interrupted
+publishers can leave an already-published orphan and a pending pointer.
+A later authorized ingest uses a fresh generation number and keeps those
+files out of discovery.
 
 The host recovery test terminates the publisher at six boundaries and
 checks the selected generation in fresh offline and hosted-reader

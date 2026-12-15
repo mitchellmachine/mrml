@@ -157,26 +157,30 @@ hosted report describes local custody and carries no authorization.
 
 ## Embedding the portable Tor library
 
-Select the MRML package `org.mrml.library.tor` explicitly or declare it as a
-compile dependency with alias `mrml_tor`. The [Tor manifest](../../packages/libraries/tor/mrml.toml)
-sets `default = false` and declares no feature switches. Each target builds
-the same `#![no_std]` crate. Its sole compile dependency is
-[`mrml-network-lease`](../../packages/libraries/network-lease/mrml.toml), also
-`no_std`, for shared circuit scope types. The Tor unit-test harness alone
-enables `std` within this crate.
+Select the nondefault [Tor library](../../packages/libraries/tor/mrml.toml)
+in the embedding package's `mrml.toml`.
 
-| Build | What a consumer can use | Verified scope |
-| --- | --- | --- |
-| x86-64 Windows or Linux | Link `mrml_tor` and exercise the public framing and stream APIs with caller buffers and an in-memory owner. | Hosted fixture use on the pinned Windows and Debian builds. |
-| x86-64 MRML, freestanding `x86_64-unknown-none` | Link the same library and compile a `no_std` consumer of those APIs. | Compile-only. Gigakernel networking requires its own installed owner and runtime evidence. |
+~~~toml
+[[dependency]]
+alias = "mrml_tor"
+compile_name = "mrml-tor"
+package = "org.mrml.library.tor"
+scope = "compile"
+~~~
 
-For offline framing, call `Negotiated::from_initial` with one complete
-initial VERSIONS cell, then use `CellFeed` with caller-owned bounded storage.
-The [CellFeed example](../../packages/libraries/tor/examples/cell_feed_pull.rs)
-shows how to feed partial reads and visit borrowed cells.
-The [initial VERSIONS example](../../packages/libraries/tor/examples/initial_versions_handoff.rs)
-shows how to handle a split initial offer and preserve any coalesced bytes
-for the negotiated feed.
+Windows, Linux, and MRML target the same `#![no_std]` library. The hosted
+fixtures exercise the stream and framing APIs on pinned Windows and Debian.
+The freestanding `x86_64-unknown-none` evidence covers compilation of a
+consumer of those APIs. Installed Gigakernel networking requires its own
+owner handoff and runtime evidence. Declare a separate
+[Network lease dependency](../../packages/libraries/network-lease/mrml.toml)
+if the embedding names `CircuitScope` directly.
+
+For a caller-owned input buffer, follow the
+[portable receive loop](TOR_PORTABLE_RECEIVE_LOOP.md)
+from the initial VERSIONS offer to borrowed negotiated cells. The framing
+adapter consumes supplied bytes. Opening a stream starts with a separate
+owner-admitted circuit.
 
 For a DNS name, select the exit family with
 [`Destination::with_exit_address_family`](../../packages/libraries/tor/src/stream.rs).
@@ -196,21 +200,63 @@ attempt. Report a fixed message such as “Tor request refused” without includ
 the hostname, URL, scope, or arbitrary application error. Keep the selected
 family and route unchanged on refusal.
 
-For an outbound stream, the caller chooses a typed `Destination`, an
-`Isolation` scope and an original deadline in the owner's monotonic clock
-domain. `ConsumerSlot::connect` requires an owner-supplied `CircuitTransport`
-for that exact request. Drive `poll_open` before using `poll_read` or
-`poll_write`. Drive `poll_retire` to confirmed drain before reusing the slot,
-or use `retire_with` to hold an application result until drain. If the caller
-withdraws publication after an adapter returns a `RetiringStream`, call
-`discard_result` and keep polling the returned `RetiringStream<_, ()>`. Its
-completion confirms drain only. A new request requires a fresh owner-supplied
-circuit and admission through `ConsumerSlot`. The application supplies its
-polling schedule, buffers, TLS and retry policy. The transport owner supplies
-admission, clock, entropy, authenticated relay I/O, flow
-control, fencing and same-circuit drain. An installed MRML caller still needs
-the exact authenticated Network and Launcher handoff before it can use a
-circuit. [Public library contract](../../packages/libraries/tor/src/lib.rs)
+### Supply the clocks and verification inputs
+
+Set `Connect::deadline` in the monotonic domain used by
+`CircuitTransport::now()`. The adapter chooses the ordered time type. The
+hosted protocol fixture uses `Instant` and the socket-free example uses
+scripted `u64` ticks. When claiming an existing circuit, the exact
+`CircuitScope::deadline` carries through to the request with the matching
+owner proof. Keep the original deadline through open and I/O. Failed clock
+reads, backward samples and expiry end application I/O. Keep the original
+handle and drive retirement on owner progress after expiry.
+[Stream timing](../../packages/libraries/tor/src/stream.rs) ·
+[Scoped admission](../../packages/libraries/tor/src/admission.rs) ·
+[Hosted owner fixture](../../packages/tests/tor-protocol/src/tests/hosted_stream_fixture.rs)
+
+For hosted HTTPS, open the admitted stream before calling
+`run_admitted_tor_h2`. Pass the exact destination as
+`TorH2Policy::authority` and supply HTTPS roots, trusted UTC as Unix seconds
+in `trusted_seconds`, and send, receive, and pending-poll limits. TLS
+verification uses the supplied UTC. The stream keeps the original monotonic
+deadline for transport I/O. HTTPS roots verify the application endpoint.
+The expected Tor responder identity comes from independently authenticated
+directory selection, with separate time and same-channel leaf evidence.
+[HTTP/2 policy](../../packages/libraries/http/src/tor_h2.rs) ·
+[Responder inputs](TOR_RESPONDER_CERTIFICATE_INPUTS.md)
+
+### Keep the request alive through retirement
+
+- Keep the destination's hostname storage and the `ConsumerSlot` alive
+  while the stream or its retirement handle borrows them. The application
+  owns its scheduling, scratch buffers, result validation and publication.
+  Keep any unsent bytes across pending writes. Consume only the count
+  returned by a successful read or write.
+- The allocator supplies a fresh `CircuitTransport` for the exact request.
+  After `poll_open` succeeds, use the same owner for I/O, cancellation and
+  drain. On failure, keep the handle for `poll_retire`. A slot can accept
+  another request after confirmed drain and fresh admission.
+- Move a completed application value and stream into `retire_with`, or
+  keep the retirement handle returned by the hosted HTTP/2 adapter.
+  `poll_complete` releases the value once after the owner confirms drain.
+  For a withdrawn result, use `discard_result` and keep polling the
+  drain-only handle. [Slot and reservation](../../packages/libraries/tor/src/consumer.rs) ·
+  [Public stream contract](../../packages/libraries/tor/src/lib.rs)
+
+The [socket-free echo example](../../packages/libraries/tor/examples/in_memory_client.rs)
+shows this sequence with `echo.example`, scripted ticks and a fixture
+owner. It opens one request, writes `ok`, reads through one-byte scratch,
+and stages the returned length. Its first `poll_complete` is
+`Ok(Poll::Pending)`. After the scripted drain acknowledgement the next
+poll is `Ok(Poll::Ready(Ok(2)))`, and delivery is `Delivered`.
+
+The signed [Tor-to-Git fixture](../../packages/tools/git/tests/socket-free-admitted-fetch.rs)
+exercises the hosted HTTP/2 boundary with an in-memory transport and
+disposable HTTPS trust material. It checks that pack validation completes
+while delivery is pending and the slot is reserved, and that polling
+confirmed drain releases the result and slot. Installed use still needs
+an authenticated Network and Launcher circuit owner and independently
+supplied trust inputs.
 
 ### Withdraw a completed response and re-admit
 
