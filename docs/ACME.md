@@ -412,13 +412,17 @@ certificate's actual lifetime, applies jittered exponential backoff and
 Retry-After, and exposes healthy, warning, critical, and expired states without
 assuming a 90-day profile.
 The manager owns a bounded catalog of sixteen independently scoped identities
-and now exposes a secret-free status iterator plus exact-identity lookup. Each
-status contains only the identity and policy generation, current public
-descriptor, renewal schedule, active lease, and staged replacement. This is the
-shared source for lifecycle status responses, CLI listing, authenticated health,
-and diagnostics; it cannot reveal signing capability IDs or mutate state.
-Status uses one versioned canonical bounded binary payload rather than
-frontend-specific reconstruction. It carries the exact typed DNS/IP identifier
+and exposes a read-only status iterator plus exact-identity lookup. The
+certificate-manager status API supplies the identity, policy generation, current
+public descriptor, renewal schedule, active lease, and staged replacement.
+The Compose worker's `mrml-acmed status` is a separate view of its authenticated
+local account, renewal schedule and revocation records. Its generation and
+deadline fields help operators follow
+[ordinary renewal](../deploy/compose/README.md#observe-ordinary-certificate-renewal).
+For lease or staged replacement information, use the certificate-manager payload.
+
+The certificate-manager API uses a versioned, bounded canonical binary payload.
+It carries the exact typed DNS/IP identifier
 set, advertised profile and directory generation, public chain/SPKI/key
 identities, validity, ARI/fallback schedule, expiry health, active lease, and
 staged replacement. The decoder rejects truncation, trailing bytes, unknown
@@ -443,6 +447,19 @@ the frontend's read buffers after use. The endpoint only locates the service:
 it is fixed to literal loopback and does not authorize the request. Mixed or
 partial offline/live routes fail closed. Neither form reports secret or
 signing-route identifiers.
+
+For read-only inventory of an existing, supplied certificate-manager snapshot:
+
+```text
+mrml cert status --snapshot ./identity-status.snapshot --output human
+```
+
+The human output shows `active generation`, `chain SHA-256` and `expires`
+(Unix seconds) for the active descriptor. A zero active generation and omitted
+expiry indicate an absent active descriptor. In structured output `expires`
+comes from the renewal schedule and defaults to zero when the schedule is absent.
+`status=PASS` confirms the status was read and rendered. Use the snapshot's
+capture time and source when comparing certificate generations.
 
 The coordinator currently requires the replacement's absolute expiration to
 exceed the active certificate's expiration. The executor, manager and durable

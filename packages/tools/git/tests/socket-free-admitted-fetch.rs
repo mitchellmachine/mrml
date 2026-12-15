@@ -8,7 +8,8 @@ use mrml_http::{
 use mrml_tls::{TlsError, TlsRecordStream, TlsServerConfig, TlsServerStream};
 use mrml_tor::wire::{RELAY_BODY_LEN, RelayMessage};
 use mrml_tor::{
-    CircuitTransport, Connect, ConsumerSlot, Destination, Error, ExitAddressFamily, Isolation,
+    CircuitTransport, Connect, ConsumerSlot, ConsumerSlotStatus, Destination, Error,
+    ExitAddressFamily, Isolation, RetirementStatus,
 };
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -472,6 +473,7 @@ fn run_observing_plan(
         .then(|| std::fs::read(ca.join("ca.der")).unwrap());
     let root = root.as_deref();
     let entered_http = Cell::new(false);
+    let pack_validated = Cell::new(false);
     let mut pending = run_admitted_tor_h2(
         stream,
         TorH2Policy {
@@ -496,6 +498,7 @@ fn run_observing_plan(
             assert_eq!(pack.0.len() as u64, bytes);
             assert_eq!(pack.0, fixture_pack(transcript));
             let objects = mrml_git_core::parse_pack_with_format(&pack.0, format).unwrap();
+            pack_validated.set(true);
             Ok::<_, mrml_git::HttpsRemoteError>(FetchResult { refs, objects, bytes, discarded: discarded.clone() })
         },
     );
@@ -537,7 +540,19 @@ fn run_observing_plan(
         println!("stale owner acknowledgement kept initial metadata unavailable");
         return;
     }
+    let successful_fetch = boundary.fetches() && matches!(decision, DrainDecision::Accept);
+    if successful_fetch {
+        assert!(pack_validated.get());
+        assert_eq!(pending.status(), RetirementStatus::Pending);
+        assert_eq!(slot.status(), ConsumerSlotStatus::Reserved);
+    }
     drain_decision.set(Some((decision, isolation)));
+    if successful_fetch {
+        // Offering the acknowledgement does not poll, join, or release the slot.
+        assert!(!peer_joined.get());
+        assert_eq!(pending.status(), RetirementStatus::Pending);
+        assert_eq!(slot.status(), ConsumerSlotStatus::Reserved);
+    }
     let completion_result = loop {
         match pending.poll_complete() {
             Ok(Poll::Pending) => {
@@ -564,6 +579,10 @@ fn run_observing_plan(
         unreachable!("the retirement loop returned a pending result");
     };
     assert!(!discarded.get());
+    if successful_fetch {
+        assert_eq!(pending.status(), RetirementStatus::Delivered);
+        assert_eq!(slot.status(), ConsumerSlotStatus::Available);
+    }
     let available = slot.connect::<Circuit<'_>>(request, |_| Err(Error::Transport));
     assert!(matches!(available, Err(Error::Transport)));
     let result = match (boundary, result) {

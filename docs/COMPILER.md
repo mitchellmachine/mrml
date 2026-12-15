@@ -99,6 +99,101 @@ stability justify adoption. Features with unclear dependencies or no MRML use
 are **DEFERRED** roadmap items even when they remain visible as upstream
 research.
 
+## Inspect one Rust source file
+
+With the `mrml-rustc` driver on `PATH`, use this argument order.
+
+```text
+mrml-rustc --inspect-source INPUT --target-os linux|windows --features [NAME ...]
+```
+
+| Input | Selection |
+| --- | --- |
+| `--target-os linux` or `--target-os windows` | Required. Selects the hosted x86-64 source target independently of the host OS. |
+| `--features [NAME ...]` | Required flag. Supplies up to 64 feature names. A bare `--features` explicitly enables none. Omitting the flag is an argument error. |
+
+`mrml build` and `mrml test` select workspace components. Their target
+defaults to the host family and `--feature-profile` defaults to `default`.
+Explicit Windows and Linux workspace targets require a matching host.
+Source inspection gets its target and features from its own arguments.
+It reads a single UTF-8 input with a 1 MiB limit and produces no compiled
+artifact. Keep the invocation with `parsed N active source items` to
+record the target and feature selection behind the count.
+
+### Compare targets and feature sets
+
+Save this as `example.rs`.
+
+```rust
+#[cfg(all(target_os = "linux", feature = "\x74race"))]
+fn tracing() {}
+
+fn always() {}
+```
+
+Run one of these commands from the directory containing `example.rs`.
+
+```text
+mrml-rustc --inspect-source example.rs --target-os linux --features trace
+mrml-rustc --inspect-source example.rs --target-os linux --features
+mrml-rustc --inspect-source example.rs --target-os windows --features trace
+```
+
+The expected counts are 2, 1, and 1, respectively. With Linux and `trace`,
+the cooked string decodes to `trace` and both functions are active. The
+other two selections leave only `always`.
+
+The parser API `Parser::parse_module_with_features` takes an explicit target
+layout and a caller-owned `SourceFeatures` set. Feature predicates, enabled
+module and external crate loading, and test artifact compilation remain
+outside the experimental artifact frontend. For one function guarded by each
+example below, `--target-os linux --features trace` gives these expected results.
+
+| Attribute | Result |
+| --- | --- |
+| `#[cfg(feature = "\x74race")]` | One active item. The cooked string decodes to `trace`. |
+| `#[cfg(feature = r"\x74race")]` | Zero active items. The raw string retains the backslash. |
+| `#[cfg(feature = b"trace")]` | `expected a Rust string literal after feature =` at `b"trace"`. |
+| `#[cfg(all(any(false, true) not(false)))]` | `expected a comma or closing parenthesis after the configuration predicate` at `not`. |
+
+### Inspect a file that declares a child module
+
+Save this as `src/lib.rs`.
+
+```rust
+#[cfg(target_os = "windows")]
+mod windows_only;
+
+fn available() {}
+```
+
+Place `pub fn child() {}` in `src/windows_only.rs`. From the parent of `src`,
+run the single-file inspector with an explicitly empty feature set.
+
+```text
+mrml-rustc --inspect-source src/lib.rs --target-os linux --features
+```
+
+Linux excludes `mod windows_only;`, so the expected output is
+`parsed 1 active source items`. With `--target-os windows`, the enabled
+declaration reaches a parse error at `mod`. The driver opens only `INPUT`
+in both cases. Pass `src/windows_only.rs` as `INPUT` to inspect the child
+separately. Enabled module and external crate loading remain outside source
+inspection.
+
+### Read diagnostic locations
+
+Source inspection displays parse errors with a source location as
+`path:line:column: message at bytes start..end`. The one-based line and
+column point to the start of the span. Lines advance at LF, so CRLF
+advances the line once. Columns count Unicode scalar values from the
+start of the line, with a tab counting as one.
+
+The byte range uses zero-based offsets in the original UTF-8 input. It
+includes the start and excludes the end. Both CRLF bytes count toward the
+offsets. A missing token at end of input can have an empty span at the
+input's byte length.
+
 ## Single-module imports
 
 The experimental source pipeline supports private `use name as alias;`,
@@ -659,26 +754,8 @@ The public hosted x86-64 frontend accepts `--target-os windows` for
 PE/COFF output and `--target-os linux` for ELF output. This selects
 `target_os`, `target_family`, and the named `windows` and `unix` predicates
 from the output target. The predicates require an explicit OS selection.
-Source inspection via `Parser::parse_module_with_features` accepts a target
-layout and a caller-owned `SourceFeatures` set of up to 64 enabled names.
-Configuration attributes match the value of a raw or cooked Rust string in
-`feature = "name"` against that set, including an explicitly empty set. Feature predicates remain outside the artifact
-frontend, as do enabled module and external crate loading and test artifact
-compilation. Use `mrml-rustc --inspect-source INPUT --target-os linux|windows
---features [NAME ...]` to parse a bounded source file and report the active
-item count. A bare `--features` explicitly selects an empty set. Inspection
-uses configuration attributes and produces no compiled artifact.
-
-Source inspection displays parse errors with a source location as
-`path:line:column: message at bytes start..end`. The one-based line
-and column point to the start of the span. Lines advance at LF, so CRLF
-advances the line once. Columns count Unicode scalar values from the start
-of the line, with a tab counting as one.
-The byte range uses zero-based offsets in the original UTF-8 input. It
-includes the start and excludes the end. Both CRLF bytes count toward the
-offsets.
-A missing token at end of input can have an empty span at the input's byte
-length.
+For parser-only source inspection, see
+[Inspect one Rust source file](#inspect-one-rust-source-file).
 
 Scalar module initializers and module-resolved array lengths accept
 unqualified `cfg!` with one supported predicate and an optional trailing

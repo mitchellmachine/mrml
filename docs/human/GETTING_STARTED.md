@@ -97,6 +97,18 @@ To inspect the configured workspace, run:
 ./target/debug/mrml doctor
 ```
 
+For a parser-only item count, save the example from
+[Inspect one Rust source file](../COMPILER.md#inspect-one-rust-source-file)
+as `example.rs`. With the `mrml-rustc` driver on `PATH`, select the target OS
+and supply `--features`, even when the feature set is empty.
+
+```text
+mrml-rustc --inspect-source example.rs --target-os linux --features
+```
+
+The driver reports the active item count for the named file without
+following child modules.
+
 ## 5. Run checks appropriate to your change
 
 Begin with the repository assurance check:

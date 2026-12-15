@@ -98,6 +98,31 @@ install -m 0600 .env.production.example .env.production
 ./status-acme.sh
 ```
 
+### Observe ordinary certificate renewal
+
+Use [`validate-acme.sh`](validate-acme.sh) for the deployment files and resolved
+Compose configuration. On the identified running deployment,
+[`status-acme.sh`](status-acme.sh) lists the services and runs `mrml-acmed status`
+in the worker. Record the observation time in UTC and compare reports from the
+same deployment, account and TLS identity.
+
+| Observation | Meaning |
+| --- | --- |
+| `account_phase=0` and `account_generation=0` | The worker found no local account record. |
+| `identity_generation=0`, `renew_at_unix=0` and `health=unavailable` | The worker found no local renewal schedule. A command error instead means the observation failed. Keep the reported error, including any read, authentication or policy failure. |
+| `account_phase=2` and a future `renew_at_unix` for the current generation | The local account record is active and the saved schedule is waiting. The deadline is in Unix seconds and can move after an ACME Renewal Information (ARI) refresh or retry backoff. |
+| The clock reaches `renew_at_unix` | The schedule is time-eligible. The worker considers a new order in its completed-order branch and only while `renewal_failures` is below the configured `order_retry_limit`. |
+| `event=renewal_failed` or `event=renewal_retry_limit` in the worker log | The first means the worker recorded an error while trying to create a replacement order. That error can occur before sending the request. The second means the retry limit blocked an attempt on that pass. |
+| A newer `identity_generation` with the same `account_generation` | The worker recorded a schedule for a newer active generation. To record completed renewal, tie the expected completed replacement order to the same account and confirm the authenticated Certd active descriptor matches the expected TLS identity, generation and chain. Compare against the known predecessor. |
+
+The worker status field `health` is the stored expiry assessment and can lag
+the current time. The Compose worker health check covers the local process,
+account, schedule and Certd peer. Certd's `lifecycle-health` can pass before a
+certificate is active. Issuer completion requires evidence from the deployed
+issuer and active certificate. Account rollover additionally requires the owner
+approval and exact same-account readback in the
+[certificate migration handoff](../../docs/ACME_CUTOVER.md).
+
 For an image-only upgrade or rollback, preload both images for the exact
 version, then run the corresponding command as root. Both services must become
 healthy before the new immutable version receipt is committed. Rollback changes
