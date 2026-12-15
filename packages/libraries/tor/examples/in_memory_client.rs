@@ -16,8 +16,8 @@ use core::{
 };
 use echo_exchange::EchoExchange;
 use mrml_tor::{
-    CircuitTransport, Connect, ConsumerSlot, Destination, Error, ExitAddressFamily, Isolation,
-    RetirementStatus,
+    CircuitTransport, Connect, ConsumerSlot, ConsumerSlotStatus, Destination, Error,
+    ExitAddressFamily, Isolation, RetirementStatus, StreamStatus,
     wire::{RELAY_BODY_LEN, RelayMessage, cell_feed::CellFeed, versions::Negotiated},
 };
 
@@ -66,6 +66,11 @@ pub fn run() {
     assert!(stream.observation().awaiting_connected);
     assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
 
+    // The active stream and its reservation are separate observations.
+    let opened = stream.observation();
+    assert_eq!(opened.status, StreamStatus::Open);
+    assert_eq!(slot.status(), ConsumerSlotStatus::Reserved);
+
     let mut exchange = EchoExchange::new(PAYLOAD);
     let mut scratch = [0; 1];
     // One write and two short reads. The second read completes the echo.
@@ -80,8 +85,13 @@ pub fn run() {
     let mut retiring = stream.retire_with(result);
     assert_eq!(retiring.poll_complete(), Ok(Poll::Pending));
     drained.set(true);
+    // The owner's signal is ready. Reading status leaves delivery and the
+    // reservation pending until the caller polls the retirement handle.
+    assert_eq!(retiring.status(), RetirementStatus::Pending);
+    assert_eq!(slot.status(), ConsumerSlotStatus::Reserved);
     assert_eq!(retiring.poll_complete(), Ok(Poll::Ready(Ok(2))));
     assert_eq!(retiring.status(), RetirementStatus::Delivered);
+    assert_eq!(slot.status(), ConsumerSlotStatus::Available);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,7 +192,7 @@ impl CircuitTransport for FixtureOwner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mrml_tor::{ConsumerSlotStatus, StreamObservation, StreamStatus, wire::MAX_RELAY_DATA};
+    use mrml_tor::{StreamObservation, wire::MAX_RELAY_DATA};
 
     #[test]
     fn small_echo_finishes_on_its_last_read() {
