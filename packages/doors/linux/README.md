@@ -87,6 +87,22 @@ borrows. Descriptor allocation, native duplication and revocation belong
 to the future runtime owner.
 [Linux dup and shared offsets](https://man7.org/linux/man-pages/man2/dup.2.html)
 
+## End a hosted alias borrow
+
+The [lifetime fixture](fixtures/input_alias_lifetime_hosted.rs) keeps one
+alias alive while another goes out of scope. The surviving alias reads
+the next byte from the shared cursor. After that entire description
+leaves scope, an independently opened description over the same bytes
+continues from its own position.
+
+The hosted example exercises Rust borrows. A future process-local
+descriptor owner would end a guest handle's binding on close and retain
+any other aliases of the same description. On ordinary process exit it
+would drain that process's bindings and report termination through its
+separate lifecycle path. The shared description's final release belongs
+to the resource owner after its last reference and outstanding use have
+ended. The typed termination status describes the exit or signal outcome.
+
 ## Observe an admitted input position
 
 The [position query](src/input.rs) returns a read-only snapshot of the
