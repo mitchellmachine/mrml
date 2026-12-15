@@ -6,6 +6,7 @@ pub enum GigaFsModelError {
     Directory(DirectoryError),
     StaleObject,
     StaleCursor,
+    InventoryBudgetExceeded,
 }
 
 impl From<DirectoryError> for GigaFsModelError {

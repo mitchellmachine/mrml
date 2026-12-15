@@ -4,6 +4,15 @@ use super::{
 use crate::{DirectoryEntry, StorageName, StorageObjectId, StorageObjectKind, VolumeId};
 use core::ops::ControlFlow;
 
+/// One directory's identity, current binding, and depth-inventory result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GigaFsLocatedInventory {
+    pub directory: StorageObjectId,
+    /// The volume root has no parent binding.
+    pub binding: Option<(StorageObjectId, StorageName)>,
+    pub inventory: GigaFsInventory,
+}
+
 /// Counts of child bindings at one relative depth in the synthetic namespace.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GigaFsDepthCounts {
@@ -515,6 +524,34 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         Ok(summary)
     }
 
+    /// Read inventory and current binding together under one immutable model borrow.
+    /// Retry a Needed result with the same directory ID. After a mutation,
+    /// each retry observes the current binding and recomputes the depth rows.
+    /// Refusals and short output leave the supplied rows untouched.
+    pub fn inventory_with_binding(
+        &self,
+        directory: StorageObjectId,
+        output: &mut [GigaFsDepthCounts],
+    ) -> Result<GigaFsLocatedInventory, GigaFsModelError> {
+        self.inventory_with_binding_and_budget(directory, D, output)
+    }
+
+    /// Reports the current directory binding and inventory under one model borrow.
+    /// The budget counts directory expansions, including the selected directory.
+    /// Binding lookup is separately bounded by the model's directory and entry
+    /// capacities. Exhaustion is an error; Needed reports only output capacity.
+    pub fn inventory_with_binding_and_budget(
+        &self,
+        directory: StorageObjectId,
+        max_directories: usize,
+        output: &mut [GigaFsDepthCounts],
+    ) -> Result<GigaFsLocatedInventory, GigaFsModelError> {
+        self.directory_index(directory)?;
+        let binding = self.locate_binding(directory)?.map(|(parent, name, _)| (parent, name));
+        let inventory = self.inventory_with_budget(directory, max_directories, output)?;
+        Ok(GigaFsLocatedInventory { directory, binding, inventory })
+    }
+
     /// Counts descendant bindings by depth, starting at one for direct children.
     /// The selected directory itself is excluded. A short buffer reports the
     /// required depth rows. Neither a short buffer nor an error changes output.
@@ -522,6 +559,22 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
     pub fn inventory(
         &self,
         directory: StorageObjectId,
+        output: &mut [GigaFsDepthCounts],
+    ) -> Result<GigaFsInventory, GigaFsModelError> {
+        self.inventory_with_budget(directory, D, output)
+    }
+
+    /// Counts depth rows with a limit on directory expansions, including the
+    /// starting directory. Each expansion scans at most N entry slots; child
+    /// directory lookup still checks at most D slots. The budget is independent
+    /// of output length and does not include initial directory validation.
+    ///
+    /// Exhaustion returns InventoryBudgetExceeded before writing any rows.
+    /// Needed is reported only after the walk completes.
+    pub fn inventory_with_budget(
+        &self,
+        directory: StorageObjectId,
+        max_directories: usize,
         output: &mut [GigaFsDepthCounts],
     ) -> Result<GigaFsInventory, GigaFsModelError> {
         let start = self.directory_index(directory)?;
@@ -535,6 +588,9 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         while scanned < queued {
             let level_end = queued;
             while scanned < level_end {
+                if scanned == max_directories {
+                    return Err(GigaFsModelError::InventoryBudgetExceeded);
+                }
                 let parent = self.directories[queue[scanned]]
                     .as_ref()
                     .ok_or(DirectoryError::InvalidState)?;
@@ -1363,7 +1419,7 @@ mod tests {
             .create(right, name("A"), StorageObjectKind::File)
             .unwrap();
         let composed = model
-            .create(left, name("├⌐"), StorageObjectKind::File)
+            .create(left, name("Γö£ΓîÉ"), StorageObjectKind::File)
             .unwrap();
         let decomposed = model
             .create(left, name("e\u{301}"), StorageObjectKind::File)
@@ -1371,7 +1427,7 @@ mod tests {
         assert_eq!(model.resolve(root, &[name("left"), name("A")]), Ok(upper));
         assert_eq!(model.lookup(left, name("a")), Ok(lower));
         assert_eq!(model.lookup(right, name("A")), Ok(other));
-        assert_eq!(model.lookup(left, name("├⌐")), Ok(composed));
+        assert_eq!(model.lookup(left, name("Γö£ΓîÉ")), Ok(composed));
         assert_eq!(model.lookup(left, name("e\u{301}")), Ok(decomposed));
         assert_ne!(composed, decomposed);
         assert_eq!(
@@ -1447,7 +1503,7 @@ mod tests {
             .create(root, name("empty"), StorageObjectKind::Directory)
             .unwrap();
         let last = model
-            .create(left, name("├⌐"), StorageObjectKind::File)
+            .create(left, name("Γö£ΓîÉ"), StorageObjectKind::File)
             .unwrap();
         let first = model
             .create(left, name("A"), StorageObjectKind::File)
@@ -1462,7 +1518,7 @@ mod tests {
 
         let mut whole = [sentinel; 3];
         assert_eq!(model.enumerate(left, &mut whole), Ok(2));
-        assert_eq!(whole, [(name("A"), first), (name("├⌐"), last), sentinel]);
+        assert_eq!(whole, [(name("A"), first), (name("Γö£ΓîÉ"), last), sentinel]);
         assert_eq!(model.enumerate(right, &mut whole[..2]), Ok(2));
         assert_eq!(whole[0], (name("A"), other));
         assert_eq!(model.enumerate(left, &mut whole), Ok(2));
@@ -1498,7 +1554,7 @@ mod tests {
             Ok((1, None))
         );
         assert_eq!(page, whole[1..2]);
-        model.rename(left, name("├⌐"), last, name("B")).unwrap();
+        model.rename(left, name("Γö£ΓîÉ"), last, name("B")).unwrap();
         page.fill(sentinel);
         assert_eq!(
             model.enumerate_page(left, Some(cursor), &mut page),
@@ -1518,13 +1574,13 @@ mod tests {
             }),
             Ok(ControlFlow::Continue(()))
         );
-        let last = model.create(root, name("é"), file).unwrap();
+        let last = model.create(root, name("├⌐"), file).unwrap();
         let first = model.create(root, name("A"), file).unwrap();
         let middle = model.create(root, name("z"), file).unwrap();
         let expected = [
             (1, root, name("A"), first, file),
             (1, root, name("z"), middle, file),
-            (1, root, name("é"), last, file),
+            (1, root, name("├⌐"), last, file),
         ];
         let mut rows = expected.into_iter();
         assert_eq!(
@@ -1932,7 +1988,7 @@ mod tests {
             .create(root, name("third"), StorageObjectKind::Directory)
             .unwrap();
         let moved = model
-            .create(src, name("├⌐"), StorageObjectKind::File)
+            .create(src, name("Γö£ΓîÉ"), StorageObjectKind::File)
             .unwrap();
         let stays = model
             .create(src, name("a"), StorageObjectKind::File)
@@ -1978,10 +2034,10 @@ mod tests {
                 "m",
                 DirectoryError::NotFound.into(),
             ),
-            (src, "├⌐", stays, dst, "m", GigaFsModelError::StaleObject),
+            (src, "Γö£ΓîÉ", stays, dst, "m", GigaFsModelError::StaleObject),
             (
                 src,
-                "├⌐",
+                "Γö£ΓîÉ",
                 foreign,
                 dst,
                 "m",
@@ -1989,7 +2045,7 @@ mod tests {
             ),
             (
                 src,
-                "├⌐",
+                "Γö£ΓîÉ",
                 moved,
                 foreign,
                 "m",
@@ -1997,7 +2053,7 @@ mod tests {
             ),
             (
                 src,
-                "├⌐",
+                "Γö£ΓîÉ",
                 moved,
                 dst,
                 "A",
@@ -2013,7 +2069,7 @@ mod tests {
             ),
             (
                 src,
-                "├⌐",
+                "Γö£ΓîÉ",
                 moved,
                 src,
                 "m",
@@ -2027,7 +2083,7 @@ mod tests {
         }
         let mut whole = [sentinel; 3];
         assert_eq!(model.enumerate(src, &mut whole), Ok(2));
-        assert_eq!(whole, [(name("a"), stays), (name("├⌐"), moved), sentinel]);
+        assert_eq!(whole, [(name("a"), stays), (name("Γö£ΓîÉ"), moved), sentinel]);
         assert_eq!(model.enumerate(dst, &mut whole), Ok(2));
         assert_eq!(whole[..2], [(name("A"), first), (name("z"), last)]);
         for (parent, cursor, expected) in [
@@ -2047,10 +2103,10 @@ mod tests {
         let generation = model.directory(dst).unwrap().generation();
         model.directories[dst_index].as_mut().unwrap().generation = u64::MAX;
         assert_eq!(
-            model.move_empty_file(src, name("├⌐"), moved, dst, name("m")),
+            model.move_empty_file(src, name("Γö£ΓîÉ"), moved, dst, name("m")),
             Err(DirectoryError::GenerationExhausted.into())
         );
-        assert_eq!(model.lookup(src, name("├⌐")), Ok(moved));
+        assert_eq!(model.lookup(src, name("Γö£ΓîÉ")), Ok(moved));
         assert_eq!(
             model.lookup(dst, name("m")),
             Err(DirectoryError::NotFound.into())
@@ -2058,10 +2114,10 @@ mod tests {
         model.directories[dst_index].as_mut().unwrap().generation = generation;
 
         model
-            .move_empty_file(src, name("├⌐"), moved, dst, name("m"))
+            .move_empty_file(src, name("Γö£ΓîÉ"), moved, dst, name("m"))
             .unwrap();
         assert_eq!(
-            model.lookup(src, name("├⌐")),
+            model.lookup(src, name("Γö£ΓîÉ")),
             Err(DirectoryError::NotFound.into())
         );
         assert_eq!(model.enumerate(src, &mut page), Ok(1));

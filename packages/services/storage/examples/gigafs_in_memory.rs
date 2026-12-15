@@ -164,7 +164,102 @@ fn refresh_multiple_selections() -> Result<(), GigaFsModelError> {
     Ok(())
 }
 
+
+fn inspect_synthetic_image() {
+    use mrml_storage::{
+        GigaFsImageReadError, GigaFsImageView, MetadataPointer, SUPERBLOCK_BYTES, Superblock,
+        VOLUME_HEADER_BYTES, VolumeHeader,
+    };
+
+    const BLOCK: usize = 4096;
+    let volume = VolumeId::new([42; 16]).unwrap();
+    let header = VolumeHeader::new(volume, BLOCK as u32, 4, 1, 3).unwrap();
+    let root = StorageObjectId::new(volume, 1).unwrap();
+    let metadata = MetadataPointer::new(2, 1).unwrap();
+    let record = Superblock::new(header, 1, 0, root, metadata, metadata).unwrap();
+    let mut header_bytes = [0; VOLUME_HEADER_BYTES];
+    let mut record_bytes = [0; SUPERBLOCK_BYTES];
+    header.encode(&mut header_bytes);
+    record.encode(&mut record_bytes);
+
+    let mut image = [0; BLOCK * 4];
+    image[..header_bytes.len()].copy_from_slice(&header_bytes);
+    image[3 * BLOCK..3 * BLOCK + record_bytes.len()].copy_from_slice(&record_bytes);
+    assert!(matches!(
+        GigaFsImageView::new(&image[..image.len() - 1]),
+        Err(GigaFsImageReadError::InvalidExtent)
+    ));
+
+    let view = GigaFsImageView::new(&image).unwrap();
+    let mut output = [0x5a; BLOCK];
+    assert_eq!(
+        view.read_block_exact(3, &mut output[..BLOCK - 1]),
+        Err(GigaFsImageReadError::WrongBufferLength)
+    );
+    assert_eq!(
+        view.read_block_exact(4, &mut output),
+        Err(GigaFsImageReadError::BlockOutOfRange)
+    );
+    assert_eq!(output, [0x5a; BLOCK]);
+    view.read_block_exact(3, &mut output).unwrap();
+    assert_eq!(&output[..record_bytes.len()], &record_bytes);
+    assert_eq!(view.inspect_superblock(true), Ok(record));
+}
+
+fn report_synthetic_superblocks() {
+    use mrml_storage::{
+        GigaFsImageReadError, GigaFsImageView, MetadataError, MetadataPointer, SUPERBLOCK_BYTES,
+        Superblock, VOLUME_HEADER_BYTES, VolumeHeader,
+    };
+
+    const BLOCK: usize = 4096;
+    let volume = VolumeId::new([42; 16]).unwrap();
+    let header = VolumeHeader::new(volume, BLOCK as u32, 5, 1, 4).unwrap();
+    let root = StorageObjectId::new(volume, 1).unwrap();
+    let root_metadata = MetadataPointer::new(2, 1).unwrap();
+    let allocation_metadata = MetadataPointer::new(3, 1).unwrap();
+    let primary = Superblock::new(header, 3, 2, root, root_metadata, allocation_metadata).unwrap();
+    let secondary = Superblock::new(header, 2, 1, root, root_metadata, allocation_metadata).unwrap();
+
+    let mut image = [0; BLOCK * 5];
+    let mut header_bytes = [0; VOLUME_HEADER_BYTES];
+    let mut primary_bytes = [0; SUPERBLOCK_BYTES];
+    let mut secondary_bytes = [0; SUPERBLOCK_BYTES];
+    header.encode(&mut header_bytes);
+    primary.encode(&mut primary_bytes);
+    secondary.encode(&mut secondary_bytes);
+    image[..VOLUME_HEADER_BYTES].copy_from_slice(&header_bytes);
+    image[BLOCK..BLOCK + SUPERBLOCK_BYTES].copy_from_slice(&primary_bytes);
+    image[4 * BLOCK..4 * BLOCK + SUPERBLOCK_BYTES].copy_from_slice(&secondary_bytes);
+
+    let report = GigaFsImageView::new(&image).unwrap().inspect_superblocks();
+    assert_eq!(report.primary, Ok(primary));
+    assert_eq!(report.secondary, Ok(secondary));
+
+    // The existing decoder checks the record version before checking its digest.
+    image[BLOCK + 8..BLOCK + 10].copy_from_slice(&u16::MAX.to_le_bytes());
+    let view = GigaFsImageView::new(&image).unwrap();
+    let report = view.inspect_superblocks();
+    assert_eq!(
+        report.primary,
+        Err(GigaFsImageReadError::Metadata(MetadataError::UnsupportedVersion))
+    );
+    assert_eq!(report.secondary, Ok(secondary));
+
+    let mut output = [0x5a; BLOCK];
+    assert_eq!(
+        view.read_block_exact(4, &mut output[..BLOCK - 1]),
+        Err(GigaFsImageReadError::WrongBufferLength)
+    );
+    assert_eq!(output, [0x5a; BLOCK]);
+    view.read_block_exact(4, &mut output).unwrap();
+    assert_eq!(&output[..SUPERBLOCK_BYTES], &secondary_bytes);
+    assert!(output[SUPERBLOCK_BYTES..].iter().all(|&byte| byte == 0));
+}
+
 fn main() {
+    inspect_synthetic_image();
+    report_synthetic_superblocks();
     let volume = VolumeId::new([42; 16]).expect("a synthetic volume ID");
     let mut namespace = GigaFsNestedModel::<3, 2>::new(volume).expect("room for the root");
     let root = namespace.root();
@@ -261,6 +356,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_view_reads_exact_final_block_and_inspects_superblock() {
+        inspect_synthetic_image();
+    }
+
+    #[test]
+    fn image_view_reports_both_superblocks_independently() {
+        report_synthetic_superblocks();
+    }
 
     type NameMatch = (StorageObjectId, StorageObjectId, StorageObjectKind);
 
@@ -533,6 +638,173 @@ mod tests {
 
         model.locate_bindings_in_view(view, &[renamed, view, renamed], &mut output).unwrap();
         assert_eq!(output, [Some((left, name("Alpha"), file)), None, Some((left, name("Alpha"), file))]);
+    }
+
+    #[test]
+    fn external_inventory_retry_reports_current_parent_for_same_directory() {
+        let mut model = GigaFsNestedModel::<4, 3>::new(VolumeId::new([150; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let kind = StorageObjectKind::Directory;
+        let from = model.create(root, name("from"), kind).unwrap();
+        let to = model.create(root, name("to"), kind).unwrap();
+        let child = model.create(from, name("before"), kind).unwrap();
+        model.create(child, name("leaf"), StorageObjectKind::File).unwrap();
+        let initial = model.inventory_with_binding(child, &mut []).unwrap();
+        assert_eq!(initial.directory, child);
+        assert_eq!(initial.binding, Some((from, name("before"))));
+        assert_eq!(initial.inventory, GigaFsInventory::Needed(1));
+
+        model.move_directory(from, name("before"), child, to, name("after")).unwrap();
+        let mut rows = [GigaFsDepthCounts::default(); 1];
+        let retry = model.inventory_with_binding(child, &mut rows).unwrap();
+        assert_eq!(retry.directory, child);
+        assert_eq!(retry.binding, Some((to, name("after"))));
+        assert_eq!(retry.inventory, GigaFsInventory::Written(1));
+        assert_eq!(rows, [GigaFsDepthCounts { directories: 0, files: 1 }]);
+        assert_eq!(model.inventory_with_binding(root, &mut []).unwrap().binding, None);
+    }
+
+    #[test]
+    fn typed_page_inside_moved_directory_keeps_its_position() {
+        let mut model = GigaFsNestedModel::<4, 3>::new(VolumeId::new([149; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let source = model.create(root, name("source"), directory).unwrap();
+        let target = model.create(root, name("target"), directory).unwrap();
+        let moved = model.create(source, name("branch"), directory).unwrap();
+        model.create(source, name("sibling"), file).unwrap();
+        model.create(target, name("a"), file).unwrap();
+        model.create(target, name("z"), file).unwrap();
+        let first = model.create(moved, name("A"), file).unwrap();
+        let last = model.create(moved, name("Γö£ΓîÉ"), file).unwrap();
+        let sentinel = (name("unused"), root, directory);
+        let mut page = [sentinel];
+        let source_cursor = model.enumerate_page_typed(source, None, &mut page).unwrap().1.unwrap();
+        let target_cursor = model.enumerate_page_typed(target, None, &mut page).unwrap().1.unwrap();
+        let (written, child_cursor) = model.enumerate_page_typed(moved, None, &mut page).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(page, [(name("A"), first, file)]);
+        let child_cursor = child_cursor.unwrap();
+
+        model.move_directory(source, name("branch"), moved, target, name("moved")).unwrap();
+        assert_eq!(model.lookup(target, name("moved")), Ok(moved));
+
+        for (parent, cursor) in [(source, source_cursor), (target, target_cursor)] {
+            page = [sentinel];
+            assert_eq!(
+                model.enumerate_page_typed(parent, Some(cursor), &mut page),
+                Err(GigaFsModelError::StaleCursor)
+            );
+            assert_eq!(page, [sentinel]);
+        }
+        assert_eq!(model.enumerate_page_typed(moved, Some(child_cursor), &mut page), Ok((1, None)));
+        assert_eq!(page, [(name("Γö£ΓîÉ"), last, file)]);
+    }
+
+    #[test]
+    fn external_move_retains_interior_page_across_inventory_retry() {
+        let mut model = GigaFsNestedModel::<4, 3>::new(VolumeId::new([151; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let source = model.create(root, name("source"), directory).unwrap();
+        let target = model.create(root, name("target"), directory).unwrap();
+        let selected = model.create(source, name("branch"), directory).unwrap();
+        model.create(source, name("sibling"), file).unwrap();
+        let first = model.create(selected, name("alpha"), file).unwrap();
+        let second = model.create(selected, name("omega"), file).unwrap();
+
+        let root_read = model.inventory_with_binding(root, &mut []).unwrap();
+        assert_eq!((root_read.directory, root_read.binding), (root, None));
+        let read = model.inventory_with_binding(selected, &mut []).unwrap();
+        assert_eq!(read.binding, Some((source, name("branch"))));
+        assert_eq!(read.inventory, GigaFsInventory::Needed(1));
+
+        let sentinel = (name("unused"), root, directory);
+        let mut page = [sentinel];
+        let parent_cursor = model.enumerate_page_typed(source, None, &mut page).unwrap().1.unwrap();
+        let (written, interior_cursor) = model.enumerate_page_typed(selected, None, &mut page).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(page, [(name("alpha"), first, file)]);
+        let interior_cursor = interior_cursor.unwrap();
+
+        model.move_directory(source, name("branch"), selected, target, name("moved")).unwrap();
+        let mut rows = [GigaFsDepthCounts::default(); 1];
+        let retry = model.inventory_with_binding(read.directory, &mut rows).unwrap();
+        assert_eq!(retry.directory, selected);
+        assert_eq!(retry.binding, Some((target, name("moved"))));
+        assert_eq!(retry.inventory, GigaFsInventory::Written(1));
+        assert_eq!(rows, [GigaFsDepthCounts { directories: 0, files: 2 }]);
+
+        page = [sentinel];
+        assert_eq!(model.enumerate_page_typed(source, Some(parent_cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor));
+        assert_eq!(page, [sentinel]);
+        assert_eq!(model.enumerate_page_typed(selected, Some(interior_cursor), &mut page), Ok((1, None)));
+        assert_eq!(page, [(name("omega"), second, file)]);
+    }
+
+    #[test]
+    fn inventory_walk_budget_is_independent_of_row_capacity() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([152; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let child = model.create(root, name("branch"), directory).unwrap();
+        model.create(child, name("leaf"), StorageObjectKind::File).unwrap();
+        let sentinel = GigaFsDepthCounts { directories: 9, files: 9 };
+        let mut rows = [sentinel; 3];
+
+        for budget in [0, 1] {
+            assert_eq!(
+                model.inventory_with_budget(root, budget, &mut rows),
+                Err(GigaFsModelError::InventoryBudgetExceeded)
+            );
+            assert_eq!(rows, [sentinel; 3]);
+        }
+        assert_eq!(model.inventory_with_budget(root, 2, &mut rows[..1]), Ok(GigaFsInventory::Needed(2)));
+        assert_eq!(rows, [sentinel; 3]);
+        assert_eq!(model.inventory_with_budget(root, 2, &mut rows), Ok(GigaFsInventory::Written(2)));
+        assert_eq!(rows, [
+            GigaFsDepthCounts { directories: 1, files: 0 },
+            GigaFsDepthCounts { directories: 0, files: 1 },
+            sentinel,
+        ]);
+        let mut original = [sentinel; 3];
+        assert_eq!(model.inventory(root, &mut original), Ok(GigaFsInventory::Written(2)));
+        assert_eq!(original, rows);
+    }
+
+    #[test]
+    fn external_binding_budget_retry_after_move() {
+        let mut model = GigaFsNestedModel::<4, 2>::new(VolumeId::new([153; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let source = model.create(root, name("source"), directory).unwrap();
+        let target = model.create(root, name("target"), directory).unwrap();
+        let child = model.create(source, name("child"), directory).unwrap();
+        model.create(child, name("leaf"), StorageObjectKind::File).unwrap();
+
+        let probe = model.inventory_with_binding_and_budget(child, 1, &mut []).unwrap();
+        assert_eq!(probe.inventory, GigaFsInventory::Needed(1));
+        assert_eq!(probe.binding, Some((source, name("child"))));
+        model.move_directory(source, name("child"), child, target, name("moved")).unwrap();
+
+        let sentinel = GigaFsDepthCounts { directories: 9, files: 9 };
+        let mut rows = [sentinel];
+        assert_eq!(
+            model.inventory_with_binding_and_budget(probe.directory, 0, &mut rows),
+            Err(GigaFsModelError::InventoryBudgetExceeded)
+        );
+        assert_eq!(rows, [sentinel]);
+        let retry = model.inventory_with_binding_and_budget(probe.directory, 1, &mut rows).unwrap();
+        assert_eq!(retry.directory, child);
+        assert_eq!(retry.binding, Some((target, name("moved"))));
+        assert_eq!(retry.inventory, GigaFsInventory::Written(1));
+        assert_eq!(rows, [GigaFsDepthCounts { directories: 0, files: 1 }]);
+        let mut original = [sentinel];
+        assert_eq!(model.inventory(child, &mut original), Ok(GigaFsInventory::Written(1)));
+        assert_eq!(original, rows);
     }
 
     #[test]

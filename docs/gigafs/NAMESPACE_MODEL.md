@@ -358,7 +358,7 @@ distinguishable in keyboard navigation, text output, or speech.
 For example, an already selected synthetic view can contain a file named
 `Draft` under `Inbox` and another named `Draft` under `Archive`. A
 subtree search can return both. An adapter can show or announce
-ΓÇ£Draft, file in InboxΓÇ¥ and ΓÇ£Draft, file in ArchiveΓÇ¥ using context from the
+╬ô├▓┬╝Γö£Γöñ╬ô├╢┬úΓö£┬║╬ô├╢┬╝Γö£ΓòæDraft, file in Inbox╬ô├▓┬╝Γö£Γöñ╬ô├╢┬úΓö£┬║╬ô├╢┬╝Γö£├ª and ╬ô├▓┬╝Γö£Γöñ╬ô├╢┬úΓö£┬║╬ô├╢┬╝Γö£ΓòæDraft, file in Archive╬ô├▓┬╝Γö£Γöñ╬ô├╢┬úΓö£┬║╬ô├╢┬╝Γö£├ª using context from the
 displayed view. Each row carries its own stable ID. If the Inbox row had
 focus, a refresh may restore focus only to that ID on a current displayed
 row. If only the Archive row is displayed, keep focus on an existing
@@ -676,3 +676,74 @@ exercise empty, exact-fit and short-buffer cases at that boundary and
 verify unchanged output on refusal. Use the existing inventory tests
 for depth and identity semantics. A future EFI compile check can prove
 only linkage of the read-only consumer, with no device or firmware calls.
+
+### Retry inventory by stable directory ID
+
+Call `inventory_with_binding(directory, rows)` when a consumer needs the
+current native binding and depth counts together. The result carries the
+same stable directory ID, its current parent and native name, and the
+existing `Needed` or `Written` inventory outcome. The volume root has no
+parent binding. Retry a short result with the same stable ID and enough rows.
+If the directory moved between calls, the retry reports its new binding
+and recomputes the current rows. It does not resume an inventory snapshot.
+
+The external `gigafs_in_memory` example demonstrates this retry after a
+synthetic cross-parent move. Names are native model names. Guest paths and
+accessible labels remain caller presentation concerns. This model query
+does not change typed listing continuations or supply a platform grant.
+Windows and Debian hosted checks cover this API. Gigakernel and EFI remain
+design targets.
+
+### Continuing inside a moved directory
+
+A cross-parent directory move invalidates the source and destination parents'
+continuations. A typed page walk inside the moved directory can continue
+using that directory's stable ID and prior continuation while its children
+remain unchanged. The directory's new parent and name do not change its
+child order. This applies to an already-selected in-memory directory. A
+caller resolving a view again must use its own current view selection.
+
+The hosted test `typed_page_inside_moved_directory_keeps_its_position`
+checks both parent refusals and the resumed child row. Its names are
+synthetic native names. The test uses no guest path or display label as
+lookup identity.
+
+In the external combined workflow, obtain the required inventory row count and
+retain the typed continuation for the selected directory. After moving the
+directory, retry inventory by ID to obtain its new binding. Resume the interior
+page with the same directory ID. A continuation for the old parent's changed
+listing is stale and leaves the caller's page buffer untouched.
+
+### Budgeting an inventory walk
+
+Use `inventory_with_budget(directory, max_directories, rows)` to bound
+directory expansions independently of depth-row capacity. The starting
+directory counts as one expansion, even when it has no children. Initial
+directory validation is separate. Each expanded directory scans at most
+the configured entry capacity, and each child-directory lookup still
+checks at most the configured directory capacity. Scratch retains the
+model's fixed directory-sized arrays.
+
+If the walk needs another expansion after the budget is exhausted, it
+returns `InventoryBudgetExceeded` and leaves every row untouched.
+`Needed` means the walk completed and the output slice was too short.
+An exact budget can complete the walk, and success preserves the output
+tail. The original `inventory` call allows the full configured directory
+capacity. The hosted example demonstrates refusal, retry, and parity with
+that original call.
+
+### Retrying a budgeted inventory with its current binding
+
+Use `inventory_with_binding_and_budget` when the caller needs both the
+current native parent binding and a limit on subtree directory expansions.
+One immutable model borrow covers the result. Binding lookup has its own
+fixed model bound of D directory slots and D times N entry slots. It is
+separate from the subtree expansion limit.
+
+The external example probes with a small row buffer, retains the stable
+directory ID, moves the directory, and retries. A zero expansion budget
+returns `InventoryBudgetExceeded` and never reports `Needed`. After the caller
+supplies sufficient budget and rows, the same ID reports its current parent
+and current counts. Native names, guest path translation, and display labels
+remain separate. Hosted no-default-feature Windows and Linux are the
+developer test targets. Gigakernel and EFI remain unverified design targets.

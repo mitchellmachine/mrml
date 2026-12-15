@@ -12,7 +12,7 @@ mod gigafs_model;
 mod gigafs_nested;
 #[cfg(test)]
 mod gigafs_lifecycle_tests;
-pub use gigafs_nested::{GigaFsChildSummary, GigaFsDepthCounts, GigaFsInventory, GigaFsNestedModel};
+pub use gigafs_nested::{GigaFsChildSummary, GigaFsDepthCounts, GigaFsInventory, GigaFsLocatedInventory, GigaFsNestedModel};
 pub use gigafs_model::{GigaFsModel, GigaFsModelError, GigaFsPageCursor};
 
 pub const DIRECTORY_IMAGE_HEADER_BYTES: usize = 96;
@@ -2625,7 +2625,7 @@ mod tests {
             )
             .unwrap();
         let entries = [
-            DirectoryEntry::new(name("é"), object(2), StorageObjectKind::Directory, 1).unwrap(),
+            DirectoryEntry::new(name("├⌐"), object(2), StorageObjectKind::Directory, 1).unwrap(),
             DirectoryEntry::new(name("z"), object(3), StorageObjectKind::File, 1).unwrap(),
         ];
         let directory = DirectoryState::<2>::new(object(1), 1, &entries).unwrap();
@@ -2662,7 +2662,7 @@ mod tests {
             directory.enumerate_page_typed(&authority, enumerate, principal(), cursor, &mut rows),
             Ok((1, None))
         );
-        assert_eq!(rows, [(name("é"), object(2), StorageObjectKind::Directory), sentinel]);
+        assert_eq!(rows, [(name("├⌐"), object(2), StorageObjectKind::Directory), sentinel]);
     }
 
     #[test]

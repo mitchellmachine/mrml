@@ -110,7 +110,7 @@ pub use directory::{
     DirectoryMoveSuccessorPlan, DirectoryMutationProof, DirectoryMutationSuccessorPlan,
     DirectoryState, DirectorySuccessorBackend, DirectorySuccessorClosure, DirectorySuccessorError,
     DirectorySuccessorLayout, DirectoryUpdateError, DirectoryWriteBackend,
-    GigaFsChildSummary, GigaFsDepthCounts, GigaFsInventory, GigaFsModel, GigaFsModelError,
+    GigaFsChildSummary, GigaFsDepthCounts, GigaFsInventory, GigaFsLocatedInventory, GigaFsModel, GigaFsModelError,
     GigaFsNestedModel, GigaFsPageCursor, PreparedDirectoryMovePlan, PreparedDirectoryUpdate,
     PreparedInitialDirectory,
     StorageObjectAllocator, prepare_initial_directory, prove_directory_move_ancestry,
@@ -185,7 +185,8 @@ pub use filesystem_provider_launch::{
 };
 pub use format::{
     DIRECTORY_ENTRY_BYTES, DIRECTORY_METADATA_BYTES, DirectoryEntry, DirectoryMetadata,
-    FILE_METADATA_BYTES, FileMetadata, MAX_METADATA_BLOCKS, MAX_STORAGE_NAME_BYTES, MetadataError,
+    FILE_METADATA_BYTES, FileMetadata, GigaFsImageReadError, GigaFsImageView,
+    GigaFsSuperblockReport, MAX_METADATA_BLOCKS, MAX_STORAGE_NAME_BYTES, MetadataError,
     MetadataPointer, SUPERBLOCK_BYTES, StorageName, Superblock, VOLUME_HEADER_BYTES, VolumeHeader,
 };
 pub use identity::{StorageIdentityError, StorageObjectId, VolumeId};

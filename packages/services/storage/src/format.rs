@@ -257,6 +257,96 @@ impl VolumeHeader {
     }
 }
 
+
+/// A read-only view of a complete, caller-supplied GigaFS image in memory.
+pub struct GigaFsImageView<'a> {
+    image: &'a [u8],
+    header: VolumeHeader,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GigaFsImageReadError {
+    Metadata(MetadataError),
+    InvalidExtent,
+    WrongBufferLength,
+    BlockOutOfRange,
+}
+
+/// Inspection outcomes in the header's primary and secondary slot order.
+/// Each outcome describes its own record and carries no activation decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GigaFsSuperblockReport {
+    pub primary: Result<Superblock, GigaFsImageReadError>,
+    pub secondary: Result<Superblock, GigaFsImageReadError>,
+}
+
+impl<'a> GigaFsImageView<'a> {
+    /// Decode the existing header at byte zero and require its declared extent
+    /// to match the supplied slice exactly.
+    pub fn new(image: &'a [u8]) -> Result<Self, GigaFsImageReadError> {
+        let prefix = image
+            .get(..VOLUME_HEADER_BYTES)
+            .ok_or(GigaFsImageReadError::Metadata(MetadataError::Truncated))?;
+        let header = VolumeHeader::decode(prefix).map_err(GigaFsImageReadError::Metadata)?;
+        let extent = header
+            .block_count()
+            .checked_mul(u64::from(header.block_size()))
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        if extent != Some(image.len()) {
+            return Err(GigaFsImageReadError::InvalidExtent);
+        }
+        Ok(Self { image, header })
+    }
+
+    pub const fn header(&self) -> VolumeHeader {
+        self.header
+    }
+
+    /// Copy exactly one block. Any refusal leaves the output unchanged.
+    pub fn read_block_exact(
+        &self,
+        block: u64,
+        output: &mut [u8],
+    ) -> Result<(), GigaFsImageReadError> {
+        if output.len() != self.header.block_size() as usize {
+            return Err(GigaFsImageReadError::WrongBufferLength);
+        }
+        output.copy_from_slice(self.block_bytes(block)?);
+        Ok(())
+    }
+
+    /// Decode one declared superblock record. The caller chooses which copy
+    /// to inspect. This does not select an active generation or recover a volume.
+    pub fn inspect_superblock(&self, secondary: bool) -> Result<Superblock, GigaFsImageReadError> {
+        let block = if secondary {
+            self.header.secondary_superblock()
+        } else {
+            self.header.primary_superblock()
+        };
+        let bytes = self.block_bytes(block)?;
+        Superblock::decode(&bytes[..SUPERBLOCK_BYTES], self.header)
+            .map_err(GigaFsImageReadError::Metadata)
+    }
+
+    /// Inspect both declared copies independently, without choosing a generation.
+    pub fn inspect_superblocks(&self) -> GigaFsSuperblockReport {
+        GigaFsSuperblockReport {
+            primary: self.inspect_superblock(false),
+            secondary: self.inspect_superblock(true),
+        }
+    }
+
+    fn block_bytes(&self, block: u64) -> Result<&[u8], GigaFsImageReadError> {
+        if block >= self.header.block_count() {
+            return Err(GigaFsImageReadError::BlockOutOfRange);
+        }
+        // Construction proved the entire extent fits usize.
+        let size = self.header.block_size() as usize;
+        let start = block as usize * size;
+        Ok(&self.image[start..start + size])
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Superblock {
     volume: VolumeId,

@@ -150,3 +150,21 @@ Receipt consumption by itself cannot establish that ordering.
    Revalidate current policy, retire old handles and issue fresh bindings.
    Require separately authorized preview and validation for repair or
    restore. Operational rollback cannot lower committed security floors.
+
+
+## Inspecting a borrowed image
+
+`GigaFsImageView` accepts an immutable in-memory slice with a canonical volume
+header at byte zero. The declared block count times block size must equal the
+slice length. A caller supplies one exact block-sized output slice.
+A wrong-sized output or out-of-range block leaves it untouched. The existing
+superblock decoder can inspect either copy. Use `inspect_superblocks()` to get
+independent primary and secondary results in the header's declared slot order.
+A valid result remains available when the other copy has an unsupported version.
+The report leaves generation selection to the caller and conveys inspection
+results only. It grants no activation, mount, or write authority.
+
+The [hosted in-memory example](../../packages/services/storage/examples/gigafs_in_memory.rs)
+builds a synthetic image and reads its final block. The view borrows memory
+without allocating or issuing I/O. Gigakernel and EFI require separate target
+and owner integration evidence.
