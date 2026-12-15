@@ -628,6 +628,8 @@ fn help() {
         "[-C PATH] rev-parse --is-inside-work-tree --show-prefix (either order)",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --show-toplevel",
         "[-C PATH] rev-parse --show-toplevel --show-prefix (either order)",
+        "-C ABSOLUTE -C SUBDIRECTORY rev-parse --show-toplevel --show-prefix (either order)",
+        "  One empty -C is also accepted before or after an absolute -C for this pair.",
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
         "[-C PATH] rev-parse --is-bare-repository --is-inside-work-tree (either order, worktrees only)",
         "[-C PATH] rev-parse --show-object-format[=storage|input|output]",
@@ -4684,9 +4686,57 @@ fn dispatch(cli: &Cli) -> Result<()> {
     }
 }
 
+fn chained_worktree_location(arguments: &[Text]) -> Result<Option<Text>> {
+    let [_, first_switch, root, second_switch, child, command, first, second] = arguments else {
+        return Ok(None);
+    };
+    if first_switch != "-C" || second_switch != "-C" || command != "rev-parse"
+        || !matches!(
+            (first.as_str(), second.as_str()),
+            ("--show-toplevel", "--show-prefix") | ("--show-prefix", "--show-toplevel")
+        )
+    {
+        return Ok(None);
+    }
+
+    let (directory, relative) = if root.is_empty() {
+        (child.as_str(), "")
+    } else {
+        (root.as_str(), child.as_str())
+    };
+    let windows_drive = !cfg!(windows)
+        || (directory.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && directory.as_bytes().get(1) == Some(&b':'));
+    if !windows_drive || !mrml_runtime::path_is_absolute(directory)
+        || directory.chars().any(char::is_control)
+        || relative.contains(['\\', ':']) || relative.chars().any(char::is_control)
+        || (!relative.is_empty() && relative.split('/').any(|part| matches!(part, "" | "..")))
+    {
+        return Err(anyhow!("expected one absolute -C directory with an empty -C or a relative subdirectory"));
+    }
+    // The ordinary worktree query canonicalizes and admits the resulting directory.
+    let location = if relative.is_empty() {
+        Text::from(directory)
+    } else {
+        join_path(directory, relative)
+    };
+    Ok(Some(location))
+}
+
 fn application_main() -> Result<()> {
-    let cli =
-        Cli::parse(mrml_runtime::command_arguments()).map_err(|error| anyhow!("{}", error))?;
+    let arguments = mrml_runtime::command_arguments_preserving_empty();
+    let chained_location = chained_worktree_location(&arguments)?;
+    #[cfg(unix)]
+    let arguments = if chained_location.is_some() {
+        arguments
+    } else {
+        // Preserve the Unix argument behavior of commands outside this profile.
+        arguments.into_iter().filter(|argument| !argument.is_empty()).collect::<Vector<_>>()
+    };
+    let mut cli = Cli::parse(arguments).map_err(|error| anyhow!("{}", error))?;
+    if let Some(location) = chained_location {
+        cli.repository = Some(location);
+    }
     let result = dispatch(&cli).context("mrml-git");
     let verify_revision = cli.command == "rev-parse"
         && (cli.arguments.first().is_some_and(|arg| arg == "--verify")

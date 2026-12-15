@@ -9,25 +9,51 @@ pub fn command_arguments() -> Vector<Text> {
     }
     #[cfg(unix)]
     {
-        let mut file = File::open("/proc/self/cmdline").expect("failed to open /proc/self/cmdline");
-        let mut bytes = Vector::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let read = file
-                .read(&mut chunk)
-                .expect("failed to read /proc/self/cmdline");
-            if read == 0 {
-                break;
-            }
-            bytes
-                .try_extend_from_slice(&chunk[..read])
-                .expect("MRML allocation failed");
+        read_unix_command_arguments(false)
+    }
+}
+
+/// Reads native arguments including explicitly empty values on both host families.
+pub fn command_arguments_preserving_empty() -> Vector<Text> {
+    #[cfg(windows)]
+    {
+        command_arguments()
+    }
+    #[cfg(unix)]
+    {
+        read_unix_command_arguments(true)
+    }
+}
+
+#[cfg(unix)]
+fn read_unix_command_arguments(keep_empty: bool) -> Vector<Text> {
+    let mut file = File::open("/proc/self/cmdline").expect("failed to open /proc/self/cmdline");
+    let mut bytes = Vector::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = file
+            .read(&mut chunk)
+            .expect("failed to read /proc/self/cmdline");
+        if read == 0 {
+            break;
         }
-        let mut output = Vector::new();
-        for argument in bytes
-            .split(|byte| *byte == 0)
-            .filter(|argument| !argument.is_empty())
-        {
+        bytes
+            .try_extend_from_slice(&chunk[..read])
+            .expect("MRML allocation failed");
+    }
+    decode_unix_command_arguments(&bytes, keep_empty)
+}
+
+#[cfg(unix)]
+fn decode_unix_command_arguments(bytes: &[u8], keep_empty: bool) -> Vector<Text> {
+    let mut output = Vector::new();
+    if bytes.is_empty() {
+        return output;
+    }
+    // Remove only the terminator. A preceding NUL can denote a final empty argument.
+    let cmdline = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    for argument in cmdline.split(|byte| *byte == 0) {
+        if keep_empty || !argument.is_empty() {
             output.push(
                 Text::try_from_str(
                     core::str::from_utf8(argument).expect("command line contains invalid UTF-8"),
@@ -35,8 +61,8 @@ pub fn command_arguments() -> Vector<Text> {
                 .expect("MRML allocation failed"),
             );
         }
-        output
     }
+    output
 }
 
 #[cfg(windows)]
@@ -106,6 +132,20 @@ mod tests {
         let native = command_arguments();
         assert!(!native.is_empty());
         assert!(!native[0].is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_parser_preserves_only_explicit_empty_arguments_on_request() {
+        let raw = b"git\0-C\0\0-C\0/checkout\0\0";
+        let args = decode_unix_command_arguments(raw, true);
+        let values = args.iter().map(Text::as_str).collect::<Vector<_>>();
+        assert_eq!(&values[..], &["git", "-C", "", "-C", "/checkout", ""]);
+
+        let legacy = decode_unix_command_arguments(raw, false);
+        let values = legacy.iter().map(Text::as_str).collect::<Vector<_>>();
+        assert_eq!(&values[..], &["git", "-C", "-C", "/checkout"]);
+        assert!(decode_unix_command_arguments(b"", true).is_empty());
     }
 
     #[cfg(windows)]
