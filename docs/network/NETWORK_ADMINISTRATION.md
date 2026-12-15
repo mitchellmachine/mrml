@@ -194,6 +194,25 @@ control, fencing and same-circuit drain. An installed MRML caller still needs
 the exact authenticated Network and Launcher handoff before it can use a
 circuit. [Public library contract](../../packages/libraries/tor/src/lib.rs)
 
+### Withdraw a completed response and re-admit
+
+The [socket-free caller fixture](../../packages/libraries/tor/src/consumer.rs)
+stages the completed `old!` response on a bounded in-memory owner, then
+withdraws it before acknowledging drain. The caller handles three events:
+
+1. **Withdraw the result.** Call `let mut drain = staged.discard_result();`
+   once. The response is dropped immediately. Keep `drain` so the same owner
+   remains responsible for retiring the stream.
+2. **Confirm drain.** Poll `drain.poll_complete()` on owner progress. On
+   `Ok(Poll::Pending)`, keep the handle and wait. On an error, handle the
+   retirement failure without admitting a successor on that reservation.
+   `Ok(Poll::Ready(()))` confirms authenticated drain of the original stream.
+3. **Admit the next request.** Call `slot.connect(next_request, allocate_fresh)`
+   after that confirmation. The callback supplies a fresh owner for the new
+   request, with its own deadline. Drive the new stream open and handle its
+   `new!` response under its own retirement. The old result is unavailable
+   throughout the successor request.
+
 ## Verification and roadmap
 
 The initial typed CLI milestone covers Ethernet enumerate/enable/DHCP/static/DNS/
