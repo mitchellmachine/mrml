@@ -257,7 +257,7 @@ pub use isolation_total_runtime::{
 };
 pub use memory::{
     BootDmaReservation, FrameAllocator, InactiveTableReservation, MemoryError, MemoryKind,
-    MemoryMap, MemoryRegion, PAGE_SIZE, PhysAddr,
+    MemoryMap, MemoryRegion, OwnedInactiveTableReservation, PAGE_SIZE, PhysAddr,
 };
 pub use memory_resource::{
     MemoryBackingBackendRequest, MemoryBackingKind, MemoryBackingOperationError, MemoryMapping,

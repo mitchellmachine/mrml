@@ -127,6 +127,31 @@ impl InactiveTableReservation {
     }
 }
 
+/// Retains the original issuing allocator with its inactive reservation.
+/// This prevents reuse through that allocator until the owner is returned;
+/// independent allocators or physical aliases remain a separate native gate.
+#[must_use]
+pub struct OwnedInactiveTableReservation<'a> {
+    allocator: FrameAllocator<'a>,
+    reservation: InactiveTableReservation,
+}
+
+impl<'a> OwnedInactiveTableReservation<'a> {
+    pub const fn physical_base(&self) -> PhysAddr {
+        self.reservation.physical_base()
+    }
+
+    pub const fn pages(&self) -> u16 {
+        self.reservation.pages()
+    }
+
+    /// Returns the same monotonic allocator after the inactive attempt.
+    /// Its reserved run remains consumed, including after build refusal.
+    pub fn into_allocator(self) -> FrameAllocator<'a> {
+        self.allocator
+    }
+}
+
 impl BootDmaReservation {
     /// Interprets one dedicated loader-owned region. The tag keeps it out
     /// of free RAM and is metadata, not proof of exclusive ownership or DMA
@@ -233,6 +258,21 @@ impl<'a> FrameAllocator<'a> {
                 (self.region_index, self.page_index) = original;
                 Err(error)
             }
+        }
+    }
+
+    /// Moves this allocator into one pending inactive reservation. On refusal
+    /// the unchanged original allocator is returned to its caller.
+    pub fn reserve_inactive_tables_owned(
+        mut self,
+        pages: u16,
+    ) -> Result<OwnedInactiveTableReservation<'a>, (Self, MemoryError)> {
+        match self.reserve_inactive_tables(pages) {
+            Ok(reservation) => Ok(OwnedInactiveTableReservation {
+                allocator: self,
+                reservation,
+            }),
+            Err(error) => Err((self, error)),
         }
     }
 

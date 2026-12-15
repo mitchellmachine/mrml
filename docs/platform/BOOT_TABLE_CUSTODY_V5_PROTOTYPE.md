@@ -89,3 +89,16 @@ neither is tied to this reservation by a native lifetime contract. No page is
 opened for writing, passed to `PreallocatedPageTableStore`, or installed by
 this step. The normal boot entry must first receive one retained allocation
 owner and prove exclusivity against every other allocator and writer.
+
+The consuming `reserve_inactive_tables_owned` path now moves the original
+`FrameAllocator` into the pending reservation, returning that same allocator
+on reservation refusal. In the hosted proof, a separate owned byte array is
+indexed by the reservation while a bounded fresh set is built. Both complete
+construction and late exhaustion return that original allocator only with
+its permanently consumed range; the failing build also returns its partially
+written host bytes for explicit cleanup. This excludes substitution of a
+second allocator within that one scoped transaction, but does not authenticate
+the physical bytes behind those numeric frames. It does not make the loader's
+Boot Services allocation, another allocator over the map, or a kernel writer
+part of the same native lifetime. A production `PageTableStore` still requires
+an independently reviewed original allocation and exclusive mapped writer.

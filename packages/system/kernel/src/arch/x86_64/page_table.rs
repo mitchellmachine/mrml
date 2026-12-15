@@ -2519,6 +2519,7 @@ fn mapping_page(mapping: Mapping, page: u64) -> Result<(VirtAddr, PhysAddr), Pag
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{FrameAllocator, MemoryKind, MemoryMap, MemoryRegion, OwnedInactiveTableReservation};
 
     #[repr(C, align(4096))]
     struct IdentityArena([[u64; 512]; 5]);
@@ -2560,6 +2561,53 @@ mod tests {
                 .pages
                 .get_mut(Self::slot(table)?)
                 .and_then(|page| page.get_mut(index))
+                .ok_or(PageTableBuildError::Storage)? = value;
+            Ok(())
+        }
+    }
+
+    // These are owned host bytes indexed by the original allocator's numeric
+    // reservation. They are not a native mapping of those physical frames.
+    struct ReservedHostTables<'a> {
+        owner: OwnedInactiveTableReservation<'a>,
+        pages: [[u64; 512]; 8],
+        used: usize,
+    }
+
+    impl ReservedHostTables<'_> {
+        fn slot(&self, table: PhysAddr) -> Result<usize, PageTableBuildError> {
+            let offset = table.get().checked_sub(self.owner.physical_base().get())
+                .ok_or(PageTableBuildError::Storage)?;
+            if !offset.is_multiple_of(PAGE_SIZE) {
+                return Err(PageTableBuildError::Storage);
+            }
+            let slot = usize::try_from(offset / PAGE_SIZE).map_err(|_| PageTableBuildError::Storage)?;
+            if slot >= self.used {
+                return Err(PageTableBuildError::Storage);
+            }
+            Ok(slot)
+        }
+    }
+
+    impl PageTableStore for ReservedHostTables<'_> {
+        fn allocate_zeroed(&mut self) -> Result<PhysAddr, PageTableBuildError> {
+            if self.used >= usize::from(self.owner.pages()) || self.used >= self.pages.len() {
+                return Err(PageTableBuildError::Storage);
+            }
+            let address = self.owner.physical_base().get() + self.used as u64 * PAGE_SIZE;
+            self.pages[self.used].fill(0);
+            self.used += 1;
+            PhysAddr::new(address).map_err(|_| PageTableBuildError::Storage)
+        }
+
+        fn read(&self, table: PhysAddr, index: usize) -> Result<u64, PageTableBuildError> {
+            self.pages.get(self.slot(table)?).and_then(|page| page.get(index))
+                .copied().ok_or(PageTableBuildError::Storage)
+        }
+
+        fn write(&mut self, table: PhysAddr, index: usize, value: u64) -> Result<(), PageTableBuildError> {
+            let slot = self.slot(table)?;
+            *self.pages.get_mut(slot).and_then(|page| page.get_mut(index))
                 .ok_or(PageTableBuildError::Storage)? = value;
             Ok(())
         }
@@ -2663,6 +2711,73 @@ mod tests {
         };
         assert_eq!(refused.error(), PageTableBuildError::Storage);
         assert_eq!(refused.into_store().used, 0);
+    }
+
+    #[test]
+    fn issuing_allocator_stays_with_inactive_build_through_success_and_late_refusal() {
+        let region = |start, pages, kind| {
+            MemoryRegion::new(PhysAddr::new(start).unwrap(), pages, kind).unwrap()
+        };
+        let regions = [
+            region(0x1000, 2, MemoryKind::BootHostTables),
+            region(0x3000, 17, MemoryKind::Free),
+            region(0x14000, 1, MemoryKind::Reserved),
+        ];
+        let allocator = FrameAllocator::new(MemoryMap::new(&regions).unwrap());
+        let allocator = match allocator.reserve_inactive_tables_owned(18) {
+            Ok(_) => panic!("oversized reservation must refuse"),
+            Err((allocator, crate::MemoryError::OutOfMemory)) => allocator,
+            Err(_) => panic!("unexpected reservation error"),
+        };
+        let mapping = |virtual_address, physical_address| {
+            Mapping::new(
+                VirtAddr::new(virtual_address).unwrap(),
+                PhysAddr::new(physical_address).unwrap(),
+                1,
+                PagePermissions::USER_READ,
+            ).unwrap()
+        };
+        let first = mapping(0x4000, 0x90_000);
+        let second = mapping(0x80_0000_0000, 0x91_000);
+        let exact_last = mapping(0x20_0000, 0x92_000);
+        let exhausted_last = mapping(0x100_0000_0000, 0x93_000);
+        let mut loader_bytes = [[0u64; 512]; 8];
+        loader_bytes[0][0] = 0xabc;
+
+        let original = match allocator.reserve_inactive_tables_owned(8) {
+            Ok(owner) => owner,
+            Err(_) => panic!("the original exact-fit reservation must succeed"),
+        };
+        assert_eq!(original.physical_base().get(), 0x3000);
+        let store = ReservedHostTables { owner: original, pages: [[0; 512]; 8], used: 0 };
+        let complete = match PageTableBuilder::prepare_inactive_set(store, &[first, second, exact_last]) {
+            Ok(complete) => complete,
+            Err(_) => panic!("the complete inactive set must fit"),
+        };
+        assert_eq!(complete.root().get(), 0x3000);
+        let completed_store = complete.into_store();
+        assert_eq!(completed_store.used, 8);
+        assert_eq!(loader_bytes[0][0], 0xabc);
+
+        let allocator = completed_store.owner.into_allocator();
+        let next = match allocator.reserve_inactive_tables_owned(8) {
+            Ok(owner) => owner,
+            Err(_) => panic!("the second reservation must use the original allocator"),
+        };
+        assert_eq!(next.physical_base().get(), 0xb000);
+        let store = ReservedHostTables { owner: next, pages: [[0; 512]; 8], used: 0 };
+        let refused = match PageTableBuilder::prepare_inactive_set(store, &[first, second, exhausted_last]) {
+            Ok(_) => panic!("late exhaustion must not expose a root"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.error(), PageTableBuildError::Storage);
+        let partial_store = refused.into_store();
+        assert_eq!(partial_store.used, 8);
+        assert_ne!(partial_store.pages[0][2], 0);
+        assert_eq!(loader_bytes[0][0], 0xabc);
+        let mut allocator = partial_store.owner.into_allocator();
+        assert_eq!(allocator.allocate().unwrap().get(), 0x13000);
+        assert_eq!(allocator.allocate(), Err(crate::MemoryError::OutOfMemory));
     }
 
     #[test]
