@@ -248,6 +248,7 @@ fn absent_then_reselected_output_retains_only_the_historical_match() {
     };
 
     let pixels = [4, 5, 6, 0];
+    let wide_pixels = [7, 11, 13, 0, 17, 19, 23, 0];
     let calls = Cell::new(0);
     let mut admission =
         IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
@@ -264,7 +265,7 @@ fn absent_then_reselected_output_retains_only_the_historical_match() {
     .unwrap();
     let route = prepare_isolation_service_route(&mut admission, spec)
         .unwrap()
-        .commit(&mut admission, &pixels)
+        .commit(&mut admission, Cell::new(Some(pixels.as_slice())))
         .unwrap();
     let object = ObjectId(3);
     let mut caps = CapabilitySpace::<1>::new();
@@ -290,7 +291,7 @@ fn absent_then_reselected_output_retains_only_the_historical_match() {
             selected.mode,
             |endpoint| {
                 calls.set(calls.get() + 1);
-                Some(endpoint.as_slice())
+                endpoint.get()
             },
         )
     };
@@ -321,6 +322,27 @@ fn absent_then_reselected_output_retains_only_the_historical_match() {
     assert_eq!(calls.get(), 2);
     assert_eq!(compared.last_local_match, Some(next));
     assert_eq!(awaiting.last_local_match, Some(old));
+
+    // The same absence can instead be followed by a different selected geometry.
+    route.endpoint().set(None);
+    let wide = Selection {
+        output: DisplayOutputIdentity::new(object, 9).unwrap(),
+        mode: FramebufferLayout::new(8, 2, 1, 2, PixelFormat::RedGreenBlueReserved).unwrap(),
+    };
+    let waiting = absent.selection_changed(Some(wide));
+    assert!(matches!(waiting.current, CurrentReadout::Awaiting(s) if s == wide));
+    assert_eq!(waiting.last_local_match, Some(old));
+    let gap = HostedReadout::observe(Some(&waiting), wide, prepare(wide), &pixels);
+    assert!(matches!(gap.current,
+        CurrentReadout::Compared(s, Err(BootScanoutError::CaptureUnavailable)) if s == wide
+    ));
+    assert_eq!(gap.last_local_match, Some(old));
+
+    route.endpoint().set(Some(&wide_pixels));
+    let recovered = HostedReadout::observe(Some(&gap), wide, prepare(wide), &wide_pixels);
+    assert!(matches!(recovered.current, CurrentReadout::Compared(s, Ok(true)) if s == wide));
+    assert_eq!(recovered.last_local_match, Some(wide));
+    assert_eq!(gap.last_local_match, Some(old));
 }
 
 #[test]
