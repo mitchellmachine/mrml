@@ -3951,6 +3951,25 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         }
     }
 
+    fn validate_function_signature_annotations(&self) -> Result<(), ParseError> {
+        for item in self.items().iter().flatten() {
+            let Item::Function(function) = item else {
+                continue;
+            };
+            let parameter_types = function.parameters().iter().flatten().map(|parameter| parameter.ty);
+            for annotation in parameter_types.chain(function.return_type) {
+                let annotation = annotation.ungrouped();
+                if annotation.text == "_" {
+                    return Err(ParseError {
+                        kind: ParseErrorKind::FunctionSignatureTypePlaceholder,
+                        span: annotation.span,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_imports(&self) -> Result<(), ParseError> {
         for (index, member) in self.members() {
             let ModuleMember::Import(alias) = member else {
@@ -3994,6 +4013,45 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             }
         }
         Ok(())
+    }
+
+    fn validate_function_signature_aliases(&self) -> Result<(), ParseError> {
+        for item in self.items().iter().flatten() {
+            let Item::Function(function) = item else {
+                continue;
+            };
+            if function.is_generic() {
+                continue;
+            }
+            let parameter_types = function.parameters().iter().flatten().map(|parameter| parameter.ty);
+            for annotation in parameter_types.chain(function.return_type) {
+                let annotation = annotation.ungrouped();
+                if self.is_cyclic_local_signature_alias(annotation) {
+                    return Err(ParseError {
+                        kind: ParseErrorKind::CyclicLocalSignatureTypeAlias,
+                        span: annotation.span,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_cyclic_local_signature_alias(&self, mut annotation: TypeRef<'source>) -> bool {
+        // A chain that stays inside the declared aliases past the item count has repeated one.
+        for _ in 0..=self.item_count() {
+            let Some((name, false)) = flat_type_name(annotation.text) else {
+                return false;
+            };
+            let Some(index) = self.declared_type_index(name) else {
+                return false;
+            };
+            let Some(Item::TypeAlias(alias)) = self.items[index].as_ref() else {
+                return false;
+            };
+            annotation = alias.target.ungrouped();
+        }
+        true
     }
 
     fn resolve_import_targets(&mut self) {
@@ -4259,11 +4317,14 @@ pub enum ParseErrorKind {
     UnsupportedUsePath,
     UnsupportedExternCrate,
     UnsupportedFunctionGenericParameter,
+    FunctionSignatureTypePlaceholder,
     UnsupportedConstGenericParameterType,
     DuplicateFunctionGenericParameter,
+    DuplicateFunctionParameterBinding,
     TooManyFunctionGenericParameters,
     UnsupportedPublicUseTarget,
     UnsupportedScalarTypeAlias,
+    CyclicLocalSignatureTypeAlias,
     ExpectedUseSeparator,
     UnsupportedVisibilityScope,
     ExpectedVisibilityDelimiter,
@@ -4371,6 +4432,9 @@ impl ParseErrorKind {
             Self::ExpectedEnumName => Some("expected a name after `enum`"),
             Self::ExpectedStructBody => Some("expected `{`, `(`, or `;` after the struct name"),
             Self::ExpectedEnumBody => Some("expected `{` after the enum name"),
+            Self::CyclicLocalSignatureTypeAlias => {
+                Some("cyclic local type alias in function signature")
+            }
             Self::UnsupportedStructDeclaration => Some(
                 "the experimental MRML compiler supports non-generic struct declarations with ordinary type names",
             ),
@@ -4406,6 +4470,9 @@ impl ParseErrorKind {
             Self::UnsupportedNativeEnumPayload => Some(
                 "unsupported native enum layout: use one tuple field of a native unit-variant enum with spare byte values, or multiple tuple variants with a single field of the same integer type up to 64 bits",
             ),
+            Self::FunctionSignatureTypePlaceholder => {
+                Some("write an explicit type instead of `_` in a function signature")
+            }
             Self::UnsupportedFunctionGenericParameter => Some(
                 "expected a named lifetime before const parameters, or a const parameter without a default",
             ),
@@ -4413,6 +4480,7 @@ impl ParseErrorKind {
                 "expected a primitive integer, bool, or char const parameter type",
             ),
             Self::DuplicateFunctionGenericParameter => Some("duplicate generic parameter name"),
+            Self::DuplicateFunctionParameterBinding => Some("duplicate function parameter name"),
             Self::TooManyFunctionGenericParameters => Some("a local function can declare at most eight generic parameters"),
             Self::UnsupportedExternalConstantDeclaration => Some(
                 "expected one public usize constant initialized by an in-range literal or a single constant name",
@@ -10714,7 +10782,7 @@ impl<'source> Parser<'source> {
         Ok(module)
     }
 
-    fn with_source_features(mut self, features: SourceFeatures<'source>) -> Self {
+    pub(crate) fn with_source_features(mut self, features: SourceFeatures<'source>) -> Self {
         self.configuration_features = Some(features);
         self
     }
@@ -11094,12 +11162,16 @@ impl<'source> Parser<'source> {
                 (item, None) => item,
             };
             if enabled {
+                if let Item::Function(function) = &item {
+                    self.validate_function_parameter_bindings(function)?;
+                }
                 module.items[module.item_count] = Some(item);
                 module.item_count += 1;
             }
         }
         module.resolve_import_targets();
         module.validate_imports()?;
+        module.validate_function_signature_aliases()?;
         module.resolve_enum_payloads()?;
         module.validate_inherent_records()?;
         self.validate_derived_clone_implementations(module)?;
@@ -11107,6 +11179,39 @@ impl<'source> Parser<'source> {
             return Err(error);
         }
         self.validate_named_sized_bounds(module)?;
+        module.validate_function_signature_annotations()
+    }
+
+    fn validate_function_parameter_bindings<const MAX_PARAMETERS: usize>(
+        &self,
+        function: &Function<'source, MAX_PARAMETERS>,
+    ) -> Result<(), ParseError> {
+        let parameters = function.parameters();
+        for (index, parameter) in parameters.iter().enumerate() {
+            let Some(parameter) = parameter else {
+                continue;
+            };
+            if parameter.name == "_"
+                || !parameters[..index]
+                    .iter()
+                    .flatten()
+                    .any(|earlier| earlier.name == parameter.name)
+            {
+                continue;
+            }
+
+            // The name was normalized during parsing, but the highlight includes any raw prefix.
+            let original = parameter.span;
+            let mut lexer = Lexer::new(&self.source[original.start..original.end]);
+            let span = lexer.next_token().ok().flatten().map_or(original, |token| Span {
+                start: original.start,
+                end: original.start + token.span.end,
+            });
+            return Err(ParseError {
+                kind: ParseErrorKind::DuplicateFunctionParameterBinding,
+                span,
+            });
+        }
         Ok(())
     }
 

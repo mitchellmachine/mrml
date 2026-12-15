@@ -238,6 +238,8 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
 pub enum SemanticErrorKind {
     DuplicateDefinition,
     UnsupportedParameterPattern,
+    ScalarParameterReturnTypeMismatch,
+    BooleanLiteralReturnTypeMismatch,
     UnknownUseTarget,
     PrimitiveTypeImportShadow,
     CyclicImport,
@@ -1043,6 +1045,86 @@ pub(crate) fn resolve_module_scalar_type_name<
         ResolvedSourceType::Scalar(name) => Ok(name),
         _ => Err(SemanticErrorKind::UnknownScalarTypeAliasTarget),
     }
+}
+
+pub(crate) fn check_direct_scalar_returns<
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+) -> Result<(), SemanticError> {
+    // A source inspection does not have the imported type metadata of a full build.
+    if module.members().any(|(_, member)| matches!(member, ModuleMember::Import(_))) {
+        return Ok(());
+    }
+
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        let Some(return_type) = function.return_type else { continue };
+        if function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+
+        let mut tokens = crate::Lexer::new(function.body_expression);
+        let Some(value) = tokens.next_token().ok().flatten() else { continue };
+        if !matches!(tokens.next_token(), Ok(None)) {
+            continue;
+        }
+        let Some(expected) = local_signature_scalar_type(module, return_type.text) else { continue };
+        let (actual, mismatch) = match (value.kind, value.text) {
+            (crate::TokenKind::Identifier, "true" | "false") => {
+                ("bool", SemanticErrorKind::BooleanLiteralReturnTypeMismatch)
+            }
+            _ => {
+                let Some(name) = value.value_identifier() else { continue };
+                if name.text == "_" || module.binding_conflicts_with_value(name.text) {
+                    continue;
+                }
+                let mut bindings =
+                    function.parameters().iter().flatten().filter(|binding| binding.name == name.text);
+                let Some(parameter) = bindings.next() else { continue };
+                if bindings.next().is_some() {
+                    continue;
+                }
+                let Some(actual) = local_signature_scalar_type(module, parameter.ty.text)
+                else {
+                    continue;
+                };
+                (actual, SemanticErrorKind::ScalarParameterReturnTypeMismatch)
+            }
+        };
+        if actual != expected {
+            let start = function.body_expression_span.start;
+            return Err(SemanticError {
+                kind: mismatch,
+                span: Span { start: start + value.span.start, end: start + value.span.end },
+            });
+        }
+    }
+    Ok(())
+}
+
+fn local_signature_scalar_type<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    mut source: &'source str,
+) -> Option<&'source str> {
+    for _ in 0..=module.item_count() {
+        let (name, false) = crate::parser::flat_type_name(crate::parser::ungrouped_type(source))? else {
+            return None;
+        };
+        match module.type_item(name) {
+            Some((_, Item::TypeAlias(alias))) => source = alias.target.text,
+            Some(_) => return None,
+            None => return resolve_module_scalar_type_name(module, name).ok(),
+        }
+    }
+    None
 }
 
 fn resolve_expression_scalar_type<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(

@@ -21,7 +21,7 @@ use mrml_rustc::{
     MAX_LINK_INPUTS,
     MAX_LINK_RELOCATIONS, MAX_PE_READONLY_RELOCATIONS, MAX_PE_RUNTIME_FUNCTIONS, ObjectFormat,
     PeDataKind, PeImageRelativeTarget, PeReadonlyAbsoluteRelocation, PeRuntimeFunction,
-    PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, Parser, SourceFeatures,
+    PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, SourceFeatures,
     TargetLayout,
     compile_hosted_source_function_with_imports, decode_unix_archive,
     decode_x86_64_coff_readonly_absolute_relocations_with_section_identities_from_inventory,
@@ -534,12 +534,7 @@ fn parse_inspected_source<const ITEMS: usize, const PARAMETERS: usize>(
     request: &SourceInspection<'_>,
     source: &str,
 ) -> Result<usize, CompileError> {
-    Parser::new(source)
-        .inspect_module_item_count::<ITEMS, PARAMETERS>(request.target, request.features)
-        .map_err(|error| CompileError {
-            kind: CompileErrorKind::Parse(error.kind),
-            span: Some(error.span),
-        })
+    mrml_rustc::inspect_source_module::<ITEMS, PARAMETERS>(source, request.target, request.features)
 }
 
 fn inspect_source_item_count<const ITEMS: usize, const PARAMETERS: usize>(
@@ -3545,6 +3540,121 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_rejects_whole_function_type_placeholders() {
+        let inspect = |source: &str, features: &[&str]| {
+            inspect_source_item_count::<2, 2>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(features).unwrap(),
+                },
+                source,
+            )
+        };
+        let valid = "type Output = u8; fn explicit(_: u8) -> (Output, u8) { (1, 2) }";
+        assert_eq!(inspect(valid, &[]).unwrap(), 2);
+        let inactive = "#[cfg(any())] fn skipped(_: _) -> _ { 1 } fn visible() {}";
+        assert_eq!(inspect(inactive, &[]).unwrap(), 1);
+        let gated = "fn gated(#[cfg(feature = \"infer\")] value: _) {}";
+        assert_eq!(inspect(gated, &[]).unwrap(), 1);
+        assert!(
+            inspect(gated, &["infer"])
+                .unwrap_err()
+                .as_str()
+                .contains("write an explicit type instead of `_` in a function signature")
+        );
+
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ ";
+        for (signature, expected) in [
+            (
+                "fn bare(value: _) {}",
+                "example.rs:2:24: write an explicit type instead of `_` in a function signature at bytes 34..35",
+            ),
+            (
+                "fn infer() -> _ { 1 }",
+                "example.rs:2:23: write an explicit type instead of `_` in a function signature at bytes 33..34",
+            ),
+            (
+                "fn grouped() -> (( /* annotation */ _ )) { 1 }",
+                "example.rs:2:45: write an explicit type instead of `_` in a function signature at bytes 55..56",
+            ),
+        ] {
+            let source = std::format!("{prefix}{signature}");
+            assert_eq!(inspect(&source, &[]).unwrap_err().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn source_inspection_checks_direct_scalar_parameter_returns() {
+        let inspect = |source: &str, enabled: &[&str]| {
+            inspect_source_item_count::<4, 2>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(enabled).unwrap(),
+                },
+                source,
+            )
+        };
+        let forward = "fn read(value: Input) -> Output { r#value } \
+            type Input = Later; type Output = u8; type Later = u8;";
+        assert_eq!(inspect(forward, &[]).unwrap(), 4);
+        let cast = "fn read(value: u8) -> i8 { value as i8 }";
+        assert_eq!(inspect(cast, &[]).unwrap(), 1);
+
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ ";
+        let mismatch = std::format!("{prefix}fn read(value: Flag) -> Word {{ r#value }} \
+            type Flag = bool; type Word = u8;");
+        assert_eq!(
+            inspect(&mismatch, &[]).unwrap_err().as_str(),
+            "example.rs:2:40: returned parameter type does not match the declared return type at bytes 50..57",
+        );
+        let gated = "#[cfg(feature = \"check\")] fn gated(value: bool) -> u8 { value }";
+        assert_eq!(inspect(gated, &[]).unwrap(), 0);
+        assert!(
+            inspect(gated, &["check"])
+                .unwrap_err()
+                .as_str()
+                .contains("returned parameter type does not match the declared return type")
+        );
+    }
+
+    #[test]
+    fn source_inspection_checks_direct_boolean_literal_returns() {
+        let inspect = |source: &str, enabled: &[&str]| {
+            inspect_source_item_count::<4, 2>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(enabled).unwrap(),
+                },
+                source,
+            )
+        };
+        let valid = "fn enabled() -> Flag { true } fn disabled() -> bool { false } \
+            fn raw(r#true: u8) -> u8 { r#true } type Flag = bool;";
+        assert_eq!(inspect(valid, &[]).unwrap(), 4);
+        let expression = "fn cast() -> u8 { false as u8 }";
+        assert_eq!(inspect(expression, &[]).unwrap(), 1);
+
+        let forward = "// caf\u{e9}\r\n/* \u{03bb} */ pub fn flag() -> Word { false }\r\n\
+            pub type Word = u8;\r\n";
+        assert_eq!(
+            inspect(forward, &[]).unwrap_err().as_str(),
+            "example.rs:2:33: returned Boolean literal does not match the declared return type at bytes 43..48",
+        );
+
+        let gated = "#[cfg(feature = \"check\")] fn flag() -> u8 { true }";
+        assert_eq!(inspect(gated, &[]).unwrap(), 0);
+        assert!(
+            inspect(gated, &["check"])
+                .unwrap_err()
+                .as_str()
+                .contains("returned Boolean literal does not match the declared return type")
+        );
+    }
+
+    #[test]
     fn source_inspection_json_preserves_path_and_source_span() {
         let path = "fixtures\\quoted\"name.rs";
         let request = SourceInspection {
@@ -3591,6 +3701,51 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_checks_active_function_parameter_bindings() {
+        let inspect = |source: &str, enabled: &[&str]| {
+            inspect_source_item_count::<2, 4>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(enabled).unwrap(),
+                },
+                source,
+            )
+        };
+        let distinct = "fn first(value: u8, r#other: bool, _: u8, _: u8) {} fn second(value: bool) {}";
+        assert_eq!(inspect(distinct, &[]).unwrap(), 2);
+        let excluded = "#[cfg(any())] fn skipped(value: u8, r#value: u8) {}";
+        assert_eq!(inspect(excluded, &[]).unwrap(), 0);
+        let gated = "fn gated(value: u8, #[cfg(feature = \"duplicate\")] r#value: u8) {}";
+        assert_eq!(inspect(gated, &[]).unwrap(), 1);
+        assert!(
+            inspect(gated, &["duplicate"])
+                .unwrap_err()
+                .as_str()
+                .contains("duplicate function parameter name")
+        );
+
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ ";
+        for (signature, expected) in [
+            (
+                "fn choose(value: u8, value: u8) {}",
+                "example.rs:2:30: duplicate function parameter name at bytes 40..45",
+            ),
+            (
+                "fn choose(value: u8, r#value: u8) {}",
+                "example.rs:2:30: duplicate function parameter name at bytes 40..47",
+            ),
+            (
+                "fn choose(r#value: u8, value: u8) {}",
+                "example.rs:2:32: duplicate function parameter name at bytes 42..47",
+            ),
+        ] {
+            let source = std::format!("{prefix}{signature}");
+            assert_eq!(inspect(&source, &[]).unwrap_err().as_str(), expected);
+        }
+    }
+
+    #[test]
     fn source_inspection_supplies_only_explicit_target_and_features() {
         let source = "#[cfg(all(unix, feature = \"trace\"))] fn tracing() {} fn always() {}";
         for (os, feature, expected) in [
@@ -3609,6 +3764,44 @@ mod tests {
             let request = parse_source_inspection(&arguments, &mut names).unwrap();
             assert_eq!(inspect_source_item_count::<2, 0>(request, source).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn source_inspection_rejects_local_signature_alias_cycles() {
+        let inspect = |source: &str, enabled: &[&str]| {
+            inspect_source_item_count::<3, 2>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(enabled).unwrap(),
+                },
+                source,
+            )
+        };
+        let forward = "type Reading = Later; fn read(value: Reading) -> r#Later { value } type Later = u8;";
+        assert_eq!(inspect(forward, &[]).unwrap(), 3);
+        let compound = "type Pair = (u8, bool); fn read(value: Pair) -> Pair { value }";
+        assert_eq!(inspect(compound, &[]).unwrap(), 2);
+        let gated = "#[cfg(feature = \"cycle\")] type Entry = Entry; \
+            #[cfg(not(feature = \"cycle\"))] type Entry = u8; fn read(value: Entry) -> u8 { value }";
+        assert_eq!(inspect(gated, &[]).unwrap(), 2);
+        assert!(
+            inspect(gated, &["cycle"])
+                .unwrap_err()
+                .as_str()
+                .contains("cyclic local type alias in function signature")
+        );
+
+        let direct = "// caf\u{e9}\r\n/* \u{03bb} */ fn read(value: Loop) {} type Loop = Loop;";
+        assert_eq!(
+            inspect(direct, &[]).unwrap_err().as_str(),
+            "example.rs:2:24: cyclic local type alias in function signature at bytes 34..38",
+        );
+        let mutual = "type Left = Right;\r\ntype Right = r#Left;\r\n/* \u{03bb} */ fn read() -> (r#Left) { 0 }";
+        assert_eq!(
+            inspect(mutual, &[]).unwrap_err().as_str(),
+            "example.rs:3:23: cyclic local type alias in function signature at bytes 65..71",
+        );
     }
 
     #[test]

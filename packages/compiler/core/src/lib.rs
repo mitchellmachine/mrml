@@ -136,7 +136,7 @@ pub use pipeline::{
     compile_hosted_source_function_with_type_imports,
     HostedTypeImports, MAX_HOSTED_EXTERNAL_CONSTANTS, MAX_HOSTED_EXTERNAL_ENUMS, MAX_HOSTED_EXTERNAL_RECORDS,
     compile_source_function, compile_source_function_with_options,
-    compile_source_function_with_symbol,
+    compile_source_function_with_symbol, inspect_source_module,
 };
 pub use semantics::{
     Constant, ConstantTable, HostedTargetOs, MAX_CONST_CALL_DEPTH,

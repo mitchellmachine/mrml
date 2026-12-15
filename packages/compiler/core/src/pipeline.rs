@@ -667,6 +667,12 @@ impl CompileError {
             )) => {
                 "constant result must match the declared integer type. Use an explicit cast to convert it"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::ScalarParameterReturnTypeMismatch) => {
+                "returned parameter type does not match the declared return type"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::BooleanLiteralReturnTypeMismatch) => {
+                "returned Boolean literal does not match the declared return type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition) => {
                 "name already defined in this namespace"
             }
@@ -1146,6 +1152,28 @@ impl core::fmt::Display for CompileError {
         }
         Ok(())
     }
+}
+
+/// Inspects active source and checks the supported direct scalar returns without compiling it.
+pub fn inspect_source_module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    source: &'source str,
+    target: TargetLayout,
+    features: crate::SourceFeatures<'source>,
+) -> Result<usize, CompileError> {
+    let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
+    Parser::new(source)
+        .with_target_layout(target)
+        .with_source_features(features)
+        .parse_empty_module_into(&mut module)
+        .map_err(|error| CompileError {
+            kind: CompileErrorKind::Parse(error.kind),
+            span: Some(error.span),
+        })?;
+    crate::semantics::check_direct_scalar_returns(&module).map_err(|error| CompileError {
+        kind: CompileErrorKind::Semantic(error.kind),
+        span: Some(error.span),
+    })?;
+    Ok(module.item_count())
 }
 
 pub fn compile_source_function<

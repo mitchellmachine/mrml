@@ -264,6 +264,34 @@ A diagnostic anchored at EOF includes terminal whitespace in its location.
 A missing struct body can instead point immediately after the struct name,
 before any trailing whitespace.
 
+### Check direct scalar returns
+
+Source inspection checks an active, safe, non-const, non-generic Rust
+function whose entire body returns a single unqualified parameter name
+and whose parameter and explicit return annotations resolve to integer or
+Boolean types.
+Simple module-local aliases may appear after the function. For example:
+
+```rust
+fn read(value: Input) -> Output { value }
+type Input = u8;
+type Output = u8;
+```
+
+If `Output` instead names `bool`, the diagnostic points to `value` in
+the body. Exact scalar types must match even when their widths agree.
+A body consisting only of `true` or `false` has type `bool`. This works
+with a forward alias such as `fn present() -> Flag { true }` followed by
+`type Flag = bool;`. When the declared type instead resolves to an integer,
+the diagnostic points to the literal.
+
+These checks apply in modules without imports. Other expressions,
+qualified names and compound types retain their existing checks.
+
+Signature checks finish before direct return comparison. If a signature
+names a cyclic local alias, source inspection reports the alias at the
+signature type before comparing the returned parameter.
+
 ### Collect JSON diagnostics
 
 Use `--inspect-source-json` to collect one JSON record on standard output
@@ -294,7 +322,39 @@ span, line or column is represented by `null`. Argument and file-read
 failures use the ordinary standard-error diagnostic without a JSON
 record. The default `--inspect-source` command keeps its text output.
 
+### Check free-function parameter names
+
+Each active free function must use distinct names for its simple parameter
+bindings. For example, `fn pick(value: u8, _: u8, _: u8) {}` passes this
+check, while `fn pick(value: u8, r#value: u8) {}` reports the second name.
+Raw spelling does not create a different name. Configuration-excluded
+parameters and functions do not participate, and separate functions have
+separate parameter scopes. This check does not resolve parameter types or
+extend support to new parameter patterns.
+
+### Write explicit free-function annotations
+
+Use an explicit type in each parameter or return annotation of an active
+free function. Source inspection rejects a whole `_` annotation, including
+parenthesized forms such as `fn read() -> (( _ )) { 1 }`, and points to the
+underscore. A wildcard pattern such as `fn discard(_: u8) {}` is valid.
+Configuration-excluded functions and parameters are outside this check.
+The check covers the whole annotation and leaves nested type components,
+method signatures and function bodies to their existing rules.
+
+If one active signature has both errors, the duplicate binding is reported
+first. Excluding that parameter with a configuration attribute skips both
+checks for it.
+
 ## Single-module imports
+
+An active non-generic free function can name a local type alias in a
+parameter or return annotation. Forward alias references and ordinary
+or raw spellings use the module's type namespace. Source inspection
+reports an alias cycle at the signature's type name when every link is
+an unqualified module-local alias, with optional grouping parentheses.
+This check leaves qualified names, imports, and type constructors to
+their existing resolution and validation paths.
 
 The experimental source pipeline supports private `use name as alias;`,
 `use self::name as alias;`, and `use crate::name as alias;` declarations for
@@ -1222,10 +1282,14 @@ language as a whole.
 
 | Area | MRML status | Current evidence and important gap |
 | --- | --- | --- |
+| Free-function parameter bindings | **PARTIAL** | Active simple named parameters must have distinct normalized names within the function. Repeated `_` wildcards are allowed. Text and JSON inspection highlight the second binding, including a raw prefix if present. This check leaves other parameter patterns, method signatures, and type resolution outside its scope. |
+| Free-function type annotations | **PARTIAL** | Active free-function parameters and return annotations reject a whole `_` placeholder, including simple grouping, with the original underscore span. Wildcard patterns, named types and omitted return annotations keep their existing behavior. This check leaves placeholders nested in type constructors and method signatures to existing rules. |
 | Rust 2024 semantic changes | **PARTIAL** | The workspace uses edition 2024; the parser accepts required unsafe attributes such as `#[unsafe(no_mangle)]` and a bounded unsafe-function/raw-pointer subset. General edition migration rules, unsafe extern/item rules, temporary lifetime changes, and complete 2024 pattern ergonomics are not implemented. |
 | Versioned MRML ABI | **PARTIAL** | The parser recognizes the exact shared-source `#[mrml_abi::export(version = 1)]` facade on an ordinary public function and records a distinct central `FunctionAbi::MrmlV1` identity with an unmangled export name. Unknown versions, duplicates, malformed fields, private/const/naked uses, and explicit-ABI mixing fail closed. A bounded classifier, x86-64 layout, and central System V/Windows call plan define the initial scalar and borrowed-view subset. Machine-code lowering executes one-word parameters/returns, two-word slice/string parameters and returns, and a bounded `u128`/`i128` subset through that plan, with exact dated-rustc differential evidence across register, stack, and direct `rax`/`rdx` return locations. Wide identity, narrowing, widening, same-width casts, closed literals, typed named constants, and bounded typed `const fn` calls with nested calls, checked arithmetic, bitwise operations, shifts with independently typed distances, lazy conditions and sequences, inline const blocks, same-width casts, and multiple typed parameters are covered alongside unary bitwise inversion, checked and strict negation, signed absolute/strict-absolute/unsigned-absolute values, matching-type bitwise binary expressions, checked matching-type addition/subtraction/multiplication, checked binary shifts plus wrapping/strict/unbounded shift methods, signed/unsigned division/remainder, wrapping addition/subtraction/multiplication/division/remainder/negation/absolute value, saturating addition/subtraction/negation/absolute value, rotations, next-power operations, byte-order conversion, bit reversal and isolation, bit-width and population/leading/trailing counts, power-of-two/multiple/sign predicates through explicit scalar casts, equality/inequality, signed/unsigned ordering, lazy conditional values, block sequences, discarded values, bounded inlined helper calls, and typed locals with whole-value, checked arithmetic, shifts, and bitwise assignment; other wide expressions remain fail-closed. Unsupported types, zero-word parameters, linker, dynamic-loader, cross-language, and physical-hardware evidence remain absent. See `docs/compiler/MRML_ABI_V1.md`. |
 | Let chains | **PARTIALLY IMPLEMENTED** | Supported `if let` and `while let` conditions accept scalar literals and parenthesized scalar literals. These patterns compose with Boolean clauses through short-circuit conjunction. Pattern bindings and destructuring remain unsupported. |
 | Async closures | **NOT IMPLEMENTED** | There is no async/await, generator, future, or async-closure lowering. |
+| Direct scalar returns | **PARTIAL** | Source inspection checks a bare parameter or Boolean literal returned by a safe, non-const, non-generic Rust function against the declared integer or Boolean return type. This includes forward unqualified scalar aliases in modules without imports and reports mismatches at the returned name or literal. Other return expressions and types keep their existing checking paths. |
+| Local alias chains in free-function signatures | **PARTIAL** | Source inspection detects cycles in unqualified module-local alias chains reached by an active, non-generic function's whole parameter or return type. It highlights the signature type name and accepts forward acyclic aliases. This check leaves qualified, imported and compound types to existing rules. |
 | Modern borrowing / Polonius | **PARTIAL** | References, explicit and expected-type implicit reborrow ancestry, return coercion-site reborrows, mutable pointee operations, bounded ownership/place/effect facts, fixed-point definite-initialization, direct shared/mutable-loan conflicts, and bounded intermediate-ancestor invalidation across the supported statement/loop CFG exist. Conditional expressions retain bounded program points and canonical nested/sequential edges. General indirect loan identity, regions/outlives reasoning, and complete Polonius-compatible analysis remain unimplemented. |
 | Next-generation trait solving | **PARTIAL** | Method-like built-ins remain recognized directly. Allocation-free goals distinguish concrete types, universe-aware inference variables, explicit bounded universal/existential binders, and rigid placeholders. Exact existential goals recover universe-aware substitutions from exact implementation selection. Flat generic and where-clause existential selection use a bounded symbolic unifier to retain concrete constraints and inference equality classes; one fixed root state recursively composes exact, generic, clause, and projection-equality premises. A 64-entry clause database and 16-frame solver separately prove concrete or skolemized implemented-trait premises. Exact and generic associated values normalize bounded projections after implementation proof; generic values may recursively project through a separate 16-frame visited stack. Bounded existential conjunctions compose implemented-trait and projection-equality predicates in one inference state, deferring and retrying ambiguous predicates after other predicates refine that state. Projection-aware existential and concrete proof evaluate projection premises on clauses and generic implementations, including nested projection proof, while legacy environment-free proof entry points fail closed. Rigid proof checks concrete and placeholder-bearing projection predicates, preserves placeholder identity through generic associated values and nested projections, and recursively proves the selected implementation's trait/projection premises under the existing proof and projection bounds. A 64-node acyclic term arena represents projection-bearing goals under both existential and universal top-level binders; universal instantiation creates a fresh placeholder universe before rigid normalization and proof. Universally bound projection-equality predicates and bounded mixed implemented/projection conjunctions use the same premise-aware rigid normalizer and exact placeholder comparison. Fixed nested universal prefixes advance one universe per binder level, retain level-local placeholder identities, and bound both levels and total parameters. A bounded branch forest assigns independent prefixes disjoint universe segments while globally capping branches, predicates, and binder levels. A fixed 64-trait classification enables opt-in coinductive success only when every goal in a repeated rigid cycle is classified coinductive; rigid projection premises remain mandatory before that cycle may succeed, including within nested universal branch forests. In existential proof, the current substitution is reapplied to every cycle goal and coinduction requires every variable to be resolved to a rigid term. An unresolved classified cycle can be deferred within the existing eight-predicate scheduler while a projection equality refines the state, but returns `Cycle` if no sibling makes progress. Ordinary, mixed, and projection-normalization cycles remain explicit. A coherent 64-entry generic-implementation table rejects flat-head overlap, selects one stable implementation for concrete or rigid queries, and recursively proves instantiated premises while preserving placeholder universes. Symmetric admission checks reject exact/generic overlap in either insertion order. The canonical parser accepts bounded traits with positional type parameters and trailing concrete nominal defaults, supertraits, associated types with flat `Self`/parameter/concrete or projection-valued defaults, and up to eight declaration requirements over flat implemented-trait or projection-equality predicates, including implemented-trait bounds and positional-or-mixed associated bindings desugared from declaration type parameters or explicit declaration `where` bounds; unconditional exact facts; concrete and generic conditional implementations with up to eight implemented-trait or projection-equality premises, including implemented-trait bounds and zero-positional-parameter associated bindings desugared from implementation type parameters; concrete projection obligations; flat generic heads whose parameters occur as complete self or argument positions; and projection-valued generic or exact associated types with flat self/argument positions. Declaration requirements substitute `Self`, complete declaration parameters, and concrete nominal types into every exact, generic, or conditional implementation clause; projection requirements resolve stable source-order-independent associated-type identity and substitute their expected type through the same bounded path. Conditional concrete heads, requirement-bearing exact heads, and exact projection-valued implementations lower as zero-parameter clauses and share exact/generic coherence, recursive projection-aware proof, and generic associated-value normalization. Direct supertraits with `Self`, complete child-parameter, concrete nominal arguments, or positional/mixed associated bindings lower as deduplicated inherited premises on generic and conditional implementations; exact child facts instantiate the same indexed arguments while validating generic or conditional parents through the projection-aware proof environment. Distinct instantiations of one parent trait remain separate required goals, while an exact duplicate requirement—including omitted versus explicitly written default arguments—is rejected. Arbitrary nested parameter constructors, inference in source signatures, parameter-dependent or compound defaults, lifetime/const parameters, compound supertrait arguments, compound associated defaults, associated bounds/generics, general projection types, methods, negative/unsafe/default implementations, inferred operation obligations, higher-ranked or `?Sized` supertraits, specialization, general answer composition, and candidate backtracking remain absent. |
 | Trait-source delta | **PARTIAL** | The parser and bounded lowering additionally accept trailing `Self` or earlier-parameter defaults such as `trait Pair<T = Self, U = T>` and positional-or-mixed associated bindings on implementation bounds. Omitted defaults recursively materialize the same typed argument tuple used by explicit spelling. Forward/self-referential type-parameter, lifetime/const, and compound defaults remain absent; this row supersedes the narrower default/binding wording in the trait-solving row above. |
