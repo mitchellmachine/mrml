@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision c61326db1c9af45c56d00134e8302afdf1b4cfdc (committed 2026-12-15T12:14:29-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 64e2c594ef35b8443b7fe9df80817a5729b2ebe2 (committed 2026-12-15T12:19:52-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,20 +28,20 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 233 | 220112 | 8023965 | 8023969 | 1604793–4011983 | 80.240–200.599 | Uncalibrated |
+| Critical | 234 | 220819 | 8050611 | 8050615 | 1610123–4025306 | 80.506–201.265 | Uncalibrated |
 | High | 677 | 521815 | 19826984 | 19827101 | 3965397–9913492 | 198.270–495.675 | Uncalibrated |
 | Medium | 218 | 110884 | 3961325 | 3961800 | 792265–1980663 | 39.613–99.033 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 226 | 62424 | 2540068 | 2540635 | 508014–1270034 | 25.401–63.502 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1360 | 916534 | 34394105 | 34395335 | 6878821–17197053 | 343.941–859.853 | Uncalibrated |
+| **Total** | 1361 | 917241 | 34420751 | 34421981 | 6884151–17210376 | 344.208–860.519 | Uncalibrated |
 
 ## Trust boundaries
 
 | Impact | Area | Rust files | Physical LOC | One-read tokens | Purchased credits | Pro 500 weekly pp | Impact rationale |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Critical | Boot trust and recovery | 30 | 32920 | 248068–620168 | 12.403–31.008 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
-| Critical | Hypervisor and platform execution | 37 | 37828 | 287468–718670 | 14.373–35.934 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
+| Critical | Hypervisor and platform execution | 38 | 38535 | 292798–731993 | 14.640–36.600 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 72 | 95168 | 674619–1686547 | 33.731–84.327 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 94 | 54196 | 394640–986598 | 19.732–49.330 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 165210 | 1378948–3447368 | 68.947–172.368 | Uncalibrated | Generated code and build inputs shared by trusted software |
@@ -349,6 +349,7 @@ None.
 - <code>packages/tools/mrml/src/workspace_manifest.rs</code>
 - <code>packages/tools/mrml/src/workspace_profiles.rs</code>
 - <code>packages/tools/mrml/src/workspace_validation.rs</code>
+- <code>packages/tools/vmm/desktop/src/keyboard_workflow.rs</code>
 - <code>packages/tools/vmm/desktop/src/presentation.rs</code>
 - <code>tools/security-map/main.rs</code>
 - <code>tools/security-map/tests.rs</code>
