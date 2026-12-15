@@ -358,7 +358,7 @@ distinguishable in keyboard navigation, text output, or speech.
 For example, an already selected synthetic view can contain a file named
 `Draft` under `Inbox` and another named `Draft` under `Archive`. A
 subtree search can return both. An adapter can show or announce
-╬ô├▓┬╝Γö£Γöñ╬ô├╢┬úΓö£┬║╬ô├╢┬╝Γö£ΓòæDraft, file in Inbox╬ô├▓┬╝Γö£Γöñ╬ô├╢┬úΓö£┬║╬ô├╢┬╝Γö£├ª and ╬ô├▓┬╝Γö£Γöñ╬ô├╢┬úΓö£┬║╬ô├╢┬╝Γö£ΓòæDraft, file in Archive╬ô├▓┬╝Γö£Γöñ╬ô├╢┬úΓö£┬║╬ô├╢┬╝Γö£├ª using context from the
+“Draft, file in Inbox” and “Draft, file in Archive” using context from the
 displayed view. Each row carries its own stable ID. If the Inbox row had
 focus, a refresh may restore focus only to that ID on a current displayed
 row. If only the Archive row is displayed, keep focus on an existing

@@ -1419,7 +1419,7 @@ mod tests {
             .create(right, name("A"), StorageObjectKind::File)
             .unwrap();
         let composed = model
-            .create(left, name("Γö£ΓîÉ"), StorageObjectKind::File)
+            .create(left, name("\u{00E9}"), StorageObjectKind::File)
             .unwrap();
         let decomposed = model
             .create(left, name("e\u{301}"), StorageObjectKind::File)
@@ -1427,9 +1427,13 @@ mod tests {
         assert_eq!(model.resolve(root, &[name("left"), name("A")]), Ok(upper));
         assert_eq!(model.lookup(left, name("a")), Ok(lower));
         assert_eq!(model.lookup(right, name("A")), Ok(other));
-        assert_eq!(model.lookup(left, name("Γö£ΓîÉ")), Ok(composed));
+        assert_eq!(model.lookup(left, name("\u{00E9}")), Ok(composed));
         assert_eq!(model.lookup(left, name("e\u{301}")), Ok(decomposed));
         assert_ne!(composed, decomposed);
+        let (_, composed_name, _) = model.locate_binding(composed).unwrap().unwrap();
+        let (_, decomposed_name, _) = model.locate_binding(decomposed).unwrap().unwrap();
+        assert_eq!(composed_name.as_str().as_bytes(), &[0xC3, 0xA9]);
+        assert_eq!(decomposed_name.as_str().as_bytes(), &[0x65, 0xCC, 0x81]);
         assert_eq!(
             model.lookup(right, name("a")),
             Err(DirectoryError::NotFound.into())
@@ -1503,7 +1507,7 @@ mod tests {
             .create(root, name("empty"), StorageObjectKind::Directory)
             .unwrap();
         let last = model
-            .create(left, name("Γö£ΓîÉ"), StorageObjectKind::File)
+            .create(left, name("\u{00E9}"), StorageObjectKind::File)
             .unwrap();
         let first = model
             .create(left, name("A"), StorageObjectKind::File)
@@ -1518,7 +1522,7 @@ mod tests {
 
         let mut whole = [sentinel; 3];
         assert_eq!(model.enumerate(left, &mut whole), Ok(2));
-        assert_eq!(whole, [(name("A"), first), (name("Γö£ΓîÉ"), last), sentinel]);
+        assert_eq!(whole, [(name("A"), first), (name("\u{00E9}"), last), sentinel]);
         assert_eq!(model.enumerate(right, &mut whole[..2]), Ok(2));
         assert_eq!(whole[0], (name("A"), other));
         assert_eq!(model.enumerate(left, &mut whole), Ok(2));
@@ -1554,7 +1558,7 @@ mod tests {
             Ok((1, None))
         );
         assert_eq!(page, whole[1..2]);
-        model.rename(left, name("Γö£ΓîÉ"), last, name("B")).unwrap();
+        model.rename(left, name("\u{00E9}"), last, name("B")).unwrap();
         page.fill(sentinel);
         assert_eq!(
             model.enumerate_page(left, Some(cursor), &mut page),
@@ -1574,13 +1578,13 @@ mod tests {
             }),
             Ok(ControlFlow::Continue(()))
         );
-        let last = model.create(root, name("├⌐"), file).unwrap();
+        let last = model.create(root, name("\u{00E9}"), file).unwrap();
         let first = model.create(root, name("A"), file).unwrap();
         let middle = model.create(root, name("z"), file).unwrap();
         let expected = [
             (1, root, name("A"), first, file),
             (1, root, name("z"), middle, file),
-            (1, root, name("├⌐"), last, file),
+            (1, root, name("\u{00E9}"), last, file),
         ];
         let mut rows = expected.into_iter();
         assert_eq!(
@@ -1988,7 +1992,7 @@ mod tests {
             .create(root, name("third"), StorageObjectKind::Directory)
             .unwrap();
         let moved = model
-            .create(src, name("Γö£ΓîÉ"), StorageObjectKind::File)
+            .create(src, name("\u{00E9}"), StorageObjectKind::File)
             .unwrap();
         let stays = model
             .create(src, name("a"), StorageObjectKind::File)
@@ -2034,10 +2038,10 @@ mod tests {
                 "m",
                 DirectoryError::NotFound.into(),
             ),
-            (src, "Γö£ΓîÉ", stays, dst, "m", GigaFsModelError::StaleObject),
+            (src, "\u{00E9}", stays, dst, "m", GigaFsModelError::StaleObject),
             (
                 src,
-                "Γö£ΓîÉ",
+                "\u{00E9}",
                 foreign,
                 dst,
                 "m",
@@ -2045,7 +2049,7 @@ mod tests {
             ),
             (
                 src,
-                "Γö£ΓîÉ",
+                "\u{00E9}",
                 moved,
                 foreign,
                 "m",
@@ -2053,7 +2057,7 @@ mod tests {
             ),
             (
                 src,
-                "Γö£ΓîÉ",
+                "\u{00E9}",
                 moved,
                 dst,
                 "A",
@@ -2069,7 +2073,7 @@ mod tests {
             ),
             (
                 src,
-                "Γö£ΓîÉ",
+                "\u{00E9}",
                 moved,
                 src,
                 "m",
@@ -2083,7 +2087,7 @@ mod tests {
         }
         let mut whole = [sentinel; 3];
         assert_eq!(model.enumerate(src, &mut whole), Ok(2));
-        assert_eq!(whole, [(name("a"), stays), (name("Γö£ΓîÉ"), moved), sentinel]);
+        assert_eq!(whole, [(name("a"), stays), (name("\u{00E9}"), moved), sentinel]);
         assert_eq!(model.enumerate(dst, &mut whole), Ok(2));
         assert_eq!(whole[..2], [(name("A"), first), (name("z"), last)]);
         for (parent, cursor, expected) in [
@@ -2103,10 +2107,10 @@ mod tests {
         let generation = model.directory(dst).unwrap().generation();
         model.directories[dst_index].as_mut().unwrap().generation = u64::MAX;
         assert_eq!(
-            model.move_empty_file(src, name("Γö£ΓîÉ"), moved, dst, name("m")),
+            model.move_empty_file(src, name("\u{00E9}"), moved, dst, name("m")),
             Err(DirectoryError::GenerationExhausted.into())
         );
-        assert_eq!(model.lookup(src, name("Γö£ΓîÉ")), Ok(moved));
+        assert_eq!(model.lookup(src, name("\u{00E9}")), Ok(moved));
         assert_eq!(
             model.lookup(dst, name("m")),
             Err(DirectoryError::NotFound.into())
@@ -2114,10 +2118,10 @@ mod tests {
         model.directories[dst_index].as_mut().unwrap().generation = generation;
 
         model
-            .move_empty_file(src, name("Γö£ΓîÉ"), moved, dst, name("m"))
+            .move_empty_file(src, name("\u{00E9}"), moved, dst, name("m"))
             .unwrap();
         assert_eq!(
-            model.lookup(src, name("Γö£ΓîÉ")),
+            model.lookup(src, name("\u{00E9}")),
             Err(DirectoryError::NotFound.into())
         );
         assert_eq!(model.enumerate(src, &mut page), Ok(1));

@@ -677,7 +677,7 @@ mod tests {
         model.create(target, name("a"), file).unwrap();
         model.create(target, name("z"), file).unwrap();
         let first = model.create(moved, name("A"), file).unwrap();
-        let last = model.create(moved, name("Γö£ΓîÉ"), file).unwrap();
+        let last = model.create(moved, name("\u{00E9}"), file).unwrap();
         let sentinel = (name("unused"), root, directory);
         let mut page = [sentinel];
         let source_cursor = model.enumerate_page_typed(source, None, &mut page).unwrap().1.unwrap();
@@ -699,7 +699,7 @@ mod tests {
             assert_eq!(page, [sentinel]);
         }
         assert_eq!(model.enumerate_page_typed(moved, Some(child_cursor), &mut page), Ok((1, None)));
-        assert_eq!(page, [(name("Γö£ΓîÉ"), last, file)]);
+        assert_eq!(page, [(name("\u{00E9}"), last, file)]);
     }
 
     #[test]
