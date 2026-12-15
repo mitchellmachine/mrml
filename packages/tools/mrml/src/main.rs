@@ -3108,6 +3108,16 @@ fn execute_test(
 ) -> Result<(), String> {
     let mut command = Command::new(output);
     configure_process_stack(&mut command, stack_bytes)?;
+    let fixture_env = "MRML_CI_HTTP_LOCALHOST_FIXTURE";
+    command.env_remove(fixture_env);
+    if component.id == "org.mrml.library.http"
+        && let Some(directory) = env::var_os(fixture_env)
+    {
+        let directory = Path::new(&directory);
+        command
+            .env("MRML_HTTP_IPV6_FIXTURE", directory)
+            .env("MRML_CA_BUNDLE", directory.join("ca.pem"));
+    }
     let status = command
         .status()
         .map_err(|error| format!("TestExecutionUnavailable {{ detail: {error} }}"))?;

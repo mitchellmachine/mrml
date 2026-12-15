@@ -64,6 +64,11 @@ pub trait RenewalEntropy {
 }
 
 impl RenewalSchedule {
+    /// Reports whether the supplied time has reached this schedule's renewal deadline.
+    pub fn is_due_at(&self, now_unix: u64) -> bool {
+        now_unix >= self.renew_at_unix
+    }
+
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, SchedulerError> {
         let certificate_id = self.certificate_id.as_str().as_bytes();
         if output.len() < RENEWAL_SCHEDULE_BYTES
@@ -473,6 +478,47 @@ mod tests {
             ),
             Err(SchedulerError::CertificateMismatch)
         ));
+    }
+
+    #[test]
+    fn ordinary_renewal_uses_the_saved_successor_deadline() {
+        let identity = TlsIdentityId([1; 16]);
+        let predecessor_receipt = receipt();
+        let predecessor = RenewalSchedule::fallback(
+            identity,
+            2,
+            &predecessor_receipt,
+            policy(),
+            200,
+            &mut Entropy(0),
+        )
+        .unwrap();
+        let successor_receipt = VerifiedCertificateReceipt {
+            not_before: 700,
+            not_after: 1_600,
+            ari_certificate_id: AriCertificateId::derive(&[5], &[7]).unwrap(),
+            ..predecessor_receipt
+        };
+        let successor = RenewalSchedule::fallback(
+            identity,
+            3,
+            &successor_receipt,
+            policy(),
+            predecessor.renew_at_unix,
+            &mut Entropy(0),
+        )
+        .unwrap();
+        let mut saved = [0; RENEWAL_SCHEDULE_BYTES];
+        successor.encode(&mut saved).unwrap();
+        let reopened = RenewalSchedule::decode(&saved).unwrap();
+        assert!(reopened == successor);
+
+        let deadline = reopened.renew_at_unix;
+        let before = deadline - 1;
+        assert!(predecessor.is_due_at(before));
+        assert!(!reopened.is_due_at(before));
+        assert!(reopened.is_due_at(deadline));
+        assert!(reopened.is_due_at(deadline + 1));
     }
 
     #[test]

@@ -558,23 +558,9 @@ fn workflow_inventory(root: &Path) -> Result<WorkflowInventory, String> {
 
 fn workflow_commands(source: &str) -> Vec<String> {
     let mut commands = Vec::new();
-    let mut block_parent_indent = None;
-    for original in source.lines() {
+    let mut lines = source.lines().peekable();
+    while let Some(original) = lines.next() {
         let trimmed = original.trim_start();
-        let indent = original.len().saturating_sub(trimmed.len());
-        if let Some(parent_indent) = block_parent_indent {
-            if trimmed.is_empty() {
-                continue;
-            }
-            if indent > parent_indent {
-                let command = yaml_value_without_comment(trimmed);
-                if !command.is_empty() {
-                    commands.push(command.to_owned());
-                }
-                continue;
-            }
-            block_parent_indent = None;
-        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -584,12 +570,64 @@ fn workflow_commands(source: &str) -> Vec<String> {
         };
         let value = yaml_value_without_comment(value.trim_start());
         if matches!(value, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
-            block_parent_indent = Some(indent);
+            let indent = original.len() - trimmed.len();
+            let block: Vec<_> = std::iter::from_fn(|| {
+                lines.next_if(|line| {
+                    let trimmed = line.trim_start();
+                    trimmed.is_empty() || line.len() - trimmed.len() > indent
+                })
+            })
+            .collect();
+            commands.extend(
+                block
+                    .iter()
+                    .map(|line| yaml_value_without_comment(line.trim_start()))
+                    .filter(|command| !command.is_empty())
+                    .map(str::to_owned),
+            );
+            if value.starts_with('|')
+                && let Some(command) = localhost_fixture_test_command(&block)
+            {
+                commands.push(command);
+            }
         } else if !value.is_empty() {
             commands.push(value.to_owned());
         }
     }
     commands
+}
+
+// Recognize the checked-in fixture build and launch in one literal run step.
+// The shell variable alone does not identify what is being executed.
+fn localhost_fixture_test_command(block: &[&str]) -> Option<String> {
+    let end = block.iter().rposition(|line| !line.trim().is_empty())? + 1;
+    let lines: Vec<_> = block[..end].iter().map(|line| line.trim()).collect();
+    let (program, args) = match lines.as_slice() {
+        [
+            r#"fixture="$RUNNER_TEMP/mrml-http-localhost-fixture""#,
+            r#""$MRML_ORACLE6_ROOT/bin/rustc" --edition 2024 -D warnings \"#,
+            r#"packages/tests/http-localhost-fixture.rs -o "$fixture""#,
+            r#""$fixture" suite "$(command -v openssl)" ./target/debug/mrml \"#,
+            args,
+        ] if matches!(
+            *args,
+            "test --all --target linux --release --output structured --keep-going"
+                | r#"test --all --target linux --sanitizer address --output structured --keep-going --asan-shard "$ASAN_SHARD""#
+        ) => ("./target/debug/mrml", *args),
+        [
+            r#"$fixture = Join-Path $env:RUNNER_TEMP "mrml-http-localhost-fixture.exe""#,
+            r#"& "$env:MRML_ORACLE6_ROOT/bin/rustc.exe" --edition 2024 -D warnings packages/tests/http-localhost-fixture.rs -o $fixture"#,
+            "if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+            "$openssl = (Get-Command openssl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source",
+            "& $fixture suite $openssl ./target/debug/mrml.exe test --all --target windows --release --output structured --keep-going",
+            "exit $LASTEXITCODE",
+        ] => (
+            "./target/debug/mrml.exe",
+            "test --all --target windows --release --output structured --keep-going",
+        ),
+        _ => return None,
+    };
+    Some(format!("{program} {args}"))
 }
 
 fn has_mrml_command(commands: &[String], expected: &[&str]) -> bool {
@@ -1669,6 +1707,76 @@ fn example() {
                 .iter()
                 .any(|command| command.contains("ignored block comment"))
         );
+    }
+
+    const LINUX_FIXTURE_STEP: &str = r#"
+- shell: bash
+  run: |
+    fixture="$RUNNER_TEMP/mrml-http-localhost-fixture"
+    "$MRML_ORACLE6_ROOT/bin/rustc" --edition 2024 -D warnings \
+      packages/tests/http-localhost-fixture.rs -o "$fixture"
+    "$fixture" suite "$(command -v openssl)" ./target/debug/mrml \
+      test --all --target linux --release --output structured --keep-going
+
+"#;
+
+    const WINDOWS_FIXTURE_STEP: &str = r#"
+- run: |
+    $fixture = Join-Path $env:RUNNER_TEMP "mrml-http-localhost-fixture.exe"
+    & "$env:MRML_ORACLE6_ROOT/bin/rustc.exe" --edition 2024 -D warnings packages/tests/http-localhost-fixture.rs -o $fixture
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $openssl = (Get-Command openssl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    & $fixture suite $openssl ./target/debug/mrml.exe test --all --target windows --release --output structured --keep-going
+    exit $LASTEXITCODE
+"#;
+
+    #[test]
+    fn workflow_fixture_linux_preserves_full_and_sharded_test_gates() {
+        let commands = workflow_commands(LINUX_FIXTURE_STEP);
+        assert!(has_mrml_command(
+            &commands,
+            &["test", "--all", "--target", "linux", "--release"],
+        ));
+        let asan = LINUX_FIXTURE_STEP.replace(
+            "--release --output structured --keep-going",
+            "--sanitizer address --output structured --keep-going --asan-shard \"$ASAN_SHARD\"",
+        );
+        assert!(has_mrml_command(
+            &workflow_commands(&asan),
+            &["test", "--all", "--target", "linux", "--sanitizer", "address"],
+        ));
+        let unsharded = asan.replace(" --asan-shard \"$ASAN_SHARD\"", "");
+        assert!(!has_mrml_command(
+            &workflow_commands(&unsharded),
+            &["test", "--all", "--target", "linux", "--sanitizer", "address"],
+        ));
+    }
+
+    #[test]
+    fn workflow_fixture_windows_preserves_full_test_gate() {
+        let commands = workflow_commands(WINDOWS_FIXTURE_STEP);
+        assert!(has_mrml_command(
+            &commands,
+            &["test", "--all", "--target", "windows", "--release"],
+        ));
+    }
+
+    #[test]
+    fn workflow_fixture_ignores_bogus_incomplete_and_commented_steps() {
+        let linux_gate = &["test", "--all", "--target", "linux", "--release"];
+        for source in [
+            LINUX_FIXTURE_STEP.replace("packages/tests/http-localhost-fixture.rs", "unrelated.rs"),
+            LINUX_FIXTURE_STEP.replace("test --all", "test"),
+            LINUX_FIXTURE_STEP.replace("    \"$fixture\" suite", "    # \"$fixture\" suite"),
+            LINUX_FIXTURE_STEP.replace("    \"$fixture\" suite", "    echo \"$fixture\" suite"),
+            LINUX_FIXTURE_STEP.replace("  run: |", "  run: >"),
+            LINUX_FIXTURE_STEP.replace("    \"$fixture\" suite", "- run: |\n    \"$fixture\" suite"),
+        ] {
+            assert!(!has_mrml_command(&workflow_commands(&source), linux_gate));
+        }
+        let windows_gate = &["test", "--all", "--target", "windows", "--release"];
+        let bogus = WINDOWS_FIXTURE_STEP.replace("& $fixture suite", "& $unrelated suite");
+        assert!(!has_mrml_command(&workflow_commands(&bogus), windows_gate));
     }
 
     #[test]

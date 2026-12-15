@@ -89,7 +89,14 @@ jobs:
           "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/blob-sizes" --staged-blob-size
       - if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
-        run: ./target/debug/mrml test --all --target linux --release --output structured --keep-going
+        name: Run hosted tests with disposable HTTP fixture
+        shell: bash
+        run: |
+          fixture="$RUNNER_TEMP/mrml-http-localhost-fixture"
+          "$MRML_ORACLE6_ROOT/bin/rustc" --edition 2024 -D warnings \
+            packages/tests/http-localhost-fixture.rs -o "$fixture"
+          "$fixture" suite "$(command -v openssl)" ./target/debug/mrml \
+            test --all --target linux --release --output structured --keep-going
       - run: ./target/debug/mrml build org.mrml.library.tensor --target linux --feature-profile cuda
       - run: ./target/debug/mrml build org.mrml.library.tensor --target cuda-nvidia --gpu-arch sm_100
       - run: ./target/debug/mrml build org.mrml.library.tensor --target cuda-nvidia --gpu-arch sm_120
@@ -159,7 +166,14 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: ./target/debug/mrml.exe test --all --target windows --release --output structured --keep-going
+        name: Run hosted tests with disposable HTTP fixture
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP "mrml-http-localhost-fixture.exe"
+          & "$env:MRML_ORACLE6_ROOT/bin/rustc.exe" --edition 2024 -D warnings packages/tests/http-localhost-fixture.rs -o $fixture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $openssl = (Get-Command openssl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          & $fixture suite $openssl ./target/debug/mrml.exe test --all --target windows --release --output structured --keep-going
+          exit $LASTEXITCODE
       - run: ./target/debug/mrml.exe build org.mrml.library.tensor --target windows --feature-profile cuda
 
   mrml-native:

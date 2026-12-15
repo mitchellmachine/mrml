@@ -42,7 +42,13 @@ jobs:
         id: asan
         env:
           ASAN_SHARD: ${{ matrix.shard }}/4
-        run: ./target/debug/mrml test --all --target linux --sanitizer address --output structured --keep-going --asan-shard "$ASAN_SHARD"
+        shell: bash
+        run: |
+          fixture="$RUNNER_TEMP/mrml-http-localhost-fixture"
+          "$MRML_ORACLE6_ROOT/bin/rustc" --edition 2024 -D warnings \
+            packages/tests/http-localhost-fixture.rs -o "$fixture"
+          "$fixture" suite "$(command -v openssl)" ./target/debug/mrml \
+            test --all --target linux --sanitizer address --output structured --keep-going --asan-shard "$ASAN_SHARD"
 
   address-sanitizer:
     name: address-sanitizer

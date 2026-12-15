@@ -403,13 +403,22 @@ fn acmed_status(
 ) -> Result<(), &'static str> {
     let mut state = HostedDurableStateStore::open(Path::new(STATE_ROOT))
         .map_err(|_| "cannot open acmed durable state")?;
-    let account = load_account_record(&config, &state, &mut authenticator)?;
-    let renewal = load_renewal_schedule(&config, &mut state, &mut authenticator)?;
+    println!("{}", read_status_line(&config, &mut state, &mut authenticator)?);
+    Ok(())
+}
+
+fn read_status_line(
+    config: &AcmedConfig,
+    state: &mut HostedDurableStateStore,
+    authenticator: &mut impl DurableAuthenticator,
+) -> Result<String, &'static str> {
+    let account = load_account_record(config, state, authenticator)?;
+    let renewal = load_renewal_schedule(config, state, authenticator)?;
     let revocation = load_revocation_record(
-        &config,
+        config,
         revocation_object(config.identity),
-        &state,
-        &mut authenticator,
+        state,
+        authenticator,
     )?;
     let (account_phase, account_generation) = account
         .map(|(record, _)| (record.phase as u8, record.account_generation))
@@ -432,10 +441,9 @@ fn acmed_status(
     let (revocation_phase, revocation_generation) = revocation
         .map(|(record, _)| (record.phase as u8, record.revocation_generation))
         .unwrap_or((0, 0));
-    println!(
+    Ok(format!(
         "account_phase={account_phase} account_generation={account_generation} identity_generation={identity_generation} renew_at_unix={renew_at} renewal_failures={failures} health={health} revocation_phase={revocation_phase} revocation_generation={revocation_generation}"
-    );
-    Ok(())
+    ))
 }
 
 fn acmed_health(
@@ -974,7 +982,7 @@ fn serve(
                 &mut state,
                 &mut state_authenticator,
             )?;
-            if unix_time()? >= schedule.renew_at_unix {
+            if schedule.is_due_at(unix_time()?) {
                 if schedule.failure_count >= config.order_retry_limit {
                     eprintln!(
                         "mrml-acmed event=renewal_retry_limit identity_generation={} failures={} health={:?}",
@@ -1762,7 +1770,7 @@ fn create_replacement_order(
 > {
     if schedule.identity != TlsIdentityId(config.identity)
         || schedule.policy_generation != config.policy_generation
-        || (!force_key_rotation && unix_time()? < schedule.renew_at_unix)
+        || (!force_key_rotation && !schedule.is_due_at(unix_time()?))
     {
         return Err("replacement order schedule mismatch");
     }
@@ -3061,4 +3069,156 @@ fn load_channel_capability() -> Result<CertdChannelCapability, &'static str> {
         .try_into()
         .map_err(|_| "invalid certd channel capability")?;
     CertdChannelCapability::new(key).map_err(|_| "invalid certd channel capability")
+}
+
+#[cfg(test)]
+mod renewal_observation_tests {
+    use super::*;
+    use mrml_acme::{AriCertificateId, JwkThumbprint};
+    use mrml_certificate::{ExpiryHealth, HmacSha256DurableAuthenticator, RenewalSource};
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct FixtureDirectory(std::path::PathBuf);
+
+    impl Drop for FixtureDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const CONFIG: &str = r#"{
+        "directory_url": "https://issuer.example.invalid/directory",
+        "directory_generation": 1,
+        "directory_class": "local-test",
+        "production_enabled": false,
+        "terms_of_service_url": null,
+        "terms_content_sha256": null,
+        "dns_provider": "cloudflare",
+        "zone_id": "0123456789abcdef0123456789abcdef",
+        "zone": "example.com",
+        "identity": "11111111111111111111111111111111",
+        "account_identity": "22222222222222222222222222222222",
+        "account_generation": 4,
+        "key_generation": 1,
+        "policy_generation": 1,
+        "certificate_profile": "classic",
+        "order_lifetime_seconds": 3600,
+        "order_retry_limit": 6,
+        "authoritative_dns_ipv4": "192.0.2.53",
+        "authoritative_dns_port": 53,
+        "recursive_dns_ipv4": "198.51.100.53",
+        "recursive_dns_port": 53,
+        "propagation_attempts": 12,
+        "propagation_interval_seconds": 5,
+        "propagation_timeout_seconds": 300,
+        "identifiers": ["example.com"],
+        "wildcard_enabled": false,
+        "poll_interval_seconds": 30,
+        "global_concurrency": 2,
+        "renewal_elapsed_numerator": 2,
+        "renewal_elapsed_denominator": 3,
+        "minimum_renewal_lead_seconds": 604800,
+        "warning_lead_seconds": 1209600,
+        "critical_lead_seconds": 259200,
+        "initial_backoff_seconds": 60,
+        "maximum_backoff_seconds": 21600,
+        "ari_requery_min_seconds": 21600,
+        "ari_requery_max_seconds": 43200
+    }"#;
+
+    #[test]
+    fn status_reopens_replacement_schedule_with_the_same_account() {
+        let path = std::env::temp_dir().join(format!("mrml-acmed-status-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let root = FixtureDirectory(path);
+        let config = parse_acmed_config(CONFIG).unwrap();
+        let mut state = HostedDurableStateStore::open(&root.0).unwrap();
+        let mut authenticator = HmacSha256DurableAuthenticator::new([0x42; 32]);
+
+        let account = AcmedAccountRecord {
+            phase: AcmedAccountPhase::Active,
+            directory_generation: config.directory_generation,
+            account_generation: config.account_generation,
+            policy_generation: config.policy_generation,
+            account_identity: config.account_identity,
+            key_thumbprint: JwkThumbprint([3; 32]),
+            contact_digest: [4; 32],
+            account_url: Some(
+                AcmeUrl::parse("https://issuer.example.invalid/acct/1", true).unwrap(),
+            ),
+        };
+        let mut payload = [0; MAX_DURABLE_PAYLOAD];
+        let length = account.encode(&mut payload).unwrap();
+        let record = DurableRecord::prepare(
+            DurableNamespace::PublicState,
+            DurableRecordKind::Account,
+            DurableObjectId(config.account_identity),
+            0,
+            &payload[..length],
+            &mut authenticator,
+        )
+        .unwrap();
+        let prepared = state.prepare(&record).unwrap();
+        let account_generation = state.commit(prepared).unwrap().generation;
+
+        let previous = RenewalSchedule {
+            identity: TlsIdentityId(config.identity),
+            identity_generation: 7,
+            policy_generation: config.policy_generation,
+            certificate_id: AriCertificateId::derive(&[1], &[1]).unwrap(),
+            source: RenewalSource::LifetimeFallback,
+            renew_at_unix: 2_000_000,
+            requery_ari_at_unix: 1_900_000,
+            not_after_unix: 3_500_000,
+            failure_count: 0,
+            health: ExpiryHealth::Healthy,
+        };
+        let object = renewal_schedule_object(config.identity);
+        let generation =
+            store_renewal_schedule(object, 0, previous, &mut state, &mut authenticator).unwrap();
+        let status = read_status_line(&config, &mut state, &mut authenticator).unwrap();
+        assert_eq!(
+            status,
+            "account_phase=2 account_generation=4 identity_generation=7 renew_at_unix=2000000 \
+             renewal_failures=0 health=healthy revocation_phase=0 revocation_generation=0"
+        );
+
+        // Model the schedule persisted after a new active certificate is observed.
+        let replacement = RenewalSchedule {
+            identity_generation: 8,
+            certificate_id: AriCertificateId::derive(&[1], &[2]).unwrap(),
+            renew_at_unix: 4_000_000,
+            requery_ari_at_unix: 3_900_000,
+            not_after_unix: 5_500_000,
+            ..previous
+        };
+        let replacement_generation =
+            store_renewal_schedule(object, generation, replacement, &mut state, &mut authenticator)
+                .unwrap();
+        assert_eq!(replacement_generation, generation + 1);
+        drop(state);
+        drop(authenticator);
+
+        let mut reopened = HostedDurableStateStore::open(&root.0).unwrap();
+        let mut authenticator = HmacSha256DurableAuthenticator::new([0x42; 32]);
+        let (observed_account, observed_account_generation) =
+            load_account_record(&config, &reopened, &mut authenticator)
+                .unwrap()
+                .unwrap();
+        assert!(observed_account == account);
+        assert_eq!(observed_account_generation, account_generation);
+        let (observed_schedule, observed_schedule_generation) =
+            load_renewal_schedule(&config, &mut reopened, &mut authenticator)
+                .unwrap()
+                .unwrap();
+        assert!(observed_schedule == replacement);
+        assert_eq!(observed_schedule_generation, replacement_generation);
+
+        let status = read_status_line(&config, &mut reopened, &mut authenticator).unwrap();
+        assert_eq!(
+            status,
+            "account_phase=2 account_generation=4 identity_generation=8 renew_at_unix=4000000 \
+             renewal_failures=0 health=healthy revocation_phase=0 revocation_generation=0"
+        );
+    }
 }
