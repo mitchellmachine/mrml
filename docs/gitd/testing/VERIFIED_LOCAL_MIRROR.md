@@ -386,6 +386,20 @@ This handoff compares values without opening a directory, verifying a
 signature, reserving capacity, changing the active selection, or issuing
 recovery or release instructions.
 
+The reservation example has a separate synthetic handoff display:
+
+    mirror-intake-reservation-example --handoff-v1
+
+It runs the developer model against three fixed cases. A declared empty
+export prepares a logical request for 258 bytes and 10 inodes. An
+unavailable observation is denied without a request. A selection matching
+the expected generation and the proposed statement is unchanged and
+prepares no request. Every line includes `input=synthetic` and
+`backing=unverified`. Exit 0 means the example produced its expected
+outcomes, including the expected denial. It does not confer authority.
+Exit 1 means the synthetic outcomes diverged, and exit 64 rejects
+unsupported arguments. The no-argument component display is unchanged.
+
 ### Mirror lifecycle evidence
 
 The hosted comparison authenticates the selected snapshot at the time of
