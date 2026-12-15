@@ -267,6 +267,40 @@ and authenticated ingress before it can deliver output. Closing ingress
 and confirming exact launch retirement remain separate gates for
 publication. [Launcher result ownership](../../docs/platform/LAUNCHER_APPLICATION_RESULT_OWNER.md)
 
+### Hosted descriptor position and future syscall handoff
+
+The [hosted input query](linux/src/input.rs) reports the seek policy and
+signed 64-bit byte offset of a caller's borrowed input description.
+A sequential-only description exposes no seek offset. Copies of the
+reported value carry only the observation. The [caller walkthrough](linux/README.md#observe-an-admitted-input-position)
+shows how aliases share position while independent descriptions retain
+their own cursors.
+
+A future x86-64 Linux syscall adapter needs an owner to resolve the
+guest descriptor number against the active launch and lend the exact
+admitted open description. A descriptor absent from that table is
+an EBADF case. When launch or binding authority is unproved, dispatch
+stays at the owner boundary. A matching descriptor number, source
+bytes, or snapshot cannot authenticate a binding.
+
+For an admitted seekable description, the adapter could translate
+the zero-displacement SEEK_CUR form of lseek into this observation
+and return the signed offset. For an admitted sequential-only
+description, that form would yield ESPIPE. Other supported seek
+forms must decode the origin and signed displacement, confirm the
+request before changing the cursor, and translate refusals at the
+ABI boundary. A read needs a separately validated writable guest
+span and a transfer contract that preserves the cursor if the guest
+copy fails. A positioned read also needs the admitted seekable
+description and an explicit offset of its own.
+
+The snapshot's modeled attribute is seekability. Status flags,
+file metadata, descriptor duplication, close and retirement require
+their own owner contracts. The hosted alias lifetime covers a
+borrowed description during its use.
+[Linux lseek](https://man7.org/linux/man-pages/man2/lseek.2.html) ·
+[Linux read](https://man7.org/linux/man-pages/man2/read.2.html)
+
 ### First-console admission evidence
 
 For the single-write fixture, record the exact expected output bytes and
