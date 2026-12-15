@@ -623,6 +623,85 @@ mod tests {
         assert_eq!(retained, [Some(last), None, Some(first)]);
     }
 
+    fn assert_inventory_dataset<const D: usize, const N: usize, const F: usize>(
+        volume_byte: u8,
+        branch_files: usize,
+        leaf_files: usize,
+        expected: [GigaFsDepthCounts; 3],
+    ) {
+        const DIR_NAMES: [&str; 8] = ["d00", "d01", "d02", "d03", "d04", "d05", "d06", "d07"];
+        const FILE_NAMES: [&str; 12] = [
+            "f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f08", "f09", "f10", "f11",
+        ];
+        let mut model = GigaFsNestedModel::<D, N>::new(VolumeId::new([volume_byte; 16]).unwrap())
+            .unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let branches: [StorageObjectId; F] =
+            core::array::from_fn(|i| model.create(root, name(DIR_NAMES[i]), directory).unwrap());
+
+        let mut expected_ids = [None, None];
+        let mut last_parent = root;
+        for label in &FILE_NAMES[..branch_files] {
+            let id = model.create(root, name(label), file).unwrap();
+            if expected_ids[0].is_none() {
+                expected_ids[0] = Some(id);
+            }
+        }
+        for branch in branches {
+            for label in &DIR_NAMES[..F] {
+                let leaf = model.create(branch, name(label), directory).unwrap();
+                for label in &FILE_NAMES[..leaf_files] {
+                    expected_ids[1] = Some(model.create(leaf, name(label), file).unwrap());
+                }
+                last_parent = leaf;
+            }
+            for label in &FILE_NAMES[..branch_files] {
+                model.create(branch, name(label), file).unwrap();
+            }
+        }
+
+        let mut rows = [GigaFsDepthCounts { directories: 99, files: 99 }; 3];
+        assert_eq!(model.inventory(root, &mut rows), Ok(GigaFsInventory::Written(3)));
+        assert_eq!(rows, expected);
+
+        let first = expected_ids[0].unwrap();
+        let last = expected_ids[1].unwrap();
+        assert_ne!(first, last);
+        for (id, parent, label) in [
+            (first, root, name(FILE_NAMES[0])),
+            (last, last_parent, name(FILE_NAMES[leaf_files - 1])),
+        ] {
+            assert_eq!(model.locate_binding_in_view(root, id), Ok(Some((parent, label, file))));
+            assert_eq!(model.lookup(parent, label), Ok(id));
+        }
+    }
+
+    #[test]
+    fn inventory_and_scoped_refind_match_small_and_broad_datasets() {
+        assert_inventory_dataset::<4, 4, 1>(
+            115,
+            1,
+            1,
+            [
+                GigaFsDepthCounts { directories: 1, files: 1 },
+                GigaFsDepthCounts { directories: 1, files: 1 },
+                GigaFsDepthCounts { directories: 0, files: 1 },
+            ],
+        );
+        assert_inventory_dataset::<96, 16, 8>(
+            116,
+            4,
+            12,
+            [
+                GigaFsDepthCounts { directories: 8, files: 4 },
+                GigaFsDepthCounts { directories: 64, files: 32 },
+                GigaFsDepthCounts { directories: 0, files: 768 },
+            ],
+        );
+    }
+
     #[test]
     fn inventory_consumer_refinds_moved_subtree_by_stable_id() {
         let mut model = GigaFsNestedModel::<4, 2>::new(VolumeId::new([99; 16]).unwrap()).unwrap();
@@ -665,6 +744,49 @@ mod tests {
         assert_eq!(model.lookup(nested, name("leaf")), Ok(leaf));
         rows.fill(sentinel);
         assert_eq!(read(&model, &mut rows), before);
+    }
+
+    #[test]
+    fn inventory_consumer_resizes_after_subtree_deepens() {
+        let mut model = GigaFsNestedModel::<2, 2>::new(VolumeId::new([108; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let folder = model.create(root, name("folder"), StorageObjectKind::Directory).unwrap();
+        let file = model.create(root, name("file"), StorageObjectKind::File).unwrap();
+
+        let GigaFsInventory::Needed(first_capacity) = model.inventory(root, &mut []).unwrap() else {
+            panic!("the initial subtree needs one depth row");
+        };
+        assert_eq!(first_capacity, 1);
+
+        // The first borrow ended. Moving the current file adds a depth without
+        // changing its identity or the selected directory.
+        model.move_empty_file(root, name("file"), file, folder, name("file")).unwrap();
+
+        let sentinel = GigaFsDepthCounts { directories: 81, files: 82 };
+        let mut old_rows = [sentinel];
+        // Keep this shared borrow through sizing and copying to observe one
+        // in-memory state. The borrow carries no access grant or disk lease.
+        let view = &model;
+        let GigaFsInventory::Needed(new_capacity) = view.inventory(root, &mut old_rows).unwrap()
+        else {
+            panic!("the deeper subtree needs another depth row");
+        };
+        assert_eq!(new_capacity, first_capacity + 1);
+        assert_eq!(old_rows, [sentinel]);
+
+        let mut exact_rows = [sentinel; 2];
+        assert_eq!(new_capacity, exact_rows.len());
+        assert_eq!(view.inventory(root, &mut exact_rows), Ok(GigaFsInventory::Written(new_capacity)));
+        assert_eq!(
+            exact_rows,
+            [
+                GigaFsDepthCounts { directories: 1, files: 0 },
+                GigaFsDepthCounts { directories: 0, files: 1 },
+            ]
+        );
+        assert_eq!(view.root(), root);
+        assert_eq!(view.lookup(root, name("folder")), Ok(folder));
+        assert_eq!(view.lookup(folder, name("file")), Ok(file));
     }
 
     #[test]
