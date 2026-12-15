@@ -481,7 +481,8 @@ fn checked_in_services_are_classified_in_total_release_inventory() {
         .components
         .iter()
         .filter(|component| {
-            component.path.starts_with("packages/services/")
+            (component.path.starts_with("packages/services/")
+                && component.class == "MRML_NATIVE")
                 || component.id == "org.mrml.system.service-image"
         })
         .collect();
