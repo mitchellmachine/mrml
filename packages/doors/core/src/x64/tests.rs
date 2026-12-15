@@ -84,6 +84,36 @@ fn synchronous_write_zero_extends_bool_and_writes_the_little_endian_count() {
 }
 
 #[test]
+fn synchronous_stdout_write_preserves_counted_binary_bytes() {
+    const INPUT: &[u8] = b"<A\0\xe9\n>";
+    const PAYLOAD: &[u8] = b"A\0\xe9\n";
+
+    let mut console = [0xa5; 8];
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(Some(&mut console)).unwrap());
+    let mut stack = [0xa5; 128];
+    stack[FIFTH_SLOT..FIFTH_SLOT + 8].fill(0);
+    let handle = stdout(&mut abi, &mut stack);
+    let mut expected_stack = stack;
+    expected_stack[COUNT_SLOT..COUNT_SLOT + 4]
+        .copy_from_slice(&(PAYLOAD.len() as u32).to_le_bytes());
+
+    let write = CallFrame {
+        rdx: DATA_BASE + 1,
+        r8: PAYLOAD.len() as u64,
+        ..write_frame(handle)
+    };
+    let mut memory = ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, INPUT))).unwrap();
+    let outcome = abi
+        .dispatch(ConsoleImport::WriteFile, write, &mut memory)
+        .unwrap();
+    assert_eq!(outcome, CallOutcome::Returned { rax: 1, stdout: Some(PAYLOAD) });
+    assert_eq!(outcome.event(), Some(GuestResultEvent::Stdout(PAYLOAD)));
+    assert_eq!(stack, expected_stack);
+    assert_eq!(abi.console.output(), PAYLOAD);
+    assert_eq!(console, [b'A', 0, 0xe9, b'\n', 0xa5, 0xa5, 0xa5, 0xa5]);
+}
+
+#[test]
 fn zero_byte_write_commits_the_count_without_publishing_an_empty_event() {
     let mut console = [0; 1];
     let mut abi = ConsoleX64::new(ConsoleFixture::new(Some(&mut console)).unwrap());

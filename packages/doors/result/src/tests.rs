@@ -102,6 +102,87 @@ fn exact_fixture_bytes_and_unsigned_exit_are_committed_only_once() {
 }
 
 #[test]
+fn zero_byte_stdout_write_at_capacity_preserves_terminal_sequence() {
+    use mrml_windows_compat::ConsoleImport;
+    use mrml_windows_compat::x64::{CallFrame, CallOutcome, ConsoleGuestBytes, ConsoleX64};
+
+    const STACK_BASE: u64 = 0x7000;
+    const DATA_BASE: u64 = 0x1_4000_2000;
+    const FIRST_COUNT_OFFSET: usize = 64;
+    const EMPTY_COUNT_OFFSET: usize = 68;
+
+    let mut instance = Instance::new(ORIGINAL_STDOUT.len());
+    let endpoint = instance.collector.endpoint();
+    let mut output = [0; ORIGINAL_STDOUT.len()];
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(Some(&mut output)).unwrap());
+    let mut stack = [0xa5; 128];
+    stack[48..56].fill(0);
+    let initial_stack = stack;
+    let mut memory =
+        ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, ORIGINAL_STDOUT))).unwrap();
+    let frame = CallFrame {
+        rcx: u64::from(STD_OUTPUT_HANDLE),
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        rsp: STACK_BASE + 8,
+    };
+    let handle = abi
+        .dispatch(ConsoleImport::GetStdHandle, frame, &mut memory)
+        .unwrap();
+    let CallOutcome::Returned { rax: token, stdout: None } = handle else {
+        panic!("expected a synthetic stdout handle");
+    };
+
+    let write = CallFrame {
+        rcx: token,
+        rdx: DATA_BASE,
+        r8: ORIGINAL_STDOUT.len() as u64,
+        r9: STACK_BASE + FIRST_COUNT_OFFSET as u64,
+        ..frame
+    };
+    let line = abi
+        .dispatch(ConsoleImport::WriteFile, write, &mut memory)
+        .unwrap();
+    assert_eq!(line, CallOutcome::Returned { rax: 1, stdout: Some(ORIGINAL_STDOUT) });
+    instance.record(0, line.event().unwrap()).unwrap();
+
+    let empty = abi
+        .dispatch(
+            ConsoleImport::WriteFile,
+            CallFrame { r8: 0, r9: STACK_BASE + EMPTY_COUNT_OFFSET as u64, ..write },
+            &mut memory,
+        )
+        .unwrap();
+    assert_eq!(empty, CallOutcome::Returned { rax: 1, stdout: None });
+    assert_eq!(empty.event(), None);
+    assert_eq!(instance.collector.state(), ResultState::Receiving);
+
+    let exit = abi
+        .dispatch(
+            ConsoleImport::ExitProcess,
+            CallFrame { rcx: u64::from(WIDE_EXIT), ..frame },
+            &mut memory,
+        )
+        .unwrap();
+    assert_eq!(exit, CallOutcome::Terminated(WIDE_EXIT));
+    instance.record(1, exit.event().unwrap()).unwrap();
+
+    let mut expected_stack = initial_stack;
+    expected_stack[FIRST_COUNT_OFFSET..FIRST_COUNT_OFFSET + 4]
+        .copy_from_slice(&(ORIGINAL_STDOUT.len() as u32).to_le_bytes());
+    expected_stack[EMPTY_COUNT_OFFSET..EMPTY_COUNT_OFFSET + 4]
+        .copy_from_slice(&0_u32.to_le_bytes());
+    assert_eq!(stack, expected_stack);
+
+    let receipt = instance.retire();
+    let result = instance.collector.validate_after_teardown(&receipt).unwrap();
+    assert_eq!(result.endpoint(), endpoint);
+    assert_eq!(result.stdout(), ORIGINAL_STDOUT);
+    assert_eq!(result.guest_exit_code(), WIDE_EXIT);
+}
+
+#[test]
 fn mixed_console_writes_preserve_units_and_collector_order() {
     use mrml_windows_compat::ConsoleImport;
     use mrml_windows_compat::x64::{CallFrame, CallOutcome, ConsoleGuestBytes, ConsoleX64};

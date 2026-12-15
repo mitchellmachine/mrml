@@ -635,12 +635,40 @@ Success changes only the written prefix. Errors leave output unchanged.
 The proposed boundary exports neither traversal nor a directory handle
 to the portable ordering crate.
 
-| Caller | Owner and transfer boundary |
+### Inputs at the proposed adapter boundary
+
+[Storage object IDs](../../packages/services/storage/src/identity.rs)
+carry volume and local identity. [Storage names and kinds](../../packages/services/storage/src/lib.rs)
+describe model rows without a host path. The portable ordering library
+takes borrowed rows and caller scratch. It does not receive a principal,
+access mask, mount handle, or policy record.
+
+Storage already has an [authorized typed page operation](../../packages/services/storage/src/directory.rs#L1366)
+that checks ENUMERATE before observing rows. The proposed inventory
+handoff above would need its own admitted scope. A caller must supply a
+request in an owner-selected view and bounded output. The owner binds the
+view to its current identity and generation before exposing even the
+required capacity. A stable ID or a page continuation alone supplies no
+authority for another operation.
+
+| Caller | What must come from the adapter or owner |
 | --- | --- |
-| Windows | An admitted Storage owner would consume the view and fill the bounded caller buffer. The hosted model example supplies synthetic inputs. Token and filesystem policy remain separate adapter work. |
-| Linux | The same owner-side call would consume a view after Linux admission. Native credential and POSIX/SELinux policy remain separate adapter work. |
-| Gigakernel | A later admitted service route would keep traversal and view ownership in Storage. The freestanding object has no Storage dependency or service route. |
-| EFI | The isolated picker has no inventory route. An admitted read-only boot owner would have to supply an already computed bounded result, with explicit lifetime, before a portable consumer could inspect it. No firmware pointer or Storage handle crosses into that consumer. A runtime callable route and any post-exit transfer are separate designs. |
+| Windows | The admitted caller and its Windows token context, exact parent/name projection, and an operation-specific decision under the Windows profile. Preserve the descriptor and ACL distinctions in the [permission contract](AUTHORIZATION.md). The picker label is presentation data; it supplies neither a SID nor a descriptor. |
+| Linux | The admitted caller and its Linux identity mapping, exact parent/name projection, and operation-specific DAC and required SELinux decisions. Keep numeric identities, ACL records and security labels under that profile. A synthetic display alias cannot stand in for any of them. |
+| Gigakernel | An admitted service route tied to the requesting principal and current view. Storage retains traversal and generation validation. The consumer supplies bounded result scratch through the reviewed route. |
+| EFI | An admitted boot owner supplies a bounded read-only result and its lifetime before ExitBootServices. The consumer supplies or borrows bounded scratch for that lifetime. Any post-exit transport needs a separate owner and transfer contract. |
+
+The published [hosted model example](../../packages/services/storage/examples/gigafs_in_memory.rs)
+covers inventory sizing and stable-ID behavior with fabricated objects.
+The published [Zstandard fixtures](../../packages/libraries/zstd-core/src/lib.rs)
+cover byte passthrough and a bounded raw/RLE frame on hosted pins. The
+codec's allocation-free decode takes a frame and caller scratch and
+returns a written length on success. It can modify scratch before failure,
+so a future owner that promises untouched caller output would stage
+privately. The codec receives bytes and bounds, not namespace identity or
+authority. These fixtures provide separate synthetic observations. The
+four-target picker evidence above still defines the scope of freestanding
+and EFI compilation and inspection.
 
 Before staging an EFI compile fixture, identify the actual owner that
 can construct the admitted view or deliver its bounded result. Then
