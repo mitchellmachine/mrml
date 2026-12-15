@@ -512,6 +512,62 @@ mod tests {
     }
 
     #[test]
+    fn picker_retains_selected_ids_in_request_order_across_pages() {
+        let mut model = GigaFsNestedModel::<3, 3>::new(VolumeId::new([97; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view = model.create(root, name("Inbox"), directory).unwrap();
+        let outside = model.create(root, name("Archive"), directory).unwrap();
+        let last = model.create(view, name("C"), file).unwrap();
+        let middle = model.create(view, name("B"), file).unwrap();
+        let first = model.create(view, name("A"), file).unwrap();
+        let outside_same_name = model.create(outside, name("A"), file).unwrap();
+
+        let requested = [last, outside_same_name, first];
+        let mut retained = [None; 3];
+        let mut cursor = None;
+        let mut page = [(name("unused"), root, directory)];
+        let expected_pages = [
+            (name("A"), first, file),
+            (name("B"), middle, file),
+            (name("C"), last, file),
+        ];
+        let expected_page_matches = [
+            Some([None, None, Some(first)]),
+            None,
+            Some([Some(last), None, None]),
+        ];
+        for (index, (expected_row, expected_matches)) in expected_pages
+            .into_iter()
+            .zip(expected_page_matches)
+            .enumerate()
+        {
+            let (written, next) = model.enumerate_page_typed(view, cursor, &mut page).unwrap();
+            assert_eq!(written, 1);
+            assert_eq!(page, [expected_row]);
+            assert_eq!(next.is_some(), index < 2);
+
+            let matches = selections_in_displayed_page(&model, view, &requested, &page[..written])
+                .unwrap();
+            assert_eq!(matches, expected_matches);
+            if let Some(matches) = matches {
+                for (prior, current) in retained.iter_mut().zip(matches) {
+                    if current.is_some() {
+                        *prior = current;
+                    }
+                }
+            }
+            if index < 2 {
+                assert_eq!(retained, [None, None, Some(first)]);
+            }
+            cursor = next;
+        }
+
+        assert_eq!(retained, [Some(last), None, Some(first)]);
+    }
+
+    #[test]
     fn typed_pages_continue_after_the_output_buffer_shrinks() {
         let mut model = GigaFsNestedModel::<1, 5>::new(VolumeId::new([91; 16]).unwrap()).unwrap();
         let root = model.root();
