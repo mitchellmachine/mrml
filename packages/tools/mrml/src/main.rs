@@ -759,6 +759,13 @@ fn render_certificate_status(status: ManagedIdentityStatus, output: OutputMode) 
                 let _ = writeln!(output_text, "  expires: {}", descriptor.not_after);
                 let _ = writeln!(output_text, "  profile: {}", descriptor.profile.name());
             }
+            if let Some(replacement) = status.replacement {
+                let _ = writeln!(
+                    output_text,
+                    "  staged replacement generation: {}",
+                    replacement.identity_generation
+                );
+            }
         }
         OutputMode::Structured => {
             let (source, renew_at, requery_at, expires, failures) =

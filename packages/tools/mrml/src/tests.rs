@@ -325,6 +325,67 @@ fn certificate_status_snapshot_rendering_is_exact_and_secret_free() {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn certificate_status_human_separates_staged_replacement_generation() {
+    let bytes = decode_fixed_hex::<299>(concat!(
+        // status wire version 1 and all four record flags.
+        "4d524d4c435354310001000f0000012b",
+        // identity and policy generation.
+        "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a0000000000000007",
+        // active generation, public digests and key identity.
+        "0000000000000003121212121212121212121212121212121212121212121212",
+        "1212121212121212131313131313131313131313131313131313131313131313",
+        "1313131313131313141414141414141414141414141414141414141414141414",
+        "1414141414141414",
+        // active validity, directory generation, profile and DNS name.
+        "000000000000000a0000000000000064000000000000000507636c6173736963",
+        "0101000b6769742e6578616d706c65",
+        // current renewal schedule.
+        "00000000000000030541512e4167010200000000000000000050000000000000",
+        "003c0000000000000064",
+        // current lease.
+        "00000000000000030000000000000009000000000000005a",
+        // staged renewal schedule.
+        "00000000000000040541772e424102010000000000000000008c000000000000",
+        "007800000000000000a0",
+    ))
+    .unwrap();
+    let status = decode_managed_identity_status(&bytes).unwrap();
+    let active = status.active.unwrap();
+    let current = status.renewal.unwrap();
+    let lease = status.renewal_lease.unwrap();
+    let staged = status.replacement.unwrap();
+    assert_eq!((active.generation, active.not_after), (3, 100));
+    assert_eq!((current.identity_generation, current.renew_at_unix), (3, 80));
+    assert_eq!((lease.identity_generation, lease.lease_generation), (3, 9));
+    assert_eq!((staged.identity_generation, staged.not_after_unix), (4, 160));
+    assert_eq!(
+        render_certificate_status(status, OutputMode::Human),
+        concat!(
+            "TLS identity 2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a\n",
+            "  policy generation: 7\n",
+            "  active generation: 3\n",
+            "  identifiers: git.example\n",
+            "  renewal health: warning\n",
+            "  leaf SPKI SHA-256: 1313131313131313131313131313131313131313131313131313131313131313\n",
+            "  chain SHA-256: 1212121212121212121212121212121212121212121212121212121212121212\n",
+            "  expires: 100\n",
+            "  profile: classic\n",
+            "  staged replacement generation: 4\n",
+        )
+    );
+    assert_eq!(
+        render_certificate_status(status, OutputMode::Structured),
+        concat!(
+            "cert-status|status=PASS|identity=2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+            "|policy_generation=7|generation=3|identifiers=git.example|health=warning",
+            "|renewal_source=ari|renew_at=80|ari_requery_at=60|expires=100|failures=0",
+            "|renewal_in_progress=true\n",
+        )
+    );
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn certificate_backup_receipt_rendering_is_exact() {
     let receipt = BackupTransferReceipt {
         state: BackupTransferReceiptState::Verified,

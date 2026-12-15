@@ -579,6 +579,7 @@ fn help() {
         "[-C PATH] diff --cached --stat --summary {--no-renames|--find-renames=100%} [--stat-width=N] [--stat-name-width=N] [--stat-count=N] [-- PATH...]",
         "[-C PATH] diff-ref <revision> [path]...",
         "[-C PATH] show [revision]",
+        "[-C PATH] show --name-only --format= --no-renames [-z] FULL_COMMIT_ID",
         "[-C PATH] history <path>",
         "[-C PATH] blame <path>",
         "[-C PATH] conflicts",
@@ -3116,6 +3117,22 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 .map_err(|e| anyhow!("{}", e))?
                 .ok_or_else(|| anyhow!("count requires complete history"))?;
             println!("{count}");
+            Ok(())
+        }
+        "show" if matches!(tail, [names, format, renames, ..]
+            if names == "--name-only" && format == "--format=" && renames == "--no-renames") =>
+        {
+            let (commit, nul) = match &tail[3..] {
+                [commit] => (commit, false),
+                [flag, commit] if flag == "-z" => (commit, true),
+                _ => return Err(anyhow!("expected show --name-only --format= --no-renames [-z] FULL_COMMIT_ID")),
+            };
+            check_worktree_query_environment()?;
+            let output = Repository::commit_changed_names_at(repository.unwrap_or("."), commit, nul)
+                .map_err(|error| anyhow!("commit name listing refused: {}", error))?;
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete commit name listing"));
+            }
             Ok(())
         }
         "show" if tail.len() == 1 && tail[0].contains(':') => {

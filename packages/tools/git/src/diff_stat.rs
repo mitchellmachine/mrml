@@ -227,6 +227,26 @@ impl ListingSelection<'_> {
 
 type ComparedEntries<'a> = (Option<&'a IndexEntry>, Option<&'a IndexEntry>);
 
+fn ordered_entry_pairs<'a>(
+    old: &'a [IndexEntry], new: &'a [IndexEntry],
+) -> impl Iterator<Item = ComparedEntries<'a>> {
+    let mut before = old.iter().peekable();
+    let mut after = new.iter().peekable();
+    core::iter::from_fn(move || {
+        use core::cmp::Ordering;
+        Some(match (before.peek(), after.peek()) {
+            (Some(old), Some(new)) => match old.path.as_bytes().cmp(new.path.as_bytes()) {
+                Ordering::Less => (before.next(), None),
+                Ordering::Greater => (None, after.next()),
+                Ordering::Equal => (before.next(), after.next()),
+            },
+            (Some(_), None) => (before.next(), None),
+            (None, Some(_)) => (None, after.next()),
+            (None, None) => return None,
+        })
+    })
+}
+
 pub(super) fn pair_exact_renames(changes: &mut [ComparedEntries<'_>]) -> Result<(), RepositoryError> {
     const MAX_CANDIDATES: usize = 128;
     let mut deletes = Vector::new();
@@ -840,6 +860,83 @@ impl Repository {
         }
         Ok(output)
     }
+    /// List changed regular-file paths for one exact root or single-parent commit.
+    pub fn commit_changed_names_at(start: &str, revision: &str, nul: bool) -> Result<Text, RepositoryError> {
+        for name in [
+            "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
+            "GIT_SHALLOW_FILE", "GIT_CONFIG_SYSTEM", "GIT_DIFF_OPTS",
+        ] {
+            if mrml_runtime::environment_variable(name).is_some() {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        let id = ObjectId::parse_for(repo.object_format, revision)
+            .ok_or(RepositoryError::InvalidReference)?;
+        #[cfg(windows)]
+        let mut git_pins = Vector::new();
+        #[cfg(windows)]
+        linked_write::pin(&repo.git_dir, &mut git_pins)?;
+        let common = StatDirectory::open(&repo.git_dir)?;
+        let config = common.read_required("config", 1 << 20)?;
+        repo.stat_profile(&common)?;
+        let read_global = || -> Result<Option<Text>, RepositoryError> {
+            Ok(global_git_config_path().filter(|path| path_is_file(path))
+                .map(|path| read_file_text_bounded(&path, 1 << 20)).transpose()?)
+        };
+        let global = read_global()?;
+        let local = core::str::from_utf8(&config).map_err(|_| RepositoryError::UnsupportedLayout)?;
+        config_profile(local)?;
+        if let Some(global) = &global {
+            config_profile(global)?;
+        }
+        let quote_path = config_text_value(local, "core", "quotepath")
+            .or_else(|| global.as_deref().and_then(|text| config_text_value(text, "core", "quotepath")));
+        let quote_high = quote_path.as_deref().map(diff_quote_high).transpose()?.unwrap_or(true);
+        repo.prepare_exact_graph(MAX_READ_BYTES)?;
+
+        let commit = repo.read_commit(id)?;
+        let parent_tree = match &commit.parents[..] {
+            [] => None,
+            [parent] => Some(repo.read_commit(*parent)?.tree),
+            _ => return Err(RepositoryError::UnsupportedLayout),
+        };
+        let mut read_budget = MAX_READ_BYTES;
+        let mut tree_budget = MAX_INDEX_ENTRIES;
+        let mut load_tree = |tree: Option<ObjectId>| -> Result<Vector<IndexEntry>, RepositoryError> {
+            let mut entries = Vector::new();
+            if let Some(tree) = tree {
+                repo.stat_tree(tree, "", 0, &mut tree_budget, &mut read_budget, &mut entries, listing_path)?;
+            }
+            entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+            Ok(entries)
+        };
+        let before = load_tree(parent_tree)?;
+        let after = load_tree(Some(commit.tree))?;
+        let mut output = Text::new();
+        let mut remaining_rows = MAX_STAT_ROWS;
+        for (old, new) in ordered_entry_pairs(&before, &after) {
+            if matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode) {
+                continue;
+            }
+            remaining_rows = remaining_rows.checked_sub(1).ok_or(RepositoryError::FileTooLarge)?;
+            if let Some(old) = old {
+                repo.read_diff_blob(old, &mut read_budget)?;
+            }
+            if let Some(new) = new
+                && old.is_none_or(|old| old.id != new.id)
+            {
+                repo.read_diff_blob(new, &mut read_budget)?;
+            }
+            let entry = new.or(old).ok_or(RepositoryError::UnsupportedLayout)?;
+            append_listed_path(&mut output, &entry.path, nul, quote_high)?;
+        }
+        if common.read_required("config", 1 << 20)? != config || read_global()? != global {
+            return Err(RepositoryError::CheckpointChanged);
+        }
+        Ok(output)
+    }
+
     pub fn staged_diff_name_only_at(
         start: &str, paths: &[Text], nul: bool, exact_renames: bool,
     ) -> Result<Text, RepositoryError> {
@@ -971,20 +1068,7 @@ impl Repository {
         );
         let mut changes = Vector::new();
         let mut remaining_rows = MAX_STAT_ROWS;
-        let mut before = base.iter().peekable();
-        let mut after = index.entries.iter().peekable();
-        while before.peek().is_some() || after.peek().is_some() {
-            use core::cmp::Ordering;
-            let (old, new) = match (before.peek(), after.peek()) {
-                (Some(old), Some(new)) => match old.path.as_bytes().cmp(new.path.as_bytes()) {
-                    Ordering::Less => (before.next(), None),
-                    Ordering::Greater => (None, after.next()),
-                    Ordering::Equal => (before.next(), after.next()),
-                },
-                (Some(_), None) => (before.next(), None),
-                (None, Some(_)) => (None, after.next()),
-                (None, None) => break,
-            };
+        for (old, new) in ordered_entry_pairs(&base, &index.entries) {
             let path = &old.or(new).ok_or(RepositoryError::UnsupportedLayout)?.path;
             if !selection.relative(path).is_some_and(|local| selection.selects(local))
                 || matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode)

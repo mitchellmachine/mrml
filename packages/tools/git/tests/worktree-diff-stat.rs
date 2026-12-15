@@ -44,6 +44,89 @@ fn checked(result: Output) -> Vec<u8> {
     result.stdout
 }
 
+fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("a");
+    let linked = scope.join("b");
+    let xdg = scope.join("xdg");
+    fs::create_dir_all(primary.join("nested")).unwrap();
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        command(exe, cwd, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .stdin(std::process::Stdio::null())
+            .output().unwrap()
+    };
+    let git = |args: &[&str]| checked(invoke(stock, &primary, args));
+    let id = |args: &[&str]| String::from_utf8(git(args)).unwrap().trim_end().to_owned();
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&["config", "--local", "core.autocrlf", "false"]);
+    git(&["config", "--local", "core.quotepath", "true"]);
+    for path in ["nested/edit.txt", "old name.txt", "stay.txt"] {
+        fs::write(primary.join(path), b"base\n").unwrap();
+    }
+    git(&["add", "--", "."]);
+    let initial_tree = id(&["write-tree"]);
+    let initial = id(&["-c", "commit.gpgSign=false", "commit-tree", &initial_tree, "-m", "Root"]);
+    git(&["update-ref", "refs/heads/main", &initial]);
+    git(&["mv", "--", "old name.txt", "z new.txt"]);
+    fs::write(primary.join("nested/edit.txt"), b"edited\n").unwrap();
+    fs::write(primary.join("café.txt"), b"added\n").unwrap();
+    git(&["add", "--", "nested/edit.txt", "café.txt"]);
+    let child_tree = id(&["write-tree"]);
+    let child = id(&[
+        "-c", "commit.gpgSign=false", "commit-tree", &child_tree, "-p", &initial, "-m", "Changes",
+    ]);
+    let unchanged = id(&[
+        "-c", "commit.gpgSign=false", "commit-tree", &child_tree, "-p", &child, "-m", "No paths",
+    ]);
+    git(&["update-ref", "refs/heads/main", &child]);
+    git(&["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), &child]);
+    fs::write(primary.join("stay.txt"), b"staged only\n").unwrap();
+    git(&["add", "--", "stay.txt"]);
+    fs::write(linked.join("stay.txt"), b"worktree only\n").unwrap();
+
+    let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(pointer.trim_end().strip_prefix("gitdir: ").unwrap());
+    let files = [
+        primary.join(".git/HEAD"), primary.join(".git/index"), primary.join(".git/config"),
+        primary.join(".git/refs/heads/main"), linked.join(".git"), admin.join("HEAD"),
+        admin.join("index"), primary.join("stay.txt"), linked.join("stay.txt"),
+    ];
+    let snapshot = || files.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
+    let before = snapshot();
+    let prefix = ["show", "--name-only", "--format=", "--no-renames"];
+    for (cwd, commit, nul, wanted) in [
+        (&primary, &initial, false, "nested/edit.txt\nold name.txt\nstay.txt\n"),
+        (&linked, &child, false, "\"caf\\303\\251.txt\"\nnested/edit.txt\nold name.txt\nz new.txt\n"),
+        (&linked, &child, true, "café.txt\0nested/edit.txt\0old name.txt\0z new.txt\0"),
+        (&linked, &unchanged, false, ""),
+    ] {
+        let mut args = prefix.to_vec();
+        if nul {
+            args.push("-z");
+        }
+        args.push(commit);
+        for exe in [stock, native] {
+            let result = invoke(exe, cwd, &args);
+            assert!(result.status.success() && result.stderr.is_empty(), "{format}: {result:?}");
+            assert_eq!(result.stdout, wanted.as_bytes(), "{format}: {exe:?} {args:?}");
+            assert_eq!(snapshot(), before, "{format}: show changed fixture state");
+        }
+    }
+    let refused = invoke(native, &linked, &["show", "--name-only", "--format=", "--no-renames", "HEAD"]);
+    assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {refused:?}");
+    assert_eq!(snapshot(), before, "{format}: refused show changed fixture state");
+    println!("{format}: four committed name-list comparisons and one exact-ID refusal passed");
+}
+
 fn staged_numstat_text_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let repo = root.join("primary");
     let oracle = root.join("temp/numstat-text.index");
@@ -5151,6 +5234,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             status_v2_linked_text_path_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--show-changed-names" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            show_changed_names_fixture(stock, native, root, format);
         }
         return;
     }

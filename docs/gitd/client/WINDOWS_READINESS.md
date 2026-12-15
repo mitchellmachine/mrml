@@ -414,6 +414,20 @@ It uses default presentation and refuses customized log or abbreviation
 settings, shallow history, replacement refs and unsupported object layouts.
 It does not modify refs, indexes or working files.
 
+For a names-only view of one exact local commit, run
+`mrml-git show --name-only --format= --no-renames FULL_COMMIT_ID`.
+The empty format suppresses the commit header, leaving one path per line.
+Put `-z` before the full ID for literal NUL-terminated paths. Paths are
+checkout-relative. A root commit compares against an empty tree, and a
+single-parent commit compares against its parent. A moved file is reported
+as a deletion and an addition.
+
+This profile uses committed regular files in an admitted primary or
+registered linked checkout. It accepts full IDs in the repository's SHA-1
+or SHA-256 format. Merge commits, symbolic revisions, additional path
+selection, other pretty formats and rename detection are outside this
+profile.
+
 ## Exporting a local ref inventory
 
 The offline fetch fixture consumes the fixed inventory form
