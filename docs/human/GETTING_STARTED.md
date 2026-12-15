@@ -106,9 +106,9 @@ Begin with the repository assurance check:
 ```
 
 A repository-wide assurance failure is separate from a focused test result.
-See the [compiler checkpoint](../compiler/CHECKPOINT.md#hosted-windows-file-operations)
-for the known unsafe-policy blocker. Use [Project status](../PROJECT_STATUS.md)
-for checks and evidence across the rest of the workspace.
+Record the exact failed check. See
+[Workspace checks and generated inventories](../PROJECT_STATUS.md#workspace-checks-and-generated-inventories)
+for the scope of assurance and where to find current evidence.
 
 Then run the focused tests for the files you changed. Broader Linux validation
 can be requested through the frontend:
