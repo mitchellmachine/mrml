@@ -464,6 +464,67 @@ fn completed_endpoint_cannot_retire_again_or_disturb_independent_next_result() {
 }
 
 #[test]
+fn reporting_outcome_keeps_exact_cleanup_owner_after_wrong_endpoint_refusal() {
+    for accepted in [true, false] {
+        let mut original = Instance::new(8);
+        let original_endpoint = original.collector.endpoint();
+        if accepted {
+            original.record(0, GuestResultEvent::Exit(37)).unwrap();
+        } else {
+            assert_eq!(
+                original.record(1, GuestResultEvent::Exit(37)),
+                Err(ResultRefusal::OutOfOrder)
+            );
+        }
+        original
+            .collector
+            .close_ingress(&mut original.admission)
+            .unwrap();
+
+        let mut later = Instance::new(8);
+        let later_endpoint = later.collector.endpoint();
+        assert_ne!(original_endpoint, later_endpoint);
+        later.record(0, GuestResultEvent::Exit(WIDE_EXIT)).unwrap();
+        assert!(matches!(
+            original.backend.retire_guest(&later_endpoint),
+            Err(mrml_kernel::ApplicationMicrovmError::WrongEndpoint)
+        ));
+        assert_eq!(original.backend.active(), Some(original_endpoint));
+        assert_eq!(later.backend.active(), Some(later_endpoint));
+        assert_eq!(original.collector.ingress_state(), ResultIngressState::Closed);
+
+        let later_retired = later.retire();
+        let later_result = later
+            .collector
+            .validate_after_teardown(&later_retired)
+            .unwrap();
+        assert_eq!(later_result.endpoint(), later_endpoint);
+        assert_eq!(later_result.guest_exit_code(), WIDE_EXIT);
+        assert_eq!(original.backend.active(), Some(original_endpoint));
+
+        let original_retired = original.backend.retire_guest(&original_endpoint).unwrap();
+        if accepted {
+            let result = original
+                .collector
+                .validate_after_teardown(&original_retired)
+                .unwrap();
+            assert_eq!(result.endpoint(), original_endpoint);
+            assert_eq!(result.guest_exit_code(), 37);
+        } else {
+            assert_eq!(
+                original.collector.validate_after_teardown(&original_retired),
+                Err(ResultRefusal::Rejected)
+            );
+        }
+        assert_eq!(original.backend.active(), None);
+        assert_eq!(
+            original.record(1, GuestResultEvent::Exit(37)),
+            Err(ResultRefusal::Finished)
+        );
+    }
+}
+
+#[test]
 fn different_launch_of_the_same_application_cannot_finish_this_stream() {
     let mut current = Instance::new(8);
     let sibling = Instance::new(8);

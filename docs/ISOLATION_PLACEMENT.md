@@ -1148,9 +1148,12 @@ successful admission by this command.
 For example, the hosted synthetic line
 `application-isolation|status=PASS|scope=single-application|backend=kvm|system_generation=7|policy_generation=11|eligible=1|microvm=1|native_fallback=0`
 produces `Admission placement: reported PASS for one application`, followed by
-`Result collection: not reported` and `Backing retirement: not reported`.
-Those latter states remain unknown even when the placement counters are
-accepted. This example is a formatting control, not an observed guest run.
+`Signed application member: not reported`, `Retained Storage file-version READ
+custody: not reported`, `Result collection: not reported`, and `Backing
+retirement: not reported`. The signed member describes catalog identity;
+retained file-version custody requires the actual Storage owner. None of these
+later states follows from the placement counters. This example is a formatting
+control, not an observed guest run.
 
 Each hosted launcher now retains the application layout decoded from its own
 VM's boot handoff. Before mapping the signed application it checks that layout

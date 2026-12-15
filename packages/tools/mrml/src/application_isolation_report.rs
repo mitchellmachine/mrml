@@ -56,7 +56,7 @@ fn parse(line: &str) -> Result<AdmissionLine<'_>, &'static str> {
 fn explain(line: &str) -> Result<String, &'static str> {
     let report = parse(line)?;
     Ok(format!(
-        "Untrusted application-isolation diagnostic\nBackend: {}\nAdmission placement: reported PASS for one application (system generation {}, policy generation {})\nResult collection: not reported\nBacking retirement: not reported\nThis line does not authorize launch, publication, or backing reuse.\n",
+        "Untrusted application-isolation diagnostic\nBackend: {}\nAdmission placement: reported PASS for one application (system generation {}, policy generation {})\nSigned application member: not reported\nRetained Storage file-version READ custody: not reported\nResult collection: not reported\nBacking retirement: not reported\nThis line does not authorize launch, publication, or backing reuse.\n",
         report.backend, report.system_generation, report.policy_generation
     ))
 }
@@ -85,6 +85,8 @@ mod tests {
         for line in [KVM, WHP] {
             let rendered = explain(line).unwrap();
             assert!(rendered.contains("Admission placement: reported PASS"));
+            assert!(rendered.contains("Signed application member: not reported"));
+            assert!(rendered.contains("Retained Storage file-version READ custody: not reported"));
             assert!(rendered.contains("Result collection: not reported"));
             assert!(rendered.contains("Backing retirement: not reported"));
             assert!(rendered.contains("does not authorize launch, publication, or backing reuse"));
