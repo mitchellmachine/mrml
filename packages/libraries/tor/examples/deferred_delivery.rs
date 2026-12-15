@@ -9,7 +9,10 @@
 //! polling this handle. The owner remains responsible for the same stream.
 
 use core::task::Poll;
-use mrml_tor::{CircuitTransport, Error, OutboundStream, RetiringStream};
+use mrml_tor::{
+    CircuitTransport, Connect, ConsumerSlot, ConsumerSlotStatus, Error, OutboundStream,
+    OwnedCircuit, RetiringStream,
+};
 
 /// Holds an application result and the stream's independent drain operation.
 #[must_use = "keep polling retirement even if the application withdraws its result"]
@@ -42,6 +45,36 @@ impl<'a, C: CircuitTransport, R> DeferredDelivery<'a, C, R> {
                 self.withdraw();
                 Err(error)
             }
+        }
+    }
+}
+
+/// What the caller can do with the selected slot after withdrawing a request.
+pub enum NextAdmission<S> {
+    /// Keep polling the original stream or retirement handle on owner progress.
+    WaitForDrain,
+    /// This slot was quarantined. Stop retrying it.
+    Stop,
+    /// The slot and fresh circuit passed normal admission.
+    Admitted(S),
+}
+
+/// Attempt admission only when the local slot is available.
+///
+/// A Git or HTTP wrapper keeps the original retirement handle while waiting,
+/// including the drain-only handle returned by discarding an HTTP result.
+/// The allocator must obtain a fresh circuit for this exact request. If it
+/// refuses, propagate its error as a separate admission outcome.
+pub fn try_admit_next<'s, 'r, C: CircuitTransport>(
+    slot: &'s ConsumerSlot<'_>,
+    request: Connect<'r, C::Time>,
+    allocate: impl FnOnce(Connect<'r, C::Time>) -> Result<C, Error>,
+) -> Result<NextAdmission<OutboundStream<'r, OwnedCircuit<'s, C>>>, Error> {
+    match slot.status() {
+        ConsumerSlotStatus::Reserved => Ok(NextAdmission::WaitForDrain),
+        ConsumerSlotStatus::Quarantined => Ok(NextAdmission::Stop),
+        ConsumerSlotStatus::Available => {
+            slot.connect(request, allocate).map(NextAdmission::Admitted)
         }
     }
 }

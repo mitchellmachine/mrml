@@ -334,3 +334,77 @@ fn completed_reply_can_be_withdrawn_while_owner_drains() {
     }
     assert_eq!((owner.issued, owner.retired), (2, 2));
 }
+
+#[cfg(test)]
+#[test]
+fn wrapper_distinguishes_drain_quarantine_and_fresh_provider_unavailability() {
+    use deferred_delivery::{NextAdmission, try_admit_next};
+
+    let destination = Destination::new("cancel.example", NonZeroU16::new(443).unwrap()).unwrap();
+    let first = Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::MIN),
+        deadline: 10,
+    };
+    let next = Connect {
+        deadline: 20,
+        ..first
+    };
+
+    for confirm_drain in [true, false] {
+        let slot = ConsumerSlot::new(destination, first.isolation);
+        let signals = Signals::default();
+        let mut owner = MemoryOwner {
+            requests: [first, next],
+            now: 1,
+            issued: 0,
+            retired: 0,
+        };
+        let mut original = slot
+            .connect(first, |request| owner.allocate(request, &signals))
+            .unwrap();
+        original.cancel();
+        assert_eq!(original.poll_retire(), Ok(Poll::Pending));
+        let unexpected_allocation = |_| -> Result<Circuit<'_>, Error> {
+            panic!("only an available slot should ask the provider")
+        };
+        assert!(matches!(
+            try_admit_next(&slot, next, unexpected_allocation),
+            Ok(NextAdmission::WaitForDrain)
+        ));
+
+        if !confirm_drain {
+            drop(original);
+            assert!(matches!(
+                try_admit_next(&slot, next, unexpected_allocation),
+                Ok(NextAdmission::Stop)
+            ));
+            continue;
+        }
+
+        signals.drained.set(Some(11));
+        assert_eq!(original.poll_retire(), Ok(Poll::Ready(())));
+        drop(original);
+
+        let provider_called = Cell::new(false);
+        assert!(matches!(
+            try_admit_next(&slot, next, |request| -> Result<Circuit<'_>, Error> {
+                assert!(request == next);
+                provider_called.set(true);
+                Err(Error::Unavailable)
+            }),
+            Err(Error::Unavailable)
+        ));
+        assert!(provider_called.get());
+
+        let Ok(NextAdmission::Admitted(mut successor)) =
+            try_admit_next(&slot, next, |request| owner.allocate(request, &signals))
+        else {
+            panic!("the new circuit should be admitted by the available slot");
+        };
+        signals.drained.set(Some(12));
+        assert_eq!(successor.poll_retire(), Ok(Poll::Ready(())));
+        drop(successor);
+        assert_eq!((owner.issued, owner.retired), (2, 2));
+    }
+}
