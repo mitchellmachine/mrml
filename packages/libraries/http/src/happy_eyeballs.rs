@@ -1406,6 +1406,41 @@ mod tests {
     }
 
     #[test]
+    fn implicit_service_target_uses_late_origin_aaaa_on_the_advertised_port() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example:8443/").unwrap();
+        let origin_name = DnsName::parse(&origin.host).unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let mut plan = Plan::new(origin_name.clone(), true, None).unwrap();
+
+        // Priority 1, implicit target, advertised port 9443, no address hints.
+        let mut service = reply_from_answers(&lookup, &[b"\0\x01\0\0\x03\0\x02\x24\xe3"]);
+        service.stamp_discovery_receipt(Duration::ZERO);
+        plan.https_answer(&origin, &lookup, &lookup, &service, Duration::ZERO, |_| {
+            panic!("one service needs no shuffle")
+        })
+        .unwrap();
+        assert!(plan.next(Duration::ZERO, |_| None, |_| true).is_none());
+
+        let received = Duration::from_millis(8);
+        let ipv6: Ipv6Addr = "2001:db8::42".parse().unwrap();
+        let question = DnsQuestion::at_name(origin_name, RecordType::Aaaa);
+        let mut address = reply_from_answers(&question, &[&ipv6.octets()]);
+        address.stamp_discovery_receipt(received);
+        plan.addresses(0, question.record_type(), Ok(address), received)
+            .unwrap();
+
+        let candidate = plan.next(received, |_| None, |_| true).unwrap();
+        let service = &plan.services[candidate.service];
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(&plan.targets[service.target].name, question.name());
+        assert_eq!(service.priority, 1);
+        assert_eq!(candidate.endpoint, SocketAddr::new(ipv6.into(), 9443));
+        assert_eq!(origin.authority(), Text::from("origin.example:8443"));
+    }
+
+    #[test]
     fn empty_preferred_family_reply_releases_ipv4_before_resolution_delay() {
         use crate::dns::reply_from_answers;
 
