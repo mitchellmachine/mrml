@@ -1,4 +1,8 @@
+mod mirror_head_inventory {
+    pub(super) use mrml_gitd::{DeclaredHead, inspect_declared_head};
+}
 mod mirror_ingest;
+pub mod mirror_intake_preview;
 mod mirror_observation;
 use std::ffi::OsStr;
 use std::io::Read;
@@ -30,6 +34,14 @@ const REQUEST_ID_LEASE_SIZE: u64 = 1 << 32;
 fn main() {
     let mut probe_args = std::env::args_os().skip(1);
     let command = probe_args.next();
+    if command.as_deref() == Some(OsStr::new("mirror-intake-preview")) {
+        let (record, status) = mirror_intake_preview::render(probe_args);
+        println!("{record}");
+        if status != 0 {
+            std::process::exit(i32::from(status));
+        }
+        return;
+    }
     if command.as_deref() == Some(OsStr::new("mirror-head-inventory-v1")) {
         let options: Vec<_> = probe_args.collect();
         match mirror_head_inventory(&options) {
@@ -77,12 +89,10 @@ fn main() {
                 Some(mirror_probe_exit_code(config, &options))
             }
             Some("--metadata-v1") => Some(mirror_metadata_exit_code(config, probe_args.next().is_some())),
-            Some("--compare-v1") => Some(mirror_compare_exit_code(
-                config,
-                probe_args.next().as_deref(),
-                probe_args.next().as_deref(),
-                probe_args.next().is_some(),
-            )),
+            Some("--compare-v1") => {
+                let options: Vec<_> = probe_args.take(4).collect();
+                Some(mirror_compare_exit_code(config, &options))
+            }
             _ => None,
         };
         if let Some(status) = status {
@@ -171,21 +181,17 @@ fn mirror_metadata_exit_code(config: &Path, extra_argument: bool) -> i32 {
     0
 }
 
-fn mirror_compare_exit_code(
-    config: &Path,
-    previous: Option<&OsStr>,
-    candidate: Option<&OsStr>,
-    extra_argument: bool,
-) -> i32 {
-    let expected = previous.zip(candidate).and_then(|(previous, candidate)| {
-        mirror_observation::ExpectedTransition::parse(previous, candidate)
-    });
-    let Some(expected) = expected.filter(|_| !extra_argument) else {
+fn mirror_compare_exit_code(config: &Path, options: &[std::ffi::OsString]) -> i32 {
+    let Some((expected, show_expected)) = mirror_observation::parse_compare_options(options) else {
         println!("mirror-compare-v1 result=usage");
         return 64;
     };
     let observed = check_mirror_for_cli(config, |_| {}).ok().map(|selected| selected.generation);
-    let (report, status) = expected.report(observed);
+    let (report, status) = if show_expected {
+        expected.report_with_expected(observed)
+    } else {
+        expected.report(observed)
+    };
     println!("{report}");
     status
 }

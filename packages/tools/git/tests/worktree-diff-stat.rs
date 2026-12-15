@@ -3039,6 +3039,8 @@ enum WorktreeLocationScope {
     Shallow,
     GitPath,
     PackedRefsPath,
+    ShallowPath,
+    InfoExcludePath,
     HeadLogPath,
     OrigHeadPath,
 }
@@ -3314,11 +3316,16 @@ fn worktree_location_fixture(
     if matches!(
         test_scope, WorktreeLocationScope::All | WorktreeLocationScope::GitPath
             | WorktreeLocationScope::PackedRefsPath | WorktreeLocationScope::HeadLogPath
-            | WorktreeLocationScope::OrigHeadPath
+            | WorktreeLocationScope::OrigHeadPath | WorktreeLocationScope::ShallowPath
+            | WorktreeLocationScope::InfoExcludePath
     ) {
         let unborn = scope.join("unborn");
         fs::create_dir(&unborn).unwrap();
-        git(&unborn, &["init", "-q", &object_format]);
+        if matches!(test_scope, WorktreeLocationScope::InfoExcludePath) {
+            git(&unborn, &["init", "-q", "--template=", &object_format]);
+        } else {
+            git(&unborn, &["init", "-q", &object_format]);
+        }
         assert!(!unborn.join(".git/index").exists());
         let before = ref_inventory_snapshot(&scope);
         let forms: &[&[&str]] = &[&[], &["--path-format=absolute"], &["--path-format=relative"]];
@@ -3333,6 +3340,61 @@ fn worktree_location_fixture(
                 assert!(oracle.stderr.is_empty() && actual.stderr.is_empty(), "{oracle:?} {actual:?}");
             }
         };
+        if matches!(test_scope, WorktreeLocationScope::ShallowPath) {
+            let shallow = primary_git.join("shallow");
+            assert!(!unborn.join(".git/shallow").exists() && !shallow.exists());
+            compare(&unborn, &[], "shallow");
+            for cwd in [&primary, &primary_nested, &linked, &linked_nested] {
+                compare(cwd, &[], "shallow");
+            }
+            compare(&primary, &["-C", linked_nested.to_str().unwrap()], "shallow");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+
+            let head = git(&primary, &["rev-parse", "HEAD"]);
+            fs::write(&shallow, head).unwrap();
+            let before = ref_inventory_snapshot(&scope);
+            compare(&linked_nested, &[], "shallow");
+            let query = ["rev-parse", "--git-path", "shallow"];
+            for cwd in [&bare, &primary_git, admin] {
+                let result = run(native, cwd, &scope, &query);
+                assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {cwd:?}: {result:?}");
+            }
+            for args in [
+                &["rev-parse", "--git-path", "shallow.extra"][..],
+                &["rev-parse", "--git-path", "shallow", "--show-prefix"][..],
+            ] {
+                let result = run(native, &primary, &scope, args);
+                assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
+            }
+            let overridden = command(native, &linked, &scope, &query)
+                .env("GIT_COMMON_DIR", &primary_git).output().unwrap();
+            assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            println!("{format}: 21 shallow path stock comparisons; 6 empty-output refusals; fixture paths and bytes unchanged");
+            return;
+        }
+        if matches!(test_scope, WorktreeLocationScope::InfoExcludePath) {
+            let name = "info/exclude";
+            assert!(!unborn.join(".git").join(name).exists());
+            compare(&unborn, &[], name);
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+
+            let exclude = primary_git.join(name);
+            fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+            fs::write(&exclude, b"fixture-artifact\n").unwrap();
+            let before = ref_inventory_snapshot(&scope);
+            for cwd in [&primary, &primary_nested, &linked, &linked_nested] {
+                compare(cwd, &[], name);
+            }
+            compare(&primary, &["-C", linked_nested.to_str().unwrap()], name);
+
+            let args = ["rev-parse", "--git-path", "info/attributes"];
+            let result = run(native, &linked_nested, &scope, &args);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {result:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            println!("{format}: 18 info/exclude path stock comparisons; 1 empty-output refusal; fixture paths and bytes unchanged");
+            return;
+        }
         if matches!(test_scope, WorktreeLocationScope::PackedRefsPath) {
             assert!(!unborn.join(".git/packed-refs").exists());
             compare(&unborn, &[], "packed-refs");
@@ -5456,7 +5518,8 @@ fn main() {
             || mode == "--rev-parse-chained-root-prefix"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
-            || mode == "--rev-parse-packed-refs-path"
+            || mode == "--rev-parse-packed-refs-path" || mode == "--rev-parse-shallow-path"
+            || mode == "--rev-parse-info-exclude-path"
             || mode == "--rev-parse-head-log-path" || mode == "--rev-parse-orig-head-path")
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
@@ -5485,6 +5548,10 @@ fn main() {
                 WorktreeLocationScope::Shallow
             } else if mode == "--rev-parse-git-path" {
                 WorktreeLocationScope::GitPath
+            } else if mode == "--rev-parse-shallow-path" {
+                WorktreeLocationScope::ShallowPath
+            } else if mode == "--rev-parse-info-exclude-path" {
+                WorktreeLocationScope::InfoExcludePath
             } else if mode == "--rev-parse-packed-refs-path" {
                 WorktreeLocationScope::PackedRefsPath
             } else if mode == "--rev-parse-head-log-path" {

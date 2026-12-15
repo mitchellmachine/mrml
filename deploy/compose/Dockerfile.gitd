@@ -1,9 +1,12 @@
 # syntax=docker/dockerfile:1.7
 FROM docker.io/library/debian@sha256:5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867 AS verify
 COPY target/mrml-native/linux/release/mrml-gitd /payload/mrml-gitd
+COPY packages/services/gitd/man/mrml-gitd-mirror-intake-preview.1 /payload/mrml-gitd-mirror-intake-preview.1
 RUN test -x /payload/mrml-gitd && ! ldd /payload/mrml-gitd | grep -q 'not found' && \
     install -d -o 21001 -g 21001 -m 0755 /payload/rootfs/usr/bin && \
     install -o 21001 -g 21001 -m 0755 /payload/mrml-gitd /payload/rootfs/usr/bin/mrml-gitd && \
+    install -D -m 0644 /payload/mrml-gitd-mirror-intake-preview.1 \
+      /payload/rootfs/usr/share/man/man1/mrml-gitd-mirror-intake-preview.1 && \
     install -d -o 21001 -g 21001 -m 0700 \
       /payload/rootfs/mnt/mrml/gitd/repos /payload/rootfs/mnt/mrml/gitd/state \
       /payload/rootfs/mnt/mrml/gitd/quarantine /payload/rootfs/mnt/mrml/gitd/cache \

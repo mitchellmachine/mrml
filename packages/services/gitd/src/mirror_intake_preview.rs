@@ -1,0 +1,300 @@
+//! Argument-only preview shared by the hosted and standalone intake callers.
+
+use std::ffi::OsString;
+use std::fmt;
+
+#[path = "mirror_intake_arguments.rs"]
+mod mirror_intake_arguments;
+#[path = "mirror_intake_assessment.rs"]
+pub mod mirror_intake_assessment;
+
+use super::mirror_head_inventory::{DeclaredHead, inspect_declared_head};
+use mirror_intake_arguments::{DeclaredTransition, parse, scratch_margins};
+use mirror_intake_assessment::{Assessment, Bound, Declared, Outcome, assess};
+
+#[derive(Clone, Copy)]
+enum InventorySide {
+    Active,
+    Candidate,
+}
+
+impl InventorySide {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "active" => Some(Self::Active),
+            "candidate" => Some(Self::Candidate),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Candidate => "candidate",
+        }
+    }
+}
+
+/// A projection of declarations suitable for an operator log.
+struct IntakePreview {
+    transition: DeclaredTransition,
+    side: InventorySide,
+    inventory_generation: u64,
+    head: DeclaredHead,
+    declared: Declared,
+    capacity: Assessment,
+}
+
+impl fmt::Display for IntakePreview {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (declared_bytes, declared_slots) = match self.declared.scratch_capacity {
+            Some((bytes, slots)) => (Bound::Upper(bytes), Bound::Upper(slots)),
+            None => (Bound::Unknown, Bound::Unknown),
+        };
+        let expected = self.transition.expected_active.map_or_else(|| "none".to_owned(), |n| n.to_string());
+        let capacity_result = match self.capacity.outcome {
+            Outcome::Fit(_) => "within-logical-limits",
+            Outcome::Over(..) => "over-limit",
+            Outcome::Indeterminate => "indeterminate",
+        };
+        write!(
+            out,
+            "mirror-intake-preview-v1 result=preview input=declared selection=unchecked \
+             object=unchecked backing=unverified admission=not-assessed format={} \
+             expected_active_generation={expected} \
+             proposed_generation={} inventory_side={} inventory_generation={} {} \
+             capacity_result={capacity_result} scratch_bytes={} scratch_file_slots={} \
+             declared_scratch_bytes={declared_bytes} declared_scratch_slots={declared_slots}",
+            self.declared.format.name(), self.transition.proposed, self.side.name(),
+            self.inventory_generation, self.head.fields(), self.capacity.scratch_bytes, self.declared.objects,
+        )?;
+        if let Outcome::Over(budget, required, limit) = self.capacity.outcome {
+            write!(out, " exceeded={budget} required={required} limit={limit}")?;
+        }
+        out.write_str(&scratch_margins(
+            " ", self.capacity.scratch_bytes, self.declared.objects, self.declared.scratch_capacity,
+        ))
+    }
+}
+
+fn parse_preview(args: &[String]) -> Option<IntakePreview> {
+    let ([expected, proposed, side, refs, head], budgets) = args.split_first_chunk::<5>()?;
+    let transition = DeclaredTransition::parse(expected, proposed)?;
+    let side = InventorySide::parse(side)?;
+    let inventory_generation = match side {
+        InventorySide::Active => transition.expected_active?,
+        InventorySide::Candidate => transition.proposed,
+    };
+    let declared = parse(budgets)?;
+    let capacity = assess(&declared)?;
+    let head = inspect_declared_head(
+        declared.format, refs, (head != "none").then_some(head.as_str()),
+    ).ok()?;
+    Some(IntakePreview { transition, side, inventory_generation, head, declared, capacity })
+}
+
+const HELP: &str = concat!(
+    "usage: mrml-gitd mirror-intake-preview EXPECTED_ACTIVE PROPOSED active|candidate REFS HEAD \\\n",
+    "  FORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT DECODER_WORK_UPPER \\\n",
+    "  STATIC_INDEX_EXPANDED_UPPER [SCRATCH_BYTES SCRATCH_FILE_SLOTS]\n",
+    "Preview caller-declared HEAD and logical scratch capacity from inline arguments.\n",
+    "The preview opens no config or mirror. It reports admission=not-assessed.\n",
+    "See mrml-gitd-mirror-intake-preview(1) for input syntax and result fields.",
+);
+
+const COMPARISON_HELP: &str = concat!(
+    "usage: mrml-gitd mirror-intake-preview --compare-v1 BASELINE... -- PROPOSED...\n",
+    "Each side takes the same inline operands as mirror-intake-preview.\n",
+    "Compare declarations only. Exit 0 for equal, 1 for different, 64 for usage.\n",
+    "The record lists changed fields and reports admission=not-assessed.",
+);
+
+const COMPARISON_RECORD: &str = "mirror-intake-preview-compare-v1";
+
+fn compare_previews(args: &[String]) -> Option<(String, u8)> {
+    let mut sides = args.split(|arg| arg == "--");
+    let baseline_args = sides.next()?;
+    let proposed_args = sides.next()?;
+    if sides.next().is_some() {
+        return None;
+    }
+
+    let baseline = parse_preview(baseline_args)?;
+    let proposed = parse_preview(proposed_args)?;
+    // Both inputs have passed the canonical inventory and HEAD parsers.
+    // Compare the symbolic declaration separately from changes in its ref row.
+    fn symbolic_spelling(head: &str) -> &str {
+        head.strip_prefix("ref: ").unwrap_or(head)
+    }
+    let baseline_head = baseline_args[4].as_str();
+    let proposed_head = proposed_args[4].as_str();
+    let baseline_declared = &baseline.declared;
+    let proposed_declared = &proposed.declared;
+    let (baseline_bytes, baseline_slots) = baseline_declared.scratch_capacity.unzip();
+    let (proposed_bytes, proposed_slots) = proposed_declared.scratch_capacity.unzip();
+    let changes = [
+        ("expected_active_generation", baseline.transition.expected_active != proposed.transition.expected_active),
+        ("proposed_generation", baseline.transition.proposed != proposed.transition.proposed),
+        ("inventory_side", baseline.side.name() != proposed.side.name()),
+        ("format", baseline_declared.format != proposed_declared.format),
+        ("refs", baseline_args[3] != proposed_args[3]),
+        ("head", symbolic_spelling(baseline_head) != symbolic_spelling(proposed_head)),
+        ("pack_bytes", baseline_declared.pack != proposed_declared.pack),
+        ("decoded_bytes", baseline_declared.decoded != proposed_declared.decoded),
+        ("objects", baseline_declared.objects != proposed_declared.objects),
+        ("largest_object", baseline_declared.largest != proposed_declared.largest),
+        ("decoder_work_upper", baseline_declared.decoder != proposed_declared.decoder),
+        ("static_index_expanded_upper", baseline_declared.index != proposed_declared.index),
+        ("scratch_bytes", baseline_bytes != proposed_bytes),
+        ("scratch_file_slots", baseline_slots != proposed_slots),
+    ];
+    let changed = changes.into_iter().filter_map(|(field, differs)| differs.then_some(field))
+        .collect::<Vec<_>>();
+    let (result, fields, status) = if changed.is_empty() {
+        ("equal", "none".to_owned(), 0)
+    } else {
+        ("different", changed.join(","), 1)
+    };
+    Some((
+        format!(
+            "{COMPARISON_RECORD} result={result} input=declared selection=unchecked \
+             object=unchecked backing=unverified admission=not-assessed changed={fields}"
+        ),
+        status,
+    ))
+}
+
+fn render_comparison(args: impl Iterator<Item = OsString>) -> (String, u8) {
+    // The largest valid request has 14 arguments per side plus the separator.
+    // Take one extra operand so a valid prefix followed by junk is rejected.
+    let args = args.take(30).map(|arg| arg.into_string().ok()).collect::<Option<Vec<_>>>();
+    if let Some([option]) = args.as_deref()
+        && option == "--help"
+    {
+        return (COMPARISON_HELP.to_owned(), 0);
+    }
+    args.as_deref().and_then(compare_previews).unwrap_or_else(|| (
+        format!(
+            "{COMPARISON_RECORD} result=usage input=declared selection=unchecked \
+             object=unchecked backing=unverified admission=not-assessed"
+        ),
+        64,
+    ))
+}
+
+/// Returns the preview record and status for inline command operands.
+pub fn render(args: impl IntoIterator<Item = OsString>) -> (String, u8) {
+    let mut args = args.into_iter().peekable();
+    if args.next_if(|arg| arg == "--compare-v1").is_some() {
+        return render_comparison(args);
+    }
+    let args = args.take(15).map(|arg| arg.into_string().ok()).collect::<Option<Vec<_>>>();
+    if let Some([option]) = args.as_deref()
+        && option == "--help"
+    {
+        return (HELP.to_owned(), 0);
+    }
+    if let Some(preview) = args.as_deref().and_then(parse_preview) {
+        return (preview.to_string(), 0);
+    }
+    (
+        "mirror-intake-preview-v1 result=usage input=declared selection=unchecked \
+         backing=unverified admission=not-assessed".to_owned(),
+        64,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combines_declared_active_candidate_and_absent_expectations() {
+        let tip = "11".repeat(32);
+        let refs = format!("refs/heads/main {tip}\n");
+        let prefix = "mirror-intake-preview-v1 result=preview input=declared selection=unchecked \
+                      object=unchecked backing=unverified admission=not-assessed format=sha256";
+        let make_args = |expected, side, refs, head, capacity: &[&str]| {
+            [expected, "5", side, refs, head, "sha256", "80", "40", "2", "30", "200", "unused"]
+                .into_iter().chain(capacity.iter().copied()).map(str::to_owned).collect::<Vec<_>>()
+        };
+        let active = make_args("2", "active", &refs, "refs/heads/main\n", &["43", "2"]);
+        assert_eq!(
+            parse_preview(&active).unwrap().to_string(),
+            format!(
+                "{prefix} expected_active_generation=2 proposed_generation=5 inventory_side=active \
+                 inventory_generation=2 head_state=symbolic-declared head=refs/heads/main tip={tip} \
+                 capacity_result=within-logical-limits scratch_bytes=42 scratch_file_slots=2 \
+                 declared_scratch_bytes=43 declared_scratch_slots=2 \
+                 scratch_bytes_margin=remaining:1 scratch_slots_margin=remaining:0"
+            ),
+        );
+        let candidate = make_args("2", "candidate", &refs, "refs/heads/next\n", &["41", "2"]);
+        assert_eq!(
+            parse_preview(&candidate).unwrap().to_string(),
+            format!(
+                "{prefix} expected_active_generation=2 proposed_generation=5 inventory_side=candidate \
+                 inventory_generation=5 head_state=symbolic-no-ref-row head=refs/heads/next \
+                 capacity_result=over-limit scratch_bytes=42 scratch_file_slots=2 \
+                 declared_scratch_bytes=41 declared_scratch_slots=2 \
+                 exceeded=scratch-bytes required=42 limit=41 \
+                 scratch_bytes_margin=short:1 scratch_slots_margin=remaining:0"
+            ),
+        );
+        let absent = make_args("none", "candidate", "", "none", &[]);
+        assert_eq!(
+            parse_preview(&absent).unwrap().to_string(),
+            format!(
+                "{prefix} expected_active_generation=none proposed_generation=5 inventory_side=candidate \
+                 inventory_generation=5 head_state=absent capacity_result=within-logical-limits \
+                 scratch_bytes=42 scratch_file_slots=2 declared_scratch_bytes=unknown \
+                 declared_scratch_slots=unknown scratch_bytes_margin=unknown scratch_slots_margin=unknown"
+            ),
+        );
+        assert!(parse_preview(&make_args("none", "active", "", "none", &[])).is_none());
+    }
+
+    #[test]
+    fn compares_declarations_without_echoing_inputs() {
+        for (format, id_len, index) in [("sha1", 40, "100"), ("sha256", 64, "unused")] {
+            let original = format!("refs/heads/main {}\n", "1".repeat(id_len));
+            let updated = format!("refs/heads/main {}\n", "2".repeat(id_len));
+            let baseline = [
+                "2", "5", "candidate", &original, "refs/heads/main\n", format,
+                "80", "40", "2", "30", "200", index, "43", "2",
+            ];
+            let run = |other: &[&str], extra: Option<&str>| {
+                render(["--compare-v1"].into_iter().chain(baseline).chain(["--"])
+                    .chain(other.iter().copied()).chain(extra).map(OsString::from))
+            };
+            let mut other = baseline;
+            other[4] = "ref: refs/heads/main\n";
+            let labels = "input=declared selection=unchecked object=unchecked backing=unverified admission=not-assessed";
+            assert_eq!(
+                run(&other, None),
+                (format!("{COMPARISON_RECORD} result=equal {labels} changed=none"), 0),
+            );
+            other[3] = &updated;
+            other[12] = "41";
+            assert_eq!(
+                run(&other, None),
+                (format!("{COMPARISON_RECORD} result=different {labels} changed=refs,scratch_bytes"), 1),
+            );
+            other[4] = "none";
+            assert_eq!(
+                run(&other[..12], None),
+                (format!("{COMPARISON_RECORD} result=different {labels} changed=refs,head,scratch_bytes,scratch_file_slots"), 1),
+            );
+            other[12] = "0";
+            other[13] = "0";
+            assert_eq!(
+                run(&other, None).0.rsplit_once(" changed=").unwrap().1,
+                "refs,head,scratch_bytes,scratch_file_slots",
+            );
+            assert_eq!(
+                run(&other, Some("extra")),
+                (format!("{COMPARISON_RECORD} result=usage {labels}"), 64),
+            );
+        }
+    }
+}

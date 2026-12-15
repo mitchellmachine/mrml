@@ -1,0 +1,93 @@
+.TH MRML-GITD-MIRROR-INTAKE-PREVIEW 1 "" "MRML" "User Commands"
+.SH NAME
+mrml-gitd-mirror-intake-preview \- preview declared mirror HEAD and scratch capacity
+.SH SYNOPSIS
+.nf
+\fBmrml-gitd mirror-intake-preview\fR \fIEXPECTED_ACTIVE PROPOSED\fR \fBactive\fR|\fBcandidate\fR \fIREFS HEAD\fR
+    \fIFORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT\fR
+    \fIDECODER_WORK_UPPER STATIC_INDEX_EXPANDED_UPPER\fR [\fISCRATCH_BYTES SCRATCH_FILE_SLOTS\fR]
+\fBmrml-gitd mirror-intake-preview \-\-help\fR
+.fi
+.SH DESCRIPTION
+Print one
+.B mirror-intake-preview-v1
+record from inline declarations. The command does not open config, a ref
+file, a repository, a pack, or a mirror.
+.PP
+Use a canonical nonzero decimal generation for
+.I EXPECTED_ACTIVE
+or
+.B none
+for an expected initial selection.
+.I PROPOSED
+must be nonzero and greater than any declared active generation.
+.I active
+labels the supplied inventory with the active expectation and requires
+that expectation to be present.
+.I candidate
+labels it with the proposed generation.
+.PP
+Supply
+.I FORMAT
+as
+.B sha1
+or
+.BR sha256 .
+.I REFS
+is literal text with sorted, distinct ref rows and final LF. An empty
+argument supplies zero rows.
+.I HEAD
+is a full local branch name, a symbolic Git HEAD line, or a detached
+object ID, with final LF. Use
+.B none
+to omit HEAD.
+.PP
+Decoded and pack sizes use bytes. Supply both scratch limits or omit
+both. An omitted limit produces an unknown margin. Use
+.B unknown
+for an unavailable decoder work bound. The static index upper bound can be
+.B unknown
+or
+.B unused
+where applicable. SHA-256 requires
+.B unused
+for the static index upper bound.
+.SH OUTPUT
+The record labels its scope
+.B input=declared
+.B selection=unchecked
+.B object=unchecked
+.B backing=unverified
+.BR admission=not-assessed .
+.I capacity_result
+describes logical demand against the supplied bounds. It can report
+.BR within-logical-limits ,
+.BR over-limit ,
+or
+.BR indeterminate .
+The preview supplies advice for planning. It makes no storage reservation.
+.SS Comparing declarations
+Use
+.B mrml-gitd mirror-intake-preview \-\-compare-v1
+with two complete sets of preview operands separated by
+.BR \-\- .
+The comparison has its own synopsis at
+.BR "\-\-compare-v1 \-\-help" .
+The
+.B mirror-intake-preview-compare-v1
+record names changed declaration fields in fixed order without printing the
+inputs. An equal pair exits 0, a different pair exits 1, and invalid operands
+exit 64. A declared capacity bound differs from an omitted bound even when
+the declared value is zero. Selection and objects remain unchecked, backing
+remains unverified, and admission remains unassessed.
+.SH EXIT STATUS
+.TP
+.B 0
+A preview record or scoped help was printed. A preview can still report
+a capacity shortfall or an unknown bound.
+.TP
+.B 64
+The supplied declarations or arguments were invalid.
+.SH SEE ALSO
+.B mrml-gitd mirror-check
+for the separate configured observation path.

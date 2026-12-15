@@ -1,8 +1,17 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 
 pub(super) struct ExpectedTransition {
     pub(super) previous: u64,
     pub(super) candidate: u64,
+}
+
+pub(super) fn parse_compare_options(options: &[OsString]) -> Option<(ExpectedTransition, bool)> {
+    let (previous, candidate, show_expected) = match options {
+        [previous, candidate] => (previous, candidate, false),
+        [previous, candidate, option] if option == "--show-expected" => (previous, candidate, true),
+        _ => return None,
+    };
+    Some((ExpectedTransition::parse(previous, candidate)?, show_expected))
 }
 
 impl ExpectedTransition {
@@ -33,6 +42,16 @@ impl ExpectedTransition {
             ),
             status,
         )
+    }
+
+    pub(super) fn report_with_expected(&self, observed: Option<u64>) -> (String, i32) {
+        let (mut report, status) = self.report(observed);
+        let selection = if observed.is_some() { "authenticated" } else { "unavailable" };
+        report.push_str(&format!(
+            " expected_previous_generation={} expected_candidate_generation={} selection={selection}",
+            self.previous, self.candidate,
+        ));
+        (report, status)
     }
 }
 
@@ -67,6 +86,46 @@ mod tests {
                     status,
                 )
             );
+        }
+    }
+
+    #[test]
+    fn compare_readout_separates_expected_generations_from_observation() {
+        let plain = ["2", "5"].map(OsString::from);
+        let (expected, show_expected) = parse_compare_options(&plain).unwrap();
+        assert!(!show_expected);
+        assert_eq!((expected.previous, expected.candidate), (2, 5));
+
+        let detailed = ["2", "5", "--show-expected"].map(OsString::from);
+        let (expected, show_expected) = parse_compare_options(&detailed).unwrap();
+        assert!(show_expected);
+        for (observed, result, selection, status) in [
+            (Some(2), "previous generation=2", "authenticated", 0),
+            (Some(5), "candidate generation=5", "authenticated", 0),
+            (Some(7), "other generation=7", "authenticated", 2),
+            (None, "unavailable", "unavailable", 1),
+        ] {
+            let base = format!(
+                "mirror-compare-v1 result={result} durability=unknown capacity-release=not-authorized"
+            );
+            assert_eq!(
+                expected.report_with_expected(observed),
+                (
+                    format!(
+                        "{base} expected_previous_generation=2 expected_candidate_generation=5 \
+                         selection={selection}"
+                    ),
+                    status,
+                ),
+            );
+            assert_eq!(expected.report(observed), (base, status));
+        }
+        for args in [
+            ["2", "5", "--other"],
+            ["2", "2", "--show-expected"],
+            ["2", "--show-expected", "5"],
+        ] {
+            assert!(parse_compare_options(&args.map(OsString::from)).is_none());
         }
     }
 

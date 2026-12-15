@@ -99,8 +99,8 @@ impl OwnerRequest {
         if !allocation_unit.is_power_of_two() {
             return Err(Refusal::AllocationUnit);
         }
-        let staged_pack = Space { bytes: self.logical.pack_bytes, inodes: 1 };
-        let scratch = Space { bytes: self.logical.scratch_bytes, inodes: self.logical.scratch_slots };
+        let staged_pack = Space { bytes: self.logical.pack_bytes(), inodes: 1 };
+        let scratch = Space { bytes: self.logical.scratch_bytes(), inodes: self.logical.scratch_slots() };
         let AdditionalSpace { candidate_files, metadata, retained, recovery } = self.extra;
         let files = staged_pack
             .checked_add(scratch)

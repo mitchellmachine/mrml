@@ -123,3 +123,22 @@ physical-storage evidence.
 Patent review: **NOT_TRIGGERED**. Digest-pinned multistage containers,
 unprivileged users, minimal copied artifacts, and static image-policy checks are
 conventional deployment hardening. See `docs/patents/REVIEW_LOG.md`.
+
+## Offline preview package metadata
+
+The Linux Gitd image recipe includes the
+[mirror intake preview manual](../../../packages/services/gitd/man/mrml-gitd-mirror-intake-preview.1).
+Use `mrml-gitd mirror-intake-preview --help` for its opt-in arguments. The
+report uses inline declarations and reports `admission=not-assessed`.
+
+From the source root, use the pinned host Rust compiler and choose
+`TEST_BIN` inside your developer output directory.
+
+```sh
+rustc --edition 2024 -D warnings --test --crate-name gitd_preview_metadata \
+  deploy/compose/tests/gitd_preview_metadata.rs -o "$TEST_BIN"
+"$TEST_BIN" --exact preview_manual_is_in_the_read_only_release_payload
+```
+
+This static check verifies the manual's path and mode in the recipe. The
+normal image and installed-service checks remain separate.

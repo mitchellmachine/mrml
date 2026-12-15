@@ -628,7 +628,7 @@ fn help() {
         "[-C PATH] rev-parse --verify <full-object-id>^{}",
         "[-C PATH] rev-parse --verify [--quiet|-q] <exact-local-ref>",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-dir",
-        "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|logs/HEAD|ORIG_HEAD|config|objects|refs|packed-refs>",
+        "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|logs/HEAD|ORIG_HEAD|config|objects|refs|packed-refs|shallow|info/exclude>",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-common-dir",
         "[-C PATH] rev-parse [--path-format=absolute|relative] PATH-QUERY [--path-format=absolute|relative] PATH-QUERY",
         "  PATH-QUERY pair: one common and one private directory query, with at least one format",

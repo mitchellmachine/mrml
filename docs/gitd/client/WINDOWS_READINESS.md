@@ -771,11 +771,12 @@ and recursive review forms are separate.
 ## Reporting fixed Git metadata paths
 
 Use `mrml-git rev-parse --git-path` with one of `HEAD`, `index`,
-`logs/HEAD`, `ORIG_HEAD`, `config`, `objects`, `refs`, or `packed-refs`
+`logs/HEAD`, `ORIG_HEAD`, `config`, `objects`, `refs`, `packed-refs`, `shallow`, or `info/exclude`
 from an ordinary primary or registered linked checkout. `HEAD`, `index`,
 `logs/HEAD`, and `ORIG_HEAD` use the checkout's private Git directory.
 The other selectors, including
-`objects` and `packed-refs`, use the common Git directory.
+`objects`, `packed-refs`, `shallow`, and `info/exclude`, use the common Git directory.
+Use `info/exclude` to locate the shared repository-local ignore file.
 By default the path is relative to the effective working directory in a
 primary checkout and absolute in a linked checkout. Put
 `--path-format=absolute` or `--path-format=relative` before
@@ -783,7 +784,8 @@ primary checkout and absolute in a linked checkout. Put
 working directory includes any supported `-C` location.
 
 The reported path is a logical location. The command does not check
-whether the selected entry exists or resolve links at that entry. It
+whether the selected entry exists or resolve links at that entry. Use
+`rev-parse --is-shallow-repository` to check whether history is shallow. The path query
 refuses other selectors, combined queries, repository and index overrides,
 and direct bare or administrative paths before output.
 

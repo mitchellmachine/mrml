@@ -12,6 +12,7 @@ active pointer or starts a listener.
 | Do the declared bounds fit? | [`mirror-intake-preflight`](#read-only-intake-preflight) | Arguments only. Exit 0 reports a logical fit and `backing=unverified`. Omitted scratch limits skip the corresponding comparisons. |
 | Did the supplied inventories or HEAD change? | [`mirror-ref-counts-v1`](#compare-two-exported-ref-inventories) | Four bounded local text inputs, two refs files and two HEAD files. The help path opens none. Every comparison is `input=unverified` and opens no pack or repository. |
 | What does the supplied HEAD say? | [mirror-head-inventory-v1](#inspect-supplied-head-metadata) | One bounded ref file and an optional HEAD file. Every observation is unverified and object availability is unchecked. |
+| What HEAD and scratch capacity did the caller declare together? | [mrml-gitd mirror-intake-preview](#preview-head-and-scratch-capacity-together) | Inline metadata and numeric arguments only. The record keeps selection, objects and backing unchecked or unverified. |
 | What does the configured pointer select? | `mirror-status CONFIG` | The catalog, pointer, and layout metadata. SHA-1 parses the pack listing. SHA-256 checks repository config and the pack directory. Neither branch reads pack payloads or verifies snapshot admission. |
 | Does the selected snapshot pass admission now? | `mirror-check CONFIG`, including `--probe-v1`, `--metadata-v1` and `--compare-v1` | The catalog, selected export, retained proof and stored ref graph. Graph validation can open pack indexes and object data. Keep this outside a metadata-only inspection. |
 
@@ -239,6 +240,18 @@ For `previous`, `candidate`, and `other`, the record includes the observed
 the read. Continue to use `--probe-v1 --expect GENERATION HEAD TIP` where
 the gate requires the full expected tuple.
 
+For a self-contained comparison record, add `--show-expected`:
+
+    mrml-gitd mirror-check CONFIG --compare-v1 2 5 --show-expected
+
+The record includes `expected_previous_generation=2` and
+`expected_candidate_generation=5` even when the selection is unavailable.
+These two values come from the caller. The `generation` field comes from
+the authenticated read and appears with `selection=authenticated`. If
+admission produces no observation, the record carries
+`selection=unavailable` and omits `generation`. The option uses the same
+single admission check and exit codes.
+
 After a failed final directory sync, the storage owner must retain both
 possibly selected generations and their reserved bytes and inode slots
 until recovery is reconciled. The decision requires an authenticated
@@ -451,6 +464,94 @@ N bytes or slots. For example, declaring zero bytes for this estimate reports
 declarations. Read `result` for the overall logical assessment and
 `backing=unverified` for the backing status. The extra fields appear only
 with `--scratch-margin`, and the exit status has the same meaning.
+
+### Preview HEAD and scratch capacity together
+
+The hosted Linux CLI exposes this preview as an explicit subcommand.
+It takes arguments before any config, catalog, export, or listener setup.
+Use `mrml-gitd mirror-intake-preview --help` for an offline synopsis. The
+Linux Gitd image carries the [section 1 manual](../../../packages/services/gitd/man/mrml-gitd-mirror-intake-preview.1)
+at `/usr/share/man/man1/mrml-gitd-mirror-intake-preview.1`.
+
+    mrml-gitd mirror-intake-preview EXPECTED_ACTIVE PROPOSED active|candidate REFS HEAD \
+      FORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT \
+      DECODER_WORK_UPPER STATIC_INDEX_EXPANDED_UPPER [SCRATCH_BYTES SCRATCH_FILE_SLOTS]
+
+Pass REFS and HEAD as inline UTF-8 text arguments, including their final LF.
+The preview opens no input files. For example, using Bash quoting:
+
+    mrml-gitd mirror-intake-preview 2 5 candidate \
+      $'refs/heads/main 1111111111111111111111111111111111111111111111111111111111111111\n' \
+      $'refs/heads/main\n' sha256 80 40 2 30 200 unused 43 2
+
+The standalone developer caller remains available from
+`packages/services/gitd/tests/mirror_intake_preview.rs`. Compile it with the
+same pinned native compiler and ordinary Git and Git Core archives. The
+standalone and hosted callers use the same record format and status codes.
+
+The single `mirror-intake-preview-v1` record labels the inventory with the
+declared candidate generation 5 and prints its HEAD state and tip. It shows
+42 required scratch bytes, two required slots, and margins of one byte and
+zero slots. Use `active` to label an inventory with EXPECTED_ACTIVE instead.
+With `EXPECTED_ACTIVE=none`, only the candidate side is valid. Pass an empty
+REFS argument to supply zero rows and `none` in the HEAD position to omit
+HEAD. Omitted scratch capacity yields `unknown` margins.
+
+Every preview reports `input=declared selection=unchecked object=unchecked
+backing=unverified admission=not-assessed`. Exit 0 means the declarations
+produced a record. Read `capacity_result` for the logical assessment,
+including `over-limit` and `indeterminate`. Invalid declarations return
+exit 64.
+
+#### Compare two expected declarations
+
+With `--compare-v1`, pass two sets of the same preview operands separated by
+`--`. Each ref inventory and HEAD record is one argument with the same LF
+requirements as the single preview. Here two synthetic SHA-256 declarations
+differ only in the scratch-byte budget.
+
+```bash
+refs="refs/heads/main $(printf '1%.0s' {1..64})"$'\n'
+head=$'refs/heads/main\n'
+mrml-gitd mirror-intake-preview --compare-v1 \
+  2 5 candidate "$refs" "$head" sha256 80 40 2 30 200 unused 43 2 -- \
+  2 5 candidate "$refs" "$head" sha256 80 40 2 30 200 unused 41 2
+```
+
+The command prints one `mirror-intake-preview-compare-v1` record with
+`result=different` and `changed=scratch_bytes` and exits 1.
+An equal pair reports `result=equal changed=none` and exits 0. Invalid
+operands exit 64. The fixed-order `changed` list names declaration fields
+without printing either input. Canonical ref rows are compared in full, and
+the two supported spellings of a symbolic HEAD compare equally. An omitted
+scratch bound differs from a supplied bound, including zero.
+
+Both sides are caller declarations. The record reports `selection=unchecked`,
+`object=unchecked`, `backing=unverified` and `admission=not-assessed`. Use
+`mrml-gitd mirror-intake-preview --compare-v1 --help` for the comparison synopsis.
+
+### Keep the plan and the observation separate
+
+Record the preview before any configured mirror check. For an independently
+recorded transition from generation 2 to 5, the optional local comparison is:
+
+    mrml-gitd mirror-check CONFIG --compare-v1 2 5 --show-expected
+
+Keep the preview's `expected_active_generation=2` and
+`proposed_generation=5` alongside the comparison's
+`expected_previous_generation=2` and `expected_candidate_generation=5`.
+All four values are caller expectations. Only the comparison's
+`generation` with `selection=authenticated` records a locally admitted
+selection. A comparison with `selection=unavailable` leaves selection
+unknown and reports no `generation`.
+
+For a preview with `expected_active_generation=none`, keep that initial
+expectation with the preview. The two-generation comparison requires a
+previous generation. Use `mirror-check CONFIG --metadata-v1` for a separate
+authenticated observation, retaining its repository, object format,
+generation and statement digest. Associate observations with a plan only
+after checking the same repository and object format. Storage custody and
+release decisions still require independently verified owner evidence.
 
 ### Storage-owner handoff
 
