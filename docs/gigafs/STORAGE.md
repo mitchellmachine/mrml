@@ -293,3 +293,31 @@ The Windows and Debian developer checks compare the seek and memory reports
 using the same fabricated image. A read log verifies each offset and length,
 including that the count refusal issues no entries read. The memory mode's
 bounded fixture load is separate from the reader's four-call budget.
+
+### Report logical extents from an owned map
+
+~~~sh
+mrml build org.mrml.tool.gigafs-inspect --feature-profile extentfixture
+gigafs_extent_report --report
+~~~
+
+The in-memory example reports data and hole ranges in logical byte order.
+The final range stops at logical EOF, excluding block padding.
+`ExtentMap::logical_extent` projects a validated map the caller already
+holds. It performs no I/O and returns no physical addresses or content
+digests. This is a layout report over synthetic metadata.
+
+The in-memory namespace does not provide an ordinary file-write owner.
+The write APIs require a verified successor generation, a backend that
+constructs and durably stages its data, and an authoritative publication
+or transaction receipt before adopting the successor file state.
+
+
+Use `ExtentMap::logical_extents_in_range` to query a half-open byte range
+into caller-owned rows. The query clips the first and last intersecting
+extents, preserves logical order and record boundaries, and returns only
+offsets, lengths and data/hole kinds. A zero-length request at or before
+EOF returns zero rows. Requests past EOF, arithmetic overflow and
+insufficient capacity leave all output intact. `Needed` gives the exact
+row count for an unchanged map and request. The operation uses at most
+two scans of the bounded map and allocates no memory.

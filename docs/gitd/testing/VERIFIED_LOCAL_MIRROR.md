@@ -589,6 +589,91 @@ generation and statement digest. Associate observations with a plan only
 after checking the same repository and object format. Storage custody and
 release decisions still require independently verified owner evidence.
 
+### Measure an owned fixture before sizing backing
+
+`mirror-intake-inventory-example` constructs two tiny, in-memory repository
+histories, one per object format. Each history compares the supplied active
+generation 2 with candidate generation 5 and advances one branch. The default
+run takes no arguments. The example opens no repository, network connection, or export.
+
+The example uses the ordinary pack decoder to measure exact compressed
+and decoded bytes, object count and largest decoded object. It builds one
+canonical v2 index in memory, counts its bytes, and measures the literal
+ref and HEAD rows. Each candidate ref must resolve to a commit in that pack.
+It uses the existing inventory comparator to pin the repository label, object
+format and both generations, then forms the unsigned candidate statement
+digest used by the separate owner request model. The expected active
+generation stays a separate field for that request.
+
+Build `packages/services/gitd/tests/mirror_intake_inventory_example.rs` with
+the pinned native Git and Gitd providers and the development preflight model.
+Use the ordinary `mrml_git_core`, `mrml_crypto` (core),
+`mrml_gitd_edge`, `mrml_gitd`, and `mrml_gitd_offline_preflight` externs
+with the same dependency search paths as those builds. Run the developer
+executable without arguments. It prints a logical inventory for SHA-1 and for
+SHA-256. Keep it outside the installed package.
+
+The demonstration caps the compressed pack at 64 KiB, the expansion
+budget at 128 KiB, object count at 32, and each ref inventory at 4 KiB.
+The canonical index size is a measured artifact in either format. It
+does not predict publisher index construction work, which stays unknown for
+SHA-1 and unused for SHA-256. Decoder work remains unknown. The existing
+logical calculator therefore reports indeterminate capacity for these fixtures.
+Ref-tip membership and the unsigned digest do not verify reachability,
+publisher identity, active selection or backing. The next live dependency is
+the authenticated storage owner described below.
+
+On a successful pass the decoder reports the actual decrease in its
+in-memory expansion budget. `fixture_expansion_charged_bytes` equals
+`fixture_expansion_limit_bytes` minus `fixture_expansion_remaining_bytes`.
+The byte allowance counts inflated payloads, including delta programs, and
+reconstructed delta results. It can exceed the decoded object bytes. The
+example reads the existing counter after one parse, without visiting or
+expanding the pack again. These counters have fixture-local byte units.
+The publisher's separate file-decoder work units and storage backing are
+still unverified.
+
+The standalone example also accepts
+`--expansion-limit sha1|sha256 BYTES` to run just one fixed fixture with a
+canonical decimal ceiling from 0 through 131072 bytes. For these fixed packs,
+ceilings of 431 (SHA-1) and 527 (SHA-256) give exact fits with zero expansion
+bytes remaining. A ceiling of 430 or 526 respectively exits 2 and prints one
+`mirror-intake-inventory-refusal-v1` record with `reason=pack-too-large`.
+No complete charge, index, or capacity result is reported for a refused pack.
+Invalid command arguments exit 64. The no-argument run preserves its two
+`mirror-intake-inventory-example-v1` records and default ceiling.
+
+The fixture records are whitespace-separated key-value fields with explicit
+version tokens. They are separate from the hosted preview JSON schemas.
+A successful record still reports `decoder_work=unknown`,
+`backing=unverified`, and `admission=not-assessed`.
+
+#### Verify a saved fixture receipt
+
+Each signed snapshot statement binds exactly one pack digest. An inventory
+receipt describes that pack at one expected generation transition and one
+fixture ceiling. Summing receipts from separate packs would describe a
+local workload, and supplies no compatibility or authority for publication.
+
+Save one versioned success or refusal record, including its terminating LF.
+Run the same developer binary with `--verify-receipt FORMAT BYTES` and send
+the saved record on standard input. For example:
+
+```sh
+mirror-intake-inventory-example --expansion-limit sha1 431 |
+  mirror-intake-inventory-example --verify-receipt sha1 431
+```
+
+The verifier reads at most 1025 bytes to enforce its 1024-byte receipt
+ceiling. It regenerates the selected fixed fixture once and checks the
+entire record byte for byte. A match exits 0 and reports the fixture's
+original exit code (0 for a measured inventory or 2 for expansion refusal).
+A mismatch exits 1, and an oversized receipt or invalid arguments exit 64.
+A combined two-line default report, changed digest, different ceiling or
+different format cannot match a single selected receipt. There is no file
+or pack argument. The verification record leaves decoder work unknown,
+backing unverified, and admission unassessed.
+
 ### Storage-owner handoff
 
 The model's `assess` produces a `LogicalFit` only when all applicable bounds

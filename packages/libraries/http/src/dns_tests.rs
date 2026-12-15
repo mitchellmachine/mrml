@@ -18,9 +18,14 @@ fn response(question: &DnsQuestion, flags: u16, counts: [u8; 3]) -> Vector<u8> {
 }
 
 fn add_rr(packet: &mut Vector<u8>, owner: &[u8], kind: u16, data: &[u8]) {
+    add_rr_with_ttl(packet, owner, kind, data, 60);
+}
+
+fn add_rr_with_ttl(packet: &mut Vector<u8>, owner: &[u8], kind: u16, data: &[u8], ttl: u32) {
     packet.try_extend_from_slice(owner).unwrap();
     packet.try_extend_from_slice(&kind.to_be_bytes()).unwrap();
-    packet.try_extend_from_slice(&[0, 1, 0, 0, 0, 60]).unwrap();
+    packet.try_extend_from_slice(&[0, 1]).unwrap();
+    packet.try_extend_from_slice(&ttl.to_be_bytes()).unwrap();
     packet
         .try_extend_from_slice(&(data.len() as u16).to_be_bytes())
         .unwrap();
@@ -29,6 +34,19 @@ fn add_rr(packet: &mut Vector<u8>, owner: &[u8], kind: u16, data: &[u8]) {
 
 pub(crate) fn reply_from_answers(question: &DnsQuestion, records: &[&[u8]]) -> DnsReply {
     DnsReply::parse(question, wire_reply_from_answers(question, records)).unwrap()
+}
+
+pub(crate) fn reply_from_answers_with_ttl(
+    question: &DnsQuestion,
+    records: &[&[u8]],
+    ttl: u32,
+) -> DnsReply {
+    let answer_count = u8::try_from(records.len()).unwrap();
+    let mut packet = response(question, 0x8180, [answer_count, 0, 0]);
+    for record in records {
+        add_rr_with_ttl(&mut packet, &[0xc0, 12], question.record_type() as u16, record, ttl);
+    }
+    DnsReply::parse(question, packet).unwrap()
 }
 
 pub(crate) fn reply_from_cname_and_answer(

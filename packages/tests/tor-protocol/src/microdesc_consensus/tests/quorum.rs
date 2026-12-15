@@ -2,7 +2,7 @@
 //! inputs. A production verifier would issue each verdict only after checking
 //! its pinned identity key, current signing certificate and consensus signature.
 //! https://spec.torproject.org/dir-spec/publishing-consensus.html
-use super::{fixture, parse};
+use super::{AdvertisedSchedule, UntrustedConsensus, fixture, parse};
 use mrml_crypto::Sha256;
 
 #[derive(Clone, Copy)]
@@ -14,16 +14,12 @@ struct SyntheticVerdict {
 
 use crate::authority_netdoc::utc;
 
-pub(super) fn live_window(prefix: &str, now: &str) -> Option<()> {
-    let time = |field: &str| utc(prefix.lines().find_map(|row| row.strip_prefix(field))?);
-    let start = time("valid-after ")?;
-    let refresh = time("fresh-until ")?;
-    let end = time("valid-until ")?;
-    let now = utc(now)?;
-    if !(start < refresh && refresh < end && start <= now && now < end) {
-        return None;
-    }
-    Some(())
+pub(super) fn live_window(view: &UntrustedConsensus<'_>, now: &str) -> Option<()> {
+    matches!(
+        view.advertised_schedule(Some(now)),
+        Some(AdvertisedSchedule::Fresh | AdvertisedSchedule::RefreshDue)
+    )
+    .then_some(())
 }
 
 fn quorum(
@@ -41,8 +37,7 @@ fn quorum(
         return None;
     }
     let view = parse(document)?;
-    let prefix = std::str::from_utf8(view.signed_bytes).ok()?;
-    live_window(prefix, now)?;
+    live_window(&view, now)?;
     let digest = Sha256::digest(view.signed_bytes);
     let mut seen = [false; super::super::MAX_SIGNATURES];
     let mut count = 0;

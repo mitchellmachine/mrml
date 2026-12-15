@@ -2,7 +2,7 @@
 //! https://spec.torproject.org/dir-spec/consensus-formats.html
 //! Only the explicit fields below are supported. No authority, freshness,
 //! relay eligibility or signature verification is implied.
-use super::authority_netdoc::{object, timestamp};
+use super::authority_netdoc::{object, timestamp, utc};
 
 const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
 const MAX_LINE: usize = 8192;
@@ -11,6 +11,49 @@ const MAX_SIGNATURES: usize = 64;
 pub struct UntrustedConsensus<'a> {
     pub signed_bytes: &'a [u8],
     pub signature_section: &'a [u8],
+    valid_after: &'a str,
+    fresh_until: &'a str,
+    valid_until: &'a str,
+}
+
+/// Relative position within the document's advertised schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdvertisedSchedule {
+    ClockUnavailable,
+    NotYetValid,
+    Fresh,
+    RefreshDue,
+    Expired,
+}
+
+impl UntrustedConsensus<'_> {
+    /// Compare the advertised dates against caller-supplied canonical UTC.
+    ///
+    /// Without a supplied clock the result is `ClockUnavailable`. Invalid dates,
+    /// unordered boundaries, or an invalid supplied clock return `None`.
+    /// This only reports dates from the document. Authenticity and relay
+    /// selection require separate evidence.
+    pub fn advertised_schedule(&self, now: Option<&str>) -> Option<AdvertisedSchedule> {
+        let valid_after = utc(self.valid_after)?;
+        let fresh_until = utc(self.fresh_until)?;
+        let valid_until = utc(self.valid_until)?;
+        if !(valid_after < fresh_until && fresh_until < valid_until) {
+            return None;
+        }
+        let Some(now) = now else {
+            return Some(AdvertisedSchedule::ClockUnavailable);
+        };
+        let now = utc(now)?;
+        Some(if now < valid_after {
+            AdvertisedSchedule::NotYetValid
+        } else if now < fresh_until {
+            AdvertisedSchedule::Fresh
+        } else if now < valid_until {
+            AdvertisedSchedule::RefreshDue
+        } else {
+            AdvertisedSchedule::Expired
+        })
+    }
 }
 
 fn take<'a>(rest: &mut &'a str) -> Option<&'a str> {
@@ -106,9 +149,9 @@ pub fn parse(input: &[u8]) -> Option<UntrustedConsensus<'_>> {
     if field(&mut rest, "consensus-method")?.parse::<u32>().ok()? < 9 {
         return None;
     }
-    for key in ["valid-after", "fresh-until", "valid-until"] {
-        timestamp(field(&mut rest, key)?)?;
-    }
+    let valid_after = timestamp(field(&mut rest, "valid-after")?)?;
+    let fresh_until = timestamp(field(&mut rest, "fresh-until")?)?;
+    let valid_until = timestamp(field(&mut rest, "valid-until")?)?;
     let (v, d) = field(&mut rest, "voting-delay")?.split_once(' ')?;
     v.parse::<u32>().ok()?;
     d.parse::<u32>().ok()?;
@@ -149,6 +192,9 @@ pub fn parse(input: &[u8]) -> Option<UntrustedConsensus<'_>> {
     Some(UntrustedConsensus {
         signed_bytes: &input[..start + "directory-signature ".len()],
         signature_section: &input[start..],
+        valid_after,
+        fresh_until,
+        valid_until,
     })
 }
 
@@ -183,6 +229,26 @@ mod tests {
         assert_eq!(view.signature_section, sig.repeat(2).as_bytes());
         assert_eq!(view.signed_bytes.as_ptr(), doc.as_ptr());
     }
+    #[test]
+    fn reports_advertised_schedule_without_assuming_a_clock() {
+        use AdvertisedSchedule::*;
+
+        let (body, sig) = fixture();
+        let doc = body + &sig;
+        let view = parse(doc.as_bytes()).unwrap();
+        for (now, expected) in [
+            (None, ClockUnavailable),
+            (Some("2025-12-31 23:59:59"), NotYetValid),
+            (Some("2026-01-01 00:00:00"), Fresh),
+            (Some("2026-01-01 00:59:59"), Fresh),
+            (Some("2026-01-01 01:00:00"), RefreshDue),
+            (Some("2026-01-01 01:59:59"), RefreshDue),
+            (Some("2026-01-01 02:00:00"), Expired),
+        ] {
+            assert_eq!(view.advertised_schedule(now), Some(expected));
+        }
+    }
+
     #[test]
     fn malformed_or_unbounded_document_refused() {
         let (body, sig) = fixture();

@@ -270,6 +270,12 @@ their prior resolver and behavior. The returned `DirectResponse` wraps
 the existing HTTP/1.1 streaming response or the bounded HTTP/2 or HTTP/3
 response.
 
+ServiceMode hints can start the resolution delay while the matching address
+family is unresolved. An A or AAAA reply received at or before the HTTPS record
+supersedes that family's hints for timing, even if the scheduler drains the
+HTTPS result first. Later definitive replies replace unsent hint candidates.
+A hint that was eligible when received can still anchor the original wait.
+
 Callers of the opt-in GET can use
 `Client::get_happy_eyeballs_with_address_source` to also receive a
 `DirectAddressSource`. It distinguishes an A or AAAA answer from an HTTPS
@@ -316,7 +322,7 @@ response uses the existing transport's application I/O lifetime.
 
 | Area | Hosted behavior |
 | --- | --- |
-| Discovery | Independent HTTPS, AAAA and A queries, bounded AliasMode and target lookups, address hints until scoped address answers arrive, TTL filtering for unstarted choices. The client waits for the authenticated HTTPS service decision before TLS and gives the preferred family up to a 25 ms resolution delay after usable addresses appear. It does not retain a DNS cache or refresh expired replies within an operation. |
+| Discovery | Independent HTTPS, AAAA and A queries, bounded AliasMode and target lookups, address hints until scoped address answers arrive, TTL filtering for unstarted choices. The client waits for the authenticated HTTPS service decision before TLS and gives the preferred family up to a 25 ms resolution delay after usable addresses appear. During an active attempt, the client can refresh one expired positive RRset per address family through the same resolver and current HTTPS binding. |
 | Endpoints | Apply compatible ServiceMode ALPNs and ports, then ascending service priority and destination preference. Use the default precedence and scope of [RFC 6724](https://datatracker.ietf.org/doc/html/rfc6724#section-6) as updated by [RFC 10076](https://datatracker.ietf.org/doc/html/rfc10076#section-3.1). If the existing route owner supplies a selected source for every eligible candidate in a service, also compare matching scope, preferred source, matching label and the same-family common prefix. Preserve resolver order on ties, and alternate families starting with the best destination and after each actual attempt. |
 | Connections | Admit each exact endpoint and transport with the caller's policy. Stagger fresh TCP/TLS and QUIC v1 attempts by 250 ms, with bounded concurrency, immediate advance on a failure of the latest attempt, and extra time for TLS after TCP connects, capped by that attempt's original deadline. Only an authenticated usable winner sends an HTTP request. Outstanding workers are cancelled and joined before that request. |
 | Identity | TLS and HTTP retain the original hostname and authority. The existing certificate, OCSP and TLS requirements apply. Protected HTTPS lookup failure and advertised ECH fail closed, since ECH is unavailable. The profile sends no cleartext and makes no ambient resolver or route selection. |
@@ -330,10 +336,16 @@ Origin-bound records, alias results, and other incompatibilities keep their
 existing handling, including refusal when ECH is advertised. This is a
 bounded opt-in fallback rule.
 
-A service group with no ready endpoint yields to ready groups in ascending
-numeric priority. The planner takes available candidates from each group
-before moving to the next. Unassociated origin addresses remain at the end
-of that order. Candidates are reconsidered as new answers arrive.
+Ready service groups are tried in ascending numeric priority. During the
+initial resolution window, a higher-priority group whose address lookup is
+still pending gets the remainder of that window before a lower group can
+start. Once that group has started an attempt or its lookups finish, it no
+longer holds the other groups. A later address joins at its service's
+priority. Unassociated origin addresses remain at the end of that order.
+If an address answer arrives during route admission, the
+planner incorporates it before starting the next attempt. An eligible
+alternate-family address can then take the next turn while the previously
+selected endpoint remains available.
 
 The source observation comes from the existing route policy and does not bind
 the outgoing socket. A service with any missing source observation uses only
@@ -358,7 +370,15 @@ The next candidate still has to meet its own address-family and service
 readiness conditions.
 
 Positive HTTPS alias-hop and address-record lifetimes start at receipt.
-Expiry limits new attempts while existing attempts can finish. Services with
+Expiry limits new attempts while existing attempts can finish. A fresh
+address answer re-enters the planner at the service's existing priority
+with its published port and protocol requirements. A request can issue at most
+one A refresh and one AAAA refresh, counted when each lookup starts. Both
+use the original operation budget and preserve the HTTPS lifetime. A pending
+refresh in one family does not block a refresh in the other.
+After HTTPS expiry, an active attempt can still win. Once no attempt
+remains, the client cancels and joins outstanding address lookups because
+their results cannot authorize another attempt in this operation. Services with
 equal priority are shuffled within each request. Each call examines
 at most 128 distinct logical endpoint and transport pairs and starts at most
 32 admitted attempts. Reaching either limit leaves any active attempts running.

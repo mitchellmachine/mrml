@@ -19,6 +19,13 @@ pub enum ExtentKind {
     Hole = 2,
 }
 
+/// A validated extent projected into logical bytes within EOF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LogicalExtent {
+    pub offset: u64,
+    pub length: u64,
+    pub kind: ExtentKind,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExtentRecord {
     file: StorageObjectId,
@@ -345,6 +352,55 @@ impl<const N: usize> ExtentMap<N> {
         self.records.get(index).copied().flatten()
     }
 
+    /// Reports the indexed extent in logical order without physical addresses
+    /// or content digests. The final range is clipped to EOF. Empty maps and
+    /// indices at or beyond the extent count return none.
+    pub fn logical_extent(&self, index: usize) -> Option<LogicalExtent> {
+        let record = self.record(index)?;
+        let block_size = u64::from(self.block_size);
+        // Map validation bounds all logical blocks by a representable volume
+        // extent, and each record starts before EOF.
+        let offset = record.logical_block * block_size;
+        let length = (u64::from(record.block_count) * block_size).min(self.file_length - offset);
+        Some(LogicalExtent { offset, length, kind: record.kind })
+    }
+    /// Reports logical extents intersecting the half-open byte range
+    /// `offset..offset + length`, in map order, clipped to both boundaries.
+    /// Adjacent records remain separate. An empty range at or before EOF
+    /// succeeds with zero rows. Only the returned prefix of `out` is written.
+    /// Overflow, a range past EOF, or insufficient space leaves `out` intact.
+    /// Uses two bounded scans of the validated map and no allocation.
+    pub fn logical_extents_in_range(
+        &self,
+        offset: u64,
+        length: u64,
+        out: &mut [LogicalExtent],
+    ) -> Result<usize, LogicalExtentRangeError> {
+        let end = offset.checked_add(length).ok_or(LogicalExtentRangeError::Overflow)?;
+        if end > self.file_length {
+            return Err(LogicalExtentRangeError::OutOfRange);
+        }
+        if length == 0 {
+            return Ok(0);
+        }
+
+        let rows = (0..self.count)
+            .filter_map(|index| self.logical_extent(index))
+            .skip_while(|row| row.offset + row.length <= offset)
+            .take_while(|row| row.offset < end);
+        let needed = rows.clone().count();
+        if needed > out.len() {
+            return Err(LogicalExtentRangeError::Needed(needed));
+        }
+
+        for (slot, row) in out.iter_mut().zip(rows) {
+            let start = row.offset.max(offset);
+            let stop = (row.offset + row.length).min(end);
+            *slot = LogicalExtent { offset: start, length: stop - start, kind: row.kind };
+        }
+        Ok(needed)
+    }
+
     pub fn record_for(&self, logical_block: u64) -> Result<ExtentRecord, ExtentError> {
         if logical_block >= self.logical_blocks {
             return Err(ExtentError::OutOfRange);
@@ -523,6 +579,14 @@ impl<const N: usize> ExtentImage<N> {
         output[IMAGE_DIGEST_OFFSET..EXTENT_IMAGE_HEADER_BYTES].copy_from_slice(&digest);
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogicalExtentRangeError {
+    Overflow,
+    OutOfRange,
+    /// Number of output rows required for the complete range.
+    Needed(usize),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

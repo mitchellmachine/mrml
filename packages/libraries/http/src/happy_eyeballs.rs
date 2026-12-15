@@ -549,6 +549,7 @@ struct Target {
     name: DnsName,
     answers: [Option<AddressAnswer>; 2],
     answered: [bool; 2],
+    first_reply_at: [Option<Duration>; 2],
 }
 
 struct Service {
@@ -583,6 +584,7 @@ struct Plan {
     first_address: Option<Duration>,
     https: bool,
     https_expires: Option<Duration>,
+    https_received_at: Option<Duration>,
     primary_family: usize,
     nat64: Option<Nat64Prefix>,
     examined: Vector<Candidate>,
@@ -633,6 +635,7 @@ impl Plan {
             first_address: None,
             https: false,
             https_expires: None,
+            https_received_at: None,
             primary_family: usize::from(!prefer_ipv6),
             nat64,
             examined: Vector::new(),
@@ -656,6 +659,7 @@ impl Plan {
                 name,
                 answers: [None, None],
                 answered: [false, false],
+                first_reply_at: [None, None],
             })
             .map_err(|_| HappyEyeballsError::Limit)?;
         Ok(index)
@@ -671,6 +675,9 @@ impl Plan {
         let family = usize::from(kind == RecordType::A);
         self.targets[target].answered[family] = true;
         let Ok(reply) = result else { return Ok(()) };
+        let received = reply.discovery_received_at().unwrap_or(now);
+        let first = &mut self.targets[target].first_reply_at[family];
+        *first = Some(first.map_or(received, |earlier| earlier.min(received)));
         let mut addresses = Vector::new();
         let expires = reply.discovery_expires_at();
         for record in reply.records() {
@@ -786,9 +793,7 @@ impl Plan {
                 )?
             };
             let hints = self.address_hints(binding)?;
-            if hints.iter().any(|family| !family.is_empty()) {
-                self.note_address_receipt(reply, now);
-            }
+
             self.services
                 .try_push(Service {
                     target,
@@ -823,11 +828,50 @@ impl Plan {
             .map_err(|_| HappyEyeballsError::Limit)?;
         self.https = true;
         self.https_expires = expires_at;
+        self.https_received_at = Some(reply.discovery_received_at().unwrap_or(now));
         Ok(())
     }
 
+    fn expired_address_query(
+        &self,
+        now: Duration,
+        refreshed: [bool; 2],
+    ) -> Option<(usize, DnsQuestion)> {
+        if !self.https_current(now) || self.search_limit_reached() {
+            return None;
+        }
+        let (service, family) = self
+            .services
+            .iter()
+            .filter_map(|service| {
+                let target = &self.targets[service.target];
+                [self.primary_family, 1 - self.primary_family]
+                    .into_iter()
+                    .find(|&family| {
+                        !refreshed[family]
+                            && target.answers[family].as_ref().is_some_and(|answer| {
+                                !answer.addresses.is_empty()
+                                    && answer.expires.is_some_and(|expiry| now >= expiry)
+                            })
+                    })
+                    .map(|family| (service, family))
+            })
+            .min_by_key(|(service, _)| service.priority)?;
+        let name = self.targets[service.target].name.clone();
+        let kind = if family == 0 {
+            RecordType::Aaaa
+        } else {
+            RecordType::A
+        };
+        Some((service.target, DnsQuestion::at_name(name, kind)))
+    }
+
     fn https_current(&self, now: Duration) -> bool {
-        self.https && self.https_expires.is_none_or(|expiry| now < expiry)
+        self.https && !self.https_expired(now)
+    }
+
+    fn https_expired(&self, now: Duration) -> bool {
+        self.https_expires.is_some_and(|expiry| now >= expiry)
     }
 
     fn search_limit_reached(&self) -> bool {
@@ -861,12 +905,43 @@ impl Plan {
         if !self.https_current(now) || self.search_limit_reached() {
             return None;
         }
+        // A hint can start the resolution window only if its family's reply
+        // was still outstanding when the HTTPS record arrived. Compare receipt
+        // times because resolver queues need not be drained in arrival order.
+        let first_hint = self.https_received_at.filter(|&received| {
+            self.services.iter().any(|service| {
+                let target = &self.targets[service.target];
+                service.hints.iter().enumerate().any(|(family, hints)| {
+                    !hints.is_empty()
+                        && target.first_reply_at[family].is_none_or(|reply| received < reply)
+                })
+            })
+        });
         let delay_elapsed = self
             .first_address
+            .into_iter()
+            .chain(first_hint)
+            .min()
             .is_some_and(|first| now.saturating_sub(first) >= RESOLUTION_DELAY);
+        // Give a higher-priority service its share of the initial resolution
+        // window. Once it has started an attempt, ordinary fallback applies.
+        let resolving_priority = if delay_elapsed {
+            None
+        } else {
+            self.services
+                .iter()
+                .enumerate()
+                .filter(|(index, service)| {
+                    self.last_started_family[*index].is_none()
+                        && self.targets[service.target].answered.contains(&false)
+                })
+                .map(|(_, service)| service.priority)
+                .min()
+        };
         self.services
             .iter()
             .enumerate()
+            .filter(|(_, service)| resolving_priority.is_none_or(|priority| service.priority <= priority))
             .filter_map(|(index, service)| {
                 let target = &self.targets[service.target];
                 let addresses = |family: usize| match &target.answers[family] {
@@ -1162,6 +1237,8 @@ enum AttemptEvent<T> {
     Finished(usize, Candidate, Result<T, HttpError>),
 }
 
+type AddressReply = (usize, RecordType, Result<DnsReply, DnsError>);
+
 struct Workers {
     budget: IoBudget,
     jobs: [Option<(usize, JoinHandle)>; MAX_ACTIVE],
@@ -1183,6 +1260,31 @@ impl Workers {
         } else {
             Err(HappyEyeballsError::Worker)
         }
+    }
+
+    fn start_address_query<I: RaceIo>(
+        &mut self,
+        io: &I,
+        sockets: &SocketRoute,
+        target: usize,
+        question: DnsQuestion,
+        output: &Sender<AddressReply>,
+    ) -> Result<(), HappyEyeballsError> {
+        let io = io.clone();
+        let sockets = sockets.clone();
+        let budget = self.budget.capped(Duration::from_secs(3));
+        let output = output.clone();
+        let worker = spawn_joinable(move || {
+            let family = question.record_type();
+            let answer = io.query(&question, budget.clone(), &sockets).map(|mut reply| {
+                reply.stamp_discovery_receipt(budget.elapsed());
+                reply
+            });
+            let _ = output.try_send((target, family, answer));
+        })
+        .map_err(|_| HappyEyeballsError::Worker)?;
+        self.address_jobs.push(worker);
+        Ok(())
     }
 
     fn retire_after_winner<T>(
@@ -1248,7 +1350,9 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
         .discover(origin, budget.clone(), sockets)
         .map_err(|_| HappyEyeballsError::Discovery)?;
     let timeout = budget.duration();
-    let (answer_tx, answers) = blocking_channel(2 * MAX_TARGETS);
+    // Two initial lookups per alternate target and at most two refreshes
+    // fit here. The origin's initial lookups use the discovery channel.
+    let (answer_tx, answers) = blocking_channel::<AddressReply>(2 * MAX_TARGETS);
     let (attempt_tx, attempts) = blocking_channel::<AttemptEvent<I::Established>>(2 * MAX_ACTIVE);
     let mut workers = Workers {
         budget: budget.clone(),
@@ -1284,9 +1388,12 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
     }
     let mut pacing = Pacing::default();
     let mut discovery_done = false;
+    let mut queued_discovery = None;
+    let mut queued_address = None;
     let mut address_pending = 0;
+    let mut refreshed_addresses = [false; 2];
     let mut no_ipv4_route = false;
-    loop {
+    'race: loop {
         if budget.remaining_millis().is_none() {
             return Err(HappyEyeballsError::Deadline);
         }
@@ -1295,10 +1402,11 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
         }
         let now = budget.elapsed();
         while !discovery_done {
-            match discovery
-                .poll_answer()
-                .map_err(|_| HappyEyeballsError::Discovery)?
-            {
+            let observation = match queued_discovery.take() {
+                Some(answer) => DnsDiscoveryPoll::Answer(answer),
+                None => discovery.poll_answer().map_err(|_| HappyEyeballsError::Discovery)?,
+            };
+            match observation {
                 DnsDiscoveryPoll::Finished => discovery_done = true,
                 DnsDiscoveryPoll::Pending => break,
                 DnsDiscoveryPoll::Answer(DnsObservation { question, answer }) => {
@@ -1319,19 +1427,7 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
                                         plan.targets[index].name.clone(),
                                         family,
                                     );
-                                    let io = io.clone();
-                                    let sockets = sockets.clone();
-                                    let budget = budget.capped(Duration::from_secs(3));
-                                    let output = answer_tx.clone();
-                                    let worker = spawn_joinable(move || {
-                                        let answer = io.query(&question, budget.clone(), &sockets).map(|mut reply| {
-                                            reply.stamp_discovery_receipt(budget.elapsed());
-                                            reply
-                                        });
-                                        let _ = output.try_send((index, family, answer));
-                                    })
-                                    .map_err(|_| HappyEyeballsError::Worker)?;
-                                    workers.address_jobs.push(worker);
+                                    workers.start_address_query(io, sockets, index, question, &answer_tx)?;
                                     address_pending += 1;
                                 }
                             }
@@ -1350,7 +1446,9 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
                 }
             }
         }
-        while let Ok((index, family, answer)) = answers.try_recv() {
+        while let Some((index, family, answer)) =
+            queued_address.take().or_else(|| answers.try_recv().ok())
+        {
             plan.addresses(index, family, answer, now)?;
             address_pending -= 1;
         }
@@ -1388,6 +1486,16 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
             pacing.failed(serial);
         }
         let now = budget.elapsed();
+        if workers.active != 0 && now < timeout
+            && let Some((target, question)) = plan.expired_address_query(now, refreshed_addresses)
+        {
+            // Spend the family's refresh slot at admission, even if the
+            // lookup is slow or fails. Use the current service and resolver.
+            let family = usize::from(question.record_type() == RecordType::A);
+            workers.start_address_query(io, sockets, target, question, &answer_tx)?;
+            refreshed_addresses[family] = true;
+            address_pending += 1;
+        }
         if let Some(deadline) = prefix_deadline
             && let Some(prefix) = prefix_result(deadline, now, prefix_rx.try_recv().ok())
         {
@@ -1407,7 +1515,7 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
         let mut next = next_ready(&plan, route);
         if workers.active < MAX_ACTIVE && pacing.allows_start(now) {
             while let Some(mut candidate) = next {
-                plan.examine(candidate)?;
+                let logical_candidate = candidate;
                 let logical_family = usize::from(candidate.endpoint.is_ipv4());
                 let ipv4_route = match candidate.endpoint.ip() {
                     IpAddr::V4(ip) => route.ipv4_route_available(ip),
@@ -1416,6 +1524,7 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
                 let Some(endpoint) = dial_endpoint(candidate.endpoint, ipv4_route, plan.nat64)
                 else {
                     no_ipv4_route = true;
+                    plan.examine(logical_candidate)?;
                     next = next_ready(&plan, route);
                     continue;
                 };
@@ -1426,9 +1535,27 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
                     return Err(HappyEyeballsError::NetworkChanged);
                 }
                 if !permitted {
+                    plan.examine(logical_candidate)?;
                     next = next_ready(&plan, route);
                     continue;
                 }
+                // Address answers may arrive while route policy is running.
+                // Re-rank before committing this candidate to the attempt list.
+                if !discovery_done {
+                    match discovery.poll_answer().map_err(|_| HappyEyeballsError::Discovery)? {
+                        DnsDiscoveryPoll::Answer(answer) => {
+                            queued_discovery = Some(answer);
+                            continue 'race;
+                        }
+                        DnsDiscoveryPoll::Finished => discovery_done = true,
+                        DnsDiscoveryPoll::Pending => {}
+                    }
+                }
+                if let Ok(answer) = answers.try_recv() {
+                    queued_address = Some(answer);
+                    continue 'race;
+                }
+
                 // Policy callbacks may take time after the candidate was
                 // selected. Let already-started attempts continue on expiry.
                 let started_at = budget.elapsed();
@@ -1439,9 +1566,9 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
                     break;
                 }
                 if !candidate.address_is_current(started_at) {
-                    next = next_ready(&plan, route);
-                    continue;
+                    continue 'race;
                 }
+                plan.examine(logical_candidate)?;
                 let serial = plan.attempts_started;
                 let tx = attempt_tx.clone();
                 let host =
@@ -1477,16 +1604,17 @@ fn connect<I: RaceIo, R: DirectRoutePolicy>(
         // Active attempts can still authenticate after either limit is
         // reached. Process their completion before reporting exhaustion.
         plan.check_search_limit(workers.active)?;
-        if next.is_none()
-            && workers.active == 0
-            && discovery_done
-            && address_pending == 0
-            && !(prefix_deadline.is_some()
-                && plan
-                    .next(now, |_| None, |ip| {
-                        needs_pref64(ip, |ip| route.ipv4_route_available(ip))
-                    })
-                    .is_some())
+        // Only an already-started attempt can succeed after HTTPS expiry.
+        // With no attempts left, the pending DNS work cannot create a winner.
+        if workers.active == 0
+            && (plan.https_expired(budget.elapsed())
+                || (next.is_none()
+                    && discovery_done
+                    && address_pending == 0
+                    && !(prefix_deadline.is_some()
+                        && plan.next(now, |_| None, |ip| {
+                            needs_pref64(ip, |ip| route.ipv4_route_available(ip))
+                        }).is_some())))
         {
             let exhausted = if no_ipv4_route {
                 HappyEyeballsError::NoUsableIpv4Route
@@ -1701,6 +1829,1456 @@ mod tests {
         }
 
         #[test]
+        fn client_interleaves_and_refreshes_while_the_preferred_service_is_unresolved() {
+            use crate::dns::reply_from_answers_with_ttl;
+            use mrml_runtime::SpinMutex;
+
+            struct Events {
+                budget: SpinMutex<Option<IoBudget>>,
+                attempts: SpinMutex<Vector<SocketAddr>>,
+                preferred_pending: AtomicUsize,
+                preferred_stopped: AtomicUsize,
+                refreshes: AtomicUsize,
+                fresh_started: AtomicBool,
+                retired: AtomicUsize,
+            }
+
+            #[derive(Clone)]
+            struct CombinedIo {
+                answers: Receiver<DnsObservation>,
+                events: Shared<Events>,
+            }
+
+            fn original() -> SocketAddr {
+                SocketAddr::from(([192, 0, 2, 41], 9443))
+            }
+
+            fn second_ipv4() -> SocketAddr {
+                SocketAddr::from(([192, 0, 2, 42], 9443))
+            }
+
+            fn first_ipv6() -> Ipv6Addr {
+                "2001:db8::41".parse().unwrap()
+            }
+
+            fn fresh_ipv6() -> Ipv6Addr {
+                "2001:db8::42".parse().unwrap()
+            }
+
+            impl RaceIo for CombinedIo {
+                type Established = SocketAddr;
+                type Response = (SocketAddr, Text);
+
+                fn discover(
+                    &self,
+                    _: &Url,
+                    budget: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsDiscovery, DiscoveryError> {
+                    *self.events.budget.lock() = Some(budget);
+                    Ok(DnsDiscovery::with_queued_answers_for_test(self.answers.clone()))
+                }
+
+                fn query(
+                    &self,
+                    question: &DnsQuestion,
+                    budget: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsReply, DnsError> {
+                    if question.name() == &DnsName::parse("preferred.example").unwrap() {
+                        self.events.preferred_pending.fetch_add(1, Ordering::AcqRel);
+                        while budget.remaining_millis().is_some() {
+                            sleep_millis(1);
+                        }
+                        assert!(budget.elapsed() < budget.duration());
+                        self.events.preferred_stopped.fetch_add(1, Ordering::AcqRel);
+                        return Err(DnsError::DiscoveryCancelled);
+                    }
+                    assert_eq!(question.name(), &DnsName::parse("origin.example").unwrap());
+                    assert_eq!(question.record_type(), RecordType::Aaaa);
+                    assert_eq!(self.events.refreshes.fetch_add(1, Ordering::AcqRel), 0);
+                    Ok(reply_from_answers(
+                        question,
+                        &[&first_ipv6().octets(), &fresh_ipv6().octets()],
+                    ))
+                }
+
+                fn establish(
+                    &self,
+                    host: &str,
+                    candidate: Candidate,
+                    budget: IoBudget,
+                    _: impl FnOnce(),
+                    _: &SocketRoute,
+                ) -> Result<SocketAddr, HttpError> {
+                    assert_eq!(host, "origin.example");
+                    assert_eq!(candidate.transport, DirectTransport::Tcp);
+                    assert!(candidate.require_alpn);
+                    assert_eq!(candidate.address_source, DirectAddressSource::AddressRecord);
+                    self.events.attempts.lock().push(candidate.endpoint);
+
+                    if candidate.endpoint == original() {
+                        assert!(budget.elapsed() >= RESOLUTION_DELAY);
+                        while !self.events.fresh_started.load(Ordering::Acquire) {
+                            if budget.remaining_millis().is_none() {
+                                return Err(HttpError::Io);
+                            }
+                            sleep_millis(1);
+                        }
+                        return Ok(candidate.endpoint);
+                    }
+                    if candidate.endpoint == second_ipv4() {
+                        return Err(HttpError::Io);
+                    }
+                    if candidate.endpoint.ip() == IpAddr::V6(fresh_ipv6()) {
+                        self.events.fresh_started.store(true, Ordering::Release);
+                    } else {
+                        assert_eq!(candidate.endpoint, SocketAddr::new(first_ipv6().into(), 9443));
+                    }
+                    while budget.remaining_millis().is_some() {
+                        sleep_millis(1);
+                    }
+                    assert!(budget.elapsed() < budget.duration());
+                    self.events.retired.fetch_add(1, Ordering::AcqRel);
+                    Err(HttpError::Io)
+                }
+
+                fn detach(&self, winner: &mut SocketAddr) -> Result<(), HttpError> {
+                    assert_eq!(*winner, original());
+                    assert_eq!(self.events.preferred_stopped.load(Ordering::Acquire), 0);
+                    Ok(())
+                }
+
+                fn dispatch_get(
+                    &self,
+                    _: &Client,
+                    origin: &Url,
+                    _: &[(&str, &str)],
+                    winner: SocketAddr,
+                ) -> Result<Self::Response, HttpError> {
+                    assert_eq!(self.events.retired.load(Ordering::Acquire), 2);
+                    assert_eq!(self.events.preferred_stopped.load(Ordering::Acquire), 2);
+                    Ok((winner, origin.authority()))
+                }
+            }
+
+            struct SplitRoute {
+                sender: Sender<DnsObservation>,
+                late: Option<DnsQuestion>,
+                events: Shared<Events>,
+            }
+
+            impl DirectRoutePolicy for SplitRoute {
+                fn network_is_current(&mut self) -> bool {
+                    true
+                }
+
+                fn permits_endpoint(
+                    &mut self,
+                    _: &Url,
+                    endpoint: SocketAddr,
+                    _: DirectTransport,
+                ) -> bool {
+                    if endpoint == second_ipv4() && let Some(question) = self.late.take() {
+                        let mut reply = reply_from_answers_with_ttl(
+                            &question,
+                            &[&first_ipv6().octets()],
+                            1,
+                        );
+                        let now = self.events.budget.lock().as_ref().unwrap().elapsed();
+                        reply.stamp_discovery_receipt(now);
+                        self.sender.try_send(DnsObservation {
+                            question,
+                            answer: Ok(DiscoveryAnswer::Reply(reply)),
+                        })
+                        .unwrap();
+                    }
+                    true
+                }
+
+                fn prefer_ipv6(&self) -> bool {
+                    false
+                }
+
+                fn ipv4_route_available(&self, _: Ipv4Addr) -> bool {
+                    true
+                }
+
+                fn nat64_prefix(&self) -> Option<Nat64Prefix> {
+                    None
+                }
+            }
+
+            let url = "https://origin.example:9443/";
+            let origin = Url::parse(url).unwrap();
+            let events = Shared::new(Events {
+                budget: SpinMutex::new(None),
+                attempts: SpinMutex::new(Vector::new()),
+                preferred_pending: AtomicUsize::new(0),
+                preferred_stopped: AtomicUsize::new(0),
+                refreshes: AtomicUsize::new(0),
+                fresh_started: AtomicBool::new(false),
+                retired: AtomicUsize::new(0),
+            });
+            let (sender, answers) = blocking_channel(3);
+            let https = DnsQuestion::for_https_origin(&origin).unwrap();
+            let service = reply_from_answers(
+                &https,
+                &[
+                    b"\0\x01\x09preferred\x07example\0",
+                    b"\0\x02\0\0\x01\0\x03\x02h2\0\x02\0\0\0\x03\0\x02\x24\xe3",
+                ],
+            );
+            sender.try_send(DnsObservation {
+                question: https,
+                answer: Ok(DiscoveryAnswer::Reply(service)),
+            })
+            .unwrap();
+            let a = DnsQuestion::new(&origin.host, RecordType::A).unwrap();
+            let mut addresses = reply_from_answers(&a, &[&[192, 0, 2, 41], &[192, 0, 2, 42]]);
+            addresses.stamp_discovery_receipt(Duration::ZERO);
+            sender.try_send(DnsObservation {
+                question: a,
+                answer: Ok(DiscoveryAnswer::Reply(addresses)),
+            })
+            .unwrap();
+            let mut route = SplitRoute {
+                sender,
+                late: Some(DnsQuestion::new(&origin.host, RecordType::Aaaa).unwrap()),
+                events: events.clone(),
+            };
+
+            let ((winner, authority), source) = Client::new()
+                .get_happy_eyeballs_with_io(
+                    url,
+                    &[],
+                    CombinedIo { answers, events: events.clone() },
+                    &mut route,
+                    Duration::from_secs(10),
+                    SocketRoute::Runtime,
+                )
+                .unwrap();
+            assert_eq!(winner, original());
+            assert_eq!(authority, Text::from("origin.example:9443"));
+            assert_eq!(source, DirectAddressSource::AddressRecord);
+            assert_eq!(events.preferred_pending.load(Ordering::Acquire), 2);
+            assert_eq!(events.refreshes.load(Ordering::Acquire), 1);
+            assert_eq!(
+                &events.attempts.lock()[..],
+                &[
+                    original(),
+                    SocketAddr::new(first_ipv6().into(), 9443),
+                    second_ipv4(),
+                    SocketAddr::new(fresh_ipv6().into(), 9443),
+                ]
+            );
+        }
+
+
+        #[test]
+        fn preferred_and_backup_attempts_drain_on_binding_expiry_or_keep_the_started_winner() {
+            use crate::dns::reply_from_answers_with_ttl;
+            use mrml_runtime::SpinMutex;
+
+            fn preferred() -> SocketAddr {
+                "[2001:db8::41]:9444".parse().unwrap()
+            }
+
+            fn backup() -> SocketAddr {
+                SocketAddr::from(([192, 0, 2, 42], 9443))
+            }
+
+            struct Events {
+                attempts: SpinMutex<Vector<SocketAddr>>,
+                lookup_pending: AtomicBool,
+                lookup_cancelled: AtomicBool,
+                preferred_failed: AtomicBool,
+                backup_cancelled: AtomicBool,
+                dispatches: AtomicUsize,
+            }
+
+            #[derive(Clone)]
+            struct ExpiryIo {
+                initial: Receiver<DnsObservation>,
+                events: Shared<Events>,
+                preferred_wins: bool,
+            }
+
+            impl RaceIo for ExpiryIo {
+                type Established = SocketAddr;
+                type Response = (SocketAddr, Text);
+
+                fn discover(
+                    &self,
+                    _: &Url,
+                    _: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsDiscovery, DiscoveryError> {
+                    Ok(DnsDiscovery::with_queued_answers_for_test(self.initial.clone()))
+                }
+
+                fn query(
+                    &self,
+                    question: &DnsQuestion,
+                    budget: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsReply, DnsError> {
+                    if question.name() == &DnsName::parse("preferred.example").unwrap() {
+                        if question.record_type() == RecordType::Aaaa {
+                            let ip: Ipv6Addr = "2001:db8::41".parse().unwrap();
+                            return Ok(reply_from_answers(question, &[&ip.octets()]));
+                        }
+                        self.events.lookup_pending.store(true, Ordering::Release);
+                        while budget.remaining_millis().is_some() {
+                            sleep_millis(1);
+                        }
+                        self.events.lookup_cancelled.store(
+                            budget.elapsed() < budget.duration(),
+                            Ordering::Release,
+                        );
+                        return Err(DnsError::DiscoveryCancelled);
+                    }
+                    assert_eq!(question.name(), &DnsName::parse("backup.example").unwrap());
+                    if question.record_type() == RecordType::A {
+                        Ok(reply_from_answers(question, &[&[192, 0, 2, 42]]))
+                    } else {
+                        Ok(reply_from_answers(question, &[]))
+                    }
+                }
+
+                fn establish(
+                    &self,
+                    origin: &str,
+                    candidate: Candidate,
+                    budget: IoBudget,
+                    _: impl FnOnce(),
+                    _: &SocketRoute,
+                ) -> Result<SocketAddr, HttpError> {
+                    assert_eq!(origin, "origin.example");
+                    assert_eq!(candidate.transport, DirectTransport::Tcp);
+                    assert!(candidate.require_alpn);
+                    assert!(budget.elapsed() < Duration::from_secs(1));
+                    self.events.attempts.lock().push(candidate.endpoint);
+
+                    if candidate.endpoint == preferred() {
+                        while budget.elapsed() < Duration::from_secs(1)
+                            || !self.events.lookup_pending.load(Ordering::Acquire)
+                            || self.events.attempts.lock().len() < 2
+                        {
+                            if budget.remaining_millis().is_none() {
+                                return Err(HttpError::Io);
+                            }
+                            sleep_millis(1);
+                        }
+                        if self.preferred_wins {
+                            return Ok(candidate.endpoint);
+                        }
+                        self.events.preferred_failed.store(true, Ordering::Release);
+                        return Err(HttpError::Io);
+                    }
+                    assert_eq!(candidate.endpoint, backup());
+                    if self.preferred_wins {
+                        while budget.remaining_millis().is_some() {
+                            sleep_millis(1);
+                        }
+                        self.events.backup_cancelled.store(
+                            budget.elapsed() < budget.duration(),
+                            Ordering::Release,
+                        );
+                    } else {
+                        while !self.events.preferred_failed.load(Ordering::Acquire) {
+                            if budget.remaining_millis().is_none() {
+                                return Err(HttpError::Io);
+                            }
+                            sleep_millis(1);
+                        }
+                        assert!(!self.events.lookup_cancelled.load(Ordering::Acquire));
+                    }
+                    Err(HttpError::Io)
+                }
+
+                fn detach(&self, winner: &mut SocketAddr) -> Result<(), HttpError> {
+                    assert_eq!(*winner, preferred());
+                    assert!(!self.events.lookup_cancelled.load(Ordering::Acquire));
+                    Ok(())
+                }
+
+                fn dispatch_get(
+                    &self,
+                    _: &Client,
+                    origin: &Url,
+                    _: &[(&str, &str)],
+                    winner: SocketAddr,
+                ) -> Result<Self::Response, HttpError> {
+                    assert!(self.events.backup_cancelled.load(Ordering::Acquire));
+                    assert!(self.events.lookup_cancelled.load(Ordering::Acquire));
+                    self.events.dispatches.fetch_add(1, Ordering::AcqRel);
+                    Ok((winner, origin.authority()))
+                }
+            }
+
+            let url = "https://origin.example:8443/";
+            let origin = Url::parse(url).unwrap();
+            for preferred_wins in [false, true] {
+                let events = Shared::new(Events {
+                    attempts: SpinMutex::new(Vector::new()),
+                    lookup_pending: AtomicBool::new(false),
+                    lookup_cancelled: AtomicBool::new(false),
+                    preferred_failed: AtomicBool::new(false),
+                    backup_cancelled: AtomicBool::new(false),
+                    dispatches: AtomicUsize::new(0),
+                });
+                let (sender, initial) = blocking_channel(3);
+                let https = DnsQuestion::for_https_origin(&origin).unwrap();
+                let mut service = reply_from_answers_with_ttl(
+                    &https,
+                    &[
+                        b"\0\x01\x09preferred\x07example\0\0\x01\0\x03\x02h2\0\x02\0\0\0\x03\0\x02\x24\xe4",
+                        b"\0\x02\x06backup\x07example\0\0\x01\0\x03\x02h2\0\x02\0\0\0\x03\0\x02\x24\xe3",
+                    ],
+                    1,
+                );
+                service.stamp_discovery_receipt(Duration::ZERO);
+                sender.try_send(DnsObservation {
+                    question: https,
+                    answer: Ok(DiscoveryAnswer::Reply(service)),
+                })
+                .unwrap();
+                for family in [RecordType::A, RecordType::Aaaa] {
+                    let question = DnsQuestion::new(&origin.host, family).unwrap();
+                    let reply = reply_from_answers(&question, &[]);
+                    sender.try_send(DnsObservation {
+                        question,
+                        answer: Ok(DiscoveryAnswer::Reply(reply)),
+                    })
+                    .unwrap();
+                }
+
+                let result = Client::new().get_happy_eyeballs_with_io(
+                    url,
+                    &[],
+                    ExpiryIo { initial, events: events.clone(), preferred_wins },
+                    &mut FixtureRoute,
+                    Duration::from_secs(10),
+                    SocketRoute::Runtime,
+                );
+                if preferred_wins {
+                    let ((winner, authority), source) = result.unwrap();
+                    assert_eq!(winner, preferred());
+                    assert_eq!(authority, Text::from("origin.example:8443"));
+                    assert_eq!(source, DirectAddressSource::AddressRecord);
+                } else {
+                    assert_eq!(result.err(), Some(HappyEyeballsError::NoConnection));
+                }
+                assert_eq!(&events.attempts.lock()[..], &[preferred(), backup()]);
+                assert!(events.lookup_cancelled.load(Ordering::Acquire));
+                assert_eq!(events.dispatches.load(Ordering::Acquire), usize::from(preferred_wins));
+            }
+        }
+
+
+        #[test]
+        fn expired_service_drains_lookup_after_failure_and_preserves_an_active_winner() {
+            use crate::dns::reply_from_answers_with_ttl;
+
+            #[derive(Default)]
+            struct ExpiryEvents {
+                lookup_pending: AtomicBool,
+                lookup_cancelled: AtomicBool,
+                attempts: AtomicUsize,
+                dispatches: AtomicUsize,
+            }
+
+            #[derive(Clone)]
+            struct ExpiringIo {
+                initial: Receiver<DnsObservation>,
+                events: Shared<ExpiryEvents>,
+                succeeds: bool,
+            }
+
+            impl RaceIo for ExpiringIo {
+                type Established = SocketAddr;
+                type Response = (SocketAddr, Text);
+
+                fn discover(
+                    &self,
+                    _: &Url,
+                    _: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsDiscovery, DiscoveryError> {
+                    Ok(DnsDiscovery::with_queued_answers_for_test(self.initial.clone()))
+                }
+
+                fn query(
+                    &self,
+                    question: &DnsQuestion,
+                    budget: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsReply, DnsError> {
+                    assert_eq!(question.name(), &DnsName::parse("edge.example").unwrap());
+                    if question.record_type() == RecordType::A {
+                        return Ok(reply_from_answers(question, &[&[192, 0, 2, 41]]));
+                    }
+                    assert_eq!(question.record_type(), RecordType::Aaaa);
+                    self.events.lookup_pending.store(true, Ordering::Release);
+                    while budget.remaining_millis().is_some() {
+                        sleep_millis(1);
+                    }
+                    self.events.lookup_cancelled.store(
+                        budget.elapsed() < budget.duration(),
+                        Ordering::Release,
+                    );
+                    Err(DnsError::DiscoveryCancelled)
+                }
+
+                fn establish(
+                    &self,
+                    host: &str,
+                    candidate: Candidate,
+                    budget: IoBudget,
+                    _: impl FnOnce(),
+                    _: &SocketRoute,
+                ) -> Result<SocketAddr, HttpError> {
+                    assert_eq!(host, "origin.example");
+                    assert_eq!(candidate.endpoint, SocketAddr::from(([192, 0, 2, 41], 9444)));
+                    assert!(candidate.require_alpn);
+                    self.events.attempts.fetch_add(1, Ordering::AcqRel);
+                    while budget.elapsed() < Duration::from_secs(1)
+                        || !self.events.lookup_pending.load(Ordering::Acquire)
+                    {
+                        if budget.remaining_millis().is_none() {
+                            return Err(HttpError::Io);
+                        }
+                        sleep_millis(1);
+                    }
+                    if self.succeeds { Ok(candidate.endpoint) } else { Err(HttpError::Io) }
+                }
+
+                fn detach(&self, _: &mut SocketAddr) -> Result<(), HttpError> {
+                    Ok(())
+                }
+
+                fn dispatch_get(
+                    &self,
+                    _: &Client,
+                    origin: &Url,
+                    _: &[(&str, &str)],
+                    winner: SocketAddr,
+                ) -> Result<Self::Response, HttpError> {
+                    assert!(self.events.lookup_cancelled.load(Ordering::Acquire));
+                    self.events.dispatches.fetch_add(1, Ordering::AcqRel);
+                    Ok((winner, origin.authority()))
+                }
+            }
+
+            let url = "https://origin.example:8443/";
+            let origin = Url::parse(url).unwrap();
+            for succeeds in [false, true] {
+                let (sender, initial) = blocking_channel(3);
+                let https = DnsQuestion::for_https_origin(&origin).unwrap();
+                let mut service = reply_from_answers_with_ttl(
+                    &https,
+                    &[b"\0\x01\x04edge\x07example\0\0\x01\0\x03\x02h2\0\x02\0\0\0\x03\0\x02\x24\xe4"],
+                    1,
+                );
+                service.stamp_discovery_receipt(Duration::ZERO);
+                sender.try_send(DnsObservation {
+                    question: https,
+                    answer: Ok(DiscoveryAnswer::Reply(service)),
+                })
+                .unwrap();
+                for family in [RecordType::A, RecordType::Aaaa] {
+                    let question = DnsQuestion::new(&origin.host, family).unwrap();
+                    let reply = reply_from_answers(&question, &[]);
+                    sender.try_send(DnsObservation {
+                        question,
+                        answer: Ok(DiscoveryAnswer::Reply(reply)),
+                    })
+                    .unwrap();
+                }
+
+                let events = Shared::new(ExpiryEvents::default());
+                let result = Client::new().get_happy_eyeballs_with_io(
+                    url,
+                    &[],
+                    ExpiringIo { initial, events: events.clone(), succeeds },
+                    &mut FixtureRoute,
+                    Duration::from_secs(10),
+                    SocketRoute::Runtime,
+                );
+                if succeeds {
+                    let ((endpoint, authority), source) = result.unwrap();
+                    assert_eq!(endpoint, SocketAddr::from(([192, 0, 2, 41], 9444)));
+                    assert_eq!(authority, Text::from("origin.example:8443"));
+                    assert_eq!(source, DirectAddressSource::AddressRecord);
+                } else {
+                    assert_eq!(result.err(), Some(HappyEyeballsError::NoConnection));
+                }
+                assert!(
+                    events.lookup_cancelled.load(Ordering::Acquire),
+                    "an unusable service must stop its pending lookup before the query cap"
+                );
+                assert_eq!(events.attempts.load(Ordering::Acquire), 1);
+                assert_eq!(events.dispatches.load(Ordering::Acquire), usize::from(succeeds));
+            }
+        }
+
+
+        #[test]
+        fn client_reconciles_crossed_hints_and_refreshes_both_families_within_deadline() {
+            use crate::dns::reply_from_answers_with_ttl;
+
+            const BUDGET: Duration = Duration::from_millis(2500);
+
+            #[derive(Default)]
+            struct Timeline {
+                edge_aaaa_received_micros: AtomicUsize,
+                original_started: AtomicBool,
+                original_cancelled: AtomicUsize,
+                a_queries: AtomicUsize,
+                aaaa_queries: AtomicUsize,
+                aaaa_cancelled: AtomicBool,
+                fresh_started: AtomicBool,
+                late_completion: AtomicBool,
+                dispatched: AtomicBool,
+            }
+
+            #[derive(Clone)]
+            struct CrossedDiscovery {
+                initial: Receiver<DnsObservation>,
+                timeline: Shared<Timeline>,
+                finish_late: bool,
+            }
+
+            impl RaceIo for CrossedDiscovery {
+                type Established = SocketAddr;
+                type Response = (SocketAddr, Text);
+
+                fn discover(
+                    &self,
+                    _: &Url,
+                    _: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsDiscovery, DiscoveryError> {
+                    Ok(DnsDiscovery::with_queued_answers_for_test(
+                        self.initial.clone(),
+                    ))
+                }
+
+                fn query(
+                    &self,
+                    question: &DnsQuestion,
+                    budget: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsReply, DnsError> {
+                    assert_eq!(question.name(), &DnsName::parse("edge.example").unwrap());
+                    assert_eq!(budget.duration(), BUDGET);
+                    match question.record_type() {
+                        RecordType::Aaaa => {
+                            let calls = self.timeline.aaaa_queries.fetch_add(1, Ordering::AcqRel);
+                            if calls == 0 {
+                                while budget.elapsed() < Duration::from_millis(40) {
+                                    sleep_millis(1);
+                                }
+                                let original: Ipv6Addr = "2001:db8::41".parse().unwrap();
+                                let reply =
+                                    reply_from_answers_with_ttl(question, &[&original.octets()], 1);
+                                self.timeline.edge_aaaa_received_micros.store(
+                                    usize::try_from(budget.elapsed().as_micros()).unwrap(),
+                                    Ordering::Release,
+                                );
+                                return Ok(reply);
+                            }
+                            assert_eq!(calls, 1);
+                            while budget.remaining_millis().is_some() {
+                                sleep_millis(1);
+                            }
+                            self.timeline.aaaa_cancelled.store(true, Ordering::Release);
+                            Err(DnsError::DiscoveryCancelled)
+                        }
+                        RecordType::A => {
+                            let calls = self.timeline.a_queries.fetch_add(1, Ordering::AcqRel);
+                            if calls == 0 {
+                                while !self.timeline.original_started.load(Ordering::Acquire) {
+                                    if budget.remaining_millis().is_none() {
+                                        return Err(DnsError::DiscoveryCancelled);
+                                    }
+                                    sleep_millis(1);
+                                }
+                                return Ok(reply_from_answers_with_ttl(
+                                    question,
+                                    &[&[192, 0, 2, 41]],
+                                    1,
+                                ));
+                            }
+                            assert_eq!(calls, 1);
+                            while self.timeline.aaaa_queries.load(Ordering::Acquire) != 2 {
+                                if budget.remaining_millis().is_none() {
+                                    return Err(DnsError::DiscoveryCancelled);
+                                }
+                                sleep_millis(1);
+                            }
+                            assert!(!self.timeline.aaaa_cancelled.load(Ordering::Acquire));
+                            Ok(reply_from_answers(question, &[&[192, 0, 2, 42]]))
+                        }
+                        RecordType::Https => panic!("the admitted HTTPS binding is not refreshed"),
+                    }
+                }
+
+                fn establish(
+                    &self,
+                    origin: &str,
+                    candidate: Candidate,
+                    budget: IoBudget,
+                    _: impl FnOnce(),
+                    _: &SocketRoute,
+                ) -> Result<SocketAddr, HttpError> {
+                    assert_eq!(origin, "origin.example");
+                    assert_eq!(budget.duration(), BUDGET);
+                    assert_eq!(candidate.endpoint.port(), 9443);
+                    assert!(candidate.require_alpn);
+                    assert_eq!(candidate.address_source, DirectAddressSource::AddressRecord);
+                    let fresh = SocketAddr::from(([192, 0, 2, 42], 9443));
+                    if candidate.endpoint == fresh {
+                        self.timeline.fresh_started.store(true, Ordering::Release);
+                        if self.finish_late {
+                            while budget.remaining_millis().is_some() {
+                                sleep_millis(1);
+                            }
+                            assert!(budget.elapsed() >= BUDGET);
+                            self.timeline.late_completion.store(true, Ordering::Release);
+                        }
+                        return Ok(fresh);
+                    }
+
+                    if !self.timeline.original_started.swap(true, Ordering::AcqRel) {
+                        assert_eq!(candidate.endpoint, "[2001:db8::41]:9443".parse().unwrap());
+                        let received = self
+                            .timeline
+                            .edge_aaaa_received_micros
+                            .load(Ordering::Acquire);
+                        assert_ne!(received, 0);
+                        let received = Duration::from_micros(received as u64);
+                        // The crossed, unusable hint must not consume any of the real wait.
+                        assert!(budget.elapsed() >= received + RESOLUTION_DELAY);
+                    } else {
+                        assert_eq!(
+                            candidate.endpoint,
+                            SocketAddr::from(([192, 0, 2, 41], 9443))
+                        );
+                    }
+                    while budget.remaining_millis().is_some() {
+                        sleep_millis(1);
+                    }
+                    self.timeline
+                        .original_cancelled
+                        .fetch_add(1, Ordering::AcqRel);
+                    Err(HttpError::Io)
+                }
+
+                fn detach(&self, _: &mut SocketAddr) -> Result<(), HttpError> {
+                    Ok(())
+                }
+
+                fn dispatch_get(
+                    &self,
+                    _: &Client,
+                    origin: &Url,
+                    _: &[(&str, &str)],
+                    winner: SocketAddr,
+                ) -> Result<Self::Response, HttpError> {
+                    assert!(!self.finish_late);
+                    assert!(self.timeline.aaaa_cancelled.load(Ordering::Acquire));
+                    assert_eq!(self.timeline.original_cancelled.load(Ordering::Acquire), 2);
+                    self.timeline.dispatched.store(true, Ordering::Release);
+                    Ok((winner, origin.authority()))
+                }
+            }
+
+            let url = "https://origin.example:8443/";
+            let origin = Url::parse(url).unwrap();
+            for finish_late in [false, true] {
+                let (sender, initial) = blocking_channel(3);
+                let question = DnsQuestion::for_https_origin(&origin).unwrap();
+                let mut service = reply_from_answers(
+                    &question,
+                    &[
+                        b"\0\x01\0\0\x04\0\x04\xc0\0\x02\x09",
+                        b"\0\x02\x04edge\x07example\0\0\x01\0\x03\x02h2\0\x02\0\0\0\x03\0\x02\x24\xe3",
+                    ],
+                );
+                // Drain the HTTPS result before the already-received empty A result.
+                service.stamp_discovery_receipt(Duration::from_millis(1));
+                sender
+                    .try_send(DnsObservation {
+                        question,
+                        answer: Ok(DiscoveryAnswer::Reply(service)),
+                    })
+                    .unwrap();
+                for family in [RecordType::A, RecordType::Aaaa] {
+                    let question = DnsQuestion::new(&origin.host, family).unwrap();
+                    let mut reply = reply_from_answers(&question, &[]);
+                    reply.stamp_discovery_receipt(Duration::ZERO);
+                    sender
+                        .try_send(DnsObservation {
+                            question,
+                            answer: Ok(DiscoveryAnswer::Reply(reply)),
+                        })
+                        .unwrap();
+                }
+
+                let timeline = Shared::new(Timeline::default());
+                let result = Client::new().get_happy_eyeballs_with_io(
+                    url,
+                    &[],
+                    CrossedDiscovery {
+                        initial,
+                        timeline: timeline.clone(),
+                        finish_late,
+                    },
+                    &mut FixtureRoute,
+                    BUDGET,
+                    SocketRoute::Runtime,
+                );
+                assert_eq!(timeline.a_queries.load(Ordering::Acquire), 2);
+                assert_eq!(timeline.aaaa_queries.load(Ordering::Acquire), 2);
+                assert!(timeline.fresh_started.load(Ordering::Acquire));
+                assert!(timeline.aaaa_cancelled.load(Ordering::Acquire));
+                assert_eq!(timeline.original_cancelled.load(Ordering::Acquire), 2);
+                assert_eq!(timeline.dispatched.load(Ordering::Acquire), !finish_late);
+                assert_eq!(
+                    timeline.late_completion.load(Ordering::Acquire),
+                    finish_late
+                );
+                if finish_late {
+                    assert_eq!(result.err(), Some(HappyEyeballsError::Deadline));
+                } else {
+                    let ((winner, authority), source) = result.unwrap();
+                    assert_eq!(winner, SocketAddr::from(([192, 0, 2, 42], 9443)));
+                    assert_eq!(authority, Text::from("origin.example:8443"));
+                    assert_eq!(source, DirectAddressSource::AddressRecord);
+                }
+            }
+        }
+
+        #[test]
+        fn client_refreshes_both_families_while_one_refresh_is_pending() {
+            use crate::dns::reply_from_answers_with_ttl;
+
+            #[derive(Default)]
+            struct Events {
+                a_refreshes: AtomicUsize,
+                aaaa_refreshes: AtomicUsize,
+                a_cancelled: AtomicBool,
+                original_started: AtomicUsize,
+                original_cancelled: AtomicUsize,
+            }
+
+            #[derive(Clone)]
+            struct TwoFamilies {
+                initial: Receiver<DnsObservation>,
+                events: Shared<Events>,
+            }
+
+            impl RaceIo for TwoFamilies {
+                type Established = SocketAddr;
+                type Response = (SocketAddr, Text);
+
+                fn discover(
+                    &self,
+                    _: &Url,
+                    _: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsDiscovery, DiscoveryError> {
+                    Ok(DnsDiscovery::with_queued_answers_for_test(
+                        self.initial.clone(),
+                    ))
+                }
+
+                fn query(
+                    &self,
+                    question: &DnsQuestion,
+                    budget: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsReply, DnsError> {
+                    assert_eq!(question.name(), &DnsName::parse("origin.example").unwrap());
+                    match question.record_type() {
+                        RecordType::A => {
+                            assert_eq!(self.events.a_refreshes.fetch_add(1, Ordering::AcqRel), 0);
+                            while budget.remaining_millis().is_some() {
+                                sleep_millis(1);
+                            }
+                            self.events
+                                .a_cancelled
+                                .store(budget.elapsed() < budget.duration(), Ordering::Release);
+                            Err(DnsError::DiscoveryCancelled)
+                        }
+                        RecordType::Aaaa => {
+                            assert_eq!(
+                                self.events.aaaa_refreshes.fetch_add(1, Ordering::AcqRel),
+                                0
+                            );
+                            while self.events.a_refreshes.load(Ordering::Acquire) == 0 {
+                                if budget.remaining_millis().is_none() {
+                                    return Err(DnsError::DiscoveryCancelled);
+                                }
+                                sleep_millis(1);
+                            }
+                            assert!(!self.events.a_cancelled.load(Ordering::Acquire));
+                            let fresh: Ipv6Addr = "2001:db8::42".parse().unwrap();
+                            Ok(reply_from_answers(question, &[&fresh.octets()]))
+                        }
+                        RecordType::Https => panic!("the resolved service is never queried again"),
+                    }
+                }
+
+                fn establish(
+                    &self,
+                    origin: &str,
+                    candidate: Candidate,
+                    budget: IoBudget,
+                    _: impl FnOnce(),
+                    _: &SocketRoute,
+                ) -> Result<SocketAddr, HttpError> {
+                    assert_eq!(origin, "origin.example");
+                    assert_eq!(candidate.endpoint.port(), 8443);
+                    assert_eq!(candidate.transport, DirectTransport::Tcp);
+                    assert_eq!(candidate.address_source, DirectAddressSource::AddressRecord);
+                    assert!(candidate.require_alpn);
+
+                    let fresh: SocketAddr = "[2001:db8::42]:8443".parse().unwrap();
+                    if candidate.endpoint == fresh {
+                        assert!(!self.events.a_cancelled.load(Ordering::Acquire));
+                        return Ok(fresh);
+                    }
+                    self.events.original_started.fetch_add(1, Ordering::AcqRel);
+                    while budget.remaining_millis().is_some() {
+                        sleep_millis(1);
+                    }
+                    if budget.elapsed() < budget.duration() {
+                        self.events
+                            .original_cancelled
+                            .fetch_add(1, Ordering::AcqRel);
+                    }
+                    Err(HttpError::Io)
+                }
+
+                fn detach(&self, _: &mut SocketAddr) -> Result<(), HttpError> {
+                    Ok(())
+                }
+
+                fn dispatch_get(
+                    &self,
+                    _: &Client,
+                    origin: &Url,
+                    _: &[(&str, &str)],
+                    endpoint: SocketAddr,
+                ) -> Result<Self::Response, HttpError> {
+                    assert!(self.events.a_cancelled.load(Ordering::Acquire));
+                    let originals = self.events.original_started.load(Ordering::Acquire);
+                    assert!(originals > 0);
+                    assert_eq!(
+                        self.events.original_cancelled.load(Ordering::Acquire),
+                        originals
+                    );
+                    Ok((endpoint, origin.authority()))
+                }
+            }
+
+            let url = "https://origin.example:8443/";
+            let origin = Url::parse(url).unwrap();
+            let (sender, initial) = blocking_channel(3);
+            let question = DnsQuestion::for_https_origin(&origin).unwrap();
+            let mut service =
+                reply_from_answers(&question, &[b"\0\x01\0\0\x01\0\x03\x02h2\0\x02\0\0"]);
+            service.stamp_discovery_receipt(Duration::ZERO);
+            sender
+                .try_send(DnsObservation {
+                    question,
+                    answer: Ok(DiscoveryAnswer::Reply(service)),
+                })
+                .unwrap();
+            let ipv6: Ipv6Addr = "2001:db8::41".parse().unwrap();
+            let ipv6_bytes = ipv6.octets();
+            for (family, addresses) in [
+                (RecordType::A, &[&[192, 0, 2, 41][..]][..]),
+                (RecordType::Aaaa, &[&ipv6_bytes[..]][..]),
+            ] {
+                let question = DnsQuestion::new(&origin.host, family).unwrap();
+                let mut reply = reply_from_answers_with_ttl(&question, addresses, 1);
+                reply.stamp_discovery_receipt(Duration::ZERO);
+                sender
+                    .try_send(DnsObservation {
+                        question,
+                        answer: Ok(DiscoveryAnswer::Reply(reply)),
+                    })
+                    .unwrap();
+            }
+            let events = Shared::new(Events::default());
+            let ((winner, authority), source) = Client::new()
+                .get_happy_eyeballs_with_io(
+                    url,
+                    &[],
+                    TwoFamilies {
+                        initial,
+                        events: events.clone(),
+                    },
+                    &mut FixtureRoute,
+                    Duration::from_secs(5),
+                    SocketRoute::Runtime,
+                )
+                .unwrap();
+            assert_eq!(winner, "[2001:db8::42]:8443".parse().unwrap());
+            assert_eq!(authority, Text::from("origin.example:8443"));
+            assert_eq!(source, DirectAddressSource::AddressRecord);
+            assert_eq!(events.a_refreshes.load(Ordering::Acquire), 1);
+            assert_eq!(events.aaaa_refreshes.load(Ordering::Acquire), 1);
+        }
+
+        #[test]
+        fn client_refreshes_expired_addresses_without_replacing_an_in_flight_attempt() {
+            use crate::dns::reply_from_answers_with_ttl;
+
+            #[derive(Default)]
+            struct RefreshState {
+                edge_queries: AtomicUsize,
+                started: AtomicUsize,
+                retired_loser: AtomicBool,
+            }
+
+            #[derive(Clone)]
+            struct RefreshIo {
+                state: Shared<RefreshState>,
+                old_wins: bool,
+            }
+
+            impl RaceIo for RefreshIo {
+                type Established = SocketAddr;
+                type Response = (SocketAddr, Text);
+
+                fn discover(
+                    &self,
+                    origin: &Url,
+                    budget: IoBudget,
+                    sockets: &SocketRoute,
+                ) -> Result<DnsDiscovery, DiscoveryError> {
+                    let io = self.clone();
+                    let sockets = sockets.clone();
+                    DnsDiscovery::start_for_test(origin, budget.clone(), move |question| {
+                        io.query(question, budget.clone(), &sockets)
+                    })
+                }
+
+                fn query(
+                    &self,
+                    question: &DnsQuestion,
+                    _: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsReply, DnsError> {
+                    if question.record_type() == RecordType::Https {
+                        return Ok(reply_from_answers(
+                            question,
+                            &[b"\0\x01\x04edge\x07example\0\0\x01\0\x03\x02h2\0\x02\0\0\0\x03\0\x02\x24\xe4"],
+                        ));
+                    }
+                    if question.name() == &DnsName::parse("edge.example").unwrap()
+                        && question.record_type() == RecordType::Aaaa
+                    {
+                        let current = self.state.edge_queries.fetch_add(1, Ordering::AcqRel);
+                        let old: Ipv6Addr = "2001:db8::41".parse().unwrap();
+                        if current == 0 {
+                            return Ok(reply_from_answers_with_ttl(question, &[&old.octets()], 1));
+                        }
+                        assert_eq!(current, 1, "one bounded AAAA refresh per race");
+                        let fresh: Ipv6Addr = "2001:db8::42".parse().unwrap();
+                        return Ok(reply_from_answers(question, &[&old.octets(), &fresh.octets()]));
+                    }
+                    Ok(reply_from_answers(question, &[]))
+                }
+
+                fn establish(
+                    &self,
+                    origin: &str,
+                    candidate: Candidate,
+                    budget: IoBudget,
+                    _: impl FnOnce(),
+                    _: &SocketRoute,
+                ) -> Result<SocketAddr, HttpError> {
+                    let old: SocketAddr = "[2001:db8::41]:9444".parse().unwrap();
+                    let fresh: SocketAddr = "[2001:db8::42]:9444".parse().unwrap();
+                    assert_eq!(origin, "origin.example");
+                    assert!(candidate.require_alpn);
+                    assert_eq!(candidate.transport, DirectTransport::Tcp);
+                    assert_eq!(candidate.address_source, DirectAddressSource::AddressRecord);
+                    let started = self.state.started.fetch_add(1, Ordering::AcqRel);
+                    assert_eq!(candidate.endpoint, if started == 0 { old } else { fresh });
+
+                    if self.old_wins && started == 0 {
+                        while self.state.started.load(Ordering::Acquire) != 2 {
+                            if budget.remaining_millis().is_none() {
+                                return Err(HttpError::Io);
+                            }
+                            sleep_millis(1);
+                        }
+                        assert!(budget.elapsed() >= candidate.address_expires.unwrap());
+                        return Ok(old);
+                    }
+                    if !self.old_wins && started == 1 {
+                        return Ok(fresh);
+                    }
+
+                    while budget.remaining_millis().is_some() {
+                        sleep_millis(1);
+                    }
+                    self.state.retired_loser.store(
+                        budget.elapsed() < budget.duration(),
+                        Ordering::Release,
+                    );
+                    Err(HttpError::Io)
+                }
+
+                fn detach(&self, _: &mut SocketAddr) -> Result<(), HttpError> {
+                    Ok(())
+                }
+
+                fn dispatch_get(
+                    &self,
+                    _: &Client,
+                    origin: &Url,
+                    _: &[(&str, &str)],
+                    endpoint: SocketAddr,
+                ) -> Result<Self::Response, HttpError> {
+                    assert!(self.state.retired_loser.load(Ordering::Acquire));
+                    Ok((endpoint, origin.authority()))
+                }
+            }
+
+            for old_wins in [false, true] {
+                let state = Shared::new(RefreshState::default());
+                let ((winner, authority), source) = Client::new()
+                    .get_happy_eyeballs_with_io(
+                        "https://origin.example:8443/",
+                        &[],
+                        RefreshIo { state: state.clone(), old_wins },
+                        &mut FixtureRoute,
+                        Duration::from_secs(10),
+                        SocketRoute::Runtime,
+                    )
+                    .expect("an expired RRset can be refreshed while its first endpoint is in flight");
+                let expected: SocketAddr = if old_wins {
+                    "[2001:db8::41]:9444"
+                } else {
+                    "[2001:db8::42]:9444"
+                }
+                .parse()
+                .unwrap();
+                assert_eq!(winner, expected);
+                assert_eq!(authority, Text::from("origin.example:8443"));
+                assert_eq!(source, DirectAddressSource::AddressRecord);
+                assert_eq!(state.edge_queries.load(Ordering::Acquire), 2);
+                assert_eq!(state.started.load(Ordering::Acquire), 2);
+            }
+        }
+
+        #[test]
+        fn client_starts_backup_at_the_cutoff_and_uses_the_later_preferred_family() {
+            use mrml_runtime::SpinMutex;
+
+            struct SplitState {
+                backup_received: SpinMutex<Option<Duration>>,
+                backup_failed: AtomicBool,
+                attempts: SpinMutex<Vector<SocketAddr>>,
+            }
+
+            #[derive(Clone)]
+            struct SplitIo(Shared<SplitState>);
+
+            impl RaceIo for SplitIo {
+                type Established = SocketAddr;
+                type Response = (SocketAddr, Text);
+
+                fn discover(
+                    &self,
+                    origin: &Url,
+                    budget: IoBudget,
+                    sockets: &SocketRoute,
+                ) -> Result<DnsDiscovery, DiscoveryError> {
+                    let io = self.clone();
+                    let sockets = sockets.clone();
+                    DnsDiscovery::start_for_test(origin, budget.clone(), move |question| {
+                        io.query(question, budget.clone(), &sockets)
+                    })
+                }
+
+                fn query(
+                    &self,
+                    question: &DnsQuestion,
+                    budget: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsReply, DnsError> {
+                    let kind = question.record_type();
+                    if kind == RecordType::Https {
+                        return Ok(reply_from_answers(
+                            question,
+                            &[
+                                b"\0\x02\0\0\x03\0\x02\x24\xe3",
+                                b"\0\x01\x07primary\x07example\0\0\x03\0\x02\x24\xe4",
+                            ],
+                        ));
+                    }
+                    if question.name() == &DnsName::parse("origin.example").unwrap()
+                        && kind == RecordType::A
+                    {
+                        let reply = reply_from_answers(question, &[&[192, 0, 2, 42]]);
+                        *self.0.backup_received.lock() = Some(budget.elapsed());
+                        return Ok(reply);
+                    }
+                    if question.name() == &DnsName::parse("primary.example").unwrap()
+                        && kind == RecordType::Aaaa
+                    {
+                        while !self.0.backup_failed.load(Ordering::Acquire) {
+                            if budget.remaining_millis().is_none() {
+                                return Err(DnsError::DiscoveryCancelled);
+                            }
+                            sleep_millis(1);
+                        }
+                        let ip: Ipv6Addr = "2001:db8::41".parse().unwrap();
+                        return Ok(reply_from_answers(question, &[&ip.octets()]));
+                    }
+                    Ok(reply_from_answers(question, &[]))
+                }
+
+                fn establish(
+                    &self,
+                    origin: &str,
+                    candidate: Candidate,
+                    budget: IoBudget,
+                    _: impl FnOnce(),
+                    _: &SocketRoute,
+                ) -> Result<SocketAddr, HttpError> {
+                    assert_eq!(origin, "origin.example");
+                    assert_eq!(candidate.transport, DirectTransport::Tcp);
+                    self.0.attempts.lock().push(candidate.endpoint);
+                    if candidate.endpoint.is_ipv4() {
+                        let received = self.0.backup_received.lock().unwrap();
+                        assert!(budget.elapsed() >= received + RESOLUTION_DELAY);
+                        self.0.backup_failed.store(true, Ordering::Release);
+                        return Err(HttpError::Io);
+                    }
+                    Ok(candidate.endpoint)
+                }
+
+                fn detach(&self, _: &mut SocketAddr) -> Result<(), HttpError> {
+                    Ok(())
+                }
+
+                fn dispatch_get(
+                    &self,
+                    _: &Client,
+                    origin: &Url,
+                    _: &[(&str, &str)],
+                    winner: SocketAddr,
+                ) -> Result<Self::Response, HttpError> {
+                    Ok((winner, origin.authority()))
+                }
+            }
+
+            let state = Shared::new(SplitState {
+                backup_received: SpinMutex::new(None),
+                backup_failed: AtomicBool::new(false),
+                attempts: SpinMutex::new(Vector::new()),
+            });
+            let ((winner, authority), source) = Client::new()
+                .get_happy_eyeballs_with_io(
+                    // The original endpoint and the backup service share their
+                    // port, so they represent a single logical fallback.
+                    "https://origin.example:9443/",
+                    &[],
+                    SplitIo(state.clone()),
+                    &mut FixtureRoute,
+                    Duration::from_secs(10),
+                    SocketRoute::Runtime,
+                )
+                .unwrap();
+            let preferred: SocketAddr = "[2001:db8::41]:9444".parse().unwrap();
+            assert_eq!(
+                &state.attempts.lock()[..],
+                &[SocketAddr::from(([192, 0, 2, 42], 9443)), preferred]
+            );
+            assert_eq!(winner, preferred);
+            assert_eq!(authority, Text::from("origin.example:9443"));
+            assert_eq!(source, DirectAddressSource::AddressRecord);
+        }
+
+        #[test]
+        fn alternate_family_arriving_during_route_check_gets_the_next_attempt() {
+            use mrml_runtime::SpinMutex;
+
+            #[derive(Clone)]
+            struct OrderedIo {
+                answers: Receiver<DnsObservation>,
+                attempts: Shared<SpinMutex<Vector<SocketAddr>>>,
+            }
+
+            impl RaceIo for OrderedIo {
+                type Established = SocketAddr;
+                type Response = (SocketAddr, Text);
+
+                fn discover(
+                    &self,
+                    _: &Url,
+                    _: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsDiscovery, DiscoveryError> {
+                    Ok(DnsDiscovery::with_queued_answers_for_test(self.answers.clone()))
+                }
+
+                fn query(
+                    &self,
+                    _: &DnsQuestion,
+                    _: IoBudget,
+                    _: &SocketRoute,
+                ) -> Result<DnsReply, DnsError> {
+                    panic!("the implicit service uses the original DNS questions")
+                }
+
+                fn establish(
+                    &self,
+                    origin: &str,
+                    candidate: Candidate,
+                    _: IoBudget,
+                    _: impl FnOnce(),
+                    _: &SocketRoute,
+                ) -> Result<SocketAddr, HttpError> {
+                    assert_eq!(origin, "origin.example");
+                    assert_eq!(candidate.transport, DirectTransport::Tcp);
+                    let mut attempts = self.attempts.lock();
+                    attempts.push(candidate.endpoint);
+                    if attempts.len() < 3 {
+                        return Err(HttpError::Io);
+                    }
+                    Ok(candidate.endpoint)
+                }
+
+                fn detach(&self, _: &mut SocketAddr) -> Result<(), HttpError> {
+                    Ok(())
+                }
+
+                fn dispatch_get(
+                    &self,
+                    _: &Client,
+                    origin: &Url,
+                    _: &[(&str, &str)],
+                    endpoint: SocketAddr,
+                ) -> Result<Self::Response, HttpError> {
+                    Ok((endpoint, origin.authority()))
+                }
+            }
+
+            struct LateAnswerRoute {
+                prefer_ipv6: bool,
+                second_same_family: SocketAddr,
+                sender: Sender<DnsObservation>,
+                late: Option<DnsObservation>,
+            }
+
+            impl DirectRoutePolicy for LateAnswerRoute {
+                fn network_is_current(&mut self) -> bool {
+                    true
+                }
+
+                fn permits_endpoint(
+                    &mut self,
+                    _: &Url,
+                    candidate: SocketAddr,
+                    _: DirectTransport,
+                ) -> bool {
+                    if candidate == self.second_same_family
+                        && let Some(observation) = self.late.take()
+                    {
+                        self.sender.try_send(observation).unwrap();
+                    }
+                    true
+                }
+
+                fn prefer_ipv6(&self) -> bool {
+                    self.prefer_ipv6
+                }
+
+                fn ipv4_route_available(&self, _: Ipv4Addr) -> bool {
+                    true
+                }
+
+                fn nat64_prefix(&self) -> Option<Nat64Prefix> {
+                    None
+                }
+            }
+
+            fn observed(question: DnsQuestion, records: &[&[u8]]) -> DnsObservation {
+                let mut reply = reply_from_answers(&question, records);
+                reply.stamp_discovery_receipt(Duration::ZERO);
+                DnsObservation { question, answer: Ok(DiscoveryAnswer::Reply(reply)) }
+            }
+
+            let url = "https://origin.example:8443/";
+            let origin = Url::parse(url).unwrap();
+            let v4 = Ipv4Addr::new(192, 0, 2, 41);
+            let other_v4 = Ipv4Addr::new(192, 0, 2, 42);
+            let v6: Ipv6Addr = "2001:db8::41".parse().unwrap();
+            let other_v6: Ipv6Addr = "2001:db8::42".parse().unwrap();
+            for prefer_ipv6 in [true, false] {
+                let a = DnsQuestion::new(&origin.host, RecordType::A).unwrap();
+                let aaaa = DnsQuestion::new(&origin.host, RecordType::Aaaa).unwrap();
+                let (initial, late, endpoints) = if prefer_ipv6 {
+                    (
+                        observed(aaaa, &[&v6.octets(), &other_v6.octets()]),
+                        observed(a, &[&v4.octets()]),
+                        [IpAddr::V6(v6), v4.into(), other_v6.into()],
+                    )
+                } else {
+                    (
+                        observed(a, &[&v4.octets(), &other_v4.octets()]),
+                        observed(aaaa, &[&v6.octets()]),
+                        [IpAddr::V4(v4), v6.into(), other_v4.into()],
+                    )
+                };
+                let expected = endpoints.map(|ip| SocketAddr::new(ip, 9443));
+                let (sender, answers) = blocking_channel(3);
+                let https = DnsQuestion::for_https_origin(&origin).unwrap();
+                sender
+                    .try_send(observed(https, &[b"\0\x01\0\0\x03\0\x02\x24\xe3"]))
+                    .unwrap();
+                sender.try_send(initial).unwrap();
+                let attempts = Shared::new(SpinMutex::new(Vector::new()));
+                let mut route = LateAnswerRoute {
+                    prefer_ipv6,
+                    second_same_family: expected[2],
+                    sender,
+                    late: Some(late),
+                };
+                let ((winner, authority), source) = Client::new()
+                    .get_happy_eyeballs_with_io(
+                        url,
+                        &[],
+                        OrderedIo { answers, attempts: attempts.clone() },
+                        &mut route,
+                        Duration::from_secs(10),
+                        SocketRoute::Runtime,
+                    )
+                    .unwrap();
+                assert!(route.late.is_none());
+                assert_eq!(
+                    &attempts.lock()[..], &expected,
+                    "the queued alternate-family answer should take the next attempt"
+                );
+                assert_eq!(winner, expected[2]);
+                assert_eq!(authority, Text::from("origin.example:8443"));
+                assert_eq!(source, DirectAddressSource::AddressRecord);
+            }
+        }
+
+
+        #[test]
         fn client_keeps_protected_dns_and_ech_refusals() {
             for (scenario, expected) in [
                 (Scenario::ProtectedError, HappyEyeballsError::Discovery),
@@ -1842,6 +3420,95 @@ mod tests {
             client.get_endpoint("https://origin.example:8443/", wrong_port, &[]),
             Err(HttpError::InvalidUrl)
         ));
+    }
+
+    #[test]
+    fn a_superseded_service_hint_does_not_shorten_the_resolution_delay() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example:8443/").unwrap();
+        let origin_name = DnsName::parse(&origin.host).unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let edge = DnsName::parse("edge.example").unwrap();
+        let hint_at = Duration::from_millis(1);
+        let a_received = Duration::from_millis(30);
+        let aaaa_received = Duration::from_millis(45);
+        let ipv4 = Ipv4Addr::new(192, 0, 2, 42);
+        let ipv6: Ipv6Addr = "2001:db8::42".parse().unwrap();
+
+        for (empty_at, https_first, hint_eligible) in [
+            (0, false, false),
+            (0, true, false),
+            (1, true, false),
+            (2, false, true),
+        ] {
+            let mut plan = Plan::new(origin_name.clone(), true, None).unwrap();
+            let origin_a = DnsQuestion::at_name(origin_name.clone(), RecordType::A);
+            let mut empty_a = reply_from_answers(&origin_a, &[]);
+            empty_a.stamp_discovery_receipt(Duration::from_millis(empty_at));
+
+            // The first ServiceMode record reuses the origin's A/AAAA queries.
+            // Only the second record has a viable address once A is empty.
+            let mut https = reply_from_answers(
+                &lookup,
+                &[
+                    b"\0\x01\0\0\x04\0\x04\xc0\0\x02\x29",
+                    b"\0\x02\x04edge\x07example\0\0\x03\0\x02\x24\xe3",
+                ],
+            );
+            https.stamp_discovery_receipt(hint_at);
+            let drained_at = Duration::from_millis(5);
+            let apply_https = |plan: &mut Plan| {
+                plan.https_answer(&origin, &lookup, &lookup, &https, drained_at, |_| {
+                    panic!("distinct priorities need no shuffle")
+                })
+                .unwrap();
+            };
+            if https_first {
+                apply_https(&mut plan);
+            }
+            plan.addresses(0, RecordType::A, Ok(empty_a), drained_at)
+                .unwrap();
+            if !https_first {
+                apply_https(&mut plan);
+            }
+
+            let target = plan
+                .targets
+                .iter()
+                .position(|target| target.name == edge)
+                .unwrap();
+            let question = DnsQuestion::at_name(edge.clone(), RecordType::A);
+            let mut a = reply_from_answers(&question, &[&ipv4.octets()]);
+            a.stamp_discovery_receipt(a_received);
+            plan.addresses(target, RecordType::A, Ok(a), a_received)
+                .unwrap();
+
+            let early = plan.next(a_received, |_| None, |_| true);
+            if hint_eligible {
+                assert_eq!(early.unwrap().endpoint, SocketAddr::new(ipv4.into(), 9443));
+            } else {
+                assert_eq!(early, None, "the first eligible receipt is the backup A");
+                assert!(
+                    plan.next(a_received + RESOLUTION_DELAY, |_| None, |_| true)
+                        .is_some_and(
+                            |candidate| candidate.endpoint == SocketAddr::new(ipv4.into(), 9443)
+                        )
+                );
+            }
+
+            let origin_aaaa = DnsQuestion::at_name(origin_name.clone(), RecordType::Aaaa);
+            let empty_aaaa = reply_from_answers(&origin_aaaa, &[]);
+            plan.addresses(0, RecordType::Aaaa, Ok(empty_aaaa), aaaa_received)
+                .unwrap();
+            let question = DnsQuestion::at_name(edge.clone(), RecordType::Aaaa);
+            let aaaa = reply_from_answers(&question, &[&ipv6.octets()]);
+            plan.addresses(target, RecordType::Aaaa, Ok(aaaa), aaaa_received)
+                .unwrap();
+            let ready = plan.next(aaaa_received, |_| None, |_| true).unwrap();
+            assert_eq!(ready.endpoint, SocketAddr::new(ipv6.into(), 9443));
+            assert_eq!(ready.address_source, DirectAddressSource::AddressRecord);
+        }
     }
 
     #[test]
@@ -2077,7 +3744,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_preferred_family_reply_restores_higher_service_priority() {
+    fn empty_preferred_family_reply_makes_the_higher_service_ready() {
         use crate::dns::reply_from_answers;
 
         let origin = Url::parse("https://origin.example/").unwrap();
@@ -2116,10 +3783,7 @@ mod tests {
         plan.addresses(primary, question.record_type(), Ok(reply), second).unwrap();
 
         let before_delay = Duration::from_millis(5);
-        let pending = plan.next(before_delay, |_| None, |_| true).unwrap();
-        assert_eq!(plan.services[pending.service].priority, 2);
-        assert_eq!(plan.services[pending.service].target, backup);
-        assert_eq!(pending.endpoint, SocketAddr::new(ipv6.into(), 443));
+        assert!(plan.next(before_delay, |_| None, |_| true).is_none());
 
         let question = DnsQuestion::at_name(primary_name, RecordType::Aaaa);
         let mut reply = reply_from_answers(&question, &[]);
@@ -2134,6 +3798,88 @@ mod tests {
         assert_eq!(plan.services[selected.service].target, primary);
         assert_eq!(selected.endpoint, SocketAddr::new(ipv4.into(), 443));
     }
+
+    #[test]
+    fn lower_service_waits_only_during_the_shared_resolution_window() {
+        use crate::dns::reply_from_answers;
+
+        enum PreferredResult {
+            Address,
+            Empty,
+            Delayed,
+        }
+
+        let origin = Url::parse("https://origin.example:8443/").unwrap();
+        let origin_name = DnsName::parse(&origin.host).unwrap();
+        let https = DnsQuestion::for_https_origin(&origin).unwrap();
+        let preferred_name = DnsName::parse("primary.example").unwrap();
+        let service = reply_from_answers(
+            &https,
+            &[
+                b"\0\x02\0\0\x03\0\x02\x24\xe3",
+                b"\0\x01\x07primary\x07example\0\0\x03\0\x02\x24\xe4",
+            ],
+        );
+        let backup_ip = Ipv4Addr::new(192, 0, 2, 42);
+        let preferred_ip: Ipv6Addr = "2001:db8::41".parse().unwrap();
+        let first = Duration::from_millis(5);
+        let cutoff = first + RESOLUTION_DELAY;
+
+        for result in [PreferredResult::Address, PreferredResult::Empty, PreferredResult::Delayed] {
+            let mut plan = Plan::new(origin_name.clone(), false, None).unwrap();
+            plan.https_answer(&origin, &https, &https, &service, Duration::ZERO, |_| Ok(0))
+                .unwrap();
+            let preferred = plan.targets.iter().position(|target| target.name == preferred_name)
+                .unwrap();
+            let a = DnsQuestion::at_name(origin_name.clone(), RecordType::A);
+            let mut backup = reply_from_answers(&a, &[&backup_ip.octets()]);
+            backup.stamp_discovery_receipt(first);
+            plan.addresses(0, RecordType::A, Ok(backup), first).unwrap();
+            assert!(
+                plan.next(first, |_| None, |_| true).is_none(),
+                "a lower-priority address must give the unresolved preferred group its head start"
+            );
+            assert!(plan.next(cutoff - Duration::from_millis(1), |_| None, |_| true).is_none());
+
+            let before_cutoff = Duration::from_millis(12);
+            if !matches!(result, PreferredResult::Delayed) {
+                let a = DnsQuestion::at_name(preferred_name.clone(), RecordType::A);
+                plan.addresses(preferred, RecordType::A, Ok(reply_from_answers(&a, &[])), before_cutoff)
+                    .unwrap();
+            }
+            let aaaa = DnsQuestion::at_name(preferred_name.clone(), RecordType::Aaaa);
+            match result {
+                PreferredResult::Address => {
+                    let reply = reply_from_answers(&aaaa, &[&preferred_ip.octets()]);
+                    plan.addresses(preferred, RecordType::Aaaa, Ok(reply), before_cutoff).unwrap();
+                    let next = plan.next(before_cutoff, |_| None, |_| true).unwrap();
+                    assert_eq!(plan.services[next.service].priority, 1);
+                    assert_eq!(next.endpoint, SocketAddr::new(preferred_ip.into(), 9444));
+                }
+                PreferredResult::Empty => {
+                    let reply = reply_from_answers(&aaaa, &[]);
+                    plan.addresses(preferred, RecordType::Aaaa, Ok(reply), before_cutoff).unwrap();
+                    let next = plan.next(before_cutoff, |_| None, |_| true).unwrap();
+                    assert_eq!(plan.services[next.service].priority, 2);
+                    assert_eq!(next.endpoint, SocketAddr::new(backup_ip.into(), 9443));
+                }
+                PreferredResult::Delayed => {
+                    let next = plan.next(cutoff, |_| None, |_| true).unwrap();
+                    assert_eq!(plan.services[next.service].priority, 2);
+                    assert_eq!(next.endpoint, SocketAddr::new(backup_ip.into(), 9443));
+                    plan.examine(next).unwrap();
+                    plan.record_start(next, 1);
+                    let later = cutoff + Duration::from_millis(3);
+                    let reply = reply_from_answers(&aaaa, &[&preferred_ip.octets()]);
+                    plan.addresses(preferred, RecordType::Aaaa, Ok(reply), later).unwrap();
+                    let next = plan.next(later, |_| None, |_| true).unwrap();
+                    assert_eq!(plan.services[next.service].priority, 1);
+                    assert_eq!(next.endpoint, SocketAddr::new(preferred_ip.into(), 9444));
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn empty_service_group_leaves_ready_groups_in_priority_order() {
@@ -2544,6 +4290,38 @@ mod tests {
         assert_eq!(choose(4), near);
         // The same address on distinct interfaces can legitimately differ.
         assert_eq!(choose(5), far);
+    }
+
+    #[test]
+    fn refresh_requires_an_expired_positive_answer_and_a_current_https_binding() {
+        use crate::dns::{reply_from_answers, reply_from_answers_with_ttl};
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let https = DnsQuestion::for_https_origin(&origin).unwrap();
+        let mut binding = reply_from_answers_with_ttl(&https, &[b"\0\x01\0"], 2);
+        binding.stamp_discovery_receipt(Duration::ZERO);
+        let mut plan = Plan::new(https.name().clone(), true, None).unwrap();
+        plan.https_answer(&origin, &https, &https, &binding, Duration::ZERO, |_| Ok(0))
+            .unwrap();
+        let a = DnsQuestion::at_name(https.name().clone(), RecordType::A);
+        plan.addresses(0, RecordType::A, Ok(reply_from_answers(&a, &[])), Duration::ZERO)
+            .unwrap();
+        assert!(plan.expired_address_query(Duration::from_secs(1), [false; 2]).is_none());
+
+        let aaaa = DnsQuestion::at_name(https.name().clone(), RecordType::Aaaa);
+        let ip: Ipv6Addr = "2001:db8::41".parse().unwrap();
+        let mut answer = reply_from_answers_with_ttl(&aaaa, &[&ip.octets()], 1);
+        answer.stamp_discovery_receipt(Duration::ZERO);
+        plan.addresses(0, RecordType::Aaaa, Ok(answer), Duration::ZERO).unwrap();
+        assert!(plan.expired_address_query(Duration::from_millis(999), [false; 2]).is_none());
+
+        let cutoff = Duration::from_secs(1);
+        let (target, question) = plan.expired_address_query(cutoff, [false; 2]).unwrap();
+        assert_eq!(target, 0);
+        assert_eq!(question.name(), aaaa.name());
+        assert_eq!(question.record_type(), RecordType::Aaaa);
+        assert!(plan.next(cutoff, |_| None, |_| true).is_none());
+        assert!(plan.expired_address_query(Duration::from_secs(2), [false; 2]).is_none());
     }
 
     #[test]

@@ -458,6 +458,15 @@ compares the two selected trees directly and ignores the index and working
 files. Revision expressions, path selectors, implicit merge-base comparisons
 and rename detection are outside this profile.
 
+For the unscoped two-commit `--name-status` form, put `--diff-filter=LETTERS`
+after `--no-renames` and before any `-z`. Supply one or more uppercase
+`A` (added), `D` (deleted), or `M` (modified) letters. For example,
+`--diff-filter=AM` keeps added and modified paths in normal output order.
+An empty selection exits successfully with empty stdout. This profile does
+not accept exclusion letters, the all-or-none modifier, rename or copy
+codes, or combinations with path selectors, staged listing, or name-only
+output.
+
 Use `mrml-git diff --name-only --no-renames FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID`
 for just the changed paths. Put `-z` immediately before the IDs for
 literal NUL-terminated paths. The same full-ID and checkout rules apply.

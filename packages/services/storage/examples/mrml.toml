@@ -21,6 +21,22 @@ environment = "linux"
 kind = "bin"
 name = "gigafs_inspect"
 
+[[artifact]]
+kind = "bin"
+name = "gigafs_extent_report"
+
+[[feature]]
+name = "extent_fixture"
+
+[[feature_set]]
+features = []
+targets = ["WINDOWS", "LINUX"]
+
+[[feature_profile]]
+features = ["extent_fixture"]
+name = "extentfixture"
+targets = ["WINDOWS", "LINUX"]
+
 [rust]
 crate_name = "gigafs_inspect_action"
 crate_type = "none"
@@ -37,3 +53,11 @@ crate_name = "gigafs_inspect"
 output = "gigafs_inspect"
 self_extern = false
 source = "packages/services/storage/examples/gigafs_inspect.rs"
+
+[[binary]]
+crate_name = "gigafs_extent_report"
+feature = "extent_fixture"
+output = "gigafs_extent_report"
+self_extern = false
+source = "packages/services/storage/examples/gigafs_extent_report.rs"
+targets = ["WINDOWS", "LINUX"]

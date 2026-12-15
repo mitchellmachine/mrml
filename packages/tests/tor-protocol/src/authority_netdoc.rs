@@ -191,7 +191,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
 // Canonical UTC strings have chronological byte ordering after calendar checks.
 pub(super) fn utc(s: &str) -> Option<&str> {
     timestamp(s)?;

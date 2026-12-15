@@ -49,7 +49,8 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     let path_boundary = mode == "--diff-two-commit-literal-boundary";
     let status_path = path_boundary || mode == "--diff-two-commit-literal-status";
     let compare_path = status_path || mode == "--diff-two-commit-literal-path";
-    let compare_commits = compare_names || compare_path || mode == "--diff-two-commit-status";
+    let filter_status = mode == "--diff-two-commit-filter-status";
+    let compare_commits = compare_names || compare_path || filter_status || mode == "--diff-two-commit-status";
     let name_status = mode == "--show-exact-name-status";
     let include_deletion = name_status || compare_commits;
     let scope = root.join(format);
@@ -244,6 +245,48 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
             assert_eq!(snapshot(), before, "{format}: refusal changed fixture state");
         }
         println!("{format}: {} literal {view} comparison cases and three refusals passed", cases.len());
+        return;
+    }
+    if filter_status {
+        let nested = linked.join("nested");
+        let before = ref_inventory_snapshot(&scope);
+        for (cwd, from, to, filter, nul, expected) in [
+            (&primary, &initial, &unchanged, Some("A"), false, "A\t\"caf\\303\\251.txt\"\nA\tz new.txt\n"),
+            (&nested, &initial, &unchanged, Some("DM"), true, "D\0b drop.txt\0M\0nested/edit.txt\0D\0old name.txt\0"),
+            (&nested, &unchanged, &initial, Some("D"), true, "D\0café.txt\0D\0z new.txt\0"),
+            (&primary, &initial, &unchanged, Some("MA"), false,
+                "A\t\"caf\\303\\251.txt\"\nM\tnested/edit.txt\nA\tz new.txt\n"),
+            (&primary, &initial, &unchanged, Some("DD"), false, "D\tb drop.txt\nD\told name.txt\n"),
+            (&nested, &child, &unchanged, Some("ADM"), true, ""),
+            (&primary, &initial, &unchanged, None, false,
+                "D\tb drop.txt\nA\t\"caf\\303\\251.txt\"\nM\tnested/edit.txt\nD\told name.txt\nA\tz new.txt\n"),
+        ] {
+            let flag = filter.map(|value| format!("--diff-filter={value}"));
+            let mut args = vec!["diff", "--name-status", "--no-renames"];
+            args.extend(flag.as_deref());
+            if nul {
+                args.push("-z");
+            }
+            args.extend([from.as_str(), to.as_str()]);
+            for exe in [stock, native] {
+                let out = invoke(exe, cwd, &args);
+                assert!(out.status.success() && out.stderr.is_empty(), "{format}: {args:?} {out:?}");
+                assert_eq!(out.stdout, expected.as_bytes(), "{format}: {exe:?} {args:?}");
+                assert_eq!(ref_inventory_snapshot(&scope), before);
+            }
+        }
+        for args in [
+            &["diff", "--name-status", "--no-renames", "--diff-filter=", &initial, &child][..],
+            &["diff", "--name-status", "--no-renames", "--diff-filter=d", &initial, &child][..],
+            &["diff", "--name-status", "--no-renames", "--diff-filter=A*", &initial, &child][..],
+            &["diff", "--name-status", "--no-renames", "--diff-filter=A", "HEAD", &child][..],
+            &["diff", "--name-status", "--no-renames", "--diff-filter=A", &initial, &child, "--", "nested"][..],
+        ] {
+            let out = invoke(native, &linked, args);
+            assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {args:?} {out:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        }
+        println!("{format}: 7 filtered name-status stock comparisons including one unfiltered control; 5 empty-output refusals; fixture paths and bytes unchanged");
         return;
     }
     if compare_commits {
@@ -5614,7 +5657,7 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--diff-two-commit-names" | "--diff-two-commit-literal-path" | "--diff-two-commit-literal-status" | "--diff-two-commit-literal-boundary" | "--show-first-parent"))
+        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--diff-two-commit-filter-status" | "--diff-two-commit-names" | "--diff-two-commit-literal-path" | "--diff-two-commit-literal-status" | "--diff-two-commit-literal-boundary" | "--show-first-parent"))
             = mode.to_str()
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);

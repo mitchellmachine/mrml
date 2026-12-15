@@ -42,7 +42,7 @@ fn matches_request(
         return None;
     }
     let prefix = std::str::from_utf8(view.signed_bytes).ok()?;
-    live_window(prefix, now)?;
+    live_window(&view, now)?;
     if !prefix.lines().any(|line| line == "consensus-method 37") {
         return None;
     }

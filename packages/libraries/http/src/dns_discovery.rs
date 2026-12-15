@@ -189,6 +189,17 @@ impl DnsDiscovery {
         Self::start_with(origin, Some(budget), query)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_queued_answers_for_test(answers: Receiver<DnsObservation>) -> Self {
+        Self {
+            answers,
+            remaining: QUESTION_COUNT,
+            stop: Shared::new(AtomicBool::new(false)),
+            workers: [None, None, None],
+        }
+    }
+
+
     /// Reads batch status without consuming an observation or joining a worker.
     /// A stop request takes precedence, including after the batch is drained.
     /// Use the answer methods for observation delivery and worker errors.

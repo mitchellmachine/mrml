@@ -574,4 +574,4 @@ fn resource_at(packet: &[u8], offset: usize) -> Result<Resource, DnsError> {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::{reply_from_answers, reply_from_cname_and_answer};
+pub(crate) use tests::{reply_from_answers, reply_from_answers_with_ttl, reply_from_cname_and_answer};

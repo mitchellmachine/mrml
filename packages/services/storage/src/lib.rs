@@ -121,7 +121,7 @@ pub use directory::{
 pub use directory::{GigaFsPosixProfile, GigaFsProfileLookup, GigaFsProfileMetadata, GigaFsProfilePresence};
 pub use extent::{
     EXTENT_IMAGE_HEADER_BYTES, EXTENT_RECORD_BYTES, ExtentError, ExtentImage, ExtentKind,
-    ExtentLocation, ExtentMap, ExtentRecord, MAX_EXTENT_BLOCKS,
+    ExtentLocation, ExtentMap, ExtentRecord, LogicalExtent, LogicalExtentRangeError, MAX_EXTENT_BLOCKS,
 };
 pub use file::{
     FileReadBackend, FileReadError, FileState, FileStateError, FileWriteBackend,

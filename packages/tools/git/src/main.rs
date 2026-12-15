@@ -573,6 +573,7 @@ fn help() {
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-status {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff {--name-only|--name-status} --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID",
+        "[-C PATH] diff --name-status --no-renames --diff-filter=<A/D/M letters> [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID",
         "[-C PATH] diff {--name-only|--name-status} --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID -- PATH",
         "[-C PATH] diff --cached --shortstat {--no-renames|--find-renames=100%} [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --no-renames [-- PATH...]",
@@ -2871,6 +2872,40 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }.map_err(|error| anyhow!("staged summary refused: {}", error))?;
             if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
                 return Err(anyhow!("incomplete staged summary output"));
+            }
+            Ok(())
+        }
+        "diff" if matches!(tail, [view, renames, filter, ..]
+            if view == "--name-status" && renames == "--no-renames" && filter.starts_with("--diff-filter=")) =>
+        {
+            let statuses = tail[2].strip_prefix("--diff-filter=").unwrap();
+            if statuses.is_empty() || !statuses.bytes().all(|status| matches!(status, b'A' | b'D' | b'M')) {
+                return Err(anyhow!("diff-filter requires uppercase A, D or M"));
+            }
+            let (from, to, nul) = match &tail[3..] {
+                [from, to] => (from, to, false),
+                [flag, from, to] if flag == "-z" => (from, to, true),
+                _ => return Err(anyhow!("expected [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID after diff-filter")),
+            };
+            check_worktree_query_environment()?;
+            let output = Repository::compare_commit_name_status_at(repository.unwrap_or("."), from, to, nul)
+                .map_err(|error| anyhow!("commit comparison refused: {}", error))?;
+            let mut fields = output.as_str().split_inclusive(if nul { '\0' } else { '\n' });
+            let mut selected = Text::new();
+            while let Some(record) = fields.next() {
+                // In NUL mode consume the path even when its status is excluded.
+                let path = if nul {
+                    fields.next().ok_or_else(|| anyhow!("incomplete commit comparison record"))?
+                } else {
+                    ""
+                };
+                if statuses.as_bytes().contains(&record.as_bytes()[0]) {
+                    selected.push_str(record);
+                    selected.push_str(path);
+                }
+            }
+            if !selected.is_empty() && !mrml_runtime::write_stdout_bytes(selected.as_bytes()) {
+                return Err(anyhow!("incomplete commit comparison"));
             }
             Ok(())
         }
