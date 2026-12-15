@@ -3366,6 +3366,10 @@ fn exact_tree_nul_fixture(
         .filter_map(|record| record.splitn(2, |&byte| byte == b'\t').nth(1))
         .collect();
     assert_eq!(names, [b"a space.txt".as_slice(), "café.txt".as_bytes(), b"dir.txt", b"dir", b"executable"]);
+    assert_eq!(
+        compare(&primary, &["ls-tree", "-z", &tree, "--", "dir"]),
+        format!("040000 tree {child}\tdir\0").as_bytes(),
+    );
     compare(&primary, &["ls-tree", "-z", &child]);
     assert!(compare(&primary, &["ls-tree", "-z", empty]).is_empty());
     compare(&scope, &["-C", "primary", "ls-tree", "-z", &tree]);
@@ -3381,8 +3385,7 @@ fn exact_tree_nul_fixture(
         refuses(&primary, &["ls-tree", "-z", operand]);
     }
     for args in [
-        &["ls-tree", "-z", &tree, "--", "dir"][..],
-        &["ls-tree", "-r", "-z", &tree],
+        &["ls-tree", "-r", "-z", &tree][..],
         &["ls-tree", "-z", "--name-only", &tree],
         &["ls-tree", "-z"],
     ] {
@@ -3395,7 +3398,7 @@ fn exact_tree_nul_fixture(
         .env("GIT_OBJECT_DIRECTORY", primary.join(".git/objects")).output().unwrap();
     assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
     assert_eq!(ref_inventory_snapshot(&scope), before);
-    println!("{format}: 5 exact tree stock comparisons; 16 empty-output refusals; metadata unchanged");
+    println!("{format}: 6 exact tree stock comparisons; 15 empty-output refusals; metadata unchanged");
 }
 
 fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str, abbrev: bool) {
