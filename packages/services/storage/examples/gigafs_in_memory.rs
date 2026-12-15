@@ -418,6 +418,62 @@ mod tests {
     }
 
     #[test]
+    fn picker_restarts_after_recreating_a_view_with_a_live_old_cursor() {
+        let mut model = GigaFsNestedModel::<2, 2>::new(VolumeId::new([98; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view_name = name("Inbox");
+        let draft_name = name("Draft");
+        let notes_name = name("Notes");
+        let retired = model.create(root, view_name, directory).unwrap();
+        let selected = model.create(retired, draft_name, file).unwrap();
+        let notes = model.create(retired, notes_name, file).unwrap();
+        let sentinel = (name("unused"), root, directory);
+        let mut page = [sentinel];
+        let (1, Some(old_cursor)) = model.enumerate_page_typed(retired, None, &mut page).unwrap()
+        else {
+            panic!("expected a first page and continuation");
+        };
+        assert_eq!(page, [(draft_name, selected, file)]);
+        assert_eq!(
+            selections_in_displayed_page(&model, retired, &[selected], &page),
+            Ok(Some([Some(selected)]))
+        );
+
+        model.remove_empty_file(retired, draft_name, selected).unwrap();
+        model.remove_empty_file(retired, notes_name, notes).unwrap();
+        model.retire_empty_directory(root, view_name, retired).unwrap();
+        let current = model.create(root, view_name, directory).unwrap();
+        let replacement = model.create(current, draft_name, file).unwrap();
+        let next_notes = model.create(current, notes_name, file).unwrap();
+        assert_ne!(current, retired);
+        assert_ne!(replacement, selected);
+
+        page.fill(sentinel);
+        let wrong_view = Err(mrml_storage::DirectoryError::WrongDirectory.into());
+        assert_eq!(model.enumerate_page_typed(retired, Some(old_cursor), &mut page), wrong_view);
+        assert_eq!(model.enumerate_page_typed(current, Some(old_cursor), &mut page), wrong_view);
+        assert_eq!(page, [sentinel]);
+
+        let (1, Some(current_cursor)) = model.enumerate_page_typed(current, None, &mut page).unwrap()
+        else {
+            panic!("expected a fresh first page and continuation");
+        };
+        assert_eq!(page, [(draft_name, replacement, file)]);
+        assert_eq!(selections_in_displayed_page(&model, current, &[selected], &page), Ok(None));
+        assert_eq!(
+            selections_in_displayed_page(&model, current, &[replacement], &page),
+            Ok(Some([Some(replacement)]))
+        );
+        assert_eq!(
+            model.enumerate_page_typed(current, Some(current_cursor), &mut page),
+            Ok((1, None))
+        );
+        assert_eq!(page, [(notes_name, next_notes, file)]);
+    }
+
+    #[test]
     fn picker_refreshes_multiple_bindings_in_request_order_with_one_view_walk() {
         let mut model = GigaFsNestedModel::<5, 2>::new(VolumeId::new([85; 16]).unwrap()).unwrap();
         let root = model.root();
