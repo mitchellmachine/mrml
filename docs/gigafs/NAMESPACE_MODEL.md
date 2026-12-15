@@ -597,3 +597,54 @@ portable handoff. Add another adapter fixture only when a real caller
 supplies a new input shape or a distinct translation contract. The
 current source sketches for UEFI and Gigakernel establish no native
 policy or operational support.
+
+## Proposed inventory handoff for read-only adapters
+
+The isolated [EFI picker fixture](../../packages/libraries/gigafs-namespace-order/src/efi_picker_fixture.rs)
+supplies fabricated sibling rows to byte ordering and a shared read
+oracle. It has no Storage-owned directory view, descendant relation or
+admission receipt. The existing linkage is sufficient for row ordering
+and fixture reads. An inventory compile fixture that invents a tree or
+substitutes precomputed counts would leave the actual handoff untested.
+
+The smallest proposed owner-side Rust boundary is:
+
+```rust
+fn inventory_in_view(
+    view: &AdmittedInventoryView<'_>,
+    output: &mut [GigaFsDepthCounts],
+) -> Result<GigaFsInventory, GigaFsModelError>;
+```
+
+This signature is a proposal. The view type would be internal to the
+Storage owner and borrow the exact current admitted directory view for
+one call. Its root and lifetime would come from existing owner admission,
+with no caller constructor and no authority inferred from a name or ID.
+A prerequisite is an owner policy that admits the entire counted subtree.
+If only a subset is admitted, this proposal does not define filtered
+counts. The owner must decline the request before exposing any rows or
+counts. No new grant scope is proposed here.
+
+The owner would retain identity, volume and descendant validation and
+delegate to the existing
+[`GigaFsNestedModel::inventory`](../../packages/services/storage/src/directory/gigafs_nested.rs#L522)
+only for the admitted synthetic model. Direct children occupy the first
+depth row, the selected root is excluded, and an empty subtree returns
+`Written(0)`. Short output returns `Needed(rows)` without mutation.
+Success changes only the written prefix. Errors leave output unchanged.
+The proposed boundary exports neither traversal nor a directory handle
+to the portable ordering crate.
+
+| Caller | Owner and transfer boundary |
+| --- | --- |
+| Windows | An admitted Storage owner would consume the view and fill the bounded caller buffer. The hosted model example supplies synthetic inputs. Token and filesystem policy remain separate adapter work. |
+| Linux | The same owner-side call would consume a view after Linux admission. Native credential and POSIX/SELinux policy remain separate adapter work. |
+| Gigakernel | A later admitted service route would keep traversal and view ownership in Storage. The freestanding object has no Storage dependency or service route. |
+| EFI | The isolated picker has no inventory route. An admitted read-only boot owner would have to supply an already computed bounded result, with explicit lifetime, before a portable consumer could inspect it. No firmware pointer or Storage handle crosses into that consumer. A runtime callable route and any post-exit transfer are separate designs. |
+
+Before staging an EFI compile fixture, identify the actual owner that
+can construct the admitted view or deliver its bounded result. Then
+exercise empty, exact-fit and short-buffer cases at that boundary and
+verify unchanged output on refusal. Use the existing inventory tests
+for depth and identity semantics. A future EFI compile check can prove
+only linkage of the read-only consumer, with no device or firmware calls.
