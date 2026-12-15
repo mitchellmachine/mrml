@@ -103,6 +103,35 @@ separate lifecycle path. The shared description's final release belongs
 to the resource owner after its last reference and outstanding use have
 ended. The typed termination status describes the exit or signal outcome.
 
+## Close a hosted slot and drain accepted reads on exit
+
+For Linux, closing one file descriptor removes that numbered binding.
+Aliases of the same open description keep their shared cursor. Linux
+can let an already accepted blocking read keep the description alive
+after another thread closes its descriptor.
+[Linux close](https://man7.org/linux/man-pages/man2/close.2.html)
+
+The [slot-close fixture](fixtures/descriptor_slot_lifetime_hosted.rs)
+models that lifetime with caller-owned bytes. After either alias slot
+closes, an accepted read keeps its shared description until the read
+finishes. A separately opened description retains its own cursor, and
+the backing remains with the caller after the descriptions retire.
+
+The [exit-drain fixture](fixtures/descriptor_exit_loan_hosted.rs) consumes
+both slots at modeled process exit. No new read can begin through that
+table. The already accepted read can finish, and the original fixture
+lender receives one return only after the read has finished. This
+single-threaded model covers ownership and ordering. The Linux guest
+operations, thread-group exit, interruption and errno remain outside
+its contract. [Linux process exit](https://man7.org/linux/man-pages/man2/exit_group.2.html)
+
+A real Linux process supervisor still needs an authenticated descriptor
+table and a place to retain pending reads after its task stops. Storage
+must accept the exact lease return from that owner. Task termination,
+address-space cleanup and the guest's terminal result are separate
+events from the Storage lease return.
+[Application result ownership](../../../docs/platform/LAUNCHER_APPLICATION_RESULT_OWNER.md)
+
 ## Observe an admitted input position
 
 The [position query](src/input.rs) returns a read-only snapshot of the
