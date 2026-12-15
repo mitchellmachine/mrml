@@ -572,10 +572,36 @@ fn resolve_offset(value: u32, literals: u32, previous: &mut [u32; 3]) -> Result<
     Ok(offset)
 }
 
-pub(crate) fn execute(
+pub(super) trait SequenceOutput {
+    fn len(&self) -> usize;
+    fn append_literals(&mut self, bytes: &[u8]) -> Result<()>;
+    fn byte_at(&self, index: usize) -> u8;
+    fn append_match_byte(&mut self, byte: u8) -> Result<()>;
+}
+
+impl SequenceOutput for Vector<u8> {
+    fn len(&self) -> usize {
+        Vector::len(self)
+    }
+
+    fn append_literals(&mut self, bytes: &[u8]) -> Result<()> {
+        self.try_extend_from_slice(bytes).map_err(|_| Error::Allocation)
+    }
+
+    fn byte_at(&self, index: usize) -> u8 {
+        self[index]
+    }
+
+    fn append_match_byte(&mut self, byte: u8) -> Result<()> {
+        self.push(byte);
+        Ok(())
+    }
+}
+
+pub(super) fn execute(
     sequences: &[Sequence],
     literals: &[u8],
-    output: &mut Vector<u8>,
+    output: &mut impl SequenceOutput,
 ) -> Result<()> {
     let before = output.len();
     let mut literal = 0usize;
@@ -585,32 +611,30 @@ pub(crate) fn execute(
             .checked_add(count)
             .ok_or(Error::InvalidSequencesSection)?;
         output
-            .try_extend_from_slice(
+            .append_literals(
                 literals
                     .get(literal..end)
                     .ok_or(Error::InvalidSequencesSection)?,
-            )
-            .map_err(|_| Error::Allocation)?;
+            )?;
         literal = end;
         let offset = sequence.offset as usize;
         if offset == 0 || offset > output.len() {
             return Err(Error::InvalidOffset);
         }
         for _ in 0..sequence.length {
-            let byte = output[output.len() - offset];
-            output.push(byte);
+            let byte = output.byte_at(output.len() - offset);
+            output.append_match_byte(byte)?;
         }
         if output.len() - before > 128 * 1024 {
             return Err(Error::BlockTooLarge);
         }
     }
     output
-        .try_extend_from_slice(
+        .append_literals(
             literals
                 .get(literal..)
                 .ok_or(Error::InvalidSequencesSection)?,
-        )
-        .map_err(|_| Error::Allocation)?;
+        )?;
     if output.len() - before > 128 * 1024 {
         return Err(Error::BlockTooLarge);
     }
@@ -788,5 +812,56 @@ mod encode_tests {
             encode(&[Sequence::new(0, 3, 0)], &mut EncoderState::new()),
             Err(Error::InvalidOffset)
         ));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn executes_stock_type2_overlap_into_vector_and_exact_slice() {
+    struct SliceOutput<'a> {
+        bytes: &'a mut [u8],
+        written: usize,
+    }
+
+    impl SequenceOutput for SliceOutput<'_> {
+        fn len(&self) -> usize {
+            self.written
+        }
+
+        fn append_literals(&mut self, bytes: &[u8]) -> Result<()> {
+            let end = self.written + bytes.len();
+            self.bytes
+                .get_mut(self.written..end)
+                .ok_or(Error::OutputTooSmall(end as u64))?
+                .copy_from_slice(bytes);
+            self.written = end;
+            Ok(())
+        }
+
+        fn byte_at(&self, index: usize) -> u8 {
+            self.bytes[..self.written][index]
+        }
+
+        fn append_match_byte(&mut self, byte: u8) -> Result<()> {
+            self.append_literals(core::slice::from_ref(&byte))
+        }
+    }
+
+    // Reconstruct the stock fixture plaintext with 16 literals and an overlapping match.
+    let literals = b"zstd-portable-01";
+    let commands = [Sequence::new(16, 240, 16)];
+    let mut vector = Vector::with_capacity(256).unwrap();
+    let mut bytes = [0; 256];
+    let mut slice = SliceOutput {
+        bytes: &mut bytes,
+        written: 0,
+    };
+
+    execute(&commands, literals, &mut vector).unwrap();
+    execute(&commands, literals, &mut slice).unwrap();
+    assert_eq!(slice.written, 256);
+    assert_eq!(&vector[..], &bytes[..]);
+    for chunk in bytes.chunks_exact(literals.len()) {
+        assert_eq!(chunk, literals);
     }
 }
