@@ -4020,7 +4020,7 @@ fn exact_tree_long_fixture(stock: &Path, native: &Path, root: &Path, format: &st
     println!("{format}: 7 long ls-tree stock comparisons; metadata unchanged");
 }
 
-fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format: &str, packed: bool) {
+fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format: &str, packed: bool, nul: bool) {
     use std::{io::Write, process::Stdio};
 
     let scope = root.join(format);
@@ -4075,21 +4075,31 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
         "loose"
     };
     let snapshot = ref_inventory_snapshot(&scope);
-    let batch = |exe: &Path| {
-        let mut child = command(exe, &primary, &scope, &["cat-file", "--batch-check"])
+    let (args, terminator) = if nul {
+        input = input.replace('\n', "\0");
+        (&["cat-file", "--batch-check", "-Z"][..], '\0')
+    } else {
+        (&["cat-file", "--batch-check"][..], '\n')
+    };
+    let run_batch = |exe: &Path, request: &[u8]| {
+        let mut child = command(exe, &primary, &scope, args)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().unwrap();
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.stdin.take().unwrap().write_all(request).unwrap();
         let output = child.wait_with_output().unwrap();
+        assert_eq!(ref_inventory_snapshot(&scope), snapshot);
+        output
+    };
+    let batch = |exe: &Path| {
+        let output = run_batch(exe, input.as_bytes());
         assert_eq!(output.status.code(), Some(0), "{format}: {output:?}");
         assert!(output.stderr.is_empty(), "{format}: {output:?}");
-        assert_eq!(ref_inventory_snapshot(&scope), snapshot);
         output.stdout
     };
     let expected = batch(stock);
     let output = std::str::from_utf8(&expected).unwrap();
-    assert!(output.ends_with('\n'));
-    let rows: Vec<_> = output.lines().collect();
+    assert!(output.ends_with(terminator));
+    let rows: Vec<_> = output.split_terminator(terminator).collect();
     assert_eq!(rows.len(), if packed { 10 } else { 7 });
     for (row, (id, kind)) in rows.iter().zip([
         (&blob, "blob"), (&tree, "tree"), (&commit, "commit"), (&tag, "tag")
@@ -4106,7 +4116,13 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
         assert_eq!(rows[9], rows[7]);
     }
     assert_eq!(batch(native), expected, "{format}: exact batch stdout");
-    println!("{format}: one {storage} batch-check stock comparison, {} ordered rows; repository contents unchanged", rows.len());
+    if nul {
+        let refused = run_batch(native, &input.as_bytes()[..input.len() - 1]);
+        assert!(refused.status.code().is_some_and(|code| code != 0));
+        assert!(refused.stdout.is_empty(), "{format}: unterminated batch wrote output");
+    }
+    let framing = if nul { "NUL" } else { "LF" };
+    println!("{format}: one {storage} batch-check {framing} stock comparison, {} ordered rows; repository contents unchanged", rows.len());
 }
 
 fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
@@ -5192,7 +5208,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-binary-batch"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -5202,8 +5218,11 @@ fn main() {
                 quoted_tree_name_fixture(stock, native, root, format);
             } else if mode == "--cat-file-binary-batch" {
                 cat_file_binary_batch_fixture(stock, native, root, format);
-            } else if matches!(mode.to_str(), Some("--cat-file-batch-check" | "--cat-file-batch-check-packed")) {
-                cat_file_batch_check_fixture(stock, native, root, format, mode == "--cat-file-batch-check-packed");
+            } else if matches!(mode.to_str(), Some("--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul")) {
+                cat_file_batch_check_fixture(
+                    stock, native, root, format,
+                    mode != "--cat-file-batch-check", mode == "--cat-file-batch-check-packed-nul",
+                );
             } else {
                 if mode == "--ls-tree-long" {
                     exact_tree_long_fixture(stock, native, root, format);

@@ -12,6 +12,8 @@ mod huffman;
 #[cfg(any(windows, unix))]
 mod reverse_bits;
 #[cfg(any(windows, unix))]
+mod sequence_command;
+#[cfg(any(windows, unix))]
 mod sequences;
 
 use core::fmt;

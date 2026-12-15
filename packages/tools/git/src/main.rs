@@ -658,7 +658,7 @@ fn help() {
         "[-C PATH] ls-tree {--long|-l} [-z] <full-tree-id>",
         "[-C PATH] cat-file -e <full-object-id>",
         #[cfg(any(windows, target_os = "linux"))]
-        "[-C PATH] cat-file --batch-check  (full local object IDs on stdin)",
+        "[-C PATH] cat-file --batch-check [-Z]  (full local object IDs on stdin)",
         #[cfg(any(windows, target_os = "linux"))]
         "[-C PATH] cat-file --batch  (full local object IDs on stdin, raw bytes)",
         "[-C PATH] cat-file blob <full-blob-id>",
@@ -900,7 +900,7 @@ fn show_ref_exclude_existing(repository: Option<&str>, prefix: &str) -> Result<(
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn cat_file_batch(repository: Option<&str>, include_payload: bool) -> Result<()> {
+fn cat_file_batch(repository: Option<&str>, include_payload: bool, nul: bool) -> Result<()> {
     const MAX_ID_BYTES: usize = 64;
     const MAX_RECORDS: usize = Repository::EXACT_OBJECT_BATCH_LIMIT;
     const MAX_OUTPUT: usize = MAX_RECORDS * 96;
@@ -909,11 +909,13 @@ fn cat_file_batch(repository: Option<&str>, include_payload: bool) -> Result<()>
     let input = mrml_runtime::read_stdin_to_end_bounded(MAX_RECORDS * (MAX_ID_BYTES + 1))
         .map_err(|error| anyhow!("could not read bounded cat-file batch stdin: {:?}", error))?;
     let option = if include_payload { "--batch" } else { "--batch-check" };
-    if !input.is_empty() && !input.ends_with('\n') {
-        return Err(anyhow!("cat-file {} requires LF-terminated object IDs", option));
+    let terminator = if nul { '\0' } else { '\n' };
+    if !input.is_empty() && !input.ends_with(terminator) {
+        let framing = if nul { "NUL" } else { "LF" };
+        return Err(anyhow!("cat-file {} requires {}-terminated object IDs", option, framing));
     }
     let mut lines = Vector::new();
-    for line in input.split_terminator('\n') {
+    for line in input.split_terminator(terminator) {
         if lines.len() == MAX_RECORDS || line.is_empty() || line.len() > MAX_ID_BYTES {
             return Err(anyhow!("cat-file {} input exceeds its record limits", option));
         }
@@ -934,8 +936,8 @@ fn cat_file_batch(repository: Option<&str>, include_payload: bool) -> Result<()>
     let mut output = Text::new();
     for (line, (id, metadata)) in lines.into_iter().zip(rows) {
         let row = match metadata {
-            Some((kind, size)) => format!("{id} {} {size}\n", kind.name()),
-            None => format!("{line} missing\n"),
+            Some((kind, size)) => format!("{id} {} {size}{terminator}", kind.name()),
+            None => format!("{line} missing{terminator}"),
         };
         if row.len() > MAX_OUTPUT.saturating_sub(output.len()) {
             return Err(anyhow!("cat-file --batch-check output exceeds its byte limit"));
@@ -4493,17 +4495,19 @@ fn dispatch(cli: &Cli) -> Result<()> {
         "cat-file" if tail.first().is_some_and(|arg|
             arg == "--batch-check" || arg.starts_with("--batch-check=")
         ) => {
-            if !matches!(tail, [flag] if flag == "--batch-check") {
-                return Err(anyhow!("expected cat-file --batch-check with no additional arguments"));
-            }
-            cat_file_batch(repository, false)
+            let nul = match tail {
+                [flag] if flag == "--batch-check" => false,
+                [flag, delimiter] if flag == "--batch-check" && delimiter == "-Z" => true,
+                _ => return Err(anyhow!("expected cat-file --batch-check [-Z]")),
+            };
+            cat_file_batch(repository, false, nul)
         }
         #[cfg(any(windows, target_os = "linux"))]
         "cat-file" if tail.first().is_some_and(|arg| arg == "--batch" || arg.starts_with("--batch=")) => {
             if !matches!(tail, [flag] if flag == "--batch") {
                 return Err(anyhow!("expected cat-file --batch with no additional arguments"));
             }
-            cat_file_batch(repository, true)
+            cat_file_batch(repository, true, false)
         }
         "cat-file" if matches!(tail, [flag, _] if flag == "-e") => {
             check_exact_graph_query_environment()?;

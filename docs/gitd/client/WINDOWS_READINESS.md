@@ -661,7 +661,13 @@ byte count. Found IDs use lowercase, and an absent ID gives the input
 spelling followed by ` missing`. Each output record ends with LF. An
 incomplete inventory or an unreadable or unverifiable requested object
 fails the batch before any output.
-Annotated tags are checked as objects without dereferencing.
+Annotated tags are checked as objects without dereferencing. Loose and
+packed objects can appear together in one request.
+
+Use `mrml-git cat-file --batch-check -Z` to replace the LF terminator with
+NUL in both stdin and stdout. Every ID must have its final NUL before EOF.
+The row fields, input and output bounds, and preflight rules are identical
+to the LF form. Lowercase `-z` and `--batch -Z` are outside this profile.
 
 The command accepts up to 64 records, each at most 64 ID bytes, with
 4,160 input bytes and 6,144 output bytes per call. Inventory scans allow
