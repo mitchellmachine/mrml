@@ -2021,6 +2021,9 @@ pub enum ServicedStableSystemSelectionError<E> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServicedStableTotalSystemSelectionError<E> {
     Session(BlockServiceError<core::convert::Infallible>),
+    HeaderScratch,
+    HeaderRead(BlockServiceError<E>),
+    HeaderMismatch,
     Selection(BlockStableTotalSystemSelectionError<BlockServiceError<E>>),
 }
 
@@ -2858,6 +2861,24 @@ pub fn recover_serviced_stable_total_system_selection<
     RecoveredInstalledStableTotalSystemSelection<'a, B, DEVICES, SESSIONS, EXTENTS, OBJECTS>,
     ServicedStableTotalSystemSelectionError<B::Error>,
 > {
+    // The installed selection retained the original session, but its header
+    // was read earlier. Refuse a changed block zero before reading either
+    // recovery root through that same live, owner-checked session.
+    let block_size = usize::try_from(installed.header.block_size())
+        .map_err(|_| ServicedStableTotalSystemSelectionError::HeaderScratch)?;
+    let block = volume_scratch
+        .get_mut(..block_size)
+        .ok_or(ServicedStableTotalSystemSelectionError::HeaderScratch)?;
+    let read = service.read_blocks(backend, installed.session, installed.principal, 0, block);
+    if let Err(error) = read {
+        block.fill(0);
+        return Err(ServicedStableTotalSystemSelectionError::HeaderRead(error));
+    }
+    let matches = VolumeHeader::decode(&block[..VOLUME_HEADER_BYTES]) == Ok(installed.header);
+    block.fill(0);
+    if !matches {
+        return Err(ServicedStableTotalSystemSelectionError::HeaderMismatch);
+    }
     let device = ServicedBlockDevice::new(service, backend, installed.session, installed.principal)
         .map_err(ServicedStableTotalSystemSelectionError::Session)?;
     let recovered = recover_block_stable_total_system_selection::<

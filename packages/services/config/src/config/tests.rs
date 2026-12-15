@@ -4015,6 +4015,96 @@ mod tests {
     }
 
     #[test]
+    fn serviced_total_recovery_rechecks_original_session_header_before_roots() {
+        let device = BlockDeviceId::new(7).unwrap();
+        let descriptor = BlockDeviceDescriptor::new(
+            device,
+            STABLE_BLOCK_BYTES as u32,
+            stable_header().block_count(),
+        )
+        .unwrap();
+        let identity =
+            PlatformBlockDeviceIdentity::new(PlatformBlockTransport::Hosted, [0x41; 32], 3, 5)
+                .unwrap();
+        let mut service = BlockService::<1, 1>::new();
+        service
+            .register_platform_devices_atomic(&[PlatformBlockDeviceDescriptor::new(
+                descriptor, identity,
+            )])
+            .unwrap();
+        let mut backend = StableBlockBackend::new(device);
+        let mut encoded_header = [0; VOLUME_HEADER_BYTES];
+        stable_header().encode(&mut encoded_header);
+        backend.bytes[..VOLUME_HEADER_BYTES].copy_from_slice(&encoded_header);
+        let boot = InstalledRecoveryBootIdentity::new(
+            InstalledRecoverySource::Hosted,
+            [0x41; 32],
+            3,
+            5,
+            STABLE_BLOCK_BYTES as u32,
+            stable_header().block_count(),
+            stable_volume().bytes(),
+            stable_header().primary_superblock(),
+            14,
+        )
+        .unwrap();
+        let mut scratch = [0; STABLE_BLOCK_BYTES];
+        let selected = reacquire_handoff_installed_recovery_device(
+            &mut service,
+            &mut backend,
+            boot,
+            stable_principal(),
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(backend.reads, 1);
+
+        let changed = VolumeHeader::new(stable_volume(), STABLE_BLOCK_BYTES as u32, 100, 2, 3)
+            .unwrap();
+        changed.encode(&mut encoded_header);
+        backend.bytes[..VOLUME_HEADER_BYTES].copy_from_slice(&encoded_header);
+        let mut primary = [0; STABLE_BLOCK_BYTES];
+        let mut secondary = [0; STABLE_BLOCK_BYTES];
+        let mut metadata = [0; STABLE_BLOCK_BYTES];
+        let recover = |service: &BlockService<1, 1>,
+                       backend: &mut StableBlockBackend,
+                       scratch: &mut [u8; STABLE_BLOCK_BYTES],
+                       primary: &mut [u8; STABLE_BLOCK_BYTES],
+                       secondary: &mut [u8; STABLE_BLOCK_BYTES],
+                       metadata: &mut [u8; STABLE_BLOCK_BYTES]| {
+            recover_serviced_stable_total_system_selection::<_, 1, 1, 24, 6, 1, 7>(
+                service,
+                backend,
+                selected,
+                scratch,
+                primary,
+                secondary,
+                metadata,
+                stable_object(9),
+                stable_object(10),
+                stable_object(11),
+                stable_object(12),
+            )
+            .map(|_| ())
+        };
+        assert!(matches!(
+            recover(&service, &mut backend, &mut scratch, &mut primary, &mut secondary, &mut metadata),
+            Err(ServicedStableTotalSystemSelectionError::HeaderMismatch)
+        ));
+        assert_eq!(backend.reads, 2); // selection and header recheck only
+        assert_eq!(scratch, [0; STABLE_BLOCK_BYTES]);
+
+        service.revoke(selected.session, stable_principal()).unwrap();
+        assert!(matches!(
+            recover(&service, &mut backend, &mut scratch, &mut primary, &mut secondary, &mut metadata),
+            Err(ServicedStableTotalSystemSelectionError::HeaderRead(
+                BlockServiceError::StaleHandle
+            ))
+        ));
+        assert_eq!(backend.reads, 2); // revoked session never reaches the backend
+    }
+
+    #[test]
     fn typed_sata_handoff_correlation_is_atomic_through_reacquisition() {
         let device = BlockDeviceId::new(7).unwrap();
         let descriptor = BlockDeviceDescriptor::new(
