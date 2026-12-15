@@ -349,26 +349,88 @@ fn cert_command(args: &[String]) -> Result<(), String> {
 
 #[cfg(not(mrml_stage_zero))]
 fn cert_account_rollover_plan(args: &[String]) -> Result<(), String> {
-    use mrml_certificate::{
-        ADMINISTRATION_HEADER_BYTES, MAX_ADMINISTRATION_PAYLOAD_BYTES, inspect_account_rollover_plan,
-    };
+    use mrml_certificate::compare_account_rollover_plans;
 
-    let [flag, path] = args else {
-        return Err("CertificateAccountPlanUsage { expected: --request FILE }".into());
-    };
-    if flag != "--request" {
-        return Err("CertificateAccountPlanUsage { expected: --request FILE }".into());
+    const USAGE: &str = concat!(
+        "CertificateAccountPlanUsage { expected: --request FILE [--output human|structured]",
+        " or --compare BASELINE CANDIDATE or --check-digest FILE --expected-digest HEX }",
+    );
+    match args {
+        [flag, path, options @ ..] if flag == "--request" => {
+            let output = match options {
+                [] => OutputMode::Human,
+                [flag, mode] if flag == "--output" => match mode.as_str() {
+                    "human" => OutputMode::Human,
+                    "structured" => OutputMode::Structured,
+                    _ => return Err("CertificateAccountPlanOutputInvalid".into()),
+                },
+                _ => return Err(USAGE.into()),
+            };
+            let plan = inspect_account_rollover_plan_file(path)?;
+            println!("{}", render_account_rollover_plan(plan, output));
+        }
+        [flag, path, digest_flag, expected]
+            if flag == "--check-digest" && digest_flag == "--expected-digest" =>
+        {
+            let expected =
+                decode_fixed_hex::<32>(expected).ok_or("CertificateAccountPlanExpectedDigestInvalid")?;
+            let plan = inspect_account_rollover_plan_file(path)?;
+            if !plan.matches_request_sha256(&expected) {
+                return Err("CertificateAccountPlanDigestMismatch".into());
+            }
+            println!("Canonical account plan bytes match the expected SHA-256.");
+        }
+        [flag, baseline, candidate] if flag == "--compare" => {
+            let baseline = read_account_rollover_request(baseline).map_err(|error| {
+                format!("CertificateAccountPlanUnreadable {{ side: baseline, detail: {error:?} }}")
+            })?;
+            let candidate = read_account_rollover_request(candidate).map_err(|error| {
+                format!("CertificateAccountPlanUnreadable {{ side: candidate, detail: {error:?} }}")
+            })?;
+            let comparison = compare_account_rollover_plans(&baseline, &candidate)
+                .map_err(|error| format!("CertificateAccountPlanComparisonRejected {{ detail: {error:?} }}"))?;
+            println!("{comparison}");
+        }
+        _ => return Err(USAGE.into()),
     }
-    let bytes = repository_text::read_regular_bytes(
+    Ok(())
+}
+
+#[cfg(not(mrml_stage_zero))]
+fn inspect_account_rollover_plan_file(
+    path: &str,
+) -> Result<mrml_certificate::AccountRolloverPlan, String> {
+    let mut bytes = read_account_rollover_request(path)
+        .map_err(|error| format!("CertificateAccountPlanUnreadable {{ detail: {error:?} }}"))?;
+    let plan = mrml_certificate::inspect_account_rollover_plan(&bytes);
+    bytes.fill(0);
+    plan.map_err(|error| format!("CertificateAccountPlanRejected {{ detail: {error:?} }}"))
+}
+
+#[cfg(not(mrml_stage_zero))]
+fn render_account_rollover_plan(
+    plan: mrml_certificate::AccountRolloverPlan,
+    output: OutputMode,
+) -> String {
+    match output {
+        OutputMode::Human => plan.to_string(),
+        OutputMode::Structured => format!(
+            "cert-account-rollover-plan|version=1|operation=account-rollover|scope=account-only|certificate_renewal=out-of-scope|request_generation={}|policy_generation={}",
+            plan.request_generation(),
+            plan.policy_generation()
+        ),
+    }
+}
+
+#[cfg(not(mrml_stage_zero))]
+fn read_account_rollover_request(path: &str) -> Result<Vec<u8>, repository_text::ReadError> {
+    use mrml_certificate::{ADMINISTRATION_HEADER_BYTES, MAX_ADMINISTRATION_PAYLOAD_BYTES};
+
+    repository_text::read_regular_bytes(
         Path::new(path),
         ADMINISTRATION_HEADER_BYTES as u64 + 1,
         (ADMINISTRATION_HEADER_BYTES + MAX_ADMINISTRATION_PAYLOAD_BYTES) as u64,
     )
-    .map_err(|error| format!("CertificateAccountPlanUnreadable {{ detail: {error:?} }}"))?;
-    let plan = inspect_account_rollover_plan(&bytes)
-        .map_err(|error| format!("CertificateAccountPlanRejected {{ detail: {error:?} }}"))?;
-    println!("{plan}");
-    Ok(())
 }
 
 #[cfg(not(mrml_stage_zero))]
@@ -517,11 +579,78 @@ fn connect_certificate_session(
 }
 
 #[cfg(not(mrml_stage_zero))]
+fn cert_backup_check_digest(args: &[String]) -> Result<(), String> {
+    const USAGE: &str =
+        "CertificateBackupDigestUsage { expected: --input FILE --expected-digest HEX }";
+    let (input, expected) = match args {
+        [flag, path, digest_flag, digest]
+            if flag == "--input" && digest_flag == "--expected-digest" =>
+        {
+            (path, digest)
+        }
+        [digest_flag, digest, flag, path]
+            if flag == "--input" && digest_flag == "--expected-digest" =>
+        {
+            (path, digest)
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let expected =
+        decode_fixed_hex::<32>(expected).ok_or("CertificateBackupExpectedDigestInvalid")?;
+    let mut bytes = repository_text::read_regular_bytes(Path::new(input), 1, MAX_BACKUP_BYTES as u64)
+        .map_err(|error| format!("CertificateBackupDigestUnreadable {{ detail: {error:?} }}"))?;
+    let actual = untrusted_backup_container_digest(&bytes);
+    bytes.fill(0);
+    let actual = actual.map_err(|_| "CertificateBackupSizeInvalid")?;
+    if actual != expected {
+        return Err("CertificateBackupDigestMismatch".into());
+    }
+    println!("Backup bytes match the expected SHA-256.");
+    Ok(())
+}
+
+#[cfg(not(mrml_stage_zero))]
+fn cert_backup_inspect(args: &[String]) -> Result<(), String> {
+    use mrml_certificate::{inspect_backup_metadata, BackupMetadataError};
+
+    const USAGE: &str = "CertificateBackupInspectUsage { expected: --input FILE }";
+    let [flag, input] = args else {
+        return Err(USAGE.into());
+    };
+    if flag != "--input" {
+        return Err(USAGE.into());
+    }
+    let mut bytes = repository_text::read_regular_bytes(Path::new(input), 1, MAX_BACKUP_BYTES as u64)
+        .map_err(|error| format!("CertificateBackupInspectUnreadable {{ detail: {error:?} }}"))?;
+    let metadata = inspect_backup_metadata(&bytes);
+    bytes.fill(0);
+    let metadata = metadata.map_err(|error| match error {
+        BackupMetadataError::Malformed => "CertificateBackupInspectMalformed".into(),
+        BackupMetadataError::UnsupportedVersion(version) => {
+            format!("CertificateBackupUnsupportedVersion {{ version: {version} }}")
+        }
+    })?;
+    println!(
+        "Certificate backup metadata (unauthenticated)\n  format version: {}\n  declared policy generation: {}\n  declared records: {}",
+        metadata.format_version, metadata.declared_policy_generation, metadata.declared_record_count,
+    );
+    Ok(())
+}
+
+#[cfg(not(mrml_stage_zero))]
 fn cert_backup_command(args: &[String]) -> Result<(), String> {
     let operation = args
         .first()
         .map(String::as_str)
-        .ok_or("CertificateBackupUsageError { expected: create|verify|restore }")?;
+        .ok_or(
+            "CertificateBackupUsageError { expected: create|verify|restore|check-digest|inspect }",
+        )?;
+    if operation == "check-digest" {
+        return cert_backup_check_digest(&args[1..]);
+    }
+    if operation == "inspect" {
+        return cert_backup_inspect(&args[1..]);
+    }
     if !matches!(operation, "create" | "verify" | "restore") {
         return Err("CertificateBackupOperationInvalid".into());
     }

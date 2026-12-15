@@ -10,8 +10,8 @@ remains gated pending production signer qualification.
 
 ## Inspect an account rollover request offline
 
-For an already supplied canonical Certd administration request, inspect its
-operation and generation fields before proceeding with owner review:
+Run the inspector from an MRML workspace to review a supplied canonical Certd
+administration request before proceeding with owner review.
 
 ```text
 mrml cert account-rollover-plan --request ./account-rollover.request
@@ -20,9 +20,90 @@ mrml cert account-rollover-plan --request ./account-rollover.request
 The readout names `account-rollover`, `scope=account-only`, and
 `certificate_renewal=out-of-scope`. An identity renewal or replacement request
 is rejected by this inspector. It reads the bounded envelope and prints its
-request and policy generations. The payload remains opaque and the result
-establishes the declared scope only. Owner authorization, signer custody,
-renewal exclusion, and rollback-resistant consumption need their own evidence.
+request and policy generations. The default and `--output human` also print
+`request_sha256`, the lowercase SHA-256 of the complete canonical `MRMLADM1`
+version 1 request, including its header and payload. Save it to check a
+subsequent inspection. Requests with matching generations can have different
+digests. Owner authorization, signer custody, renewal exclusion, and
+rollback-resistant consumption need their own evidence.
+
+To check one local file against the digest saved from an earlier review,
+supply the recorded 64-character lowercase SHA-256.
+
+~~~text
+mrml cert account-rollover-plan --check-digest ./candidate.request --expected-digest HEX
+~~~
+
+The CLI first requires a canonical account-only request, then compares the
+SHA-256 of the complete file with the supplied value. A match exits 0 and
+reports byte equality only. A mismatch, invalid digest, or refused request
+exits 1 with empty standard output. This local check grants no owner
+authorization, receipt, renewal permission, or execution consent.
+
+For a versioned summary of the declared scope and generations, use:
+
+```text
+mrml cert account-rollover-plan --request ./account-rollover.request --output structured
+```
+
+The single-line `cert-account-rollover-plan` record has `version=1`, `operation`,
+`scope`, `certificate_renewal`, `request_generation`, and `policy_generation`.
+Use human output for the full-request digest. A rejected request produces an
+error and leaves standard output empty. Both formats keep the payload and the
+owner authorization digest opaque.
+
+To compare a reviewed request with a second local file, read both in one pass:
+
+```text
+mrml cert account-rollover-plan --compare ./reviewed.request ./candidate.request
+```
+
+Both files must be canonical account-rollover requests. The result reports
+`canonical_bytes_identical` and separate change flags for `request_generation`,
+`policy_generation`, `owner_authorization_digest` and `payload`. Identical bytes
+yield all change flags false. A header-only or payload-only edit sets the
+corresponding flags. Both a match and a difference exit with status 0. Read
+`canonical_bytes_identical` to distinguish them. A malformed request,
+identity renewal or other operation exits with status 1, names the baseline
+or candidate side, and leaves standard output empty. Automation should
+preserve a failed comparison's exit status and discard any result fields.
+The comparison prints flags only. Any execution review requires the exact
+requests and separately approved owner evidence.
+
+### Consume a structured inspection
+
+The [hosted Rust example](../packages/tests/cert-account-plan-consumer.rs)
+runs the built inspector on one local request. Require a successful exit and
+one complete record for version 1. Check every field, including
+`operation=account-rollover`, `scope=account-only`, and
+`certificate_renewal=out-of-scope`. Both generations must be positive
+64-bit integers. Stop on an empty or unexpected record, an unsupported
+version, or a failed command. Keep raw child output out of automation logs
+when validation fails.
+
+Use the normal `org.mrml.tool.build` hosted build for the inspector. From the
+workspace root on Linux, compile the standalone consumer with the pinned
+development compiler and pass the path to the built `mrml`. The file names
+below refer to synthetic canonical requests for a developer check.
+
+```text
+rustc --edition 2024 -D warnings packages/tests/cert-account-plan-consumer.rs -o cert-account-plan-consumer
+./cert-account-plan-consumer ./target/mrml-native/linux/release/mrml ./reviewed.request
+./cert-account-plan-consumer ./target/mrml-native/linux/release/mrml ./candidate.request
+```
+
+On Windows use the hosted Windows build and the corresponding `.exe` paths.
+A synthetic identity renewal request must produce an error and no consumer
+standard output.
+
+Matching generation summaries can describe different requests. For exact
+byte equality, run the `--compare` command above on the reviewed and
+candidate files and read `canonical_bytes_identical` only after the command
+succeeds. Use the change flags to direct review without copying field values.
+For a record of one inspection, save the full-request `request_sha256` from
+human output alongside the review. Both checks describe local bytes.
+Execution still requires separately verified owner authorization.
+
 
 The offline inspector uses the canonical administration format. The separate
 account-only review tool built on the migration predecessor uses authenticated

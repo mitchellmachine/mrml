@@ -295,6 +295,10 @@ fn application_main() -> Result<()> {
         Some("--inspect-source-json") => {
             return inspect_source(&arguments[2..], SourceInspectionOutput::Json);
         }
+        Some("--inspect-sources-json") => {
+            let arguments = mrml_runtime::command_arguments_preserving_empty();
+            return inspect_sources_json(&arguments[2..]);
+        }
         _ => {}
     }
     if arguments.len() >= 7
@@ -482,7 +486,13 @@ fn application_main() -> Result<()> {
 }
 
 const SOURCE_INSPECTION_USAGE: &str =
-    "expected --inspect-source or --inspect-source-json followed by INPUT --target-os linux|windows --features [NAME ...]";
+    "expected --inspect-source or --inspect-source-json followed by INPUT --target-os linux|windows --features [NAME ...]\n\
+     --inspect-source-json reports parse and file-read failures as JSON on standard output";
+
+const SOURCE_INSPECTION_BATCH_USAGE: &str =
+    "expected --inspect-sources-json --target-os linux|windows --features [NAME ...] -- INPUT [INPUT ...]";
+const MAX_SOURCE_INSPECTION_BATCH_INPUTS: usize = 64;
+const MAX_SOURCE_INSPECTION_BATCH_PATH_BYTES: usize = 4096;
 
 enum SourceInspectionOutput {
     Text,
@@ -505,11 +515,26 @@ fn parse_source_inspection<'a>(
     if target_flag != "--target-os" || feature_flag != "--features" {
         return Err(anyhow!("{}", SOURCE_INSPECTION_USAGE));
     }
-    let os = match os.as_str() {
+    Ok(SourceInspection {
+        input: input.as_str(),
+        target: source_inspection_target(os)?,
+        features: source_inspection_features(enabled, names)?,
+    })
+}
+
+fn source_inspection_target(os: &str) -> Result<TargetLayout> {
+    let os = match os {
         "linux" => HostedTargetOs::Linux,
         "windows" => HostedTargetOs::Windows,
         _ => return Err(anyhow!("source inspection target OS must be linux or windows")),
     };
+    Ok(TargetLayout::hosted_x86_64(os))
+}
+
+fn source_inspection_features<'a>(
+    enabled: &'a [Text],
+    names: &'a mut [&'a str; SourceFeatures::MAX_NAMES],
+) -> Result<SourceFeatures<'a>> {
     let max_names = names.len();
     let names = names.get_mut(..enabled.len()).ok_or_else(|| {
         anyhow!("source inspection allows at most {} feature names", max_names)
@@ -521,12 +546,51 @@ fn parse_source_inspection<'a>(
         }
         *name = argument;
     }
-    let features = SourceFeatures::new(names)
-        .ok_or_else(|| anyhow!("source inspection allows at most {} feature names", max_names))?;
-    Ok(SourceInspection {
-        input: input.as_str(),
-        target: TargetLayout::hosted_x86_64(os),
-        features,
+    SourceFeatures::new(names)
+        .ok_or_else(|| anyhow!("source inspection allows at most {} feature names", max_names))
+}
+
+struct SourceInspectionBatch<'a> {
+    inputs: &'a [Text],
+    target: TargetLayout,
+    features: SourceFeatures<'a>,
+}
+
+fn parse_source_inspection_batch<'a>(
+    arguments: &'a [Text],
+    names: &'a mut [&'a str; SourceFeatures::MAX_NAMES],
+) -> Result<SourceInspectionBatch<'a>> {
+    let [target_flag, os, feature_flag, rest @ ..] = arguments else {
+        return Err(anyhow!("{}", SOURCE_INSPECTION_BATCH_USAGE));
+    };
+    if target_flag != "--target-os" || feature_flag != "--features" {
+        return Err(anyhow!("{}", SOURCE_INSPECTION_BATCH_USAGE));
+    }
+    let separator = rest
+        .iter()
+        .position(|argument| argument == "--")
+        .ok_or_else(|| anyhow!("{}", SOURCE_INSPECTION_BATCH_USAGE))?;
+    let (enabled, separator_and_inputs) = rest.split_at(separator);
+    let inputs = &separator_and_inputs[1..];
+    if inputs.is_empty() || inputs.len() > MAX_SOURCE_INSPECTION_BATCH_INPUTS {
+        return Err(anyhow!(
+            "source inspection batch requires 1 to {} input paths after --",
+            MAX_SOURCE_INSPECTION_BATCH_INPUTS,
+        ));
+    }
+    if inputs
+        .iter()
+        .any(|input| input.is_empty() || input.len() > MAX_SOURCE_INSPECTION_BATCH_PATH_BYTES)
+    {
+        return Err(anyhow!(
+            "source inspection batch paths must contain 1 to {} UTF-8 bytes",
+            MAX_SOURCE_INSPECTION_BATCH_PATH_BYTES,
+        ));
+    }
+    Ok(SourceInspectionBatch {
+        inputs,
+        target: source_inspection_target(os)?,
+        features: source_inspection_features(enabled, names)?,
     })
 }
 
@@ -566,37 +630,84 @@ fn source_inspection_json(
                     ("line", line.into()),
                 ])
             });
-            mrml_json::object([
-                (
-                    "diagnostic",
-                    mrml_json::object([("message", error.message().into()), ("span", span.into())]),
-                ),
-                ("path", input.into()),
-                ("status", "error".into()),
-            ])
+            source_inspection_error_json(input, error.message(), span)
         }
     }
+}
+
+fn source_inspection_error_json(
+    input: &str,
+    message: &str,
+    span: Option<mrml_json::Value>,
+) -> mrml_json::Value {
+    mrml_json::object([
+        (
+            "diagnostic",
+            mrml_json::object([("message", message.into()), ("span", span.into())]),
+        ),
+        ("path", input.into()),
+        ("status", "error".into()),
+    ])
+}
+
+fn write_source_inspection_json(record: &mrml_json::Value) -> Result<()> {
+    let json = mrml_json::stringify(record);
+    mrml_runtime::write_stdout(format_args!("{json}\n"))
+        .map_err(|_| anyhow!("could not write source inspection JSON"))
+}
+
+fn inspect_source_json_file(request: &SourceInspection<'_>) -> (mrml_json::Value, Result<()>) {
+    let source = match mrml_runtime::read_file_text_bounded(request.input, MAX_SOURCE_BYTES) {
+        Ok(source) => source,
+        Err(error) => {
+            let error = mrml_error::Error::from(error);
+            let record = source_inspection_error_json(request.input, error.as_str(), None);
+            return (record, Err(error));
+        }
+    };
+    let result = parse_inspected_source::<MAX_ITEMS, MAX_PARAMETERS>(request, &source);
+    let record = source_inspection_json(request.input, &source, &result);
+    let outcome = result.map(|_| ()).map_err(|_| anyhow!("source inspection failed"));
+    (record, outcome)
 }
 
 #[cfg_attr(test, allow(dead_code))]
 fn inspect_source(arguments: &[Text], output: SourceInspectionOutput) -> Result<()> {
     let mut names = [""; SourceFeatures::MAX_NAMES];
     let request = parse_source_inspection(arguments, &mut names)?;
-    let source = mrml_runtime::read_file_text_bounded(request.input, MAX_SOURCE_BYTES)?;
     match output {
         SourceInspectionOutput::Text => {
+            let source = mrml_runtime::read_file_text_bounded(request.input, MAX_SOURCE_BYTES)?;
             let count = inspect_source_item_count::<MAX_ITEMS, MAX_PARAMETERS>(request, &source)?;
             println!("parsed {} active source items", count);
             Ok(())
         }
         SourceInspectionOutput::Json => {
-            let result = parse_inspected_source::<MAX_ITEMS, MAX_PARAMETERS>(&request, &source);
-            let record = source_inspection_json(request.input, &source, &result);
-            let json = mrml_json::stringify(&record);
-            mrml_runtime::write_stdout(format_args!("{json}\n"))
-                .map_err(|_| anyhow!("could not write source inspection JSON"))?;
-            result.map(|_| ()).map_err(|_| anyhow!("source inspection failed"))
+            let (record, outcome) = inspect_source_json_file(&request);
+            write_source_inspection_json(&record)?;
+            outcome
         }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn inspect_sources_json(arguments: &[Text]) -> Result<()> {
+    let mut names = [""; SourceFeatures::MAX_NAMES];
+    let request = parse_source_inspection_batch(arguments, &mut names)?;
+    let mut failed = false;
+    for input in request.inputs {
+        let (record, outcome) = inspect_source_json_file(&SourceInspection {
+            input: input.as_str(),
+            target: request.target,
+            features: request.features,
+        });
+        write_source_inspection_json(&record)?;
+        failed |= outcome.is_err();
+    }
+    if failed {
+        Err(anyhow!("source inspection failed for one or more files"))
+    } else {
+        Ok(())
     }
 }
 
@@ -3652,6 +3763,64 @@ mod tests {
                 .as_str()
                 .contains("returned Boolean literal does not match the declared return type")
         );
+    }
+
+    #[test]
+    fn source_inspection_batch_preserves_path_order_and_bounds() {
+        let args = |rest: &[&str]| {
+            ["--target-os", "windows", "--features"]
+                .into_iter()
+                .chain(rest.iter().copied())
+                .map(Text::from)
+                .collect::<std::vec::Vec<_>>()
+        };
+        let expected = ["first.rs", "caf\u{e9}.rs", "--dash.rs", "first.rs"];
+        let mut tail = std::vec!["trace", "--"];
+        tail.extend(expected);
+        let arguments = args(&tail);
+        let mut names = [""; SourceFeatures::MAX_NAMES];
+        let parsed = parse_source_inspection_batch(&arguments, &mut names).unwrap();
+        let paths = parsed.inputs.iter().map(Text::as_str).collect::<std::vec::Vec<_>>();
+        assert_eq!(paths, expected);
+        assert_eq!(parsed.target, TargetLayout::hosted_x86_64(HostedTargetOs::Windows));
+        assert_eq!(parsed.features, SourceFeatures::new(&["trace"]).unwrap());
+
+        let long_path = "\u{e9}".repeat(MAX_SOURCE_INSPECTION_BATCH_PATH_BYTES / 2 + 1);
+        for tail in [&[][..], &["--"][..], &["--", ""][..], &["--", long_path.as_str()][..]] {
+            let arguments = args(tail);
+            let mut names = [""; SourceFeatures::MAX_NAMES];
+            assert!(parse_source_inspection_batch(&arguments, &mut names).is_err());
+        }
+        let mut tail = std::vec!["--"];
+        tail.extend(core::iter::repeat_n("file.rs", MAX_SOURCE_INSPECTION_BATCH_INPUTS));
+        let arguments = args(&tail);
+        let mut names = [""; SourceFeatures::MAX_NAMES];
+        assert_eq!(
+            parse_source_inspection_batch(&arguments, &mut names).unwrap().inputs.len(),
+            MAX_SOURCE_INSPECTION_BATCH_INPUTS,
+        );
+        tail.push("over-limit.rs");
+        let arguments = args(&tail);
+        let mut names = [""; SourceFeatures::MAX_NAMES];
+        assert!(parse_source_inspection_batch(&arguments, &mut names).is_err());
+    }
+
+    #[test]
+    fn source_inspection_json_read_error_preserves_path_without_span() {
+        let path = "fixtures\\caf\u{e9}\\missing.rs";
+        let message = "failed to open file";
+        let record = source_inspection_error_json(path, message, None);
+        let json = mrml_json::stringify(&record);
+        let parsed = mrml_json::parse(&json).unwrap();
+        assert_eq!(parsed.get("path").and_then(mrml_json::Value::as_str), Some(path));
+        assert_eq!(parsed.get("status").and_then(mrml_json::Value::as_str), Some("error"));
+        assert!(parsed.get("active_items").is_none());
+        let diagnostic = parsed.get("diagnostic").unwrap();
+        assert_eq!(
+            diagnostic.get("message").and_then(mrml_json::Value::as_str),
+            Some(message),
+        );
+        assert!(diagnostic.get("span").is_some_and(mrml_json::Value::is_null));
     }
 
     #[test]

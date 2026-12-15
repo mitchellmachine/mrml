@@ -399,9 +399,44 @@ generations and a regular bounded input file. Restore additionally requires
 `--confirm-digest` to exactly match the complete container SHA-256 before the
 session ticket is consumed or any remote state changes. The frontend streams
 the full container, renders a stable receipt, and clears its input buffer after
-success or failure. This is executed against the real lifecycle handler in
+success or failure. The separate `mrml cert backup check-digest --input FILE
+--expected-digest HEX` command compares one bounded regular local file against
+a previously recorded lowercase SHA-256, such as the digest from a trusted
+backup export record. A match exits 0. Invalid input or a mismatch exits
+nonzero with empty standard output. This check compares bytes and needs no
+endpoint or session. Authenticated verification and restore authorization
+remain separate. The hosted lifecycle path is exercised in
 Linux and Windows-target-under-Wine tests. Backup creation/download and the
 long-running durable hosted daemon remain separate and open.
+
+### Check a backup offline
+
+From an MRML workspace, use a synthetic container and its previously recorded
+lowercase SHA-256 to try the two independent local checks.
+
+~~~text
+mrml cert backup check-digest --input synthetic-public-backup.cbk --expected-digest HEX
+mrml cert backup inspect --input synthetic-public-backup.cbk
+~~~
+
+Replace `HEX` with the 64-character digest from the fixture manifest or a
+trusted export record. `check-digest` compares the exact file bytes with that
+digest. `inspect` checks the outer envelope and frame lengths and reports
+the format version, declared policy generation, and declared record count
+as unauthenticated metadata. It leaves record contents, authentication
+tags, and provider-sealed key material opaque. Unsupported versions and
+malformed framing exit nonzero with empty standard output.
+
+For a developer check, use the unchanged synthetic fixture for both
+commands. A substituted expected digest fails the first check even if the
+metadata still reads correctly. Use a test copy with an unsupported
+format version to exercise the second refusal.
+
+Hosted `backup verify` authenticates the container through the durable
+authenticator and an admitted session. A matching digest and readable
+metadata confer no restore permission. Restore separately requires an
+authorized request and a clean transactional target.
+
 RFC 9773 certificate identifiers are derived from the exact AKI keyIdentifier
 and DER serial contents, including a required leading zero, and are carried in
 the verified-chain receipt. RenewalInfo parsing bounds and validates the exact

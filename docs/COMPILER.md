@@ -295,8 +295,8 @@ signature type before comparing the returned parameter.
 ### Collect JSON diagnostics
 
 Use `--inspect-source-json` to collect one JSON record on standard output
-for a single file. Run it separately for each path in a multi-file check.
-It uses the same target, feature options and source limit as `--inspect-source`.
+for a single file. It uses the same target, feature options and source
+limit as `--inspect-source`.
 
 ```text
 mrml-rustc --inspect-source-json example.rs --target-os linux --features
@@ -318,9 +318,39 @@ status 1, and writes this record to standard output:
 
 The record keeps the path from the command line and contains no source
 excerpt. The span uses the same location rules as text output. A missing
-span, line or column is represented by `null`. Argument and file-read
-failures use the ordinary standard-error diagnostic without a JSON
-record. The default `--inspect-source` command keeps its text output.
+span, line or column is represented by `null`.
+
+A file-read failure also exits with status 1 and writes a JSON error record.
+It keeps the requested path, reports the file error on standard error, and
+uses `"span":null` because there is no source location.
+
+```json
+{"diagnostic":{"message":"failed to open file","span":null},"path":"missing.rs","status":"error"}
+```
+
+Argument errors continue to use standard error without a JSON record.
+The default `--inspect-source` command keeps its text output.
+
+### Inspect several files
+
+Use `--inspect-sources-json` for a batch with one target and feature set.
+The required `--` separates feature names from input paths. A bare
+`--features --` selects no features.
+
+```text
+mrml-rustc --inspect-sources-json --target-os linux --features trace -- src/main.rs "src/extra file.rs"
+```
+
+The batch accepts 1 to 64 paths, each 1 to 4096 UTF-8 bytes, with the
+same 1 MiB source limit per file. Standard output contains one JSON record
+per input, one record per line, in argument order. Repeated paths produce
+repeated records. Each record uses the single-file JSON format.
+
+A read or parse failure records that file's diagnostic and inspection
+continues with later paths. The command exits with status 1 if any file
+failed and reports the batch failure on standard error. An invalid batch
+request, including an empty input list, exits with status 1 without
+writing records. An output write failure stops the batch.
 
 ### Check free-function parameter names
 

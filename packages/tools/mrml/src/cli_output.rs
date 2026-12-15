@@ -26,10 +26,14 @@ pub(super) fn print_help() {
     );
     println!("       mrml usb test OVMF_CODE OVMF_VARS QEMU");
     println!("       mrml cert caa <recommend|verify> ...");
-    println!("       mrml cert account-rollover-plan --request FILE");
+    println!("       mrml cert account-rollover-plan --request FILE [--output human|structured]");
+    println!("       mrml cert account-rollover-plan --compare BASELINE CANDIDATE");
+    println!("       mrml cert account-rollover-plan --check-digest FILE --expected-digest HEX");
     println!(
         "       mrml cert status (--snapshot FILE | --endpoint 127.0.0.1:PORT --session-capability FILE --identity HEX) [--output human|structured]"
     );
+    println!("       mrml cert backup check-digest --input FILE --expected-digest HEX");
+    println!("       mrml cert backup inspect --input FILE");
     println!(
         "       mrml cert backup <create --output-file FILE|verify --input FILE> --policy-generation N --transfer-generation N --endpoint 127.0.0.1:PORT --session-capability FILE [--output human|structured]"
     );

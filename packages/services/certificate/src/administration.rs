@@ -174,29 +174,106 @@ fn validate_request(request: AdministrationRequest<'_>) -> Result<(), Administra
 pub struct AccountRolloverPlan {
     request_generation: u64,
     policy_generation: u64,
+    request_sha256: [u8; 32],
+}
+
+impl AccountRolloverPlan {
+    pub fn request_generation(&self) -> u64 {
+        self.request_generation
+    }
+
+    pub fn policy_generation(&self) -> u64 {
+        self.policy_generation
+    }
+
+    /// Checks byte identity against an independently recorded request digest.
+    pub fn matches_request_sha256(&self, expected: &[u8; 32]) -> bool {
+        &self.request_sha256 == expected
+    }
 }
 
 impl core::fmt::Display for AccountRolloverPlan {
     fn fmt(&self, output: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             output,
-            "operation=account-rollover scope=account-only certificate_renewal=out-of-scope request_generation={} policy_generation={}",
+            "operation=account-rollover scope=account-only certificate_renewal=out-of-scope request_generation={} policy_generation={} request_sha256=",
             self.request_generation, self.policy_generation
-        )
+        )?;
+        for byte in self.request_sha256 {
+            write!(output, "{byte:02x}")?;
+        }
+        Ok(())
     }
 }
 
 pub fn inspect_account_rollover_plan(
     input: &[u8],
 ) -> Result<AccountRolloverPlan, AdministrationCodecError> {
+    let request = decode_account_rollover_request(input)?;
+    Ok(AccountRolloverPlan {
+        request_generation: request.request_generation,
+        policy_generation: request.policy_generation,
+        // The decoder accepts the canonical v1 encoding, including header fields.
+        request_sha256: Sha256::digest(input),
+    })
+}
+
+/// Read-only comparison of two validated canonical account rollover requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountRolloverPlanComparison {
+    canonical_bytes_identical: bool,
+    request_generation_changed: bool,
+    policy_generation_changed: bool,
+    owner_authorization_digest_changed: bool,
+    payload_changed: bool,
+}
+
+impl core::fmt::Display for AccountRolloverPlanComparison {
+    fn fmt(&self, output: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            output,
+            "comparison=account-rollover canonical_bytes_identical={} request_generation_changed={} policy_generation_changed={} owner_authorization_digest_changed={} payload_changed={}",
+            self.canonical_bytes_identical,
+            self.request_generation_changed,
+            self.policy_generation_changed,
+            self.owner_authorization_digest_changed,
+            self.payload_changed
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountRolloverPlanComparisonError {
+    Baseline(AdministrationCodecError),
+    Candidate(AdministrationCodecError),
+}
+
+pub fn compare_account_rollover_plans(
+    baseline: &[u8],
+    candidate: &[u8],
+) -> Result<AccountRolloverPlanComparison, AccountRolloverPlanComparisonError> {
+    let before = decode_account_rollover_request(baseline)
+        .map_err(AccountRolloverPlanComparisonError::Baseline)?;
+    let after = decode_account_rollover_request(candidate)
+        .map_err(AccountRolloverPlanComparisonError::Candidate)?;
+    Ok(AccountRolloverPlanComparison {
+        canonical_bytes_identical: baseline == candidate,
+        request_generation_changed: before.request_generation != after.request_generation,
+        policy_generation_changed: before.policy_generation != after.policy_generation,
+        owner_authorization_digest_changed: before.owner_authorization_digest
+            != after.owner_authorization_digest,
+        payload_changed: before.payload != after.payload,
+    })
+}
+
+fn decode_account_rollover_request(
+    input: &[u8],
+) -> Result<AdministrationRequest<'_>, AdministrationCodecError> {
     let request = decode_administration_request(input)?;
     if request.class != AdministrationClass::Account || request.operation != abi::ACCOUNT_ROLLOVER {
         return Err(AdministrationCodecError::InvalidOperation);
     }
-    Ok(AccountRolloverPlan {
-        request_generation: request.request_generation,
-        policy_generation: request.policy_generation,
-    })
+    Ok(request)
 }
 
 pub struct CanonicalAdministrationProvider<P> {
@@ -320,7 +397,10 @@ mod tests {
         let plan = inspect_account_rollover_plan(&encoded[..written]).unwrap();
         assert_eq!(
             std::format!("{plan}"),
-            "operation=account-rollover scope=account-only certificate_renewal=out-of-scope request_generation=11 policy_generation=7"
+            concat!(
+                "operation=account-rollover scope=account-only certificate_renewal=out-of-scope ",
+                "request_generation=11 policy_generation=7 request_sha256=ddaa583ec96861423cb4810e98945f30dfae631adb74da2d27c7b0bf912eec44"
+            )
         );
 
         let renewal = request(
@@ -332,6 +412,129 @@ mod tests {
         assert_eq!(
             inspect_account_rollover_plan(&encoded[..written]),
             Err(AdministrationCodecError::InvalidOperation)
+        );
+    }
+
+    #[test]
+    fn account_rollover_plan_digest_tracks_canonical_request_across_inspections() {
+        let original = request(
+            AdministrationClass::Account,
+            abi::ACCOUNT_ROLLOVER,
+            b"synthetic-account-plan",
+        );
+        let mut first = [0u8; 256];
+        let written = encode_administration_request(original, &mut first).unwrap();
+        let input = &first[..written];
+        let reviewed = inspect_account_rollover_plan(input).unwrap();
+        let expected = Sha256::digest(input);
+        assert!(reviewed.matches_request_sha256(&expected));
+
+        let mut next = [0u8; 256];
+        let decoded = decode_administration_request(input).unwrap();
+        let written = encode_administration_request(decoded, &mut next).unwrap();
+        assert_eq!(input, &next[..written]);
+        assert_eq!(inspect_account_rollover_plan(&next[..written]), Ok(reviewed));
+
+        for changed in [
+            AdministrationRequest {
+                payload: b"synthetic-edited-plan",
+                ..decoded
+            },
+            AdministrationRequest {
+                owner_authorization_digest: [0x5a; 32],
+                ..decoded
+            },
+        ] {
+            let written = encode_administration_request(changed, &mut next).unwrap();
+            let inspected = inspect_account_rollover_plan(&next[..written]).unwrap();
+            assert_eq!(inspected.request_generation, reviewed.request_generation);
+            assert_eq!(inspected.policy_generation, reviewed.policy_generation);
+            assert!(!inspected.matches_request_sha256(&expected));
+        }
+    }
+
+    #[test]
+    fn account_rollover_plan_comparison_reports_only_canonical_differences() {
+        extern crate std;
+
+        let original = request(
+            AdministrationClass::Account,
+            abi::ACCOUNT_ROLLOVER,
+            b"synthetic-baseline",
+        );
+        let mut baseline = [0u8; 256];
+        let written = encode_administration_request(original, &mut baseline).unwrap();
+        let baseline = &baseline[..written];
+        let mut candidate = [0u8; 256];
+        let cases = [
+            (original, [true, false, false, false, false]),
+            (
+                AdministrationRequest {
+                    request_generation: 12,
+                    ..original
+                },
+                [false, true, false, false, false],
+            ),
+            (
+                AdministrationRequest {
+                    policy_generation: 8,
+                    ..original
+                },
+                [false, false, true, false, false],
+            ),
+            (
+                AdministrationRequest {
+                    owner_authorization_digest: [0x5a; 32],
+                    ..original
+                },
+                [false, false, false, true, false],
+            ),
+            (
+                AdministrationRequest {
+                    payload: b"synthetic-edited",
+                    ..original
+                },
+                [false, false, false, false, true],
+            ),
+        ];
+        for (request, expected) in cases {
+            let written = encode_administration_request(request, &mut candidate).unwrap();
+            let compared = compare_account_rollover_plans(baseline, &candidate[..written]).unwrap();
+            assert_eq!(
+                [
+                    compared.canonical_bytes_identical,
+                    compared.request_generation_changed,
+                    compared.policy_generation_changed,
+                    compared.owner_authorization_digest_changed,
+                    compared.payload_changed,
+                ],
+                expected
+            );
+        }
+        let displayed = compare_account_rollover_plans(baseline, baseline).unwrap();
+        assert_eq!(
+            std::format!("{displayed}"),
+            "comparison=account-rollover canonical_bytes_identical=true request_generation_changed=false policy_generation_changed=false owner_authorization_digest_changed=false payload_changed=false"
+        );
+
+        let renewal = request(
+            AdministrationClass::Identity,
+            abi::IDENTITY_RENEW,
+            b"synthetic-renewal",
+        );
+        let written = encode_administration_request(renewal, &mut candidate).unwrap();
+        let renewal = &candidate[..written];
+        assert_eq!(
+            compare_account_rollover_plans(baseline, renewal),
+            Err(AccountRolloverPlanComparisonError::Candidate(
+                AdministrationCodecError::InvalidOperation
+            ))
+        );
+        assert_eq!(
+            compare_account_rollover_plans(renewal, baseline),
+            Err(AccountRolloverPlanComparisonError::Baseline(
+                AdministrationCodecError::InvalidOperation
+            ))
         );
     }
 

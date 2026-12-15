@@ -6,8 +6,12 @@ use mrml_crypto::Sha256;
 
 pub const BACKUP_VERSION: u16 = 1;
 pub const MAX_BACKUP_RECORDS: usize = 64;
-pub const MAX_BACKUP_BYTES: usize =
-    8 + 2 + 8 + 2 + MAX_BACKUP_RECORDS * (4 + MAX_DURABLE_RECORD_BYTES) + 32;
+const BACKUP_HEADER_BYTES: usize = 20;
+const BACKUP_RECORD_LENGTH_BYTES: usize = 4;
+const BACKUP_TAG_BYTES: usize = 32;
+pub const MAX_BACKUP_BYTES: usize = BACKUP_HEADER_BYTES
+    + MAX_BACKUP_RECORDS * (BACKUP_RECORD_LENGTH_BYTES + MAX_DURABLE_RECORD_BYTES)
+    + BACKUP_TAG_BYTES;
 const BACKUP_MAGIC: &[u8; 8] = b"MRMLCBK\0";
 const MANIFEST_BYTES: usize = 8 + 2 + 8 + 2 + MAX_BACKUP_RECORDS * 32;
 
@@ -300,6 +304,34 @@ fn sealed_or_handle_identity(record: &DurableRecord) -> Result<[u8; 32], BackupE
     Ok(identity)
 }
 
+/// Unauthenticated metadata declared by the outer backup container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BackupMetadata {
+    pub format_version: u16,
+    pub declared_policy_generation: u64,
+    pub declared_record_count: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackupMetadataError {
+    Malformed,
+    UnsupportedVersion(u16),
+}
+
+/// Inspects the envelope and frame lengths without decoding record contents.
+/// Use authenticated verification before relying on the declared metadata.
+pub fn inspect_backup_metadata(input: &[u8]) -> Result<BackupMetadata, BackupMetadataError> {
+    let metadata = parse_backup_header(input)?;
+    let mut cursor = BACKUP_HEADER_BYTES;
+    for _ in 0..metadata.declared_record_count {
+        read_backup_frame(input, &mut cursor).map_err(|_| BackupMetadataError::Malformed)?;
+    }
+    if input.len() != cursor + BACKUP_TAG_BYTES {
+        return Err(BackupMetadataError::Malformed);
+    }
+    Ok(metadata)
+}
+
 pub fn verify_backup(
     input: &[u8],
     authenticator: &mut impl DurableAuthenticator,
@@ -353,37 +385,60 @@ pub fn restore_backup(
     }
 }
 
+fn parse_backup_header(input: &[u8]) -> Result<BackupMetadata, BackupMetadataError> {
+    let malformed = BackupMetadataError::Malformed;
+    if input.len() > MAX_BACKUP_BYTES
+        || input.len() < BACKUP_HEADER_BYTES + BACKUP_RECORD_LENGTH_BYTES + BACKUP_TAG_BYTES
+        || input.get(..8) != Some(BACKUP_MAGIC)
+    {
+        return Err(malformed);
+    }
+    let format_version = read_u16(input, 8).map_err(|_| malformed)?;
+    if format_version != BACKUP_VERSION {
+        return Err(BackupMetadataError::UnsupportedVersion(format_version));
+    }
+    let declared_policy_generation = read_u64(input, 10).map_err(|_| malformed)?;
+    let declared_record_count = read_u16(input, 18).map_err(|_| malformed)?;
+    if declared_record_count == 0 || usize::from(declared_record_count) > MAX_BACKUP_RECORDS {
+        return Err(malformed);
+    }
+    Ok(BackupMetadata {
+        format_version,
+        declared_policy_generation,
+        declared_record_count,
+    })
+}
+
+fn read_backup_frame<'a>(input: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], BackupError> {
+    let malformed = BackupError::Malformed;
+    let length = usize::try_from(read_u32(input, *cursor)?).map_err(|_| malformed)?;
+    if length == 0 || length > MAX_DURABLE_RECORD_BYTES {
+        return Err(malformed);
+    }
+    let start = cursor
+        .checked_add(BACKUP_RECORD_LENGTH_BYTES)
+        .ok_or(malformed)?;
+    let end = start.checked_add(length).ok_or(malformed)?;
+    let encoded = input.get(start..end).ok_or(malformed)?;
+    *cursor = end;
+    Ok(encoded)
+}
+
 fn parse_backup(
     input: &[u8],
     authenticator: &mut impl DurableAuthenticator,
     mut visit: impl FnMut(&DurableRecord, usize) -> Result<(), BackupError>,
 ) -> Result<BackupDescriptor, BackupError> {
-    if input.len() > MAX_BACKUP_BYTES || input.len() < 8 + 2 + 8 + 2 + 4 + 32 {
-        return Err(BackupError::Malformed);
-    }
-    if input.get(..8) != Some(BACKUP_MAGIC) || read_u16(input, 8)? != BACKUP_VERSION {
-        return Err(BackupError::Malformed);
-    }
-    let policy_generation = read_u64(input, 10)?;
-    let count = usize::from(read_u16(input, 18)?);
-    if count == 0 || count > MAX_BACKUP_RECORDS {
-        return Err(BackupError::Malformed);
-    }
+    let metadata = parse_backup_header(input).map_err(|_| BackupError::Malformed)?;
+    let count = usize::from(metadata.declared_record_count);
     let mut manifest = [0u8; MANIFEST_BYTES];
     let mut manifest_len = 0usize;
-    write(&mut manifest, &mut manifest_len, &input[..20])?;
-    let mut cursor = 20usize;
+    write(&mut manifest, &mut manifest_len, &input[..BACKUP_HEADER_BYTES])?;
+    let mut cursor = BACKUP_HEADER_BYTES;
     let mut identities =
         [(DurableNamespace::PublicState, DurableObjectId([0; 16])); MAX_BACKUP_RECORDS];
     for index in 0..count {
-        let length =
-            usize::try_from(read_u32(input, cursor)?).map_err(|_| BackupError::Malformed)?;
-        cursor = cursor.checked_add(4).ok_or(BackupError::Malformed)?;
-        if length == 0 || length > MAX_DURABLE_RECORD_BYTES {
-            return Err(BackupError::Malformed);
-        }
-        let end = cursor.checked_add(length).ok_or(BackupError::Malformed)?;
-        let encoded = input.get(cursor..end).ok_or(BackupError::Malformed)?;
+        let encoded = read_backup_frame(input, &mut cursor)?;
         let record = DurableRecord::decode(encoded, authenticator)?;
         if identities[..index]
             .iter()
@@ -394,19 +449,18 @@ fn parse_backup(
         identities[index] = (record.namespace, record.object);
         write(&mut manifest, &mut manifest_len, &Sha256::digest(encoded))?;
         visit(&record, index)?;
-        cursor = end;
     }
-    if input.len() != cursor + 32 {
+    if input.len() != cursor + BACKUP_TAG_BYTES {
         return Err(BackupError::Malformed);
     }
-    let mut tag = [0; 32];
+    let mut tag = [0; BACKUP_TAG_BYTES];
     tag.copy_from_slice(&input[cursor..]);
     if !authenticator.verify(&manifest[..manifest_len], &tag)? {
         return Err(BackupError::AuthenticationFailed);
     }
     Ok(BackupDescriptor {
-        policy_generation,
-        record_count: count as u16,
+        policy_generation: metadata.declared_policy_generation,
+        record_count: metadata.declared_record_count,
         backup_digest: Sha256::digest(input),
     })
 }
@@ -523,6 +577,52 @@ mod tests {
         fn abort(&mut self) {
             self.aborted = true
         }
+    }
+
+    #[test]
+    fn backup_metadata_is_declared_without_authenticating_records() {
+        let mut auth = Auth([9; 32]);
+        let record = DurableRecord::prepare(
+            DurableNamespace::PublicState,
+            DurableRecordKind::Directory,
+            DurableObjectId([1; 16]),
+            0,
+            b"synthetic directory",
+            &mut auth,
+        )
+        .unwrap();
+        let mut bytes = [0; 256];
+        let (written, _) = create_backup(7, &[&record], &mut bytes, &mut auth).unwrap();
+        let declared = BackupMetadata {
+            format_version: BACKUP_VERSION,
+            declared_policy_generation: 7,
+            declared_record_count: 1,
+        };
+        assert_eq!(inspect_backup_metadata(&bytes[..written]), Ok(declared));
+
+        bytes[written - 1] ^= 1;
+        assert_eq!(inspect_backup_metadata(&bytes[..written]), Ok(declared));
+        assert_eq!(
+            verify_backup(&bytes[..written], &mut auth),
+            Err(BackupError::AuthenticationFailed)
+        );
+        assert_eq!(
+            inspect_backup_metadata(&bytes[..written - 1]),
+            Err(BackupMetadataError::Malformed)
+        );
+        assert_eq!(
+            inspect_backup_metadata(&bytes[..written + 1]),
+            Err(BackupMetadataError::Malformed)
+        );
+        bytes[8..10].copy_from_slice(&(BACKUP_VERSION + 1).to_be_bytes());
+        assert_eq!(
+            inspect_backup_metadata(&bytes[..written]),
+            Err(BackupMetadataError::UnsupportedVersion(BACKUP_VERSION + 1))
+        );
+        assert_eq!(
+            verify_backup(&bytes[..written], &mut auth),
+            Err(BackupError::Malformed)
+        );
     }
 
     #[test]

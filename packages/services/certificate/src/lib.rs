@@ -90,15 +90,17 @@ pub use acme_operation_journal::{
     ACME_OPERATION_JOURNAL_BYTES,
 };
 pub use administration::{
-    decode_administration_request, encode_administration_request, AdministrationClass,
-    AdministrationCodecError, AdministrationRequest, CanonicalAdministrationProvider,
-    inspect_account_rollover_plan, AccountRolloverPlan, ADMINISTRATION_HEADER_BYTES,
+    compare_account_rollover_plans, decode_administration_request, encode_administration_request,
+    inspect_account_rollover_plan, AccountRolloverPlan, AccountRolloverPlanComparison,
+    AccountRolloverPlanComparisonError, AdministrationClass, AdministrationCodecError,
+    AdministrationRequest, CanonicalAdministrationProvider, ADMINISTRATION_HEADER_BYTES,
     MAX_ADMINISTRATION_PAYLOAD_BYTES,
 };
 pub use backup::{
-    create_backup, create_recoverable_backup, prepare_sealed_key_record, restore_backup,
-    restore_sealed_key_record, untrusted_backup_container_digest, verify_backup, BackupDescriptor,
-    BackupError, BackupRestoreTarget, SealedKeyProvider, BACKUP_VERSION, MAX_BACKUP_BYTES,
+    create_backup, create_recoverable_backup, inspect_backup_metadata, prepare_sealed_key_record,
+    restore_backup, restore_sealed_key_record, untrusted_backup_container_digest, verify_backup,
+    BackupDescriptor, BackupError, BackupMetadata, BackupMetadataError, BackupRestoreTarget,
+    SealedKeyProvider, BACKUP_VERSION, MAX_BACKUP_BYTES,
     MAX_BACKUP_RECORDS, MAX_SEALED_KEY_BYTES,
 };
 pub use backup_export::{

@@ -325,6 +325,36 @@ fn certificate_status_snapshot_rendering_is_exact_and_secret_free() {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn account_rollover_plan_structured_summary_has_versioned_public_fields() {
+    // Canonical v1 account-rollover request with a synthetic payload and generations 11 and 7.
+    let bytes = decode_fixed_hex::<150>(concat!(
+        "4d524d4c41444d310001010000000004000000000000000b000000000000",
+        "000700000000000000000000000000000000a5a5a5a5a5a5a5a5a5a5a5a5",
+        "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5e3fe149a5f3202846855",
+        "a4f504aa123062439f41c9ff869d743e698d0e9918980000001600000000",
+        "000000000000000073796e7468657469632d6163636f756e742d706c616e",
+    ))
+    .unwrap();
+    let plan = mrml_certificate::inspect_account_rollover_plan(&bytes).unwrap();
+    assert_eq!(
+        render_account_rollover_plan(plan, OutputMode::Structured),
+        concat!(
+            "cert-account-rollover-plan|version=1|operation=account-rollover|scope=account-only",
+            "|certificate_renewal=out-of-scope|request_generation=11|policy_generation=7",
+        )
+    );
+    assert_eq!(
+        render_account_rollover_plan(plan, OutputMode::Human),
+        concat!(
+            "operation=account-rollover scope=account-only certificate_renewal=out-of-scope ",
+            "request_generation=11 policy_generation=7 ",
+            "request_sha256=ddaa583ec96861423cb4810e98945f30dfae631adb74da2d27c7b0bf912eec44",
+        )
+    );
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn certificate_status_human_separates_staged_replacement_generation() {
     let bytes = decode_fixed_hex::<299>(concat!(
         // status wire version 1 and all four record flags.
