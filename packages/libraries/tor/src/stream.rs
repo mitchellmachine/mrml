@@ -293,7 +293,22 @@ pub enum RetirementStatus {
     Failed,
 }
 
-impl<T: CircuitTransport, R> RetiringStream<'_, T, R> {
+impl<'a, T: CircuitTransport, R> RetiringStream<'a, T, R> {
+    /// Discard any held application result and keep the same retirement.
+    /// The returned handle reports only owner-confirmed drain. A pending
+    /// drain still holds the slot, and an already terminal state stays terminal.
+    pub fn discard_result(self) -> RetiringStream<'a, T, ()> {
+        let state = match self.state {
+            RetirementState::Pending(stream, result) => {
+                drop(result);
+                RetirementState::Pending(stream, ())
+            }
+            RetirementState::Delivered => RetirementState::Delivered,
+            RetirementState::Failed => RetirementState::Failed,
+        };
+        RetiringStream { state }
+    }
+
     /// Observe result delivery without advancing drain or taking the result.
     pub fn status(&self) -> RetirementStatus {
         match &self.state {

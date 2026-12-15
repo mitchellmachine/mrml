@@ -183,9 +183,13 @@ For an outbound stream, the caller chooses a typed `Destination`, an
 domain. `ConsumerSlot::connect` requires an owner-supplied `CircuitTransport`
 for that exact request. Drive `poll_open` before using `poll_read` or
 `poll_write`. Drive `poll_retire` to confirmed drain before reusing the slot,
-or use `retire_with` to hold an application result until drain. The application
-supplies its polling schedule, buffers, TLS and retry policy. The transport
-owner supplies admission, clock, entropy, authenticated relay I/O, flow
+or use `retire_with` to hold an application result until drain. If the caller
+withdraws publication after an adapter returns a `RetiringStream`, call
+`discard_result` and keep polling the returned `RetiringStream<_, ()>`. Its
+completion confirms drain only. A new request requires a fresh owner-supplied
+circuit and admission through `ConsumerSlot`. The application supplies its
+polling schedule, buffers, TLS and retry policy. The transport owner supplies
+admission, clock, entropy, authenticated relay I/O, flow
 control, fencing and same-circuit drain. An installed MRML caller still needs
 the exact authenticated Network and Launcher handoff before it can use a
 circuit. [Public library contract](../../packages/libraries/tor/src/lib.rs)

@@ -696,6 +696,94 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn adapter_result_can_be_discarded_without_abandoning_drain() {
+        use crate::RetirementStatus;
+        use core::num::NonZeroU16;
+
+        struct DropMarker<'a>(&'a Cell<bool>);
+        impl Drop for DropMarker<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let request = Connect {
+            destination: Destination::new("offline.example", NonZeroU16::MIN).unwrap(),
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 5,
+        };
+        let slot = ConsumerSlot::new(request.destination, request.isolation);
+        let now = Cell::new(1);
+        let mailbox = Cell::new(None);
+        let fences = Cell::new(0);
+        let drains = Cell::new(0);
+        let drain_error = Cell::new(false);
+        let exchange = |request, bytes: &[u8; 4]| {
+            let mut stream = slot
+                .connect(request, |request| {
+                    Ok(FixtureOwner {
+                        owner_scope: None,
+                        request,
+                        now: &now,
+                        connected: false,
+                        fenced: false,
+                        reply: Reply::Echo(&mailbox),
+                        fence_calls: &fences,
+                        drain_error: &drain_error,
+                        drain_calls: &drains,
+                    })
+                })
+                .unwrap();
+            assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+            assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+            assert_eq!(stream.poll_write(bytes), Ok(Poll::Ready(bytes.len())));
+            let mut response = [0; 4];
+            assert_eq!(
+                stream.poll_read(&mut response),
+                Ok(Poll::Ready(bytes.len()))
+            );
+            (stream, response)
+        };
+        let (first, response) = exchange(request, b"old!");
+        assert_eq!(response, *b"old!");
+        let dropped = Cell::new(false);
+        let pending = first.retire_with((response, DropMarker(&dropped)));
+        let mut pending = pending.discard_result();
+        assert!(dropped.get());
+        assert_eq!(pending.status(), RetirementStatus::Pending);
+        assert_eq!((fences.get(), drains.get()), (1, 0));
+        assert_eq!(pending.poll_complete(), Ok(Poll::Pending));
+
+        let next_request = Connect {
+            deadline: 8,
+            ..request
+        };
+        let refuse_allocation = |_| -> Result<FixtureOwner<'_>, Error> {
+            panic!("withdrawal did not release the old reservation")
+        };
+        assert!(matches!(
+            slot.connect(next_request, refuse_allocation),
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(pending.poll_complete(), Ok(Poll::Ready(())));
+        assert_eq!(pending.status(), RetirementStatus::Delivered);
+        assert_eq!((fences.get(), drains.get()), (1, 2));
+
+        drains.set(0);
+        let (second, response) = exchange(next_request, b"new!");
+        let mut next = second.retire_with(response);
+        assert_eq!(pending.poll_complete(), Err(Error::Cancelled));
+        assert_eq!(drains.get(), 0);
+        assert_eq!(next.poll_complete(), Ok(Poll::Pending));
+        assert_eq!(next.poll_complete(), Ok(Poll::Ready(*b"new!")));
+
+        let mut completed = next.discard_result();
+        assert_eq!(completed.status(), RetirementStatus::Delivered);
+        assert_eq!(completed.poll_complete(), Err(Error::Cancelled));
+        assert_eq!((fences.get(), drains.get()), (2, 2));
+    }
+
+    #[test]
     fn failed_or_abandoned_retirement_discards_the_application_result() {
         use crate::RetirementStatus;
         use core::num::{NonZeroU16, NonZeroU64};
