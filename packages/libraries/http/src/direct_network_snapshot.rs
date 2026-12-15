@@ -387,6 +387,9 @@ mod tests {
 
     use super::*;
     use crate::dns::DoqResolver;
+    use crate::happy_eyeballs::address_row_mapping::{
+        AddressLifetimes, AddressRowState, Ipv6AddressRow, LinuxIpv6AddressFlags, OwnerAddressRead,
+    };
 
     const ENDPOINT: SocketAddr =
         SocketAddr::V4(core::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8443));
@@ -515,15 +518,30 @@ mod tests {
         owner.source = Some(selected);
         let snapshot = DirectNetworkSnapshot::capture(&mut owner).unwrap();
         let unknown = Ok(Some(selected.with_deprecation(SourceDeprecation::Unknown)));
-        let matched = SourceDeprecationObservation {
+        let matched = OwnerAddressRead {
             generation: 1,
             endpoint,
             transport: DirectTransport::Quic,
             source: selected.identity().unwrap(),
-            deprecation: SourceDeprecation::Deprecated,
-            observed_at: Instant::now(),
-            valid_for: Duration::from_millis(20),
-        };
+            sampled_at: Instant::now(),
+            owner_freshness: Duration::from_millis(20),
+        }
+        .deprecation_observation(Ipv6AddressRow {
+            generation: 1,
+            address: "2001:db8::1".parse().unwrap(),
+            prefix_len: 64,
+            owner_interface: interface,
+            state: AddressRowState::Linux(LinuxIpv6AddressFlags {
+                deprecated: true,
+                ..LinuxIpv6AddressFlags::default()
+            }),
+            lifetimes: Some(AddressLifetimes {
+                preferred_seconds: 0,
+                valid_seconds: 2,
+            }),
+        })
+        .unwrap();
+        assert_eq!(matched.valid_for, Duration::from_millis(20));
         let read = |age| {
             snapshot
                 .route

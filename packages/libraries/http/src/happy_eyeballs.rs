@@ -7,6 +7,8 @@ use crate::direct_socket::SocketRoute;
 pub use crate::address_selection::{
     PathTransport, SelectedSource, SelectedSourceIdentity, SourceDeprecation,
 };
+#[path = "address_row_mapping.rs"]
+pub mod address_row_mapping;
 #[path = "direct_network_snapshot.rs"]
 mod direct_network_snapshot;
 pub use direct_network_snapshot::{
