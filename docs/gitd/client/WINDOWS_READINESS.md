@@ -438,6 +438,15 @@ to separate and terminate fields with NUL and emit literal supported path bytes.
 This form requires the explicit 100% threshold. Merge commits, similarity-based
 thresholds, and ambiguous rename matches are unsupported.
 
+To compare two committed snapshots, use
+`mrml-git diff --name-status --no-renames FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID`.
+Both IDs must use the repository's full object format. Results are ordered by
+checkout-relative path, with additions, deletions and modifications relative
+to the first snapshot. Put `-z` before the IDs for NUL-framed output. This
+compares the two selected trees directly and ignores the index and working
+files. Revision expressions, path selectors, implicit merge-base comparisons
+and rename detection are outside this profile.
+
 ## Exporting a local ref inventory
 
 The offline fetch fixture consumes the fixed inventory form

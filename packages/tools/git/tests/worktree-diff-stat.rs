@@ -44,7 +44,10 @@ fn checked(result: Output) -> Vec<u8> {
     result.stdout
 }
 
-fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str, name_status: bool) {
+fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
+    let compare_commits = mode == "--diff-two-commit-status";
+    let name_status = mode == "--show-exact-name-status";
+    let include_deletion = name_status || compare_commits;
     let scope = root.join(format);
     let primary = scope.join("a");
     let linked = scope.join("b");
@@ -72,7 +75,7 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     for path in ["nested/edit.txt", "old name.txt", "stay.txt"] {
         fs::write(primary.join(path), b"base\n").unwrap();
     }
-    if name_status {
+    if include_deletion {
         fs::write(primary.join("b drop.txt"), b"delete only\n").unwrap();
     }
     git(&["add", "--", "."]);
@@ -80,7 +83,7 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     let initial = id(&["-c", "commit.gpgSign=false", "commit-tree", &initial_tree, "-m", "Root"]);
     git(&["update-ref", "refs/heads/main", &initial]);
     git(&["mv", "--", "old name.txt", "z new.txt"]);
-    if name_status {
+    if include_deletion {
         git(&["rm", "--", "b drop.txt"]);
     }
     fs::write(primary.join("nested/edit.txt"), b"edited\n").unwrap();
@@ -108,6 +111,34 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     ];
     let snapshot = || files.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
     let before = snapshot();
+    if compare_commits {
+        let nested = linked.join("nested");
+        let prefix = ["diff", "--name-status", "--no-renames"];
+        for (cwd, from, to, nul, expected) in [
+            (&primary, &initial, &unchanged, false,
+                "D\tb drop.txt\nA\t\"caf\\303\\251.txt\"\nM\tnested/edit.txt\nD\told name.txt\nA\tz new.txt\n"),
+            (&nested, &unchanged, &initial, true,
+                "A\0b drop.txt\0D\0café.txt\0M\0nested/edit.txt\0A\0old name.txt\0D\0z new.txt\0"),
+            (&nested, &child, &unchanged, true, ""),
+        ] {
+            let mut args = prefix.to_vec();
+            if nul {
+                args.push("-z");
+            }
+            args.extend([from.as_str(), to.as_str()]);
+            for exe in [stock, native] {
+                let result = invoke(exe, cwd, &args);
+                assert!(result.status.success() && result.stderr.is_empty(), "{format}: {result:?}");
+                assert_eq!(result.stdout, expected.as_bytes(), "{format}: {exe:?} {args:?}");
+                assert_eq!(snapshot(), before, "{format}: comparison changed fixture state");
+            }
+        }
+        let refused = invoke(native, &linked, &["diff", "--name-status", "--no-renames", "HEAD", &child]);
+        assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {refused:?}");
+        assert_eq!(snapshot(), before, "{format}: refused comparison changed fixture state");
+        println!("{format}: three two-commit name-status comparisons and one exact-ID refusal passed");
+        return;
+    }
     let (prefix, cases) = if name_status {
         (["show", "--name-status", "--format=", "--find-renames=100%"], [
             (&primary, &initial, false, "A\tb drop.txt\nA\tnested/edit.txt\nA\told name.txt\nA\tstay.txt\n"),
@@ -5262,13 +5293,13 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && (mode == "--show-changed-names" || mode == "--show-exact-name-status")
+        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status")) = mode.to_str()
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            show_changed_names_fixture(stock, native, root, format, mode == "--show-exact-name-status");
+            show_changed_names_fixture(stock, native, root, format, mode);
         }
         return;
     }

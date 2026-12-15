@@ -572,6 +572,7 @@ fn help() {
         "[-C PATH] diff --cached --raw --no-abbrev {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-status {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
+        "[-C PATH] diff --name-status --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID",
         "[-C PATH] diff --cached --shortstat {--no-renames|--find-renames=100%} [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --no-renames [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --find-renames=100% [-- PATH...]",
@@ -2820,6 +2821,24 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }.map_err(|error| anyhow!("staged summary refused: {}", error))?;
             if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
                 return Err(anyhow!("incomplete staged summary output"));
+            }
+            Ok(())
+        }
+        "diff" if matches!(tail, [view, renames, operands @ ..]
+            if view == "--name-status" && renames == "--no-renames" && match operands {
+                [from, to] => !from.starts_with('-') && !to.starts_with('-'),
+                [nul, from, to] if nul == "-z" => !from.starts_with('-') && !to.starts_with('-'),
+                _ => false,
+            }) =>
+        {
+            let nul = tail.len() == 5;
+            let from = &tail[tail.len() - 2];
+            let to = &tail[tail.len() - 1];
+            check_worktree_query_environment()?;
+            let output = Repository::compare_commit_name_status_at(repository.unwrap_or("."), from, to, nul)
+                .map_err(|error| anyhow!("commit comparison refused: {}", error))?;
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete commit name-status comparison"));
             }
             Ok(())
         }

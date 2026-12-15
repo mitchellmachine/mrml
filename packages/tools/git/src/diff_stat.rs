@@ -225,6 +225,12 @@ impl ListingSelection<'_> {
     }
 }
 
+enum CommitFileListing<'a> {
+    Names,
+    ExactRenameStatus,
+    CompareStatus { from: &'a str },
+}
+
 type ComparedEntries<'a> = (Option<&'a IndexEntry>, Option<&'a IndexEntry>);
 
 fn ordered_entry_pairs<'a>(
@@ -881,18 +887,25 @@ impl Repository {
     }
     /// List changed regular-file paths for one exact root or single-parent commit.
     pub fn commit_changed_names_at(start: &str, revision: &str, nul: bool) -> Result<Text, RepositoryError> {
-        Self::commit_changed_files_at(start, revision, nul, false)
+        Self::commit_changed_files_at(start, revision, nul, CommitFileListing::Names)
     }
 
     /// List changed regular-file statuses with bounded exact-content rename detection.
     pub fn commit_changed_name_status_at(
         start: &str, revision: &str, nul: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::commit_changed_files_at(start, revision, nul, true)
+        Self::commit_changed_files_at(start, revision, nul, CommitFileListing::ExactRenameStatus)
+    }
+
+    /// Compare regular-file statuses between two explicitly selected commits.
+    pub fn compare_commit_name_status_at(
+        start: &str, from: &str, to: &str, nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::commit_changed_files_at(start, to, nul, CommitFileListing::CompareStatus { from })
     }
 
     fn commit_changed_files_at(
-        start: &str, revision: &str, nul: bool, name_status: bool,
+        start: &str, revision: &str, nul: bool, listing: CommitFileListing<'_>,
     ) -> Result<Text, RepositoryError> {
         for name in [
             "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
@@ -928,10 +941,17 @@ impl Repository {
         repo.prepare_exact_graph(MAX_READ_BYTES)?;
 
         let commit = repo.read_commit(id)?;
-        let parent_tree = match &commit.parents[..] {
-            [] => None,
-            [parent] => Some(repo.read_commit(*parent)?.tree),
-            _ => return Err(RepositoryError::UnsupportedLayout),
+        let before_tree = match &listing {
+            CommitFileListing::CompareStatus { from } => {
+                let from = ObjectId::parse_for(repo.object_format, from)
+                    .ok_or(RepositoryError::InvalidReference)?;
+                Some(repo.read_commit(from)?.tree)
+            }
+            _ => match &commit.parents[..] {
+                [] => None,
+                [parent] => Some(repo.read_commit(*parent)?.tree),
+                _ => return Err(RepositoryError::UnsupportedLayout),
+            },
         };
         let mut read_budget = MAX_READ_BYTES;
         let mut tree_budget = MAX_INDEX_ENTRIES;
@@ -943,7 +963,7 @@ impl Repository {
             entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
             Ok(entries)
         };
-        let before = load_tree(parent_tree)?;
+        let before = load_tree(before_tree)?;
         let after = load_tree(Some(commit.tree))?;
         let mut changes = Vector::new();
         for (old, new) in ordered_entry_pairs(&before, &after) {
@@ -955,7 +975,7 @@ impl Repository {
             }
             changes.push((old, new));
         }
-        if name_status && parent_tree.is_some() {
+        if matches!(listing, CommitFileListing::ExactRenameStatus) && before_tree.is_some() {
             pair_exact_renames(&mut changes)?;
         }
         let mut output = Text::new();
@@ -969,7 +989,7 @@ impl Repository {
             {
                 repo.read_diff_blob(new, &mut read_budget)?;
             }
-            if name_status {
+            if !matches!(listing, CommitFileListing::Names) {
                 append_name_status(&mut output, (old, new), &entry.path, nul, quote_high)?;
             } else {
                 append_listed_path(&mut output, &entry.path, nul, quote_high)?;
