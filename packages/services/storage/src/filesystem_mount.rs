@@ -1,9 +1,75 @@
 use crate::{
-    BlockService, BlockServiceBackend, BlockServiceError, BlockSessionHandle, StoragePrincipal,
+    BlockService, BlockServiceBackend, BlockServiceError, BlockSessionHandle,
+    SessionVolumeOpenError, SessionVolumeOpenScratch, SessionVolumeOwner, SessionVolumeReadError,
+    StoragePrincipal,
 };
 use mrml_interface_storage_filesystem_v3::OpaqueHandle;
 
 pub const FILESYSTEM_BOOT_SECTOR_BYTES: usize = 512;
+
+/// Storage's local filesystem bootstrap from the original admitted block
+/// session. The validated volume owner stays in this value until it is
+/// explicitly returned; no provider handle or mounted-file grant is issued.
+pub struct SessionBackedFilesystemBootstrap<
+    'a,
+    B: BlockServiceBackend,
+    const DEVICES: usize,
+    const SESSIONS: usize,
+    const EXTENTS: usize,
+    const OBJECTS: usize,
+> {
+    volume: SessionVolumeOwner<'a, B, DEVICES, SESSIONS, EXTENTS, OBJECTS>,
+}
+
+impl<
+    'a,
+    B: BlockServiceBackend,
+    const DEVICES: usize,
+    const SESSIONS: usize,
+    const EXTENTS: usize,
+    const OBJECTS: usize,
+> SessionBackedFilesystemBootstrap<'a, B, DEVICES, SESSIONS, EXTENTS, OBJECTS>
+{
+    pub fn open<const ALLOCATIONS: usize, const DIRECTORIES: usize>(
+        service: &'a BlockService<DEVICES, SESSIONS>,
+        backend: &'a mut B,
+        session: BlockSessionHandle,
+        principal: StoragePrincipal,
+        scratch: SessionVolumeOpenScratch<'_>,
+    ) -> Result<Self, SessionVolumeOpenError<B::Error>> {
+        Ok(Self {
+            volume: SessionVolumeOwner::open::<ALLOCATIONS, DIRECTORIES>(
+                service, backend, session, principal, scratch,
+            )?,
+        })
+    }
+
+    /// Reads the filesystem bootstrap sector from the same retained owner.
+    /// The caller's scratch is cleared on every outcome.
+    pub fn read_boot_sector(
+        &mut self,
+        scratch: &mut [u8],
+        output: &mut [u8; FILESYSTEM_BOOT_SECTOR_BYTES],
+    ) -> Result<(), SessionVolumeReadError<B::Error>> {
+        output.fill(0);
+        if scratch.len() < FILESYSTEM_BOOT_SECTOR_BYTES {
+            scratch.fill(0);
+            return Err(SessionVolumeReadError::InvalidScratch);
+        }
+        self.volume.read_header_block(scratch)?;
+        output.copy_from_slice(&scratch[..FILESYSTEM_BOOT_SECTOR_BYTES]);
+        scratch.fill(0);
+        Ok(())
+    }
+
+    /// Ends the local bootstrap while preserving the original volume owner.
+    /// The caller still owns withdrawal of the admitted block session.
+    pub fn into_volume_owner(
+        self,
+    ) -> SessionVolumeOwner<'a, B, DEVICES, SESSIONS, EXTENTS, OBJECTS> {
+        self.volume
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilesystemBootSectorError<E> {

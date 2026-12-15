@@ -6,8 +6,8 @@
 use crate::{
     BlockService, BlockServiceBackend, BlockServiceError, BlockSessionHandle, BlockVolume,
     BlockVolumeError, MetadataError, RecoveredReachableState, RecoveredSuperblock, RecoveryError,
-    SUPERBLOCK_BYTES, ServicedBlockDevice, StoragePrincipal, VOLUME_HEADER_BYTES, VolumeHeader,
-    recover_reachable_state,
+    SUPERBLOCK_BYTES, ServicedBlockDevice, StorageBlockDevice, StoragePrincipal,
+    VOLUME_HEADER_BYTES, VolumeHeader, recover_reachable_state,
 };
 
 pub struct SessionVolumeOpenScratch<'a> {
@@ -26,6 +26,13 @@ pub enum SessionVolumeOpenError<E> {
     Geometry,
     Volume(BlockVolumeError<BlockServiceError<E>>),
     Recovery(RecoveryError<BlockVolumeError<BlockServiceError<E>>>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionVolumeReadError<E> {
+    InvalidScratch,
+    Read(BlockServiceError<E>),
+    HeaderChanged,
 }
 
 /// The selected root and original session-backed device stay in one
@@ -133,5 +140,27 @@ impl<
             self.recovered.selected(),
             self.recovered.file_count(),
         ))
+    }
+
+    /// Reads block zero through the retained original device. A changed
+    /// header refuses the filesystem bootstrap view and clears the buffer.
+    pub fn read_header_block(
+        &mut self,
+        output: &mut [u8],
+    ) -> Result<(), SessionVolumeReadError<B::Error>> {
+        if output.len() != self.header.block_size() as usize {
+            output.fill(0);
+            return Err(SessionVolumeReadError::InvalidScratch);
+        }
+        output.fill(0);
+        if let Err(error) = self.device.read_blocks(0, output) {
+            output.fill(0);
+            return Err(SessionVolumeReadError::Read(error));
+        }
+        if VolumeHeader::decode(&output[..VOLUME_HEADER_BYTES]) != Ok(self.header) {
+            output.fill(0);
+            return Err(SessionVolumeReadError::HeaderChanged);
+        }
+        Ok(())
     }
 }

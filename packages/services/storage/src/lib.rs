@@ -131,6 +131,7 @@ pub use file::{
 };
 pub use filesystem_mount::{
     FILESYSTEM_BOOT_SECTOR_BYTES, FilesystemBootSectorError, FilesystemBootSectorReader,
+    SessionBackedFilesystemBootstrap,
 };
 pub use filesystem_open::{
     ApplicationFileProtocol, ApplicationFileRead, ApplicationFileReadError, ApplicationFileRecipient,
@@ -214,7 +215,9 @@ pub use recovery_journal::{
     AuthenticatedRecoveryJournal, RECOVERY_JOURNAL_SLOT_BYTES, RecoveryJournalBackend,
     RecoveryJournalError,
 };
-pub use session_volume_open::{SessionVolumeOpenError, SessionVolumeOpenScratch, SessionVolumeOwner};
+pub use session_volume_open::{
+    SessionVolumeOpenError, SessionVolumeOpenScratch, SessionVolumeOwner, SessionVolumeReadError,
+};
 pub use release_journal::{
     AuthenticatedReleaseStateJournal, RELEASE_STATE_JOURNAL_SLOT_BYTES, ReleaseStateJournalBackend,
     ReleaseStateJournalError, encode_release_genesis_slot,

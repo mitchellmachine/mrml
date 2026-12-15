@@ -2661,10 +2661,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn storage_open_retains_one_live_session_through_reachable_root_selection() {
+    fn filesystem_bootstrap_retains_the_original_session_through_local_retirement() {
         use mrml_storage::{
-            BlockRights, BlockServiceError, SessionVolumeOpenError, SessionVolumeOpenScratch,
-            SessionVolumeOwner,
+            BlockRights, BlockServiceError, SessionBackedFilesystemBootstrap,
+            SessionVolumeOpenError, SessionVolumeOpenScratch, FILESYSTEM_BOOT_SECTOR_BYTES,
         };
 
         let data = [0x42; BLOCK_BYTES];
@@ -2683,7 +2683,7 @@ pub(crate) mod tests {
             secondary: &mut secondary,
             metadata: &mut metadata,
         };
-        let opened = SessionVolumeOwner::<_, 1, 1, 1, 7>::open::<24, 6>(
+        let mut bootstrap = SessionBackedFilesystemBootstrap::<_, 1, 1, 1, 7>::open::<24, 6>(
             &service,
             &mut backend,
             session,
@@ -2691,6 +2691,16 @@ pub(crate) mod tests {
             scratch,
         )
         .unwrap();
+        let mut boot_block = [0xa5; BLOCK_BYTES];
+        let mut boot_sector = [0xa5; FILESYSTEM_BOOT_SECTOR_BYTES];
+        bootstrap
+            .read_boot_sector(&mut boot_block, &mut boot_sector)
+            .unwrap();
+        let mut encoded_header = [0; mrml_storage::VOLUME_HEADER_BYTES];
+        header().encode(&mut encoded_header);
+        assert_eq!(&boot_sector[..encoded_header.len()], &encoded_header);
+        assert_eq!(boot_block, [0; BLOCK_BYTES]);
+        let opened = bootstrap.into_volume_owner();
         let (observed_header, selected, file_count) = opened.status().unwrap();
         assert_eq!(observed_header, header());
         assert_eq!(selected.block(), header().primary_superblock());
@@ -2706,7 +2716,7 @@ pub(crate) mod tests {
             metadata: &mut metadata,
         };
         assert!(matches!(
-            SessionVolumeOwner::<_, 1, 1, 1, 7>::open::<24, 6>(
+            SessionBackedFilesystemBootstrap::<_, 1, 1, 1, 7>::open::<24, 6>(
                 &service,
                 &mut backend,
                 session,
@@ -2723,7 +2733,7 @@ pub(crate) mod tests {
             metadata: &mut metadata,
         };
         assert!(matches!(
-            SessionVolumeOwner::<_, 1, 1, 1, 7>::open::<24, 6>(
+            SessionBackedFilesystemBootstrap::<_, 1, 1, 1, 7>::open::<24, 6>(
                 &service,
                 &mut backend,
                 session,
