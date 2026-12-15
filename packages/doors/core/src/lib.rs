@@ -7,6 +7,7 @@ use command_line::{CommandLineError, ConsoleCommandLine};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod command_line;
+pub mod current_directory;
 pub mod hosted;
 pub mod x64;
 
@@ -201,6 +202,9 @@ impl<'a> ConsoleFixture<'a> {
             .map_or(Ok(()), |_| Err(FixtureError::Exited))
     }
 }
+
+pub mod hosted_startup;
+pub mod startup_session;
 
 #[cfg(test)]
 mod tests;

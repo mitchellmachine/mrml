@@ -37,6 +37,50 @@ byte windows. The ordinary `PeImage` loader still refuses imports. The
 data-only inspection and hosted replay establish neither installed PE
 admission nor execution through a guest ABI entry stub.
 
+## Hosted process startup environment
+
+The [hosted startup module](../packages/doors/core/src/hosted_startup.rs)
+borrows a complete UTF-16 environment block supplied by its caller.
+Entries use `name=value`, separated by NUL code units, and the block
+ends with two NUL code units. The fixture accepts at most 4,096 code
+units, including those terminators. An empty block is two NUL code
+units. For this profile, names use ASCII letters, digits, and
+underscores, in strictly increasing case-insensitive ordinal order.
+Duplicate names, drive-current-directory entries such as `=C:`,
+non-ASCII names, and invalid UTF-16 values are refused. Values preserve
+their exact units and may include an equal sign. Lookup distinguishes
+an empty value from a missing variable.
+[CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw) ·
+[Changing Environment Variables](https://learn.microsoft.com/en-us/windows/win32/procthread/changing-environment-variables)
+
+Run the [hosted startup developer program](../packages/doors/core/fixtures/hosted_startup_environment.rs)
+against the pinned Core library for the current host. Build
+`mrml build org.mrml.library.windows-compat --target windows --release`
+on Windows or choose `--target linux` on Debian. Set `ARTIFACTS` to
+`target/mrml-native/<host>/release`. Use the pinned Rust toolchain and
+`TARGET` of `x86_64-pc-windows-gnullvm` or `x86_64-unknown-linux-gnu`.
+Set `LINKER` to the bundled Windows Clang linker or `/usr/bin/cc` on
+Debian. On Windows give `DEMO` an `.exe` suffix.
+
+~~~text
+RUSTC --edition 2024 --target TARGET -D warnings -C panic=abort -C linker=LINKER -L dependency=ARTIFACTS --extern mrml_windows_compat=ARTIFACTS/libmrml_windows_compat.rlib packages/doors/core/fixtures/hosted_startup_environment.rs -o DEMO
+DEMO
+~~~
+
+The program uses the fixture's existing quoted argument parsing and
+stdout grant. Its host process exits successfully and prints the
+separately modeled 32-bit exit value.
+
+~~~text
+Olá 🌍, Ada Lovelace!
+environment: EMPTY present, MISSING absent
+modeled exit: 0x80000025
+~~~
+
+The module models explicit startup data only. Environment inheritance,
+Windows environment API dispatch, guest startup backing, and native
+launch and retirement remain outside this fixture.
+
 ## Replay and evidence
 
 From the checkout on Windows after selecting standalone Oracle 6
@@ -114,6 +158,45 @@ The program exercises caller-owned buffers and typed fixture results.
 Live standard-handle delivery, native rendering, and authenticated
 termination still require their respective owners.
 
+The opt-in `HostedConsole::write_prefix_with_status` reports the accepted
+byte prefix as a DWORD. A short count or zero progress is successful
+in this hosted profile. A foreign output token reports
+`ERROR_INVALID_HANDLE` (6) and accepts no bytes. Other fixture
+refusals remain typed fixture errors. Status is returned to the
+caller without setting guest or host last-error state, and the
+modeled exit DWORD is observed separately.
+[WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile) ·
+[System error codes](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-)
+
+## Closing a hosted output token
+
+`HostedConsole::close_output` closes one explicitly granted stdout or
+stderr token during a running session. Reads of the accepted prefix
+through `stdout` or `stderr` still see the captured bytes. The sibling
+output remains writable, including when a caller closes an empty
+grant. The closed token returns `InvalidHandle` on another close or
+write. A foreign token receives the same refusal and changes neither
+buffer. Hosted lookup for the closed stream returns
+`ConsoleNotGranted`. After exit, stream operations retain the existing
+`Exited` refusal.
+[CloseHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-closehandle)
+
+Use the pinned recipe in [Hosted stdout progress](#hosted-stdout-progress)
+with the [output lifetime developer program](../packages/doors/core/fixtures/hosted_output_close.rs)
+as its source. The program closes stdout in one session and stderr in
+another. It captures the sibling writes and checks both caller buffers
+after the fixture releases them.
+
+~~~text
+first stdout closed: left; stderr continued: warn
+second stderr closed: right; stdout continued: ok
+modeled exits: 0x00000006, 0xdeadbeef; owner buffers unchanged after drop
+~~~
+
+Hosted output closure leaves modeled exit to its existing owner and
+does not close an OS handle, grant guest numeric stdin or stderr, or
+supply installed retirement evidence.
+
 ## Explicit hosted stderr grant
 
 [HostedConsole](../packages/doors/core/src/hosted.rs) accepts separate
@@ -145,6 +228,37 @@ The separate stderr token is for caller-owned memory in this hosted
 wrapper. Guest-local `GetStdHandle` still resolves only stdout. The
 [modeled stderr collector](WINE_APPLICATION_RESULT.md#hosted-stderr-reference)
 has a separate owner contract for lifecycle and result sequencing.
+
+## Closing a hosted stdin token
+
+The hosted console's `close_stdin` ends the grant selected by the
+session's current typed stdin token. It discards unread bytes. An open
+token can continue reporting EOF without consuming anything. Once
+closed, the old token returns `InvalidHandle` on a read or another
+close, including a read with an empty destination. Looking up a token
+then reports `ConsoleNotGranted`. A foreign token has no effect, and a
+session that has exited retains its existing `Exited` refusal.
+[CloseHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-closehandle)
+
+Closing a hosted input leaves the granted stdout and stderr buffers,
+the other sessions, and the modeled process lifetime intact. The
+numeric guest stdin and stderr selectors remain unsupported. This
+operation is local to a hosted token and performs no OS handle close,
+guest call, or ownership transfer.
+
+Use the pinned recipe in [Hosted stdout progress](#hosted-stdout-progress)
+with the [input lifetime developer program](../packages/doors/core/fixtures/hosted_stdin_close.rs)
+as its source. The first session closes input after two EOF reads. The
+second session closes with one unread byte, and both sessions continue
+writing to their own stdout and stderr.
+
+~~~text
+first stdin: ab, EOF twice, closed; stdout: ab; stderr: L
+second stdin: xy, closed before z; stdout: xy; stderr: R
+modeled exits: 0x80000103, 0xdeadbeef
+~~~
+
+The developer program exits successfully and reports the modeled DWORDs.
 
 ## Explicit hosted stdin grant
 
@@ -189,6 +303,170 @@ The example uses caller-owned slices and modeled exit values.
 Installed stream delivery, launch, and authentic exit and retirement
 evidence remain owner responsibilities.
 
+
+## Hosted startup current directory
+
+The [current-directory value](../packages/doors/core/src/current_directory.rs)
+borrows an explicit, NUL-terminated UTF-16 startup path supplied by the
+caller. The fixture accepts ordinary, fully qualified drive paths such
+as Q:\Atelier\Café, including drive roots. Its 260-unit limit includes
+the terminator. It refuses UNC and device paths, drive-relative paths,
+forward slashes, empty components, dot components, trailing spaces or
+periods, and malformed UTF-16. Only a drive root may end in a backslash.
+It preserves the supplied spelling and does not resolve paths, inspect
+the filesystem, inherit the host directory, or issue a file grant.
+[CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+
+The hosted readout follows the wide GetCurrentDirectory count
+convention. A successful copy writes the NUL and reports the number
+of preceding UTF-16 units. A short destination yields the required
+capacity including the NUL and stays untouched under this fixture's
+contract. There is no guest API dispatch or directory mutation.
+[GetCurrentDirectory](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getcurrentdirectory)
+
+Run the [hosted directory developer program](../packages/doors/core/fixtures/hosted_current_directory.rs)
+using the pinned Core build and link recipe in
+[Hosted stdout progress](#hosted-stdout-progress), substituting the
+directory program's source path. The program supplies an empty
+argument and a Unicode argument to the existing argument parser,
+checks the directory's exact readout, and writes this text using the
+existing in-memory stdout grant.
+
+~~~text
+directory: Q:\Atelier\Café
+argv[1]: <empty>
+argv[2]: 雪 🌿
+modeled exit: 0x80000025
+~~~
+
+The developer process exits successfully. Its printed DWORD is the
+fixture's modeled exit. Installed startup backing and authenticated
+launch, terminal output, and retirement remain owner work.
+
+## Joined hosted startup workflow
+
+The [joined startup program](../packages/doors/core/fixtures/hosted_process_startup.rs)
+uses the existing quoted command-line parser, the explicit environment
+block, and the current-directory readout in one in-memory workflow.
+The caller supplies all three UTF-16 inputs. The program verifies a
+present empty environment value, an absent name, a case-insensitive
+lookup with a Unicode value, and an empty argument followed by a
+Unicode argument. It queries the directory's capacity, checks that
+a short destination is untouched, and reads the exact capacity
+including its terminator.
+
+Use the pinned Core build and link recipe in
+[Hosted stdout progress](#hosted-stdout-progress) with
+`packages/doors/core/fixtures/hosted_process_startup.rs` as the program
+source. The ordinary host program exits successfully and prints the
+fixture's modeled DWORD separately.
+
+~~~text
+directory: Q:\Atelier\Café (16 units including NUL)
+argv[1]: <empty>
+Olá 🌍, 雪 🌿!
+modeled exit: 0x80000025
+~~~
+
+The Windows guest-facing fixture's numeric stdin and stderr selectors
+still refuse those requests. The hosted stream grants remain separate,
+as do startup metadata and stdout ownership. Installed argument,
+environment, and directory backing, guest execution, authenticated
+terminal output, and retirement evidence remain unverified.
+
+## Independent hosted startup sessions
+
+The [hosted startup session](../packages/doors/core/src/startup_session.rs)
+validates the explicit UTF-16 command line, environment, and directory
+before returning a session. Its process fixture owns the parsed
+arguments, and the session copies the environment and directory into
+bounded internal storage. The caller may reuse those source buffers
+as soon as startup succeeds. The session borrows only its explicitly
+supplied stdout buffer. A session started without stdout has no stdout
+grant, regardless of the startup values it receives. The model never
+fills omitted data from the host.
+[CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)
+
+Use the pinned recipe in [Hosted stdout progress](#hosted-stdout-progress)
+with the [session developer program](../packages/doors/core/fixtures/hosted_startup_sessions.rs)
+as the source. It reuses the same allocations for two startup inputs,
+clears the inputs after startup, and verifies each preserved snapshot
+and its independent captured output and exit. Both sessions have an
+empty argument and a Unicode argument. One supplies an empty
+environment value and the other leaves the name absent.
+
+~~~text
+first: Q:\Atelier\Café | Olá 🌍, 雪 🌿! | EMPTY=present
+second: R:\Lab\Zürich | Hej 🌙, Émile 🧭! | EMPTY=absent
+modeled exits: 0x80000025, 0xdeadbeef
+~~~
+
+The standalone host program exits successfully. The printed DWORDs are
+fixture state. Installed startup backing, native process creation, and
+authenticated terminal and retirement evidence require their owning
+interfaces.
+
+## Hosted exit readiness
+
+A hosted startup session can observe its modeled exit without waiting.
+Its first observation is pending until the caller supplies an exit.
+The next observation returns the exact DWORD once. Later observations
+report that it was already observed. The existing process status and
+captured stdout remain readable, and the session stays exited. The
+pending state is a distinct variant, so every supplied DWORD,
+including 259, is representable as a terminal result. This hosted
+delivery rule has no OS wait handle, timeout, or guest API dispatch.
+[WaitForSingleObject](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) ·
+[GetExitCodeProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess)
+
+Use the pinned recipe in [Hosted stdout progress](#hosted-stdout-progress)
+with the [exit readiness developer program](../packages/doors/core/fixtures/hosted_exit_readiness.rs)
+as the source. It interleaves writes on two separately granted stdout
+buffers and observes each modeled exit independently.
+
+~~~text
+before exit: both pending
+after first exit: 0x80000103, first observed, second pending
+after second exit: 0xdeadbeef, second observed
+first stdout: first complete
+second stdout: second complete
+~~~
+
+Authenticated terminal delivery and retirement remain responsibilities
+of the installed owners. Observing this modeled exit produces neither
+a native teardown receipt nor authority to publish a guest result.
+
+## Hosted capture retirement
+
+After a caller supplies a modeled exit, `StartupSession::retire_capture`
+can take the session's stdout capture once. It detaches the original
+stdout grant and returns a read-only view of exactly the written prefix
+with the full retained DWORD. A session without a grant returns an
+empty capture. Before exit, retirement returns `PendingExit` and
+leaves the capture writable. Subsequent attempts return
+`AlreadyRetired`. The session output view is empty after retirement.
+The modeled status stays readable and writes remain refused.
+
+The local capture is independent of wait observation. A caller can
+retire before or after observing the exit. External backing status is
+always `Unverified`. The [installed result collector](../packages/doors/result/src/lib.rs)
+still needs ingress closure and same-launch projection retirement
+evidence. The hosted capture does not authorize publication and does
+not close an operating-system handle.
+[CloseHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-closehandle) ·
+[GetExitCodeProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess)
+
+Use the pinned recipe in [Hosted stdout progress](#hosted-stdout-progress)
+with the [capture retirement developer program](../packages/doors/core/fixtures/hosted_capture_retirement.rs)
+as the source. It retires two independent stdout captures in different
+orders relative to wait observation.
+
+~~~text
+first capture: left complete
+second capture: right complete
+modeled exits: 0x80000103, 0xdeadbeef
+repeat retirement: already retired; external backing: unverified
+~~~
 
 ## Backend readiness
 

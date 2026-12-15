@@ -1,7 +1,8 @@
 //! In-memory standard streams for an explicitly granted hosted session.
 
 use super::{
-    ConsoleFixture, FixtureError, MAX_CONSOLE_BYTES, StdoutHandle, allocate_fixture_handle,
+    ConsoleFixture, FixtureError, MAX_CONSOLE_BYTES, STD_OUTPUT_HANDLE, StdoutHandle,
+    allocate_fixture_handle,
 };
 use mrml_doors_common::console_bytes;
 
@@ -16,6 +17,26 @@ pub struct StderrHandle(u64);
 pub enum HostedStdHandle {
     Stdout(StdoutHandle),
     Stderr(StderrHandle),
+}
+
+/// A refusal from the hosted prefix writer.
+///
+/// Only a mismatched output token has a Windows error code in this model.
+/// Other fixture failures retain their source without a guessed host error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostedWriteStatusError {
+    InvalidHandle,
+    Fixture(FixtureError),
+}
+
+impl HostedWriteStatusError {
+    /// Returns the documented Windows code for a classified refusal.
+    pub const fn win32_code(self) -> Option<u32> {
+        match self {
+            Self::InvalidHandle => Some(6), // ERROR_INVALID_HANDLE
+            Self::Fixture(_) => None,
+        }
+    }
 }
 
 /// A session-local token for an explicitly lent hosted input.
@@ -50,6 +71,8 @@ pub struct HostedConsole<'a> {
     console: ConsoleFixture<'a>,
     stdin: Option<StdinBuffer<'a>>,
     stderr: Option<StderrBuffer<'a>>,
+    stdout_closed: bool,
+    stderr_closed: bool,
 }
 
 impl<'a> HostedConsole<'a> {
@@ -71,6 +94,8 @@ impl<'a> HostedConsole<'a> {
             console,
             stdin: None,
             stderr,
+            stdout_closed: false,
+            stderr_closed: false,
         })
     }
 
@@ -123,20 +148,53 @@ impl<'a> HostedConsole<'a> {
         Ok(StdinRead::Bytes(count))
     }
 
+    /// Closes this session's current hosted stdin token, discarding unread input.
+    ///
+    /// A closed token cannot be read or closed again. This leaves both outputs
+    /// and the modeled process state intact.
+    pub fn close_stdin(&mut self, handle: StdinHandle) -> Result<(), FixtureError> {
+        self.console.require_running()?;
+        self.stdin
+            .take_if(|grant| grant.handle == handle)
+            .ok_or(FixtureError::InvalidHandle)?;
+        Ok(())
+    }
+
     /// Resolves a selector only within this hosted session's grants.
     pub fn get_std_handle(&self, selector: u32) -> Result<HostedStdHandle, FixtureError> {
-        if selector != STD_ERROR_HANDLE {
-            return self
+        self.console.require_running()?;
+        match selector {
+            STD_OUTPUT_HANDLE if self.stdout_closed => Err(FixtureError::ConsoleNotGranted),
+            STD_ERROR_HANDLE if self.stderr_closed => Err(FixtureError::ConsoleNotGranted),
+            STD_ERROR_HANDLE => self
+                .stderr
+                .as_ref()
+                .map(|grant| HostedStdHandle::Stderr(grant.handle))
+                .ok_or(FixtureError::UnsupportedSelector),
+            _ => self
                 .console
                 .get_std_handle(selector)
-                .map(HostedStdHandle::Stdout);
+                .map(HostedStdHandle::Stdout),
         }
+    }
+
+    /// Closes the selected hosted output token while retaining its captured bytes.
+    ///
+    /// The other stream remains usable. A closed or foreign token is invalid.
+    pub fn close_output(&mut self, handle: HostedStdHandle) -> Result<(), FixtureError> {
         self.console.require_running()?;
-        let stderr = self
-            .stderr
-            .as_ref()
-            .ok_or(FixtureError::UnsupportedSelector)?;
-        Ok(HostedStdHandle::Stderr(stderr.handle))
+        let selector = match handle {
+            HostedStdHandle::Stdout(_) => STD_OUTPUT_HANDLE,
+            HostedStdHandle::Stderr(_) => STD_ERROR_HANDLE,
+        };
+        if self.get_std_handle(selector) != Ok(handle) {
+            return Err(FixtureError::InvalidHandle);
+        }
+        match handle {
+            HostedStdHandle::Stdout(_) => self.stdout_closed = true,
+            HostedStdHandle::Stderr(_) => self.stderr_closed = true,
+        }
+        Ok(())
     }
 
     /// Writes only the prefix that fits in the selected stream's current budget.
@@ -145,10 +203,12 @@ impl<'a> HostedConsole<'a> {
         handle: HostedStdHandle,
         bytes: &[u8],
     ) -> Result<usize, FixtureError> {
+        self.console.require_running()?;
         match handle {
+            HostedStdHandle::Stdout(_) if self.stdout_closed => Err(FixtureError::InvalidHandle),
             HostedStdHandle::Stdout(stdout) => self.console.write_stdout_prefix(stdout, bytes),
+            HostedStdHandle::Stderr(_) if self.stderr_closed => Err(FixtureError::InvalidHandle),
             HostedStdHandle::Stderr(handle) => {
-                self.console.require_running()?;
                 let stderr = self
                     .stderr
                     .as_mut()
@@ -166,6 +226,24 @@ impl<'a> HostedConsole<'a> {
                 Ok(accepted)
             }
         }
+    }
+
+    /// Reports the accepted prefix count as a DWORD or classifies the refusal.
+    ///
+    /// Short and zero counts remain successful hosted writes. The call neither
+    /// updates last-error state nor changes the modeled process exit.
+    pub fn write_prefix_with_status(
+        &mut self,
+        handle: HostedStdHandle,
+        bytes: &[u8],
+    ) -> Result<u32, HostedWriteStatusError> {
+        // Both streams bound accepted bytes to MAX_CONSOLE_BYTES.
+        self.write_prefix(handle, bytes)
+            .map(|count| count as u32)
+            .map_err(|error| match error {
+                FixtureError::InvalidHandle => HostedWriteStatusError::InvalidHandle,
+                other => HostedWriteStatusError::Fixture(other),
+            })
     }
 
     /// The accepted stdout prefix.
@@ -192,7 +270,203 @@ impl<'a> HostedConsole<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::STD_OUTPUT_HANDLE;
+
+    #[test]
+    fn both_output_close_orders_preserve_captures_and_modeled_exit() {
+        for (order, exit) in [
+            ([STD_OUTPUT_HANDLE, STD_ERROR_HANDLE], 6),
+            ([STD_ERROR_HANDLE, STD_OUTPUT_HANDLE], 0x8000_0006),
+        ] {
+            let mut stdout = [b'.'; 3];
+            let mut stderr = [b'.'; 3];
+            let mut peer_stdout = [b'.'; 3];
+            let mut peer_stderr = [b'.'; 3];
+            let mut owner = HostedConsole::new(Some(&mut stdout), Some(&mut stderr)).unwrap();
+            let mut peer =
+                HostedConsole::new(Some(&mut peer_stdout), Some(&mut peer_stderr)).unwrap();
+            let stdout = owner.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+            let stderr = owner.get_std_handle(STD_ERROR_HANDLE).unwrap();
+            let peer_out = peer.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+            let peer_err = peer.get_std_handle(STD_ERROR_HANDLE).unwrap();
+            assert_eq!(owner.write_prefix_with_status(stdout, b"o"), Ok(1));
+            assert_eq!(owner.write_prefix_with_status(stderr, b"e"), Ok(1));
+            assert_eq!(peer.write_prefix_with_status(peer_out, b"p"), Ok(1));
+            assert_eq!(peer.write_prefix_with_status(peer_err, b"q"), Ok(1));
+
+            for selector in order {
+                let token = owner.get_std_handle(selector).unwrap();
+                assert_eq!(owner.close_output(token), Ok(()));
+                let refused = owner.write_prefix_with_status(token, b"x").unwrap_err();
+                assert_eq!(refused, HostedWriteStatusError::InvalidHandle);
+                assert_eq!(refused.win32_code(), Some(6));
+                assert_eq!(peer.close_output(token), Err(FixtureError::InvalidHandle));
+                let refused = peer.write_prefix_with_status(token, b"x").unwrap_err();
+                assert_eq!(refused, HostedWriteStatusError::InvalidHandle);
+            }
+
+            assert_eq!(owner.stdout(), b"o");
+            assert_eq!(owner.stderr(), Some(&b"e"[..]));
+            assert_eq!(owner.exit_status(), None);
+            assert_eq!(peer.stdout(), b"p");
+            assert_eq!(peer.stderr(), Some(&b"q"[..]));
+            assert_eq!(owner.exit_process(exit), Ok(()));
+            assert_eq!(owner.exit_status(), Some(exit));
+            assert_eq!(owner.stdout(), b"o");
+            assert_eq!(owner.stderr(), Some(&b"e"[..]));
+            assert_eq!(peer.exit_status(), None);
+            assert_eq!(peer.write_prefix_with_status(peer_out, b"r"), Ok(1));
+            assert_eq!(peer.write_prefix_with_status(peer_err, b"s"), Ok(1));
+            assert_eq!(peer.stdout(), b"pr");
+            assert_eq!(peer.stderr(), Some(&b"qs"[..]));
+        }
+    }
+
+    #[test]
+    fn closing_either_output_preserves_capture_and_the_other_grants() {
+        for selector in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let mut stdout = [b'.'; 2];
+            let mut stderr = [b'.'; 2];
+            let mut peer_stdout = [b'.'; 1];
+            let mut peer_stderr = [b'.'; 1];
+            {
+                let mut owner = HostedConsole::new(Some(&mut stdout), Some(&mut stderr)).unwrap();
+                let mut peer =
+                    HostedConsole::new(Some(&mut peer_stdout), Some(&mut peer_stderr)).unwrap();
+                let other_selector = if selector == STD_OUTPUT_HANDLE {
+                    STD_ERROR_HANDLE
+                } else {
+                    STD_OUTPUT_HANDLE
+                };
+                let closed = owner.get_std_handle(selector).unwrap();
+                let live = owner.get_std_handle(other_selector).unwrap();
+                let peer_output = peer.get_std_handle(selector).unwrap();
+                assert_eq!(owner.write_prefix(closed, b"a"), Ok(1));
+                assert_eq!(owner.write_prefix(live, b"b"), Ok(1));
+                assert_eq!(
+                    owner.close_output(peer_output),
+                    Err(FixtureError::InvalidHandle)
+                );
+                assert_eq!(owner.close_output(closed), Ok(()));
+                assert_eq!(owner.close_output(closed), Err(FixtureError::InvalidHandle));
+                assert_eq!(
+                    owner.write_prefix(closed, b""),
+                    Err(FixtureError::InvalidHandle)
+                );
+                assert_eq!(
+                    owner.write_prefix(closed, b"x"),
+                    Err(FixtureError::InvalidHandle)
+                );
+                assert_eq!(
+                    owner.get_std_handle(selector),
+                    Err(FixtureError::ConsoleNotGranted)
+                );
+                assert_eq!(owner.get_std_handle(other_selector), Ok(live));
+                assert_eq!(peer.close_output(closed), Err(FixtureError::InvalidHandle));
+                assert_eq!(peer.write_prefix(peer_output, b"p"), Ok(1));
+                assert_eq!(owner.write_prefix(live, b"c"), Ok(1));
+                assert_eq!(owner.exit_status(), None);
+                assert_eq!(peer.exit_status(), None);
+                if selector == STD_OUTPUT_HANDLE {
+                    assert_eq!(owner.stdout(), b"a");
+                    assert_eq!(owner.stderr(), Some(&b"bc"[..]));
+                } else {
+                    assert_eq!(owner.stdout(), b"bc");
+                    assert_eq!(owner.stderr(), Some(&b"a"[..]));
+                }
+                assert_eq!(owner.exit_process(0x8000_0006), Ok(()));
+                assert_eq!(owner.close_output(live), Err(FixtureError::Exited));
+                assert_eq!(owner.get_std_handle(selector), Err(FixtureError::Exited));
+                assert_eq!(owner.write_prefix(closed, b"x"), Err(FixtureError::Exited));
+                assert_eq!(owner.exit_status(), Some(0x8000_0006));
+                assert_eq!(peer.exit_status(), None);
+            }
+            if selector == STD_OUTPUT_HANDLE {
+                assert_eq!(stdout, *b"a.");
+                assert_eq!(stderr, *b"bc");
+                assert_eq!(peer_stdout, *b"p");
+                assert_eq!(peer_stderr, *b".");
+            } else {
+                assert_eq!(stdout, *b"bc");
+                assert_eq!(stderr, *b"a.");
+                assert_eq!(peer_stdout, *b".");
+                assert_eq!(peer_stderr, *b"p");
+            }
+        }
+    }
+
+    #[test]
+    fn explicitly_granted_empty_output_can_close_without_issuing_a_new_token() {
+        let mut stdout = [];
+        let mut console = HostedConsole::new(Some(&mut stdout), None).unwrap();
+        let output = console.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+        assert_eq!(console.write_prefix(output, b"x"), Ok(0));
+        assert_eq!(console.close_output(output), Ok(()));
+        assert_eq!(
+            console.get_std_handle(STD_OUTPUT_HANDLE),
+            Err(FixtureError::ConsoleNotGranted)
+        );
+        assert_eq!(
+            console.get_std_handle(STD_ERROR_HANDLE),
+            Err(FixtureError::UnsupportedSelector)
+        );
+        assert!(console.stdout().is_empty());
+    }
+
+    #[test]
+    fn hosted_write_status_preserves_short_counts_and_peer_streams() {
+        let mut left_stdout = [0; 2];
+        let mut right_stdout = [0; 3];
+        let mut right_stderr = [0; 1];
+        let mut left = HostedConsole::new(Some(&mut left_stdout), None).unwrap();
+        let mut right =
+            HostedConsole::new(Some(&mut right_stdout), Some(&mut right_stderr)).unwrap();
+        let left_output = left.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+        let right_output = right.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+        let right_error = right.get_std_handle(STD_ERROR_HANDLE).unwrap();
+
+        assert_eq!(left.write_prefix_with_status(left_output, b"abc"), Ok(2));
+        assert_eq!(left.write_prefix_with_status(left_output, b"c"), Ok(0));
+        assert_eq!(right.write_prefix_with_status(right_output, b"x"), Ok(1));
+        let refused = right
+            .write_prefix_with_status(left_output, b"bad")
+            .unwrap_err();
+        assert_eq!(refused, HostedWriteStatusError::InvalidHandle);
+        assert_eq!(refused.win32_code(), Some(6));
+        assert_eq!(left.stdout(), b"ab");
+        assert_eq!(right.stdout(), b"x");
+        assert_eq!(right.stderr(), Some(&[][..]));
+        assert_eq!(right.write_prefix_with_status(right_error, b"e"), Ok(1));
+        assert_eq!(right.write_prefix_with_status(right_output, b"yz"), Ok(2));
+        assert_eq!(right.stdout(), b"xyz");
+        assert_eq!(right.stderr(), Some(&b"e"[..]));
+    }
+
+    #[test]
+    fn hosted_write_refusal_does_not_replace_the_modeled_exit_dword() {
+        let mut peer_stdout = [0; 1];
+        let peer = HostedConsole::new(Some(&mut peer_stdout), None).unwrap();
+        let foreign = peer.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+
+        for exit in [6, 0x8000_0006] {
+            let mut stdout = [0; 1];
+            let mut session = HostedConsole::new(Some(&mut stdout), None).unwrap();
+            let output = session.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+            let refused = session.write_prefix_with_status(foreign, b"n").unwrap_err();
+            assert_eq!(refused.win32_code(), Some(6));
+            assert_eq!(session.exit_status(), None);
+            assert_eq!(session.write_prefix_with_status(output, b"y"), Ok(1));
+            session.exit_process(exit).unwrap();
+            let exited = session.write_prefix_with_status(output, b"n").unwrap_err();
+            assert_eq!(
+                exited,
+                HostedWriteStatusError::Fixture(FixtureError::Exited)
+            );
+            assert_eq!(exited.win32_code(), None);
+            assert_eq!(session.exit_status(), Some(exit));
+            assert_eq!(session.stdout(), b"y");
+        }
+        assert!(peer.stdout().is_empty());
+    }
 
     #[test]
     fn separate_hosted_grants_keep_independent_remaining_capacity() {
@@ -342,6 +616,112 @@ mod tests {
             Ok(StdinRead::Eof)
         );
         assert_eq!(destination, [b'.']);
+    }
+
+    #[test]
+    fn hosted_stdin_close_is_distinct_from_empty_request_and_eof() {
+        let mut console = HostedConsole::with_stdin(b"", None, None).unwrap();
+        let token = console.stdin_handle().unwrap();
+        let mut destination = [b'.'];
+
+        assert_eq!(
+            console.read_stdin(token, &mut []),
+            Ok(StdinRead::EmptyRequest)
+        );
+        assert_eq!(
+            console.read_stdin(token, &mut destination),
+            Ok(StdinRead::Eof)
+        );
+        assert_eq!(console.close_stdin(token), Ok(()));
+        assert_eq!(console.stdin_handle(), Err(FixtureError::ConsoleNotGranted));
+        assert_eq!(
+            console.read_stdin(token, &mut []),
+            Err(FixtureError::InvalidHandle)
+        );
+        assert_eq!(
+            console.read_stdin(token, &mut destination),
+            Err(FixtureError::InvalidHandle)
+        );
+        assert_eq!(destination, [b'.']);
+        assert_eq!(console.close_stdin(token), Err(FixtureError::InvalidHandle));
+        assert_eq!(console.exit_status(), None);
+    }
+
+    #[test]
+    fn closed_stdin_token_cannot_change_peer_input_or_either_outputs() {
+        let mut first_stdout = [0; 1];
+        let mut first_stderr = [0; 1];
+        let mut peer_stdout = [0; 1];
+        let mut peer_stderr = [0; 1];
+        let mut first =
+            HostedConsole::with_stdin(b"ab", Some(&mut first_stdout), Some(&mut first_stderr))
+                .unwrap();
+        let mut peer =
+            HostedConsole::with_stdin(b"xy", Some(&mut peer_stdout), Some(&mut peer_stderr))
+                .unwrap();
+        let closed = first.stdin_handle().unwrap();
+        let active = peer.stdin_handle().unwrap();
+
+        first.close_stdin(closed).unwrap();
+        let mut destination = [b'.'; 2];
+        assert_eq!(peer.close_stdin(closed), Err(FixtureError::InvalidHandle));
+        assert_eq!(
+            peer.read_stdin(closed, &mut destination),
+            Err(FixtureError::InvalidHandle)
+        );
+        assert_eq!(destination, *b"..");
+        assert_eq!(peer.stdin_handle(), Ok(active));
+        assert_eq!(
+            peer.read_stdin(active, &mut destination),
+            Ok(StdinRead::Bytes(2))
+        );
+        assert_eq!(destination, *b"xy");
+
+        let first_out = first.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+        let first_err = first.get_std_handle(STD_ERROR_HANDLE).unwrap();
+        let peer_out = peer.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+        let peer_err = peer.get_std_handle(STD_ERROR_HANDLE).unwrap();
+        assert_eq!(first.write_prefix(first_out, b"L"), Ok(1));
+        assert_eq!(first.write_prefix(first_err, b"l"), Ok(1));
+        assert_eq!(peer.write_prefix(peer_out, b"R"), Ok(1));
+        assert_eq!(peer.write_prefix(peer_err, b"r"), Ok(1));
+        assert_eq!(first.stdout(), b"L");
+        assert_eq!(first.stderr(), Some(&b"l"[..]));
+        assert_eq!(peer.stdout(), b"R");
+        assert_eq!(peer.stderr(), Some(&b"r"[..]));
+    }
+
+    #[test]
+    fn hosted_stdin_close_refuses_foreign_tokens_and_exited_sessions() {
+        let mut first = HostedConsole::with_stdin(b"abc", None, None).unwrap();
+        let mut second = HostedConsole::with_stdin(b"xy", None, None).unwrap();
+        let first_input = first.stdin_handle().unwrap();
+        let second_input = second.stdin_handle().unwrap();
+        let mut destination = [b'.'];
+
+        assert_eq!(
+            first.close_stdin(second_input),
+            Err(FixtureError::InvalidHandle)
+        );
+        assert_eq!(
+            first.read_stdin(first_input, &mut destination),
+            Ok(StdinRead::Bytes(1))
+        );
+        assert_eq!(destination, [b'a']);
+        assert_eq!(first.close_stdin(first_input), Ok(()));
+        assert_eq!(
+            first.read_stdin(first_input, &mut destination),
+            Err(FixtureError::InvalidHandle)
+        );
+        assert_eq!(destination, [b'a']);
+        assert_eq!(
+            second.read_stdin(second_input, &mut destination),
+            Ok(StdinRead::Bytes(1))
+        );
+        assert_eq!(destination, [b'x']);
+        assert_eq!(second.exit_process(0xDEAD_BEEF), Ok(()));
+        assert_eq!(second.close_stdin(second_input), Err(FixtureError::Exited));
+        assert_eq!(second.exit_status(), Some(0xDEAD_BEEF));
     }
 
     #[test]

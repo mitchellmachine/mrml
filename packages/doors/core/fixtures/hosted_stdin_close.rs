@@ -1,0 +1,104 @@
+//! Deterministic EOF and explicit input closure in two hosted consoles.
+
+#![forbid(unsafe_code)]
+
+use mrml_windows_compat::{
+    FixtureError, STD_OUTPUT_HANDLE,
+    hosted::{HostedConsole, STD_ERROR_HANDLE, StdinRead},
+};
+
+fn main() {
+    let mut first_stdout = [0; 8];
+    let mut second_stdout = [0; 8];
+    let mut first_stderr = [0; 1];
+    let mut second_stderr = [0; 1];
+    let mut first =
+        HostedConsole::with_stdin(b"ab", Some(&mut first_stdout), Some(&mut first_stderr))
+            .expect("first hosted streams");
+    let mut second =
+        HostedConsole::with_stdin(b"xyz", Some(&mut second_stdout), Some(&mut second_stderr))
+            .expect("second hosted streams");
+    let first_input = first.stdin_handle().expect("first input grant");
+    let second_input = second.stdin_handle().expect("second input grant");
+    let first_output = first
+        .get_std_handle(STD_OUTPUT_HANDLE)
+        .expect("first stdout grant");
+    let second_output = second
+        .get_std_handle(STD_OUTPUT_HANDLE)
+        .expect("second stdout grant");
+    let first_error = first
+        .get_std_handle(STD_ERROR_HANDLE)
+        .expect("first stderr grant");
+    let second_error = second
+        .get_std_handle(STD_ERROR_HANDLE)
+        .expect("second stderr grant");
+
+    let mut first_bytes = [b'.'; 2];
+    let mut second_bytes = [b'.'; 2];
+    assert_eq!(
+        first.read_stdin(first_input, &mut first_bytes),
+        Ok(StdinRead::Bytes(2))
+    );
+    assert_eq!(
+        first.read_stdin(first_input, &mut first_bytes),
+        Ok(StdinRead::Eof)
+    );
+    assert_eq!(
+        first.read_stdin(first_input, &mut first_bytes),
+        Ok(StdinRead::Eof)
+    );
+    assert_eq!(
+        first.close_stdin(second_input),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(
+        second.read_stdin(second_input, &mut second_bytes[..1]),
+        Ok(StdinRead::Bytes(1))
+    );
+
+    assert_eq!(first.close_stdin(first_input), Ok(()));
+    assert_eq!(
+        first.close_stdin(first_input),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(
+        first.read_stdin(first_input, &mut first_bytes),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(first_bytes, *b"ab");
+    assert_eq!(first.write_prefix(first_output, &first_bytes), Ok(2));
+    assert_eq!(first.write_prefix(first_error, b"L"), Ok(1));
+    first.exit_process(0x8000_0103).expect("first modeled exit");
+
+    assert_eq!(second.exit_status(), None);
+    assert_eq!(
+        second.read_stdin(second_input, &mut second_bytes[1..]),
+        Ok(StdinRead::Bytes(1))
+    );
+    assert_eq!(second_bytes, *b"xy");
+    assert_eq!(second.close_stdin(second_input), Ok(()));
+    assert_eq!(
+        second.read_stdin(second_input, &mut second_bytes),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(second.stdin_handle(), Err(FixtureError::ConsoleNotGranted));
+    assert_eq!(second.write_prefix(second_output, &second_bytes), Ok(2));
+    assert_eq!(second.write_prefix(second_error, b"R"), Ok(1));
+    second
+        .exit_process(0xdead_beef)
+        .expect("second modeled exit");
+
+    assert_eq!(first.stdout(), b"ab");
+    assert_eq!(first.stderr(), Some(&b"L"[..]));
+    assert_eq!(second.stdout(), b"xy");
+    assert_eq!(second.stderr(), Some(&b"R"[..]));
+    assert_eq!(first.exit_status(), Some(0x8000_0103));
+    assert_eq!(second.exit_status(), Some(0xdead_beef));
+    println!("first stdin: ab, EOF twice, closed; stdout: ab; stderr: L");
+    println!("second stdin: xy, closed before z; stdout: xy; stderr: R");
+    println!(
+        "modeled exits: {:#010x}, {:#010x}",
+        first.exit_status().expect("first exit"),
+        second.exit_status().expect("second exit")
+    );
+}

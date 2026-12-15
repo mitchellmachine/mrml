@@ -272,6 +272,20 @@ REPLAY resumed_client_observes_wait_after_drained_eof --exact --test-threads=1
 REPLAY independent_console_sessions_keep_distinct_pending_bytes_and_eof --exact --test-threads=1
 ~~~
 
+## Preserve hosted writer errors
+
+`ConsoleSession::drive_with_status` lets the supplied writer return a
+successful byte count or an explicit x86-64 Linux write errno.
+The hosted profile admits `EBADF` (9) and `EAGAIN` (11). A refusal
+retains the pending suffix and leaves the neighboring session's
+cursor and output alone. A short success advances only the accepted
+count. An impossible writer count remains a fixture contract error.
+A successful zero count retains the existing hosted `WouldBlock`
+result. The legacy `drive` entry point still reports unclassified
+writer refusal as `Rejected`. Neither entry point looks up a real
+descriptor or reads a native errno or wait status.
+[write(2)](https://man7.org/linux/man-pages/man2/write.2.html)
+
 ## Run the standalone hosted console workload
 
 The [standalone workload](fixtures/hosted_console_workload.rs) starts at
