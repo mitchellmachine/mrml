@@ -276,12 +276,27 @@ reported value carry only the observation. The [caller walkthrough](linux/README
 shows how aliases share position while independent descriptions retain
 their own cursors.
 
-A future x86-64 Linux syscall adapter needs an owner to resolve the
-guest descriptor number against the active launch and lend the exact
-admitted open description. A descriptor absent from that table is
-an EBADF case. When launch or binding authority is unproved, dispatch
-stays at the owner boundary. A matching descriptor number, source
-bytes, or snapshot cannot authenticate a binding.
+For a future x86-64 Linux guest, the Doors Linux personality's
+process-local descriptor table owner resolves the request. The launcher
+owns admission for the exact active
+[application endpoint and launch generation](../system/kernel/src/application_microvm.rs#L72).
+The descriptor owner would bind each
+[descriptor number](linux/src/descriptor.rs#L7) in the authenticated
+process's table to the exact admitted open description and its retained
+grant. The hosted personality currently receives borrowed descriptions
+directly. The process-local resolver is a future integration boundary.
+
+For a position query, the owner checks that the slot still resolves to
+the same admitted description and that the retained grant permits the
+observation. It borrows that description under the existing grant for
+the duration of the operation. Aliases resolve to the same description.
+Independent opens keep separate descriptions even when they share backing.
+Revoked or stale bindings stop at the owner boundary, including when a
+numeric slot has been reused. An absent descriptor in an authenticated
+table is an EBADF case. The kernel's existing
+[exact-generation capability authorization](../system/kernel/src/capability.rs#L163)
+illustrates the distinction between a slot number and an authorized
+binding. The query returns only the observation.
 
 For an admitted seekable description, the adapter could translate
 the zero-displacement SEEK_CUR form of lseek into this observation
