@@ -25,6 +25,49 @@ call already handed the caller its result. `Unavailable` means this
 collector can no longer yield one. The observation carries no record bytes
 or exit value.
 
+`ApplicationResultCollector::ingress_state()` separately reports whether this
+collector closed its admitted route. An `AwaitingValidation` result may still
+have open ingress; after closure it still lacks the exact guest teardown
+receipt until validation succeeds. `Closed` is a read-only hosted observation,
+not proof of native backing or projection retirement and not permission to
+publish the result.
+
+An ordinary hosted caller can therefore observe three separate facts:
+
+| Observation | After a terminal record | After route closure | After local validation |
+| --- | --- | --- | --- |
+| Collector ingress | `Open` | `Closed` | `Closed` |
+| Collector result | `AwaitingValidation` | `AwaitingValidation` | `Validated` |
+| Native backing retirement | Not observed by this collector | Not observed by this collector | Not observed by this collector |
+
+The final row requires a separate, same-launch resource owner's evidence.
+Neither `Closed` nor `Validated` changes it. The hosted control uses the
+original admitted route and guest owner; it does not run a guest or issue a
+native release receipt.
+
+The ordinary hosted result test prints one read-only failure/cleanup line:
+`ingress=Closed result=Unavailable backing=unknown installed_admission=not_checked hardware=not_checked`.
+It derives the first two fields from the same collector after route closure.
+The remaining fields are explicit absences, not checks performed by the
+collector. Accepted local validation likewise leaves backing unknown.
+
+For a copied hosted preflight line, an application-isolation diagnostic, and
+that hosted result readout, `mrml summarize-launcher-observations
+PREFLIGHT_LINE ADMISSION_LINE RESULT_LINE` prints one opt-in machine line.
+It validates each input's existing shape and reports `preflight` as
+`reported_accept`, `reported_refusal`, or `incomplete`; `admission` is only
+`reported_placement_pass`. The route and result fields describe the local
+collector. `cleanup=not_checked`, `backing=unknown`,
+`installed_admission=not_checked`, `hardware=not_checked`, and
+`report_trust=untrusted` remain explicit even for a validated hosted result.
+The preflight line has no launch identity and the hosted result line has no
+generation, so `association=unverified` remains explicit even when an operator
+places the lines together. A different valid generation cannot be recognized
+or certified as matching through this summary.
+An inconsistent route/result pair or a caller-supplied backing claim is
+refused. This command neither reads an owner nor changes the existing human
+preflight, application-isolation, or runner output.
+
 ## Live publication boundary
 
 Live publication also requires matching projection retirement. The common

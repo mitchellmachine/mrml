@@ -39,6 +39,9 @@ mod preflight;
 #[path = "arch_guest_provision.rs"]
 pub mod provisioning;
 pub use preflight::materialize;
+pub(super) fn observe_preflight_line(line: &str) -> Result<String, String> {
+    preflight::explain_line(line)
+}
 pub fn command(args: &[String]) -> Result<(), String> {
     if let [verb, line] = args
         && verb == "explain-preflight"

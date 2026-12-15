@@ -3,6 +3,7 @@ pub mod abi;
 pub mod activation;
 mod arch_guest;
 mod application_isolation_report;
+mod launcher_observation;
 pub use arch_guest::provisioning as arch_provisioning;
 pub use arch_guest::materialize as arch_boot_image;
 mod assurance;
@@ -286,6 +287,9 @@ fn run() -> Result<(), String> {
     }
     if args[0] == "explain-application-isolation" {
         return application_isolation_report::command(&args[1..]);
+    }
+    if args[0] == "summarize-launcher-observations" {
+        return launcher_observation::command(&args[1..]);
     }
     if args[0] == "firmware" {
         #[cfg(windows)]

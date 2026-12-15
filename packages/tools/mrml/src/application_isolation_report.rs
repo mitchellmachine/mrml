@@ -61,6 +61,10 @@ fn explain(line: &str) -> Result<String, &'static str> {
     ))
 }
 
+pub(super) fn validate_line(line: &str) -> Result<(), &'static str> {
+    parse(line).map(|_| ())
+}
+
 pub(super) fn command(args: &[String]) -> Result<(), String> {
     let [line] = args else {
         return Err("usage: mrml explain-application-isolation MACHINE_LINE".into());

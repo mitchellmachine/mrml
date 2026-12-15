@@ -54,6 +54,14 @@ pub enum ResultState {
     Unavailable,
 }
 
+/// The collector's local ingress closure observation. Closure does not imply
+/// guest teardown, projection retirement, or publication eligibility.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResultIngressState {
+    Open,
+    Closed,
+}
+
 #[derive(Clone, Copy)]
 enum Records {
     Receiving,
@@ -111,6 +119,17 @@ impl ApplicationResultCollector {
             Phase::Open(Records::Rejected)
             | Phase::Closed(Records::Receiving | Records::Rejected)
             | Phase::FinishedWithoutResult => ResultState::Unavailable,
+        }
+    }
+
+    /// Reads the route-closure phase without consuming the result or guest.
+    /// `AwaitingValidation` can occur on either side of this transition.
+    pub const fn ingress_state(&self) -> ResultIngressState {
+        match self.phase {
+            Phase::Open(_) => ResultIngressState::Open,
+            Phase::Closed(_) | Phase::Validated | Phase::FinishedWithoutResult => {
+                ResultIngressState::Closed
+            }
         }
     }
 

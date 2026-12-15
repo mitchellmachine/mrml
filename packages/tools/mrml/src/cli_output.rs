@@ -17,6 +17,7 @@ pub(super) fn print_help() {
     println!("       {}", nvidia_firmware::USAGE);
     println!("       {}", arch_guest::USAGE);
     println!("       mrml explain-application-isolation MACHINE_LINE");
+    println!("       mrml summarize-launcher-observations PREFLIGHT_LINE ADMISSION_LINE RESULT_LINE");
     println!("       mrml manifest <check|fmt|lock> [--check]");
     println!("       mrml assurance <check|generate|inspect>");
     println!("       mrml test --fixture hosted-network-refusal (Linux)");

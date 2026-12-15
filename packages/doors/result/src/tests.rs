@@ -1,4 +1,5 @@
 use super::*;
+extern crate std;
 use mrml_kernel::{
     AdmittedApplicationGuestFactory, IsolationApplicationSpec, IsolationMode, IsolationPlacement,
     ObjectId, PreparedMicrovmApplicationBackend, route_isolation_application,
@@ -305,6 +306,116 @@ fn state_tracks_collection_and_exact_retirement_without_consuming_the_result() {
         instance.collector.validate_after_teardown(&receipt),
         Err(ResultRefusal::Finished)
     );
+}
+
+#[test]
+fn ingress_observation_does_not_promote_pending_or_unavailable_results() {
+    let mut accepted = Instance::new(8);
+    let endpoint = accepted.collector.endpoint();
+    accepted.record(0, GuestResultEvent::Exit(WIDE_EXIT)).unwrap();
+    assert_eq!(accepted.collector.state(), ResultState::AwaitingValidation);
+    assert_eq!(accepted.collector.ingress_state(), ResultIngressState::Open);
+    assert_eq!(accepted.backend.active(), Some(endpoint));
+
+    accepted.collector.close_ingress(&mut accepted.admission).unwrap();
+    assert_eq!(accepted.collector.ingress_state(), ResultIngressState::Closed);
+    assert_eq!(accepted.collector.state(), ResultState::AwaitingValidation);
+    assert_eq!(accepted.backend.active(), Some(endpoint));
+    let retired = accepted.backend.retire_guest(&endpoint).unwrap();
+    assert_eq!(accepted.collector.state(), ResultState::AwaitingValidation);
+    assert_eq!(
+        accepted.collector.validate_after_teardown(&retired).unwrap().endpoint(),
+        endpoint
+    );
+    assert_eq!(accepted.collector.ingress_state(), ResultIngressState::Closed);
+
+    let mut missing = Instance::new(8);
+    let missing_endpoint = missing.collector.endpoint();
+    missing.collector.close_ingress(&mut missing.admission).unwrap();
+    assert_eq!(missing.collector.ingress_state(), ResultIngressState::Closed);
+    assert_eq!(missing.collector.state(), ResultState::Unavailable);
+    assert_eq!(missing.backend.active(), Some(missing_endpoint));
+
+    let mut refused = Instance::new(8);
+    assert_eq!(
+        refused.record(1, GuestResultEvent::Exit(0)),
+        Err(ResultRefusal::OutOfOrder)
+    );
+    assert_eq!(refused.collector.state(), ResultState::Unavailable);
+    assert_eq!(refused.collector.ingress_state(), ResultIngressState::Open);
+    refused.collector.close_ingress(&mut refused.admission).unwrap();
+    assert_eq!(refused.collector.ingress_state(), ResultIngressState::Closed);
+    assert_eq!(refused.collector.state(), ResultState::Unavailable);
+    assert_eq!(refused.backend.active(), Some(refused.collector.endpoint()));
+}
+
+#[test]
+fn hosted_caller_keeps_ingress_result_and_owner_backing_observation_separate() {
+    // The result collector has no backing owner. Its caller can read these
+    // first two facts, but has no third receipt to turn into a release claim.
+    let read = |collector: &ApplicationResultCollector| {
+        (collector.ingress_state(), collector.state(), "backing_not_observed")
+    };
+    let report = |collector: &ApplicationResultCollector| {
+        std::format!(
+            "ingress={:?} result={:?} backing=unknown installed_admission=not_checked hardware=not_checked",
+            collector.ingress_state(),
+            collector.state()
+        )
+    };
+    let mut instance = Instance::new(8);
+    let endpoint = instance.collector.endpoint();
+    assert_eq!(
+        read(&instance.collector),
+        (ResultIngressState::Open, ResultState::Receiving, "backing_not_observed")
+    );
+
+    instance.record(0, GuestResultEvent::Exit(WIDE_EXIT)).unwrap();
+    assert_eq!(
+        read(&instance.collector),
+        (ResultIngressState::Open, ResultState::AwaitingValidation, "backing_not_observed")
+    );
+    instance.collector.close_ingress(&mut instance.admission).unwrap();
+    assert_eq!(instance.backend.active(), Some(endpoint));
+    assert_eq!(
+        read(&instance.collector),
+        (ResultIngressState::Closed, ResultState::AwaitingValidation, "backing_not_observed")
+    );
+    assert_eq!(
+        report(&instance.collector),
+        "ingress=Closed result=AwaitingValidation backing=unknown installed_admission=not_checked hardware=not_checked"
+    );
+    let retired = instance.backend.retire_guest(&endpoint).unwrap();
+    assert_eq!(
+        read(&instance.collector),
+        (ResultIngressState::Closed, ResultState::AwaitingValidation, "backing_not_observed")
+    );
+    assert_eq!(
+        instance.collector.validate_after_teardown(&retired).unwrap().endpoint(),
+        endpoint
+    );
+    assert_eq!(
+        read(&instance.collector),
+        (ResultIngressState::Closed, ResultState::Validated, "backing_not_observed")
+    );
+    assert_eq!(
+        report(&instance.collector),
+        "ingress=Closed result=Validated backing=unknown installed_admission=not_checked hardware=not_checked"
+    );
+    std::println!("{}", report(&instance.collector));
+
+    let mut missing = Instance::new(8);
+    missing.collector.close_ingress(&mut missing.admission).unwrap();
+    assert_eq!(
+        read(&missing.collector),
+        (ResultIngressState::Closed, ResultState::Unavailable, "backing_not_observed")
+    );
+    assert!(missing.backend.active().is_some());
+    assert_eq!(
+        report(&missing.collector),
+        "ingress=Closed result=Unavailable backing=unknown installed_admission=not_checked hardware=not_checked"
+    );
+    std::println!("{}", report(&missing.collector));
 }
 
 #[test]
