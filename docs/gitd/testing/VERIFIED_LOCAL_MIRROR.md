@@ -458,6 +458,27 @@ can observe either expected generation, or a later generation. The read
 does not establish where the previous operation stopped.
 [Publication sequence](../../../packages/services/gitd/src/mirror_ingest.rs).
 
+#### Readouts after an uncertain publication
+
+If publication reports that the active pointer was replaced but the
+final directory sync failed, retain that diagnostic with the comparison
+result. The comparison can identify the authenticated selection visible
+at the time of the read. It still reports `durability=unknown` and
+`capacity-release=not-authorized`.
+
+| Comparison result | What the operator observed |
+| --- | --- |
+| `candidate` | The proposed generation is visible and authenticated. The final directory sync and reconciliation remain unverified. |
+| `previous` | The prior generation is visible and authenticated. The candidate may still have retained data or recovery obligations. |
+| `other` | A different authenticated generation is visible. The read cannot identify the outcome of the earlier attempt. |
+| `unavailable` | The check obtained no authenticated selection. It supplies no evidence that the export is empty or that either generation was removed. |
+
+The developer example's `unchanged` compares supplied declarations. It
+supplies no observation for this table. Without current authenticated
+owner history, record reconciliation as **history unavailable**. Reserve
+**pending** for an owner-authenticated unresolved attempt. Leave capacity
+release to the storage owner in every case.
+
 #### Smallest read-only consumer
 
 Add this view only when a storage owner supplies authenticated publication
