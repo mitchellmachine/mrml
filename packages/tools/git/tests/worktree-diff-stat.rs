@@ -2041,6 +2041,7 @@ enum WorktreeLocationScope {
     All,
     RootPrefix,
     LinkedRootPrefixAt,
+    ChainedRootPrefix,
     BareWorktreePair,
     DefaultCommonDir,
     TopLevelFormats,
@@ -2092,6 +2093,54 @@ fn worktree_location_fixture(
     let linked_nested = linked.join("nested space/café");
     for path in [&primary_nested, &linked_nested] {
         fs::create_dir_all(path).unwrap();
+    }
+
+    if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::ChainedRootPrefix) {
+        let before = ref_inventory_snapshot(&scope);
+        let args = [
+            "-C", linked.to_str().unwrap(), "-C", "nested space/./café",
+            "rev-parse", "--show-toplevel", "--show-prefix",
+        ];
+        let expected = run(stock, &primary_nested, &scope, &args);
+        let actual = run(native, &primary_nested, &scope, &args);
+        assert_eq!(expected.status.code(), Some(0), "{format} {args:?}: {expected:?}");
+        assert_eq!(actual.status.code(), Some(0), "{format} {args:?}: {actual:?}");
+        assert!(expected.stderr.is_empty() && actual.stderr.is_empty(), "{format} {args:?}");
+        let mut location = git(&linked, &["rev-parse", "--show-toplevel"]);
+        location.extend_from_slice("nested space/café/\n".as_bytes());
+        assert_eq!(expected.stdout, location, "{format} resolved checkout and prefix");
+        assert_eq!(actual.stdout, expected.stdout, "{format} {args:?}");
+        let absolute = linked_nested.to_str().unwrap();
+        for (first, second) in [(absolute, ""), ("", absolute)] {
+            let args = ["-C", first, "-C", second, "rev-parse", "--show-toplevel", "--show-prefix"];
+            let stock_result = run(stock, &primary_nested, &scope, &args);
+            let native_result = run(native, &primary_nested, &scope, &args);
+            assert_eq!(stock_result.status.code(), Some(0), "{format} {args:?}: {stock_result:?}");
+            assert_eq!(native_result.status.code(), Some(0), "{format} {args:?}: {native_result:?}");
+            assert!(stock_result.stderr.is_empty() && native_result.stderr.is_empty(), "{format} {args:?}");
+            assert_eq!(stock_result.stdout, expected.stdout, "{format} {args:?}");
+            assert_eq!(native_result.stdout, stock_result.stdout, "{format} {args:?}");
+        }
+
+        let missing = scope.join("missing checkout");
+        for (first, second) in [
+            (primary.to_str().unwrap(), absolute),
+            (missing.to_str().unwrap(), absolute),
+            ("", ""),
+            ("", "nested space/café"),
+            (absolute, ".."),
+        ] {
+            let args = ["-C", first, "-C", second, "rev-parse", "--show-toplevel", "--show-prefix"];
+            let result = run(native, &linked, &scope, &args);
+            assert!(!result.status.success(), "{format} {args:?}: {result:?}");
+            assert!(result.stdout.is_empty(), "{format} {args:?}: {result:?}");
+        }
+
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 3 chained linked worktree stock comparisons; 5 empty-output refusals; metadata unchanged");
+        if matches!(test_scope, WorktreeLocationScope::ChainedRootPrefix) {
+            return;
+        }
     }
 
     if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::TopLevelFormats) {
@@ -4288,6 +4337,7 @@ fn main() {
             || mode == "--rev-parse-root-prefix" || mode == "--rev-parse-linked-root-prefix-at"
             || mode == "--rev-parse-bare-worktree-pair"
             || mode == "--rev-parse-default-common-dir" || mode == "--rev-parse-toplevel-formats"
+            || mode == "--rev-parse-chained-root-prefix"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
             || mode == "--rev-parse-packed-refs-path"
@@ -4301,6 +4351,8 @@ fn main() {
                 WorktreeLocationScope::DefaultCommonDir
             } else if mode == "--rev-parse-toplevel-formats" {
                 WorktreeLocationScope::TopLevelFormats
+            } else if mode == "--rev-parse-chained-root-prefix" {
+                WorktreeLocationScope::ChainedRootPrefix
             } else if mode == "--rev-parse-bare-worktree-pair" {
                 WorktreeLocationScope::BareWorktreePair
             } else if mode == "--rev-parse-linked-root-prefix-at" {
