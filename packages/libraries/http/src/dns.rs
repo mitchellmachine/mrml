@@ -8,9 +8,8 @@ pub use doq::{DOQ_DEFAULT_PORT, DoqResolver};
 #[path = "dns_discovery.rs"]
 mod discovery;
 pub use discovery::{
-    DiscoveryAnswer, DiscoveryError, DnsDiscovery, DnsDiscoveryPoll, DnsObservation,
-    EncryptedResolver,
-
+    DiscoveryAnswer, DiscoveryError, DnsDiscovery, DnsDiscoveryPoll, DnsDiscoveryStatus,
+    DnsObservation, EncryptedResolver,
 };
 
 pub(crate) use discovery::{answer_https_target, sample_record_index, start_bounded_discovery};

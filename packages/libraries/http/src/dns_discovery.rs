@@ -71,6 +71,17 @@ pub enum DnsDiscoveryPoll {
     Finished,
 }
 
+/// Caller-visible progress of a discovery batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DnsDiscoveryStatus {
+    /// No stop was requested and some expected observations remain unread.
+    Active,
+    /// All observations were consumed without a stop request.
+    Exhausted,
+    /// A stop was requested. Workers may still finish and leave observations.
+    StopRequested,
+}
+
 struct Permit;
 impl Permit {
     fn acquire() -> Result<Self, DiscoveryError> {
@@ -164,6 +175,19 @@ impl DnsDiscovery {
             *slot = Some(worker);
         }
         Ok(batch)
+    }
+
+    /// Reads batch status without consuming an observation or joining a worker.
+    /// A stop request takes precedence, including after the batch is drained.
+    /// Use the answer methods for observation delivery and worker errors.
+    pub fn status(&self) -> DnsDiscoveryStatus {
+        if self.stop.load(Ordering::Acquire) {
+            DnsDiscoveryStatus::StopRequested
+        } else if self.remaining == 0 {
+            DnsDiscoveryStatus::Exhausted
+        } else {
+            DnsDiscoveryStatus::Active
+        }
     }
 
     /// Wait for the next independent result, not for all lookups.
@@ -448,6 +472,7 @@ mod tests {
         // The sender has to be dropped before the batch on assertion failure
         // so the fixture cannot leave the worker blocked on its test barrier.
         let release = release;
+        assert_eq!(discovery.status(), DnsDiscoveryStatus::Active);
         let first = discovery.next_answer().unwrap().unwrap();
         let second = discovery.next_answer().unwrap().unwrap();
         assert_ne!(first.question.record_type(), second.question.record_type());
@@ -468,6 +493,7 @@ mod tests {
             discovery.poll_answer().unwrap(),
             DnsDiscoveryPoll::Finished
         ));
+        assert_eq!(discovery.status(), DnsDiscoveryStatus::Exhausted);
         discovery.stop_and_join().unwrap();
         assert!(discovery.workers.iter().all(Option::is_none));
     }
@@ -522,6 +548,27 @@ mod tests {
             assert!(!core::mem::replace(&mut reported[index], true));
         }
         assert!(discovery.next_answer().unwrap().is_none());
+        discovery.stop_and_join().unwrap();
+    }
+
+    #[test]
+    fn discovery_status_preserves_stop_request_while_answers_are_drained() {
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let mut discovery =
+            DnsDiscovery::start_with(&origin, None, |question| Ok(answer(question, &[]))).unwrap();
+
+        assert_eq!(discovery.status(), DnsDiscoveryStatus::Active);
+        discovery.request_stop();
+        assert_eq!(discovery.status(), DnsDiscoveryStatus::StopRequested);
+
+        for _ in 0..QUESTION_COUNT {
+            assert!(discovery.next_answer().unwrap().is_some());
+        }
+        assert!(matches!(
+            discovery.poll_answer().unwrap(),
+            DnsDiscoveryPoll::Finished
+        ));
+        assert_eq!(discovery.status(), DnsDiscoveryStatus::StopRequested);
         discovery.stop_and_join().unwrap();
     }
 
