@@ -137,6 +137,30 @@ expectation outcome requires a successfully authenticated selection. Failure
 records contain only the result code. The probe checks the selection
 without changing the active pointer or its admission receipt.
 
+### Interpreting HEAD in a mirror check
+
+A verified mirror selection has a symbolic HEAD that names a branch in
+its signed ref inventory. The input HEAD file contains the full branch
+name followed by LF. In the installed export, `.git/HEAD` contains
+`ref: ` followed by that branch name and LF. The reported `head` is the
+full branch name and `tip` is the object ID of its signed ref row. A
+client checkout can have a detached HEAD independently of the export.
+
+A retained export with a detached HEAD cannot pass admission, even if
+its object ID equals a signed branch tip. The plain check fails.
+`--probe-v1`, `--metadata-v1`, and `--compare-v1` return
+`result=unavailable` (exit 1) when they cannot authenticate the selection.
+That outcome covers other failed reads too. Preserve the export for
+inspection. A generation shown by `mirror-status` still describes the
+pointer and layout only.
+
+The plain result is text. The versioned modes use space-delimited
+key/value records. There is no JSON mode. Read the `head` and `tip` from
+the same successful record. Even if two branches resolve to the same
+tip, the branch name and the signed statement digest can differ. The
+metadata record carries `durability=unknown` and
+`capacity-release=not-authorized`.
+
 ### Record metadata from a verified selection
 
 Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the

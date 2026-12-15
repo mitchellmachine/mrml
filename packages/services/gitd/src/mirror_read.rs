@@ -685,4 +685,43 @@ mod metadata_tests {
             ),
         );
     }
+
+    #[test]
+    fn mirror_metadata_v1_distinguishes_sha1_branches_with_the_same_tip() {
+        let format = ObjectFormat::Sha1;
+        let expected_tip = "1111111111111111111111111111111111111111";
+        let rows = format!("refs/heads/main {expected_tip}\nrefs/heads/standby {expected_tip}\n");
+        for (branch, expected_digest) in [
+            (
+                "refs/heads/main",
+                "7cb4e5980d2a814a318dec4d4e57b1b4de3fee17e469fc5b15d36c239849994a",
+            ),
+            (
+                "refs/heads/standby",
+                "295bdfac5a80ad215f4b1c87235ac63d702fe147a27ae3a2d7deffdacb1d00a0",
+            ),
+        ] {
+            let head_line = format!("{branch}\n");
+            let (head, refs) = crate::parse_snapshot_inventory(format, &rows, &head_line).unwrap();
+            let tip = refs.iter().find_map(|(name, id)| (name == &head).then_some(*id)).unwrap();
+            let statement =
+                snapshot_statement_for_digest("owner/fixture", format, 7, [0x22; 32], &rows, &head_line);
+            let metadata = MirrorSelectionMetadata {
+                repository: RepositoryIdentity::parse("owner/fixture").unwrap(),
+                format,
+                generation: 7,
+                head,
+                tip,
+                statement,
+            };
+            assert_eq!(
+                format!("{metadata}\n"),
+                format!(
+                    "mirror-metadata-v1 result=verified repository=owner/fixture object_format=sha1 \
+                     generation=7 head={branch} tip={expected_tip} statement_sha256={expected_digest} \
+                     durability=unknown capacity-release=not-authorized\n",
+                ),
+            );
+        }
+    }
 }
