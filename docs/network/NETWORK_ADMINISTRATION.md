@@ -213,6 +213,29 @@ withdraws it before acknowledging drain. The caller handles three events:
    `new!` response under its own retirement. The old result is unavailable
    throughout the successor request.
 
+#### Retry a read-only fetch after temporary owner loss
+
+In the in-memory HTTPS/Git fixture, use the fake authority
+`git-fixture.invalid:443`. The owner supplies the scopes and proofs. A caller
+keeps the fetch unpublished until the return and drain checks finish.
+
+1. **Return unavailable before claim.** With no current proof,
+   `connect_owner(expected, None)` returns `Error::Unavailable`. There is no
+   stream to poll or drain. Return unavailability and wait for the owner to
+   provide a current, matching proof.
+2. **Drain after a claim.** If an owner check fails during open, keep the
+   returned stream and drive `poll_retire`. If the admitted HTTPS adapter
+   already returned a retirement handle and the caller withdraws the fetch,
+   use the discard path above. A pending drain keeps the slot reserved. A
+   failed drain leaves that slot unavailable for reuse. Discard the old
+   response or pack; drain confirmation alone carries no result.
+3. **Admit a fresh attempt.** After the original drain succeeds, or when
+   admission never returned a stream, use the new scope and proof supplied by
+   the owner. Open that circuit, then perform normal hostname, certificate
+   and TLS checks for the same authority before the next Git exchange. The
+   next result belongs to that exchange and its own drain. Keep the fetch
+   unavailable while fresh authority is absent.
+
 ## Verification and roadmap
 
 The initial typed CLI milestone covers Ethernet enumerate/enable/DHCP/static/DNS/
