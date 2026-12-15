@@ -8,10 +8,16 @@ use crate::{inspect_frame, read_u24, DecodeIntoError, Error};
 /// This interface deliberately has no destination borrow.
 struct Prepared<'a> {
     literals: &'a [u8],
-    literal_prefix: usize,
-    match_offset: usize,
-    match_length: usize,
+    steps: [Step; 2],
+    count: usize,
     output_len: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Step {
+    literal_end: usize,
+    offset: usize,
+    length: usize,
 }
 
 impl Prepared<'_> {
@@ -19,14 +25,19 @@ impl Prepared<'_> {
         let output = destination
             .get_mut(..self.output_len)
             .ok_or(DecodeIntoError::OutputTooSmall(self.output_len as u64))?;
-
-        // Preflight proved the prefix, match and tail exactly fill output.
-        let match_end = self.literal_prefix + self.match_length;
-        output[..self.literal_prefix].copy_from_slice(&self.literals[..self.literal_prefix]);
-        for index in self.literal_prefix..match_end {
-            output[index] = output[index - self.match_offset];
+        let mut literal = 0;
+        let mut written = 0;
+        for step in &self.steps[..self.count] {
+            let count = step.literal_end - literal;
+            output[written..written + count].copy_from_slice(&self.literals[literal..step.literal_end]);
+            written += count;
+            literal = step.literal_end;
+            for index in written..written + step.length {
+                output[index] = output[index - step.offset];
+            }
+            written += step.length;
         }
-        output[match_end..].copy_from_slice(&self.literals[self.literal_prefix..]);
+        output[written..].copy_from_slice(&self.literals[literal..]);
         Ok(self.output_len)
     }
 }
@@ -62,7 +73,7 @@ pub enum RestrictedDecodeError {
 }
 
 /// Decode one checksum-free single-segment frame containing one final compressed
-/// block, one-byte raw literals, and one sequence with predefined FSE tables.
+/// block, one- or two-byte raw literal headers, and one or two sequences with predefined FSE tables.
 /// The destination must have exactly the decoded extent. A refusal leaves it
 /// untouched. Scratch may be overwritten. This entry performs no allocation.
 pub fn decode_restricted_into(
@@ -108,46 +119,69 @@ fn prepare<'a>(
         return Err(Error::TrailingData.into());
     }
 
-    // Restrict admission to the one-byte raw literal header.
     let first = *block.first().ok_or(Error::Truncated)?;
-    if first & 7 != 0 {
-        return Err(unsupported.into());
-    }
-    let literal_end = 1 + (first >> 3) as usize;
-    let literals = block.get(1..literal_end).ok_or(Error::Truncated)?;
+    let (literal_start, literal_count) = match first & 15 {
+        0 | 8 => (1usize, (first >> 3) as usize),
+        4 => {
+            let high = *block.get(1).ok_or(Error::Truncated)?;
+            (2, (u16::from_le_bytes([first, high]) >> 4) as usize)
+        }
+        _ => return Err(unsupported.into()),
+    };
+    let literal_end = literal_start + literal_count;
+    let literals = block.get(literal_start..literal_end).ok_or(Error::Truncated)?;
     let sequences = block.get(literal_end..).ok_or(Error::Truncated)?;
-    let [1, 0, stream @ ..] = sequences else {
+    let [count @ (1 | 2), 0, stream @ ..] = sequences else {
         return Err(unsupported.into());
     };
+    let count = *count as usize;
     let [literal_table, offset_table, match_table] = workspace.predefined()?;
     let mut bits = ReverseBits::new(stream)?;
-    let literal_state = State::new(literal_table, &mut bits)?;
-    let offset_state = State::new(offset_table, &mut bits)?;
-    let match_state = State::new(match_table, &mut bits)?;
-    let command = read_command(
-        literal_state.entry(literal_table),
-        offset_state.entry(offset_table),
-        match_state.entry(match_table),
-        &mut bits,
-        &mut [1, 4, 8],
-    )?;
-    if bits.remaining() != 0 || command.literals as usize > literals.len() {
+    let mut literal_state = State::new(literal_table, &mut bits)?;
+    let mut offset_state = State::new(offset_table, &mut bits)?;
+    let mut match_state = State::new(match_table, &mut bits)?;
+    let mut offsets = [1, 4, 8];
+    let mut steps = [Step::default(); 2];
+    let mut literal_end = 0usize;
+    let mut match_bytes = 0usize;
+    for (index, step) in steps[..count].iter_mut().enumerate() {
+        let command = read_command(
+            literal_state.entry(literal_table),
+            offset_state.entry(offset_table),
+            match_state.entry(match_table),
+            &mut bits,
+            &mut offsets,
+        )?;
+        literal_end = literal_end.checked_add(command.literals as usize)
+            .ok_or(Error::InvalidSequencesSection)?;
+        if literal_end > literals.len() {
+            return Err(Error::InvalidSequencesSection.into());
+        }
+        let history = literal_end.checked_add(match_bytes).ok_or(Error::BlockTooLarge)?;
+        let offset = command.offset as usize;
+        if offset == 0 || offset > history {
+            return Err(Error::InvalidOffset.into());
+        }
+        let length = command.length as usize;
+        match_bytes = match_bytes.checked_add(length).ok_or(Error::BlockTooLarge)?;
+        *step = Step { literal_end, offset, length };
+        if index + 1 < count {
+            literal_state.advance(literal_table, &mut bits)?;
+            match_state.advance(match_table, &mut bits)?;
+            offset_state.advance(offset_table, &mut bits)?;
+        }
+    }
+    if bits.remaining() != 0 {
         return Err(Error::InvalidSequencesSection.into());
     }
-    let literal_prefix = command.literals as usize;
-    let match_offset = command.offset as usize;
-    let match_length = command.length as usize;
-    if match_offset == 0 || match_offset > literal_prefix {
-        return Err(Error::InvalidOffset.into());
-    }
-    let output_len = literals.len().checked_add(match_length).ok_or(Error::BlockTooLarge)?;
+    let output_len = literals.len().checked_add(match_bytes).ok_or(Error::BlockTooLarge)?;
     if output_len as u64 != declared {
         return Err(Error::ContentSizeMismatch.into());
     }
     if output_len > capacity {
         return Err(DecodeIntoError::OutputTooSmall(output_len as u64));
     }
-    Ok(Prepared { literals, literal_prefix, match_offset, match_length, output_len })
+    Ok(Prepared { literals, steps, count, output_len })
 }
 
 #[test]
@@ -163,7 +197,7 @@ fn stock_type2_preflight_reports_exact_extent() {
     let mut workspace = Workspace::new(&mut entries, &mut symbols, &mut counters);
     let plan = prepare(&frame, 256, &mut workspace).unwrap();
     assert_eq!(plan.literals, b"zstd-portable-01");
-    assert_eq!((plan.literal_prefix, plan.match_offset, plan.match_length, plan.output_len), (16, 16, 240, 256));
+    assert_eq!((plan.steps[0].literal_end, plan.steps[0].offset, plan.steps[0].length, plan.output_len), (16, 16, 240, 256));
     assert!(matches!(prepare(&frame, 255, &mut workspace), Err(DecodeIntoError::OutputTooSmall(256))));
 }
 
@@ -194,4 +228,19 @@ fn stock_type2_commit_writes_exact_bytes_and_preserves_refused_destination() {
         assert_eq!(chunk, b"zstd-portable-01");
     }
     assert_eq!(output[256], 0xa5);
+}
+
+#[cfg(test)]
+#[test]
+fn stock_two_sequences_decode_exactly_and_refuse_short_output() {
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x60, 0x00, 0x00, 0x5d, 0x01, 0x00, 0x04, 0x02, 0x7a, 0x73, 0x74, 0x64, 0x2d, 0x70, 0x6f, 0x72, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x2d, 0x30, 0x31, 0x73, 0x65, 0x63, 0x6f, 0x6e, 0x64, 0x2d, 0x73, 0x65, 0x71, 0x75, 0x65, 0x6e, 0x63, 0x65, 0x21, 0x02, 0x00, 0x1a, 0x48, 0x97, 0x36, 0xe9, 0x5c, 0x02];
+    let mut scratch = RestrictedWorkspace::new();
+    let mut short = [0xa5; 255];
+    assert_eq!(decode_restricted_into(&frame, &mut scratch, &mut short),
+        Err(RestrictedDecodeError::Decode(DecodeIntoError::OutputTooSmall(256))));
+    assert_eq!(short, [0xa5; 255]);
+    let mut output = [0; 256];
+    assert_eq!(decode_restricted_into(&frame, &mut scratch, &mut output), Ok(256));
+    assert!(output[..128].chunks_exact(16).all(|chunk| chunk == b"zstd-portable-01"));
+    assert!(output[128..].chunks_exact(16).all(|chunk| chunk == b"second-sequence!"));
 }
