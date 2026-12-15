@@ -278,6 +278,56 @@ confirmed drain releases the result and slot. Installed use still needs
 an authenticated Network and Launcher circuit owner and independently
 supplied trust inputs.
 
+#### Build the socket-free embedding example
+
+After selecting pinned Oracle 6 and bootstrapping
+[the MRML frontend](../human/GETTING_STARTED.md#4-bootstrap-the-build-tool),
+build the opt-in component on the host:
+
+~~~text
+mrml build org.mrml.test.tor-embedding --target host
+~~~
+
+Run `target/mrml-native/linux/debug/mrml-tor-embedding` on Linux or
+`target\mrml-native\windows\debug\mrml-tor-embedding.exe` on Windows.
+The executable prints `slow fast` from the bytes written into caller-owned
+result buffers after each in-memory owner acknowledges drain. The bounded
+loop gives each `FixedReply` a one-byte read budget per turn. The fast
+reply completes first and starts an explicit close. While that owner's
+END offer is pending, its slot stays reserved and application writes are
+refused. The slow stream finishes its reply and retires independently.
+The fast result becomes available once, after its original owner accepts
+the close and confirms drain.
+[Caller source](../../packages/libraries/tor/examples/freestanding_consumer.rs) ·
+[Bounded loop](../../packages/libraries/tor/examples/consumer_loop.rs)
+
+Build the freestanding link fixture with:
+
+~~~text
+mrml build org.mrml.test.tor-embedding --target native
+~~~
+
+Inspect `target/mrml-native/mrml_native/debug/mrml-tor-embedding` as a
+statically linked x86-64 PIE with no interpreter or shared-library
+dependencies. A loader would have to apply its relative relocations and
+supply a valid C ABI stack. The freestanding proof covers build and
+inspection only.
+
+#### Resume a fixed-size reply
+
+Borrow the open stream and its reply buffer in a `FixedReply`. Retain the
+same reader when `poll_step` returns `Pending`, and set a nonzero byte
+budget per turn. A successful short read returns `Ready(Reading { .. })`
+with updated counts. Use `progress()` to inspect those counts without
+polling the stream. Each stream can keep its own reader and
+advance on its own readiness.
+
+`Complete` means the buffer is full. `EarlyEof` reports the prefix length
+and the bytes still missing at clean EOF. End the reader's borrow before
+using the buffer or retiring the original stream. Validate a complete
+reply before passing it to `retire_with`, or drive `poll_retire` directly
+when the reply ends early. [Fixed-size reply reader](../../packages/libraries/tor/src/fixed_reply.rs)
+
 #### Advance separately admitted streams
 
 Keep one `ConsumerSlot`, owner and scratch buffer per active stream. The
@@ -289,6 +339,33 @@ handle open. In the example, the caller reads the other reply while the
 first result waits for drain, then sends and reads again after that drain.
 Each retirement owns its completed four-byte result and delivers it with
 `poll_complete` after its own owner confirms drain.
+
+#### Drain a stream whose reply ends early
+
+Clean peer EOF ends the byte stream. The application still checks its own
+reply boundary. If a fixed-size reply ends after a partial prefix, discard
+that prefix and keep the original handle for `poll_retire`. Continue
+polling other ready streams. A complete result on another stream can
+finish its own retirement while the short reply's slot remains reserved.
+[Short reply fixture](../../packages/libraries/tor/src/stream_lifecycle.rs)
+
+#### Offer a local stream close
+
+After checking a complete application reply, the caller can use
+`poll_send_end` to offer one Tor `RELAY_END` with the client reason
+`REASON_MISC`. This stops application reads and writes on that stream.
+`Pending` leaves the close offer with the caller. Wait for owner progress
+before explicitly polling again, or call `cancel` to abandon the offer
+and begin drain. An error also ends the offer. Either way, keep the
+original stream for retirement.
+
+`Ready` reports that the original owner took the close message. It may
+still have accepted transport work to drain. Keep the caller-owned reply
+buffer or hand a verified result to `retire_with` after the close offer
+completes. Report confirmed retirement or reuse the slot only after the
+original owner confirms drain. The close ends both directions, and each
+independently admitted stream follows its own lifecycle.
+[Tor closing streams](https://spec.torproject.org/tor-spec/closing-streams.html)
 
 ### Withdraw a completed response and re-admit
 
@@ -373,6 +450,27 @@ Keep driving retirement on owner progress, including after the request
 deadline. Completion for a different circuit leaves this drain pending. Only
 the original owner's authenticated confirmation releases its reservation;
 any successor follows the fresh-admission flow above.
+
+#### Observe drain across several slots
+
+During a local stop, retain the stream or retirement handle for each
+original owner while polling its drain. To observe those reservations
+without polling, sample the slots you manage, for example
+`[&first_slot, &second_slot].map(|slot| slot.drain_status())`.
+
+- `Idle` means no owner has been handed to a stream on this slot.
+- `Reserved` means allocation, an active stream, or retirement still
+  holds the slot. Keep driving the appropriate handle or allocation.
+- `Confirmed` records the previous owner's confirmed drain. It remains
+  visible after the handle is dropped, until another reservation starts.
+- `Unconfirmed` means the reservation ended without confirmed drain and
+  the slot is quarantined.
+
+Pause new local admission while checking the selected slots for a stop.
+When all report `Idle` or `Confirmed`, none holds an outstanding
+reservation. The fresh-admission flow still needs a matching, authorized
+owner for each new request.
+[Slot drain observation](../../packages/libraries/tor/src/consumer.rs)
 
 ## Verification and roadmap
 

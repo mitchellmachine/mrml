@@ -11,6 +11,7 @@ const BEGIN: u8 = 1;
 const DATA: u8 = 2;
 const END: u8 = 3;
 const CONNECTED: u8 = 4;
+const END_MISC: u8 = 1;
 const END_DONE: u8 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -226,6 +227,7 @@ enum Phase {
     SendBegin,
     WaitConnected,
     Open,
+    SendEnd,
     Fenced,
     Retired,
     Lost,
@@ -238,7 +240,7 @@ pub enum StreamStatus {
     Opening,
     /// The opening exchange succeeded and stream I/O can be polled.
     Open,
-    /// Application I/O is fenced and owner drain has yet to be confirmed.
+    /// Application I/O has stopped and owner drain has yet to be confirmed.
     Draining,
     /// The owner confirmed drain.
     Retired,
@@ -268,6 +270,7 @@ pub struct OutboundStream<'a, T: CircuitTransport> {
     body: [u8; RELAY_BODY_LEN],
     unread: Range<usize>,
     eof: bool,
+    end_accepted: bool,
 }
 
 /// Owns an application result and the fenced stream awaiting retirement.
@@ -354,6 +357,7 @@ impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
             body: [0; RELAY_BODY_LEN],
             unread: 0..0,
             eof: false,
+            end_accepted: false,
         }
     }
 
@@ -364,7 +368,7 @@ impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
         match self.phase {
             Phase::Fresh | Phase::SendBegin | Phase::WaitConnected => StreamStatus::Opening,
             Phase::Open => StreamStatus::Open,
-            Phase::Fenced => StreamStatus::Draining,
+            Phase::SendEnd | Phase::Fenced => StreamStatus::Draining,
             Phase::Retired => StreamStatus::Retired,
             Phase::Lost => StreamStatus::DrainFailed,
         }
@@ -476,6 +480,32 @@ impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
         Ok(self.send(DATA, &input[..count])?.map(|()| count))
     }
 
+    /// Stop application I/O and offer a client RELAY_END on the original stream.
+    ///
+    /// An open stream may offer one END per poll. Pending transfers nothing.
+    /// The caller may poll again on owner progress or abandon the offer with
+    /// [Self::cancel]. A transport or clock error fences the stream and ends
+    /// the offer. Polling retirement before acceptance also abandons it.
+    ///
+    /// Ready means the owner accepted END and the stream is fenced.
+    /// Later polls return that same acceptance without consulting the owner.
+    /// Keep the stream for [Self::poll_retire] to confirm owner drain.
+    pub fn poll_send_end(&mut self) -> Result<Poll<()>, Error> {
+        if self.end_accepted {
+            return Ok(Poll::Ready(()));
+        }
+        if self.phase != Phase::SendEnd {
+            self.require_open()?;
+            self.phase = Phase::SendEnd;
+        }
+        let result = self.send(END, &[END_MISC])?;
+        if result.is_ready() {
+            self.end_accepted = true;
+            self.cancel();
+        }
+        Ok(result)
+    }
+
     /// Immediately fence consumer I/O. Poll retirement even after cancellation
     /// or deadline expiry. This operation never reports a drain by itself.
     pub fn cancel(&mut self) {
@@ -521,7 +551,7 @@ impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
     fn require_open(&self) -> Result<(), Error> {
         match self.phase {
             Phase::Open => Ok(()),
-            Phase::Fenced | Phase::Retired | Phase::Lost => Err(Error::Cancelled),
+            Phase::SendEnd | Phase::Fenced | Phase::Retired | Phase::Lost => Err(Error::Cancelled),
             _ => Err(Error::NotOpen),
         }
     }

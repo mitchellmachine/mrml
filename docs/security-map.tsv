@@ -180,6 +180,8 @@ path	packages/libraries/math	Local command and utility logic
 path	packages/libraries/error	Local command and utility logic
 area	Test fixtures	Very Low	Standalone development testing, probes, benchmarks and samples outside live authority
 path	packages/libraries/tor/examples/cell_feed_pull.rs	Test fixtures
+path	packages/libraries/tor/examples/consumer_loop.rs	Test fixtures
+path	packages/libraries/tor/examples/freestanding_consumer.rs	Test fixtures
 path	packages/libraries/tor/examples/deferred_delivery.rs	Test fixtures
 path	packages/libraries/tor/examples/initial_versions_handoff.rs	Test fixtures
 path	packages/libraries/tor/examples/in_memory_client.rs	Test fixtures

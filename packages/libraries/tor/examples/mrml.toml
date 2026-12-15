@@ -1,0 +1,47 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.test.tor-embedding"
+kind = "test"
+name = "mrml-tor-embedding"
+profile = "test"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[artifact]]
+kind = "lib"
+name = "tor_bounded_consumer_loop"
+
+[[artifact]]
+kind = "bin"
+name = "mrml-tor-embedding"
+
+[rust]
+crate_name = "tor_bounded_consumer_loop"
+crate_type = "lib"
+source = "packages/libraries/tor/examples/in_memory_client.rs"
+
+[[dependency]]
+alias = "mrml_tor"
+compile_name = "mrml-tor"
+package = "org.mrml.library.tor"
+scope = "compile"
+
+[[binary]]
+crate_name = "tor_freestanding_caller"
+output = "mrml-tor-embedding"
+self_extern = true
+source = "packages/libraries/tor/examples/freestanding_consumer.rs"

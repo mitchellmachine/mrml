@@ -8,7 +8,7 @@ use mrml_http::{
 use mrml_tls::{TlsError, TlsRecordStream, TlsServerConfig, TlsServerStream};
 use mrml_tor::wire::{RELAY_BODY_LEN, RelayMessage};
 use mrml_tor::{
-    CircuitTransport, Connect, ConsumerSlot, ConsumerSlotStatus, Destination, Error,
+    CircuitTransport, Connect, ConsumerDrainStatus, ConsumerSlot, ConsumerSlotStatus, Destination, Error,
     ExitAddressFamily, Isolation, RetirementStatus,
 };
 use std::cell::Cell;
@@ -18,7 +18,9 @@ use std::num::{NonZeroU16, NonZeroU64};
 use std::path::Path;
 #[cfg(not(test))]
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -35,6 +37,7 @@ struct MemoryEnd {
     receive: Receiver<Vec<u8>>,
     pending: VecDeque<u8>,
     deadline: Instant,
+    input_closed: Arc<AtomicBool>,
 }
 
 impl TlsRecordStream for MemoryEnd {
@@ -42,7 +45,14 @@ impl TlsRecordStream for MemoryEnd {
         for byte in output {
             if self.pending.is_empty() {
                 let delay = self.deadline.checked_duration_since(Instant::now()).ok_or(TlsError::Io)?;
-                self.pending.extend(self.receive.recv_timeout(delay).map_err(|_| TlsError::Io)?);
+                match self.receive.recv_timeout(delay) {
+                    Ok(bytes) => self.pending.extend(bytes),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        self.input_closed.store(true, Ordering::Relaxed);
+                        return Err(TlsError::Io);
+                    }
+                    Err(RecvTimeoutError::Timeout) => return Err(TlsError::Io),
+                }
             }
             *byte = self.pending.pop_front().ok_or(TlsError::Io)?;
         }
@@ -425,11 +435,14 @@ fn run_observing_plan(
     #[cfg(test)]
     let stale_drain_seen = Rc::new(Cell::new(false));
     let peer_joined = Rc::new(Cell::new(false));
+    let peer_input_closed = Arc::new(AtomicBool::new(false));
+    assert_eq!(slot.drain_status(), ConsumerDrainStatus::Idle);
     let discarded = Rc::new(Cell::new(false));
     let mut stream = slot.connect(request, |approved| {
         let (send, peer_receive) = sync_channel::<Vec<u8>>(64);
         let (peer_send, receive) = sync_channel(64);
         let transcript = transcript.to_owned();
+        let input_closed = peer_input_closed.clone();
         let peer = thread::spawn(move || {
             let Some(config) = config else {
                 let mut received = 0;
@@ -446,7 +459,7 @@ fn run_observing_plan(
                 assert_eq!(received != 0, pending_poll_limit == 0);
                 return 3;
             };
-            serve(MemoryEnd { send: peer_send, receive: peer_receive, pending: VecDeque::new(), deadline },
+            serve(MemoryEnd { send: peer_send, receive: peer_receive, pending: VecDeque::new(), deadline, input_closed },
                 config, &transcript)
         });
         Ok(Circuit { approved, expected_begin, send: Some(send), receive, pending: VecDeque::new(),
@@ -545,6 +558,7 @@ fn run_observing_plan(
         assert!(pack_validated.get());
         assert_eq!(pending.status(), RetirementStatus::Pending);
         assert_eq!(slot.status(), ConsumerSlotStatus::Reserved);
+        assert_eq!(slot.drain_status(), ConsumerDrainStatus::Reserved);
     }
     drain_decision.set(Some((decision, isolation)));
     if successful_fetch {
@@ -552,6 +566,7 @@ fn run_observing_plan(
         assert!(!peer_joined.get());
         assert_eq!(pending.status(), RetirementStatus::Pending);
         assert_eq!(slot.status(), ConsumerSlotStatus::Reserved);
+        assert_eq!(slot.drain_status(), ConsumerDrainStatus::Reserved);
     }
     let completion_result = loop {
         match pending.poll_complete() {
@@ -580,8 +595,11 @@ fn run_observing_plan(
     };
     assert!(!discarded.get());
     if successful_fetch {
+        assert!(peer_input_closed.load(Ordering::Relaxed));
         assert_eq!(pending.status(), RetirementStatus::Delivered);
         assert_eq!(slot.status(), ConsumerSlotStatus::Available);
+        assert_eq!(slot.drain_status(), ConsumerDrainStatus::Confirmed);
+        println!("in-memory peer observed close; original owner drain confirmed once");
     }
     let available = slot.connect::<Circuit<'_>>(request, |_| Err(Error::Transport));
     assert!(matches!(available, Err(Error::Transport)));

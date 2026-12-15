@@ -4,6 +4,9 @@ use super::*;
 use crate::ConsumerSlot;
 use core::cell::Cell;
 
+#[path = "stream_close_tests.rs"]
+mod close_tests;
+
 enum ReplyPhase {
     AwaitingBegin,
     ConnectedPending,
@@ -291,6 +294,82 @@ fn closing_one_stream_leaves_the_other_open() {
 }
 
 #[test]
+fn clean_eof_of_short_reply_does_not_block_a_complete_peer_reply() {
+    let destination = Destination::new("ordered.example", NonZeroU16::new(443).unwrap()).unwrap();
+    let requests = [1, 2].map(|label| Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::new(label).unwrap()),
+        deadline: 10 + label,
+    });
+    let slots = requests.map(|request| ConsumerSlot::new(destination, request.isolation));
+    let now = [Cell::new(1), Cell::new(1)];
+    let connected_ready = [Cell::new(true), Cell::new(true)];
+    let entropy_calls = [Cell::new(0), Cell::new(0)];
+    let begin_calls = [Cell::new(0), Cell::new(0)];
+    let peer_finished = [Cell::new(false), Cell::new(false)];
+    let receive_calls = [Cell::new(0), Cell::new(0)];
+    let fenced = [Cell::new(false), Cell::new(false)];
+    let drain_acknowledged = [Cell::new(false), Cell::new(false)];
+    let [mut short, mut complete] = [0, 1].map(|index| {
+        let mut stream = slots[index]
+            .connect(requests[index], |admitted| {
+                Ok(QueuedEcho {
+                    admitted,
+                    phase: ReplyPhase::AwaitingBegin,
+                    queued: [0; MAX_RELAY_DATA],
+                    queued_len: 0,
+                    now: &now[index],
+                    connected_ready: &connected_ready[index],
+                    entropy_calls: &entropy_calls[index],
+                    begin_calls: &begin_calls[index],
+                    peer_finished: &peer_finished[index],
+                    receive_calls: &receive_calls[index],
+                    fenced: &fenced[index],
+                    drain_acknowledged: &drain_acknowledged[index],
+                })
+            })
+            .unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        stream
+    });
+
+    // This application expects a four-byte reply on each stream.
+    assert_eq!(short.poll_write(b"ok"), Ok(Poll::Ready(2)));
+    assert_eq!(complete.poll_write(b"peer"), Ok(Poll::Ready(4)));
+    peer_finished[0].set(true);
+    let mut prefix = [0xa5; 4];
+    assert_eq!(short.poll_read(&mut prefix), Ok(Poll::Ready(2)));
+    assert_eq!(short.poll_read(&mut prefix[2..]), Ok(Poll::Ready(0)));
+    assert_eq!(prefix, [b'o', b'k', 0xa5, 0xa5]);
+    assert!(short.observation().peer_eof);
+
+    // The short reply carries no application result into retirement.
+    assert_eq!(short.poll_retire(), Ok(Poll::Pending));
+    assert_eq!(slots[0].status(), crate::ConsumerSlotStatus::Reserved);
+    assert_eq!(complete.observation().status, StreamStatus::Open);
+    let mut reply = [0; 4];
+    assert_eq!(complete.poll_read(&mut reply), Ok(Poll::Ready(4)));
+    assert_eq!(reply, *b"peer");
+    peer_finished[1].set(true);
+    let mut eof_scratch = [0];
+    assert_eq!(complete.poll_read(&mut eof_scratch), Ok(Poll::Ready(0)));
+    let mut retirement = complete.retire_with(reply);
+    assert_eq!(retirement.poll_complete(), Ok(Poll::Pending));
+
+    // Completing the second drain releases only its own result and slot.
+    drain_acknowledged[1].set(true);
+    assert_eq!(retirement.poll_complete(), Ok(Poll::Ready(*b"peer")));
+    assert_eq!(slots[1].status(), crate::ConsumerSlotStatus::Available);
+    assert_eq!(short.poll_retire(), Ok(Poll::Pending));
+    assert_eq!(slots[0].status(), crate::ConsumerSlotStatus::Reserved);
+
+    drain_acknowledged[0].set(true);
+    assert_eq!(short.poll_retire(), Ok(Poll::Ready(())));
+    assert_eq!(slots[0].status(), crate::ConsumerSlotStatus::Available);
+}
+
+#[test]
 fn waits_for_connected_without_reoffering_an_accepted_begin() {
     let request = Connect {
         destination: Destination::new("ordered.example", NonZeroU16::new(443).unwrap()).unwrap(),
@@ -438,4 +517,112 @@ fn observation_distinguishes_connected_wait_peer_eof_and_retirement() {
         }
     );
     assert_eq!((begin_calls.get(), receive_calls.get()), (1, 2));
+}
+
+#[test]
+fn fixed_reply_resumes_short_reads_and_reports_independent_eof() {
+    use crate::{ConsumerSlotStatus, FixedReply, FixedReplyProgress};
+    use core::num::NonZeroUsize;
+
+    let destination = Destination::new("ordered.example", NonZeroU16::new(443).unwrap()).unwrap();
+    let requests = [1, 2].map(|label| Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::new(label).unwrap()),
+        deadline: 10 + label,
+    });
+    let slots = requests.map(|request| ConsumerSlot::new(destination, request.isolation));
+    let now = [Cell::new(1), Cell::new(1)];
+    let connected_ready = [Cell::new(true), Cell::new(true)];
+    let entropy_calls = [Cell::new(0), Cell::new(0)];
+    let begin_calls = [Cell::new(0), Cell::new(0)];
+    let peer_finished = [Cell::new(false), Cell::new(false)];
+    let receive_calls = [Cell::new(0), Cell::new(0)];
+    let fenced = [Cell::new(false), Cell::new(false)];
+    let drain_acknowledged = [Cell::new(false), Cell::new(false)];
+
+    let [mut full, mut short] = [0, 1].map(|index| {
+        let mut stream = slots[index]
+            .connect(requests[index], |admitted| {
+                Ok(QueuedEcho {
+                    admitted,
+                    phase: ReplyPhase::AwaitingBegin,
+                    queued: [0; MAX_RELAY_DATA],
+                    queued_len: 0,
+                    now: &now[index],
+                    connected_ready: &connected_ready[index],
+                    entropy_calls: &entropy_calls[index],
+                    begin_calls: &begin_calls[index],
+                    peer_finished: &peer_finished[index],
+                    receive_calls: &receive_calls[index],
+                    fenced: &fenced[index],
+                    drain_acknowledged: &drain_acknowledged[index],
+                })
+            })
+            .unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        stream
+    });
+    // Queue each ordinary reply before the fixture peer signals END.
+    assert_eq!(full.poll_write(b"done"), Ok(Poll::Ready(4)));
+    assert_eq!(short.poll_write(b"ok"), Ok(Poll::Ready(2)));
+    peer_finished[0].set(true);
+
+    let mut full_buffer = [0; 4];
+    let mut short_buffer = [0xa5; 4];
+    let one = NonZeroUsize::MIN;
+    let reading = |filled| FixedReplyProgress::Reading {
+        filled,
+        remaining: 4 - filled,
+    };
+    {
+        let mut full_reader = FixedReply::new(&mut full, &mut full_buffer);
+        let mut short_reader = FixedReply::new(&mut short, &mut short_buffer);
+        assert_eq!(full_reader.progress(), reading(0));
+        assert_eq!(short_reader.progress(), reading(0));
+        for filled in 1..=2 {
+            assert_eq!(full_reader.poll_step(one), Ok(Poll::Ready(reading(filled))));
+            assert_eq!(
+                short_reader.poll_step(one),
+                Ok(Poll::Ready(reading(filled)))
+            );
+        }
+        assert_eq!(short_reader.poll_step(one), Ok(Poll::Pending));
+        assert_eq!(short_reader.progress(), reading(2));
+        assert_eq!(full_reader.poll_step(one), Ok(Poll::Ready(reading(3))));
+
+        peer_finished[1].set(true);
+        let eof = FixedReplyProgress::EarlyEof {
+            filled: 2,
+            remaining: 2,
+        };
+        assert_eq!(short_reader.poll_step(one), Ok(Poll::Ready(eof)));
+        let receives = receive_calls[1].get();
+        assert_eq!(short_reader.progress(), eof);
+        assert_eq!(short_reader.poll_step(one), Ok(Poll::Ready(eof)));
+        assert_eq!(receive_calls[1].get(), receives);
+
+        let complete = FixedReplyProgress::Complete;
+        assert_eq!(full_reader.poll_step(one), Ok(Poll::Ready(complete)));
+        let receives = receive_calls[0].get();
+        assert_eq!(full_reader.progress(), complete);
+        assert_eq!(full_reader.poll_step(one), Ok(Poll::Ready(complete)));
+        assert_eq!(receive_calls[0].get(), receives);
+    }
+    assert_eq!(full_buffer, *b"done");
+    assert_eq!(short_buffer, [b'o', b'k', 0xa5, 0xa5]);
+    assert!(!full.observation().peer_eof);
+    assert!(short.observation().peer_eof);
+    assert_eq!(full.poll_read(&mut [0]), Ok(Poll::Ready(0)));
+    assert_eq!(short.poll_retire(), Ok(Poll::Pending));
+    let mut retirement = full.retire_with(full_buffer);
+    assert_eq!(retirement.poll_complete(), Ok(Poll::Pending));
+
+    drain_acknowledged[0].set(true);
+    assert_eq!(retirement.poll_complete(), Ok(Poll::Ready(*b"done")));
+    assert_eq!(slots[0].status(), ConsumerSlotStatus::Available);
+    assert_eq!(slots[1].status(), ConsumerSlotStatus::Reserved);
+    drain_acknowledged[1].set(true);
+    assert_eq!(short.poll_retire(), Ok(Poll::Ready(())));
+    assert_eq!(slots[1].status(), ConsumerSlotStatus::Available);
 }

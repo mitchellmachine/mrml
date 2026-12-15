@@ -7,6 +7,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+/// A bounded caller loop over separately owned streams.
+pub mod consumer_loop;
 mod echo_exchange;
 
 use core::{
@@ -59,6 +61,7 @@ pub fn run() {
                 echoed: 0,
                 echo_ready: &echo_ready,
                 drained: &drained,
+                close_offer: None,
             })
         })
         .unwrap();
@@ -94,13 +97,89 @@ pub fn run() {
     assert_eq!(slot.status(), ConsumerSlotStatus::Available);
 }
 
+/// Advance two separately owned reads when only one reply is ready.
+///
+/// A pending read leaves that stream open and leaves its scratch untouched.
+/// Keep the pending handle and advance the other stream on its own readiness.
+/// The caller resumes the first read when its owner has progress to report.
+/// Each stream keeps its own reservation through retirement.
+pub fn run_independent_reads() {
+    let destination = Destination::new("echo.example", NonZeroU16::MIN).unwrap();
+    let slow_request = Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::MIN),
+        deadline: 10,
+    };
+    let fast_request = Connect {
+        isolation: Isolation(NonZeroU64::new(2).unwrap()),
+        deadline: 12,
+        ..slow_request
+    };
+    let slow_slot = ConsumerSlot::new(destination, slow_request.isolation);
+    let fast_slot = ConsumerSlot::new(destination, fast_request.isolation);
+    let inputs: [&[u8]; 2] = [b"slow", b"fast"];
+    let ready = [Cell::new(false), Cell::new(true)];
+    let drained = [Cell::new(false), Cell::new(false)];
+    let allocate = |index: usize, admitted| FixtureOwner {
+        admitted,
+        step: Step::Begin,
+        input: inputs[index],
+        echoed: 0,
+        echo_ready: &ready[index],
+        drained: &drained[index],
+        close_offer: None,
+    };
+    let mut slow = slow_slot
+        .connect(slow_request, |request| Ok(allocate(0, request)))
+        .unwrap();
+    let mut fast = fast_slot
+        .connect(fast_request, |request| Ok(allocate(1, request)))
+        .unwrap();
+    for stream in [&mut slow, &mut fast] {
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+    }
+    assert_eq!(slow.poll_write(inputs[0]), Ok(Poll::Ready(4)));
+    assert_eq!(fast.poll_write(inputs[1]), Ok(Poll::Ready(4)));
+
+    let mut slow_reply = [0x5a; 4];
+    let mut fast_reply = [0; 4];
+    assert_eq!(slow.poll_read(&mut slow_reply), Ok(Poll::Pending));
+    assert_eq!(fast.poll_read(&mut fast_reply), Ok(Poll::Ready(4)));
+    assert_eq!(&fast_reply, b"fast");
+    assert_eq!(slow.poll_read(&mut slow_reply), Ok(Poll::Pending));
+    assert_eq!(slow_reply, [0x5a; 4]);
+    let observation = slow.observation();
+    assert_eq!(observation.status, StreamStatus::Open);
+    assert!(!observation.peer_eof);
+
+    ready[0].set(true);
+    assert_eq!(slow.poll_read(&mut slow_reply), Ok(Poll::Ready(4)));
+    assert_eq!(&slow_reply, b"slow");
+
+    let mut slow_retirement = slow.retire_with(slow_reply);
+    let mut fast_retirement = fast.retire_with(fast_reply);
+    drained[0].set(true);
+    drained[1].set(true);
+    assert_eq!(slow_retirement.poll_complete(), Ok(Poll::Ready(*b"slow")));
+    assert_eq!(fast_retirement.poll_complete(), Ok(Poll::Ready(*b"fast")));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Begin,
     Connected,
     Write,
     Echo(usize),
+    EndAccepted,
     Fenced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseOffer {
+    Blocked,
+    Ready,
+    Accepted,
 }
 
 /// A fixed in-memory script for one synthetic circuit. Its clock, stream ID,
@@ -113,6 +192,7 @@ struct FixtureOwner<'a> {
     echoed: usize,
     echo_ready: &'a Cell<bool>,
     drained: &'a Cell<bool>,
+    close_offer: Option<&'a Cell<CloseOffer>>,
 }
 
 impl CircuitTransport for FixtureOwner<'_> {
@@ -143,6 +223,17 @@ impl CircuitTransport for FixtureOwner<'_> {
                     return Err(Error::Protocol);
                 }
                 Step::Echo(end)
+            }
+            (Step::Write, 3) if message.data == [1] => {
+                let offer = self.close_offer.ok_or(Error::Protocol)?;
+                match offer.get() {
+                    CloseOffer::Blocked => return Ok(Poll::Pending),
+                    CloseOffer::Ready => {
+                        offer.set(CloseOffer::Accepted);
+                        Step::EndAccepted
+                    }
+                    CloseOffer::Accepted => return Err(Error::Protocol),
+                }
             }
             _ => return Err(Error::Protocol),
         };
@@ -200,6 +291,11 @@ mod tests {
     }
 
     #[test]
+    fn pending_read_leaves_other_stream_free_to_progress() {
+        run_independent_reads();
+    }
+
+    #[test]
     fn bounded_echo_finishes_on_final_bytes_before_owner_drain() {
         let mut input = [0x3d; MAX_RELAY_DATA + 1];
         input[MAX_RELAY_DATA] = 0x59;
@@ -221,6 +317,7 @@ mod tests {
                     echoed: 0,
                     echo_ready: &echo_ready,
                     drained: &drained,
+                    close_offer: None,
                 })
             })
             .unwrap();

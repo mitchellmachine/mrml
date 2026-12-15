@@ -89,11 +89,13 @@ extern crate std;
 
 mod admission;
 mod consumer;
+mod fixed_reply;
 pub mod sendme;
 mod stream;
 pub mod wire;
 pub use admission::{OwnerAdmission, OwnerCircuit, ScopedCircuitTransport};
-pub use consumer::{ConsumerSlot, ConsumerSlotStatus, OwnedCircuit};
+pub use consumer::{ConsumerDrainStatus, ConsumerSlot, ConsumerSlotStatus, OwnedCircuit};
+pub use fixed_reply::{FixedReply, FixedReplyProgress};
 pub use stream::{
     CircuitTransport, Connect, Destination, Error, ExitAddressFamily, Isolation, OutboundStream,
     RetirementStatus, RetiringStream, StreamObservation, StreamStatus,

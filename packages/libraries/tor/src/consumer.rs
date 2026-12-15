@@ -15,13 +15,26 @@ pub enum ConsumerSlotStatus {
     Quarantined,
 }
 
+/// Drain evidence for the most recent reservation of a [ConsumerSlot].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsumerDrainStatus {
+    /// The slot has yet to hand an owner to a stream.
+    Idle,
+    /// Allocation, an active stream, or retirement still holds the slot.
+    Reserved,
+    /// The previous owner confirmed drain. A new reservation clears this view.
+    Confirmed,
+    /// The reservation ended without confirmation and the slot is quarantined.
+    Unconfirmed,
+}
+
 /// A local owner's authorization for one consumer and exit destination.
 /// The provisioning adapter assigns the isolation label and keeps this slot
 /// with the consumer across retries. This is not an installed Network grant.
 pub struct ConsumerSlot<'a> {
     allowed: Destination<'a>,
     isolation: Isolation,
-    state: Cell<ConsumerSlotStatus>,
+    state: Cell<ConsumerDrainStatus>,
 }
 
 impl<'a> ConsumerSlot<'a> {
@@ -29,13 +42,26 @@ impl<'a> ConsumerSlot<'a> {
         Self {
             allowed,
             isolation,
-            state: Cell::new(ConsumerSlotStatus::Available),
+            state: Cell::new(ConsumerDrainStatus::Idle),
         }
     }
 
     /// Observe the local reservation without attempting admission or polling
     /// the owner. This snapshot says nothing about owner availability.
     pub fn status(&self) -> ConsumerSlotStatus {
+        match self.drain_status() {
+            ConsumerDrainStatus::Idle | ConsumerDrainStatus::Confirmed => {
+                ConsumerSlotStatus::Available
+            }
+            ConsumerDrainStatus::Reserved => ConsumerSlotStatus::Reserved,
+            ConsumerDrainStatus::Unconfirmed => ConsumerSlotStatus::Quarantined,
+        }
+    }
+
+    /// Read the local record without polling the owner or reserving the slot.
+    /// Confirmation describes the previous reservation; fresh admission
+    /// still requires a matching, authorized owner.
+    pub fn drain_status(&self) -> ConsumerDrainStatus {
         self.state.get()
     }
 
@@ -50,10 +76,14 @@ impl<'a> ConsumerSlot<'a> {
         if request.destination != self.allowed || request.isolation != self.isolation {
             return Err(Error::Unauthorized);
         }
-        if self.state.get() != ConsumerSlotStatus::Available {
+        let previous = self.drain_status();
+        if !matches!(
+            previous,
+            ConsumerDrainStatus::Idle | ConsumerDrainStatus::Confirmed
+        ) {
             return Err(Error::Unavailable);
         }
-        self.state.set(ConsumerSlotStatus::Reserved);
+        self.state.set(ConsumerDrainStatus::Reserved);
         let mut reservation = Reservation(Some(&self.state));
         match allocate(request) {
             Ok(inner) => Ok(OutboundStream::new(
@@ -61,19 +91,19 @@ impl<'a> ConsumerSlot<'a> {
                 request,
             )),
             Err(error) => {
-                reservation.release();
+                reservation.release(previous);
                 Err(error)
             }
         }
     }
 }
 
-struct Reservation<'a>(Option<&'a Cell<ConsumerSlotStatus>>);
+struct Reservation<'a>(Option<&'a Cell<ConsumerDrainStatus>>);
 
 impl Reservation<'_> {
-    fn release(&mut self) {
+    fn release(&mut self, status: ConsumerDrainStatus) {
         if let Some(slot) = self.0.take() {
-            slot.set(ConsumerSlotStatus::Available);
+            slot.set(status);
         }
     }
 }
@@ -81,7 +111,7 @@ impl Reservation<'_> {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         if let Some(slot) = self.0.take() {
-            slot.set(ConsumerSlotStatus::Quarantined);
+            slot.set(ConsumerDrainStatus::Unconfirmed);
         }
     }
 }
@@ -131,7 +161,7 @@ impl<C: CircuitTransport> CircuitTransport for OwnedCircuit<'_, C> {
     fn poll_drain(&mut self) -> Result<Poll<()>, Error> {
         let drain = self.inner.poll_drain()?;
         if drain.is_ready() {
-            self.reservation.release();
+            self.reservation.release(ConsumerDrainStatus::Confirmed);
         }
         Ok(drain)
     }
@@ -186,7 +216,10 @@ pub(super) mod tests {
 
         fn fill_entropy(&mut self, output: &mut [u8]) -> Result<(), Error> {
             if let Some((scope, _)) = self.owner_scope {
-                assert!(self.authorizes_scope(&scope), "entropy requested under a stale owner");
+                assert!(
+                    self.authorizes_scope(&scope),
+                    "entropy requested under a stale owner"
+                );
             }
             output.copy_from_slice(&[0, 1]);
             Ok(())
@@ -295,6 +328,89 @@ pub(super) mod tests {
                 }
                 Ok(Poll::Ready(()))
             }
+        }
+    }
+
+    #[test]
+    fn drain_snapshots_track_separate_owners_through_stop_and_restart() {
+        use crate::ConsumerDrainStatus::{Confirmed, Idle, Reserved, Unconfirmed};
+        use core::num::NonZeroU16;
+
+        for fail_second in [false, true] {
+            let destination = Destination::new("offline.example", NonZeroU16::MIN).unwrap();
+            let requests = [1, 2].map(|id| Connect {
+                destination,
+                isolation: Isolation(NonZeroU64::new(id).unwrap()),
+                deadline: 10 + id,
+            });
+            let slots = requests.map(|request| ConsumerSlot::new(destination, request.isolation));
+            let snapshot = || [&slots[0], &slots[1]].map(ConsumerSlot::drain_status);
+            let now = Cell::new(1);
+            let fences = [Cell::new(0), Cell::new(0)];
+            let drains = [Cell::new(0), Cell::new(0)];
+            let drain_errors = [Cell::new(false), Cell::new(fail_second)];
+            let allocate = |index: usize, request| FixtureOwner {
+                owner_scope: None,
+                request,
+                now: &now,
+                connected: false,
+                fenced: false,
+                reply: Reply::Pending,
+                fence_calls: &fences[index],
+                drain_error: &drain_errors[index],
+                drain_calls: &drains[index],
+            };
+
+            assert_eq!(snapshot(), [Idle, Idle]);
+            let [left, right] = [0, 1].map(|index| {
+                let mut stream = slots[index]
+                    .connect(requests[index], |request| {
+                        assert_eq!(slots[index].drain_status(), Reserved);
+                        Ok(allocate(index, request))
+                    })
+                    .unwrap();
+                assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+                assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+                stream
+            });
+            let mut left = left.retire_with(());
+            let mut right = right.retire_with(());
+            assert_eq!(snapshot(), [Reserved, Reserved]);
+            assert_eq!((drains[0].get(), drains[1].get()), (0, 0));
+
+            assert_eq!(left.poll_complete(), Ok(Poll::Pending));
+            assert_eq!(right.poll_complete(), Ok(Poll::Pending));
+            assert_eq!(left.poll_complete(), Ok(Poll::Ready(())));
+            drop(left);
+            assert_eq!(snapshot(), [Confirmed, Reserved]);
+            assert_eq!(snapshot(), [Confirmed, Reserved]);
+            assert_eq!((drains[0].get(), drains[1].get()), (2, 1));
+
+            let outcome = if fail_second {
+                assert_eq!(right.poll_complete(), Err(Error::Transport));
+                Unconfirmed
+            } else {
+                assert_eq!(right.poll_complete(), Ok(Poll::Ready(())));
+                Confirmed
+            };
+            drop(right);
+            assert_eq!(snapshot(), [Confirmed, outcome]);
+
+            // A declined allocation leaves the previous confirmation intact.
+            assert!(matches!(
+                slots[0].connect(requests[0], |_| Err::<FixtureOwner<'_>, _>(
+                    Error::Unavailable
+                )),
+                Err(Error::Unavailable)
+            ));
+            assert_eq!(snapshot(), [Confirmed, outcome]);
+
+            let next = slots[0]
+                .connect(requests[0], |request| Ok(allocate(0, request)))
+                .unwrap();
+            assert_eq!(snapshot(), [Reserved, outcome]);
+            drop(next);
+            assert_eq!(snapshot(), [Unconfirmed, outcome]);
         }
     }
 
@@ -1085,7 +1201,8 @@ pub(super) mod tests {
                 drain_error: &drain_error,
                 drain_calls: drain,
             };
-            let mut proof = OwnerAdmission::fixture(scope, 2, owner(scope, &fence_calls, &drain_calls));
+            let mut proof =
+                OwnerAdmission::fixture(scope, 2, owner(scope, &fence_calls, &drain_calls));
             let mut stream = slot.connect_owner(scope, Some(&mut proof)).unwrap();
 
             current.set(unavailable_generation);
@@ -1111,7 +1228,9 @@ pub(super) mod tests {
                 slot.connect_owner(scope, Some(&mut proof)),
                 Err(Error::Unavailable)
             ));
-            let mut replacement = slot.connect_owner(successor_scope, Some(&mut successor)).unwrap();
+            let mut replacement = slot
+                .connect_owner(successor_scope, Some(&mut successor))
+                .unwrap();
             assert_eq!(replacement.poll_retire(), Ok(Poll::Pending));
             assert_eq!(replacement.poll_retire(), Ok(Poll::Ready(())));
         }
