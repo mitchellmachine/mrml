@@ -757,6 +757,14 @@ order only after both queries succeed.
 mrml-git -C CHECKOUT rev-parse --path-format=relative --git-common-dir --path-format=absolute --git-dir
 ```
 
+From a nested directory of a linked checkout, the private directory keeps
+its default absolute form when it precedes a relative format marker. The
+common directory on the next line is relative to that nested directory.
+
+```text
+mrml-git -C LINKED_SUBDIRECTORY rev-parse --git-dir --path-format=relative --git-common-dir
+```
+
 This pair supports only the named directory queries. Other path and revision
 operands, `--`, repeated directory queries, and extra format markers are
 outside the pair grammar. The existing singleton forms retain their own rules.
