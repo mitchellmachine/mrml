@@ -178,6 +178,24 @@ The [initial VERSIONS example](../../packages/libraries/tor/examples/initial_ver
 shows how to handle a split initial offer and preserve any coalesced bytes
 for the negotiated feed.
 
+For a DNS name, select the exit family with
+[`Destination::with_exit_address_family`](../../packages/libraries/tor/src/stream.rs).
+`Default` sends no family flags; `Ipv6Allowed`, `Ipv6Preferred`, and `Ipv6Only`
+allow, prefer, or require IPv6 respectively. Keep the selected destination in
+both the consumer slot and the request, and pass it unchanged as the admitted
+HTTP/2 authority. The exit resolves the name. A non-default policy on an IP
+literal returns `Error::Destination`.
+
+`connect_owner` accepts only the default family policy under the current owner
+scope. An exact request the owner cannot authorize returns `Error::Unauthorized`
+without opening a stream. For an already admitted stream, a family mismatch in
+[`run_admitted_tor_h2`](../../packages/libraries/http/src/tor_h2.rs) refuses
+the requested exchange before TLS or HTTP and returns `TorH2Error::Authority`
+after the original owner confirms drain. Both refusals end the selected
+attempt. Report a fixed message such as “Tor request refused” without including
+the hostname, URL, scope, or arbitrary application error. Keep the selected
+family and route unchanged on refusal.
+
 For an outbound stream, the caller chooses a typed `Destination`, an
 `Isolation` scope and an original deadline in the owner's monotonic clock
 domain. `ConsumerSlot::connect` requires an owner-supplied `CircuitTransport`
