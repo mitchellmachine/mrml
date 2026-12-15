@@ -553,3 +553,47 @@ payload equality. This is a proposed portable acceptance vector for a
 read-only consumer. The current namespace fixture stores identities and
 names, so it needs no payload storage or native access policy to continue
 covering its part of the vector.
+
+## Portable adapter ownership
+
+An adapter selects an admitted parent and pins one live view for each
+call. It keeps principal, grant, parent identity, and generation in the
+owner's types. It projects each visible entry into a bounded row with
+its stable ID, kind, and validated native-name bytes. Display labels
+remain presentation data. A translation that cannot represent a name
+exactly or distinguish two sibling keys must refuse that projection
+before ordering. A cursor is scoped to the same parent, view and
+generation. It conveys no access by itself.
+
+| Caller | Translation and lifetime at the adapter boundary |
+| --- | --- |
+| Linux | Resolve the caller and parent under Linux access policy. Admit only names that can be projected without lossy byte conversion into the current [StorageName](../../packages/services/storage/src/format.rs#L28) UTF-8 contract. Keep credentials and any POSIX or SELinux decision at the owner. |
+| Windows | Resolve the caller and parent under Windows access policy. Project an approved native name to the exact Storage byte key, refusing an unrepresentable or ambiguous projection. The byte comparator implies no Windows case folding or token policy. |
+| Gigakernel | Keep capability admission with its owner and hand Storage a bounded view through an explicitly admitted service boundary. Only compile-only fixture objects exist in the proposed path. The kernel-side graph gains no Storage dependency. |
+| UEFI | Borrow bounded read-only rows and scratch supplied by the boot owner. The isolated fixture accepts no firmware data and ignores its entry pointers. Rows used after ExitBootServices would need an explicitly retained lifetime and separate admission. |
+
+The [ordering library](../../packages/libraries/gigafs-namespace-order/src/lib.rs#L11)
+accepts one parent's borrowed occupied prefix, an optional exact byte key,
+and equally sized caller-owned reference scratch. It rejects an occupied
+length beyond capacity before modifying scratch, scans the occupied
+prefix, and sorts the matching prefix in place. It supplies neither
+grant checks nor byte reads. The [authorized Storage path](../../packages/services/storage/src/directory.rs#L1366)
+checks ENUMERATE before looking at the cursor or output capacity. A
+page limits row output and reports continuation. The fabricated read
+fixture separately checks an exact two-byte fit and an atomic one-byte
+short refusal after binding and identity checks. Its provider is local
+fixture data, and normal Storage read admission remains separate.
+
+| Evidence path | Exact selection |
+| --- | --- |
+| Ordering and pagination | Run `tests::bounded_native_order_preserves_the_adapters_row_identity` and `tests::fake_consumer_pages_native_ids_with_caller_owned_buffers` from the ordering library root. The first covers exact bytes and invalid occupied bounds. The second covers continuation and short output behavior at the fake caller boundary. |
+| Hosted Storage grant and cursor | Use `directory::tests::authorized_typed_pages_check_grant_before_reading` and `directory::gigafs_nested::tests::parent_pages_match_whole_listing_and_track_only_their_parent` in the Storage harness. |
+| Shared fabricated read | Run `fabricated_picker_reads_match_admitted_bindings` from [picker_read_fixture.rs](../../packages/libraries/gigafs-namespace-order/src/picker_read_fixture.rs#L117) on Windows and Debian. The same `matches_expected` function is selected by the two opt-in target roots. |
+| Freestanding compile-only | The [MRML target mapping](../../packages/tools/mrml/src/main.rs#L3188) selects x86_64-unknown-none. Compile [native_picker_fixture.rs](../../packages/libraries/gigafs-namespace-order/src/native_picker_fixture.rs) as an object and inspect the retained fixture symbol. This requires no project extern or host runtime. |
+| UEFI compile-and-inspect only | The same frontend selects x86_64-unknown-uefi. Link [efi_picker_fixture.rs](../../packages/libraries/gigafs-namespace-order/src/efi_picker_fixture.rs) directly against the target ordering archive. Its `efiapi` entry collects each admitted parent independently, then calls the shared capacity vector. It selects no hosted Storage or kernel archive. |
+
+The existing fake consumer and shared read runner already cover the
+portable handoff. Add another adapter fixture only when a real caller
+supplies a new input shape or a distinct translation contract. The
+current source sketches for UEFI and Gigakernel establish no native
+policy or operational support.
