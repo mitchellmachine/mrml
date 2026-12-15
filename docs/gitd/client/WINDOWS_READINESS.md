@@ -458,6 +458,11 @@ compares the two selected trees directly and ignores the index and working
 files. Revision expressions, path selectors, implicit merge-base comparisons
 and rename detection are outside this profile.
 
+Use `mrml-git diff --name-only --no-renames FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID`
+for just the changed paths. Put `-z` immediately before the IDs for
+literal NUL-terminated paths. The same full-ID and checkout rules apply.
+Equal snapshots produce empty output. A moved file appears as two paths.
+
 ## Exporting a local ref inventory
 
 The offline fetch fixture consumes the fixed inventory form

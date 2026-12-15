@@ -1,4 +1,5 @@
-use crate::bits::{ReverseBitWriter, ReverseBits};
+use crate::bits::ReverseBitWriter;
+use crate::reverse_bits::ReverseBits;
 use crate::fse::{
     parse_table, serialize_probabilities, CompressionPath, State as FseState, Table as FseTable,
 };
@@ -408,30 +409,30 @@ fn decode_fse_weights(payload: &[u8]) -> Result<Vector<u8>> {
         .get(header_bytes..)
         .ok_or(Error::InvalidHuffmanTree)?;
     let mut bits = ReverseBits::new(stream)?;
-    let mut first = FseState::new(&table, &mut bits)?;
-    let mut second = FseState::new(&table, &mut bits)?;
+    let mut first = FseState::new(table.view(), &mut bits)?;
+    let mut second = FseState::new(table.view(), &mut bits)?;
     let mut output = Vector::with_capacity(32).map_err(|_| Error::Allocation)?;
     loop {
         if output.len() >= 255 {
             return Err(Error::InvalidHuffmanTree);
         }
-        output.push(first.symbol(&table) as u8);
-        let entry = first.entry(&table);
+        output.push(first.symbol(table.view()) as u8);
+        let entry = first.entry(table.view());
         if bits.remaining() < entry.bits as usize {
-            output.push(second.symbol(&table) as u8);
+            output.push(second.symbol(table.view()) as u8);
             break;
         }
-        first.advance(&table, &mut bits)?;
+        first.advance(table.view(), &mut bits)?;
         if output.len() >= 255 {
             return Err(Error::InvalidHuffmanTree);
         }
-        output.push(second.symbol(&table) as u8);
-        let entry = second.entry(&table);
+        output.push(second.symbol(table.view()) as u8);
+        let entry = second.entry(table.view());
         if bits.remaining() < entry.bits as usize {
-            output.push(first.symbol(&table) as u8);
+            output.push(first.symbol(table.view()) as u8);
             break;
         }
-        second.advance(&table, &mut bits)?;
+        second.advance(table.view(), &mut bits)?;
     }
     Ok(output)
 }

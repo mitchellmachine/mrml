@@ -229,7 +229,7 @@ enum CommitFileListing<'a> {
     Names,
     ExactRenameStatus,
     FirstParent { name_status: bool },
-    CompareStatus { from: &'a str },
+    Compare { from: &'a str, name_status: bool },
 }
 
 type ComparedEntries<'a> = (Option<&'a IndexEntry>, Option<&'a IndexEntry>);
@@ -902,7 +902,14 @@ impl Repository {
     pub fn compare_commit_name_status_at(
         start: &str, from: &str, to: &str, nul: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::commit_changed_files_at(start, to, nul, CommitFileListing::CompareStatus { from })
+        Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status: true })
+    }
+
+    /// List changed regular-file paths between two explicitly selected commits.
+    pub fn compare_commit_names_at(
+        start: &str, from: &str, to: &str, nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status: false })
     }
 
     /// List changes in an exact two-parent commit relative to its first parent.
@@ -950,7 +957,7 @@ impl Repository {
 
         let commit = repo.read_commit(id)?;
         let before_tree = match &listing {
-            CommitFileListing::CompareStatus { from } => {
+            CommitFileListing::Compare { from, .. } => {
                 let from = ObjectId::parse_for(repo.object_format, from)
                     .ok_or(RepositoryError::InvalidReference)?;
                 Some(repo.read_commit(from)?.tree)
@@ -1001,7 +1008,11 @@ impl Repository {
             {
                 repo.read_diff_blob(new, &mut read_budget)?;
             }
-            if !matches!(listing, CommitFileListing::Names | CommitFileListing::FirstParent { name_status: false }) {
+            if !matches!(listing,
+                CommitFileListing::Names
+                    | CommitFileListing::FirstParent { name_status: false }
+                    | CommitFileListing::Compare { name_status: false, .. }
+            ) {
                 append_name_status(&mut output, (old, new), &entry.path, nul, quote_high)?;
             } else {
                 append_listed_path(&mut output, &entry.path, nul, quote_high)?;

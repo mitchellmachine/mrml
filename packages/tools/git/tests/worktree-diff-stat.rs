@@ -45,7 +45,8 @@ fn checked(result: Output) -> Vec<u8> {
 }
 
 fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
-    let compare_commits = mode == "--diff-two-commit-status";
+    let compare_names = mode == "--diff-two-commit-names";
+    let compare_commits = compare_names || mode == "--diff-two-commit-status";
     let name_status = mode == "--show-exact-name-status";
     let include_deletion = name_status || compare_commits;
     let scope = root.join(format);
@@ -162,14 +163,28 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     let before = snapshot();
     if compare_commits {
         let nested = linked.join("nested");
-        let prefix = ["diff", "--name-status", "--no-renames"];
-        for (cwd, from, to, nul, expected) in [
+        let status_cases = [
             (&primary, &initial, &unchanged, false,
                 "D\tb drop.txt\nA\t\"caf\\303\\251.txt\"\nM\tnested/edit.txt\nD\told name.txt\nA\tz new.txt\n"),
             (&nested, &unchanged, &initial, true,
                 "A\0b drop.txt\0D\0café.txt\0M\0nested/edit.txt\0A\0old name.txt\0D\0z new.txt\0"),
             (&nested, &child, &unchanged, true, ""),
-        ] {
+        ];
+        let name_cases = [
+            (&primary, &initial, &unchanged, false,
+                "b drop.txt\n\"caf\\303\\251.txt\"\nnested/edit.txt\nold name.txt\nz new.txt\n"),
+            (&nested, &unchanged, &initial, true,
+                "b drop.txt\0café.txt\0nested/edit.txt\0old name.txt\0z new.txt\0"),
+            (&primary, &child, &unchanged, false, ""),
+            (&nested, &child, &unchanged, true, ""),
+        ];
+        let (view, cases) = if compare_names {
+            ("--name-only", &name_cases[..])
+        } else {
+            ("--name-status", &status_cases[..])
+        };
+        let prefix = ["diff", view, "--no-renames"];
+        for &(cwd, from, to, nul, expected) in cases {
             let mut args = prefix.to_vec();
             if nul {
                 args.push("-z");
@@ -182,10 +197,17 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
                 assert_eq!(snapshot(), before, "{format}: comparison changed fixture state");
             }
         }
-        let refused = invoke(native, &linked, &["diff", "--name-status", "--no-renames", "HEAD", &child]);
+        let refused = invoke(native, &linked, &["diff", view, "--no-renames", "HEAD", &child]);
         assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {refused:?}");
         assert_eq!(snapshot(), before, "{format}: refused comparison changed fixture state");
-        println!("{format}: three two-commit name-status comparisons and one exact-ID refusal passed");
+        if compare_names {
+            let refused = invoke(native, &linked, &["diff", view, &initial, &child]);
+            assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {refused:?}");
+            assert_eq!(snapshot(), before, "{format}: refused comparison changed fixture state");
+            println!("{format}: four two-commit name-only comparisons and two refusals passed");
+        } else {
+            println!("{format}: three two-commit name-status comparisons and one exact-ID refusal passed");
+        }
         return;
     }
     let (prefix, cases) = if name_status {
@@ -5342,7 +5364,7 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--show-first-parent"))
+        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--diff-two-commit-names" | "--show-first-parent"))
             = mode.to_str()
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);

@@ -8,6 +8,8 @@ mod fse;
 #[cfg(any(windows, unix))]
 mod huffman;
 #[cfg(any(windows, unix))]
+mod reverse_bits;
+#[cfg(any(windows, unix))]
 mod sequences;
 
 use core::fmt;

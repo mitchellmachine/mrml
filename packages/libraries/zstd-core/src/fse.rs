@@ -1,4 +1,5 @@
-use crate::bits::{ForwardBitWriter, ForwardBits, ReverseBits};
+use crate::bits::{ForwardBitWriter, ForwardBits};
+use crate::reverse_bits::ReverseBits;
 use crate::{Error, Result};
 use mrml_runtime::Vector;
 
@@ -15,7 +16,27 @@ pub(crate) struct Table {
     pub(crate) entries: Vector<Entry>,
 }
 
+/// Read-only FSE state input. The owner keeps the entries alive.
+#[derive(Clone, Copy)]
+pub(crate) struct TableView<'a> {
+    accuracy: u8,
+    entries: &'a [Entry],
+}
+
+impl TableView<'_> {
+    pub(crate) fn len(self) -> usize {
+        self.entries.len()
+    }
+}
+
 impl Table {
+    pub(crate) fn view(&self) -> TableView<'_> {
+        TableView {
+            accuracy: self.accuracy,
+            entries: &self.entries,
+        }
+    }
+
     pub(crate) fn from_probabilities(probabilities: &[i16], accuracy: u8) -> Result<Self> {
         if !(5..=9).contains(&accuracy) {
             return Err(Error::InvalidFseTable);
@@ -332,7 +353,7 @@ pub(crate) fn serialize_probabilities(probabilities: &[i16], accuracy: u8) -> Re
 #[cfg(test)]
 mod encode_tests {
     use super::*;
-    use crate::bits::{ReverseBitWriter, ReverseBits};
+    use crate::bits::ReverseBitWriter;
 
     #[test]
     fn normalized_counts_serialize_and_parse_exactly() {
@@ -379,11 +400,11 @@ mod encode_tests {
         }
         let bytes = writer.finish().unwrap();
         let mut bits = ReverseBits::new(&bytes).unwrap();
-        let mut state = State::new(&table, &mut bits).unwrap();
+        let mut state = State::new(table.view(), &mut bits).unwrap();
         for (index, expected) in symbols.iter().enumerate() {
-            assert_eq!(state.symbol(&table), *expected);
+            assert_eq!(state.symbol(table.view()), *expected);
             if index + 1 != symbols.len() {
-                state.advance(&table, &mut bits).unwrap();
+                state.advance(table.view(), &mut bits).unwrap();
             }
         }
         assert_eq!(bits.remaining(), 0);
@@ -411,20 +432,20 @@ impl State {
     pub(crate) const fn from_value(value: u16) -> Self {
         Self { value }
     }
-    pub(crate) fn new(table: &Table, bits: &mut ReverseBits<'_>) -> Result<Self> {
+    pub(crate) fn new(table: TableView<'_>, bits: &mut ReverseBits<'_>) -> Result<Self> {
         let value = bits.read(table.accuracy)? as u16;
         if value as usize >= table.entries.len() {
             return Err(Error::InvalidFseState);
         }
         Ok(Self { value })
     }
-    pub(crate) fn symbol(&self, table: &Table) -> u16 {
+    pub(crate) fn symbol(&self, table: TableView<'_>) -> u16 {
         table.entries[self.value as usize].symbol
     }
-    pub(crate) fn entry(&self, table: &Table) -> Entry {
+    pub(crate) fn entry(&self, table: TableView<'_>) -> Entry {
         table.entries[self.value as usize]
     }
-    pub(crate) fn advance(&mut self, table: &Table, bits: &mut ReverseBits<'_>) -> Result<()> {
+    pub(crate) fn advance(&mut self, table: TableView<'_>, bits: &mut ReverseBits<'_>) -> Result<()> {
         let entry = table.entries[self.value as usize];
         let value = entry.baseline as u32 + bits.read(entry.bits)?;
         if value as usize >= table.entries.len() {

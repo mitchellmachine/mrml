@@ -1,6 +1,7 @@
-use crate::bits::{ReverseBitWriter, ReverseBits};
+use crate::bits::ReverseBitWriter;
+use crate::reverse_bits::ReverseBits;
 use crate::fse::{
-    parse_table, serialize_probabilities, CompressionPath, Entry, State as FseState, Table,
+    parse_table, serialize_probabilities, CompressionPath, Entry, State as FseState, Table, TableView,
 };
 use crate::{Error, Result};
 use mrml_runtime::Vector;
@@ -106,13 +107,13 @@ pub(super) fn decode(
         Kind::Match,
     )?;
     let mut bits = ReverseBits::new(bytes.get(cursor..).ok_or(Error::InvalidSequencesSection)?)?;
-    let mut literal_state = FseState::new(&literal_table, &mut bits)?;
-    let mut offset_state = FseState::new(&offset_table, &mut bits)?;
-    let mut match_state = FseState::new(&match_table, &mut bits)?;
+    let mut literal_state = FseState::new(literal_table.view(), &mut bits)?;
+    let mut offset_state = FseState::new(offset_table.view(), &mut bits)?;
+    let mut match_state = FseState::new(match_table.view(), &mut bits)?;
     for index in 0..count {
-        let literal_entry = literal_state.entry(&literal_table);
-        let offset_entry = offset_state.entry(&offset_table);
-        let match_entry = match_state.entry(&match_table);
+        let literal_entry = literal_state.entry(literal_table.view());
+        let offset_entry = offset_state.entry(offset_table.view());
+        let match_entry = match_state.entry(match_table.view());
         let (literal_base, literal_bits) = *LITERAL_LENGTHS
             .get(literal_entry.symbol as usize)
             .ok_or(Error::InvalidSequencesSection)?;
@@ -133,9 +134,9 @@ pub(super) fn decode(
             offset,
         });
         if index + 1 != count {
-            advance(&mut literal_state, literal_entry, &literal_table, &mut bits)?;
-            advance(&mut match_state, match_entry, &match_table, &mut bits)?;
-            advance(&mut offset_state, offset_entry, &offset_table, &mut bits)?;
+            advance(&mut literal_state, literal_entry, literal_table.view(), &mut bits)?;
+            advance(&mut match_state, match_entry, match_table.view(), &mut bits)?;
+            advance(&mut offset_state, offset_entry, offset_table.view(), &mut bits)?;
         }
     }
     state.literal_table = Some(literal_table);
@@ -147,11 +148,11 @@ pub(super) fn decode(
 fn advance(
     state: &mut FseState,
     entry: Entry,
-    table: &Table,
+    table: TableView<'_>,
     bits: &mut ReverseBits<'_>,
 ) -> Result<()> {
     let value = entry.baseline as u32 + bits.read(entry.bits)?;
-    if value as usize >= table.entries.len() {
+    if value as usize >= table.len() {
         return Err(Error::InvalidFseState);
     }
     *state = FseState::from_value(value as u16);
