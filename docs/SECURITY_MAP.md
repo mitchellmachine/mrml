@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 072fa80712e4cf1f0bd2b466a5160c1ca85b33b1 (committed 2026-12-15T06:22:13-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 1f52329b1798f841ec45efb996a5894673296060 (committed 2026-12-15T06:32:14-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 219143 | 7974567 | 7974571 | 1594914–3987284 | 79.746–199.364 | Uncalibrated |
-| High | 655 | 514056 | 19510134 | 19510318 | 3902027–9755067 | 195.101–487.753 | Uncalibrated |
-| Medium | 213 | 109629 | 3911914 | 3912389 | 782383–1955957 | 39.119–97.798 | Uncalibrated |
+| High | 656 | 514114 | 19512203 | 19512387 | 3902441–9756102 | 195.122–487.805 | Uncalibrated |
+| Medium | 213 | 109650 | 3912287 | 3912762 | 782458–1956144 | 39.123–97.807 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 201 | 58949 | 2410021 | 2410502 | 482005–1205011 | 24.100–60.251 | Uncalibrated |
+| Very Low | 202 | 58980 | 2411132 | 2411613 | 482227–1205566 | 24.111–60.278 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1308 | 903076 | 33848399 | 33849610 | 6769680–16924200 | 338.484–846.210 | Uncalibrated |
+| **Total** | 1310 | 903186 | 33851952 | 33853163 | 6770391–16925976 | 338.520–846.299 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -47,15 +47,15 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Compiler and build integrity | 33 | 164900 | 1376479–3441198 | 68.824–172.060 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 40149 | 284715–711786 | 14.236–35.589 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 186 | 120104 | 902407–2256017 | 45.120–112.801 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 122 | 49623 | 346959–867398 | 17.348–43.370 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Runtime and host adapters | 123 | 49681 | 347373–868432 | 17.369–43.422 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38429 | 291681–729202 | 14.584–36.460 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 166 | 100851 | 699787–1749468 | 34.989–87.473 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 15236 | 105465–263661 | 5.273–13.183 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
-| Medium | Package and data parsing | 82 | 68717 | 497480–1243698 | 24.874–62.185 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
+| Medium | Package and data parsing | 82 | 68738 | 497554–1243885 | 24.878–62.194 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 198 | 57972 | 474914–1187283 | 23.746–59.364 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 199 | 58003 | 475136–1187839 | 23.757–59.392 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -92,6 +92,7 @@ None.
 - <code>packages/doors/linux/fixtures/descriptor_number.rs</code>
 - <code>packages/doors/linux/fixtures/descriptor_slot_lifetime_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/directory_listing_hosted.rs</code>
+- <code>packages/doors/linux/fixtures/dirent64_layout.rs</code>
 - <code>packages/doors/linux/fixtures/hosted_io_example.rs</code>
 - <code>packages/doors/linux/fixtures/input_alias_lifetime_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/input_position_hosted.rs</code>
@@ -112,6 +113,7 @@ None.
 - <code>packages/doors/linux/src/auxiliary.rs</code>
 - <code>packages/doors/linux/src/descriptor.rs</code>
 - <code>packages/doors/linux/src/directory.rs</code>
+- <code>packages/doors/linux/src/dirent.rs</code>
 - <code>packages/doors/linux/src/input.rs</code>
 - <code>packages/doors/linux/src/lib.rs</code>
 - <code>packages/doors/linux/src/startup.rs</code>
