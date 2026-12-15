@@ -1195,3 +1195,17 @@ fn decodes_stock_libzstd_1_5_7_raw_frame() {
     assert_eq!(decode_into(&frame, &mut output), Ok(output.len()));
     assert_eq!(&output, b"portable");
 }
+
+#[cfg(all(test, any(windows, unix)))]
+#[test]
+fn decodes_stock_libzstd_1_5_7_type2_frame() {
+    // Debian libzstd 1.5.7, ZSTD_compress level 1, one compressed block.
+    let frame = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x60, 0x00, 0x00, 0xbd, 0x00, 0x00, 0x80, 0x7a, 0x73, 0x74,
+        0x64, 0x2d, 0x70, 0x6f, 0x72, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x2d, 0x30, 0x31, 0x01,
+        0x00, 0xda, 0x43, 0xcd, 0x25,
+    ];
+    let expected = b"zstd-portable-01".repeat(16);
+    let decoded = decode_bounded(&frame, expected.len()).unwrap();
+    assert_eq!(&decoded[..], &expected[..]);
+}
