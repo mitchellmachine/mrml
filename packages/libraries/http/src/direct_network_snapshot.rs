@@ -386,7 +386,7 @@ mod tests {
     use core::num::NonZeroU64;
 
     use super::*;
-    use crate::dns::DoqResolver;
+    use crate::dns::{DohResolver, DoqResolver};
     use crate::happy_eyeballs::address_row_mapping::{
         AddressLifetimes, AddressRowState, Ipv6AddressRow, LinuxIpv6AddressFlags, OwnerAddressRead,
     };
@@ -407,6 +407,7 @@ mod tests {
         active: &'a Cell<Option<u64>>,
         calls: Cell<usize>,
         resolver: Option<Shared<EncryptedResolver>>,
+        prefer_ipv6: bool,
         endpoint: SocketAddr,
         source: Option<SelectedSource>,
         deprecation: Cell<Option<SourceDeprecationObservation<u64>>>,
@@ -420,6 +421,7 @@ mod tests {
                 active,
                 calls: Cell::new(0),
                 resolver: Some(Shared::new(EncryptedResolver::Quic(resolver))),
+                prefer_ipv6: false,
                 endpoint: ENDPOINT,
                 source: SelectedSource::new(Ipv4Addr::LOCALHOST.into(), 8, false),
                 deprecation: Cell::new(None),
@@ -450,7 +452,7 @@ mod tests {
         }
 
         fn prefer_ipv6(&self) -> bool {
-            false
+            self.prefer_ipv6
         }
 
         fn selected_source(
@@ -716,6 +718,34 @@ mod tests {
                 .permits_endpoint(&origin, ENDPOINT, DirectTransport::Tcp)
         );
         assert_eq!(snapshot.route.owner.calls.get(), 1);
+    }
+
+    #[test]
+    fn recapture_uses_the_replacement_resolver_and_family_preference() {
+        let generation = Cell::new(Some(1));
+        let mut owner = Owner::new(&generation);
+        owner.prefer_ipv6 = true;
+        {
+            let mut snapshot = DirectNetworkSnapshot::capture(&mut owner).unwrap();
+            assert_eq!(snapshot.generation(), 1);
+            assert!(matches!(&*snapshot.resolver, EncryptedResolver::Quic(_)));
+            assert!(snapshot.route.prefer_ipv6());
+
+            generation.set(Some(2));
+            assert!(!snapshot.route.network_is_current());
+        }
+
+        // Both resolver bootstraps are IPv4. The owner chooses the
+        // destination-family wait independently of the resolver transport.
+        let resolver = DohResolver::new("https://localhost:8443/dns-query", ENDPOINT).unwrap();
+        owner.resolver = Some(Shared::new(EncryptedResolver::Https(resolver)));
+        owner.prefer_ipv6 = false;
+
+        let snapshot = DirectNetworkSnapshot::capture(&mut owner).unwrap();
+        assert_eq!(snapshot.generation(), 2);
+        assert!(matches!(&*snapshot.resolver, EncryptedResolver::Https(_)));
+        assert!(!snapshot.route.prefer_ipv6());
+        assert_eq!(snapshot.route.owner.calls.get(), 2);
     }
 
     #[test]

@@ -28,12 +28,16 @@ fn add_rr(packet: &mut Vector<u8>, owner: &[u8], kind: u16, data: &[u8]) {
 }
 
 pub(crate) fn reply_from_answers(question: &DnsQuestion, records: &[&[u8]]) -> DnsReply {
+    DnsReply::parse(question, wire_reply_from_answers(question, records)).unwrap()
+}
+
+pub(super) fn wire_reply_from_answers(question: &DnsQuestion, records: &[&[u8]]) -> Vector<u8> {
     let answer_count = u8::try_from(records.len()).unwrap();
     let mut packet = response(question, 0x8180, [answer_count, 0, 0]);
     for record in records {
         add_rr(&mut packet, &[0xc0, 12], question.record_type() as u16, record);
     }
-    DnsReply::parse(question, packet).unwrap()
+    packet
 }
 
 #[test]

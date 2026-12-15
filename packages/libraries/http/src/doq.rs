@@ -222,6 +222,51 @@ mod tests {
     }
 
     #[test]
+    fn decodes_framed_https_service_reply_after_fin() {
+        use crate::dns::{DnsRecord, RecordType, tests::wire_reply_from_answers};
+        use crate::service_binding::HttpsAlpnSupport;
+
+        let question = DnsQuestion::new("origin.example", RecordType::Https).unwrap();
+        let packet = wire_reply_from_answers(
+            &question,
+            &[b"\0\x01\0\0\x01\0\x03\x02h3\0\x02\0\0\0\x03\0\x02\x20\xfb"],
+        );
+        let prefix = u16::try_from(packet.len()).unwrap().to_be_bytes();
+        let mut stream = QuicStreamAssembler::new(MAX_MESSAGE + LENGTH_LEN);
+        stream.insert(0, &prefix, false).unwrap();
+        stream.insert(2, &packet, false).unwrap();
+        assert_eq!(
+            one_message(stream.contiguous(), stream.is_finished()),
+            Ok(None)
+        );
+
+        stream.insert(2 + packet.len() as u64, &[], true).unwrap();
+        let body = one_message(stream.contiguous(), stream.is_finished())
+            .unwrap()
+            .unwrap();
+        let mut wire = Vector::new();
+        wire.try_extend_from_slice(body).unwrap();
+        let reply = DnsReply::parse_with_transport(&question, wire, true).unwrap();
+        let Some(DnsRecord::Https(binding)) = reply.records().next() else {
+            panic!("expected HTTPS service record");
+        };
+
+        let protocols = binding
+            .https_service_protocols(
+                443,
+                HttpsAlpnSupport {
+                    http1: true,
+                    http2: true,
+                    http3: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(protocols.port(), 8443);
+        assert_eq!(protocols.quic_alpn().next(), Some(b"h3".as_slice()));
+        assert_eq!(protocols.tcp_alpn().next(), None);
+    }
+
+    #[test]
     fn requires_explicit_doq_endpoints() {
         for port in [0, 53] {
             assert!(matches!(

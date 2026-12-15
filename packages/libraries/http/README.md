@@ -172,6 +172,25 @@ call `with_version` to select v2 explicitly. This uses the existing QUIC
 TLS trust checks and requires the `doq` application protocol rather than
 `h3`. A, AAAA and HTTPS queries share the bounded DNS parser.
 
+To select DoQ for discovery or the opt-in direct HTTPS client, pass
+`EncryptedResolver::Quic`. This example only constructs the configuration.
+The dedicated DNS resolver's certificate hostname is separate from the
+hostname in the HTTPS URL.
+
+```rust
+use core::net::SocketAddr;
+use mrml_http::dns::{DOQ_DEFAULT_PORT, DnsError, DoqResolver, EncryptedResolver};
+
+fn configured_resolver() -> Result<EncryptedResolver, DnsError> {
+    let endpoint = SocketAddr::from(([192, 0, 2, 53], DOQ_DEFAULT_PORT));
+    DoqResolver::new("resolver.example", endpoint).map(EncryptedResolver::Quic)
+}
+```
+
+The encrypted resolver selection supports DoH and DoQ. [RFC 7858](https://www.rfc-editor.org/rfc/rfc7858.html)
+defines DNS over TLS (DoT), which uses a separate TCP/TLS session and has
+no variant in this API.
+
 The hosted stub client sends one query on a fresh connection and requires
 one complete response and stream FIN. There is no connection pooling, 0-RTT,
 resolver discovery, peer migration, or transport fallback. This does not
