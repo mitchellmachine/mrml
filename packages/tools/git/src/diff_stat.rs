@@ -228,6 +228,7 @@ impl ListingSelection<'_> {
 enum CommitFileListing<'a> {
     Names,
     ExactRenameStatus,
+    FirstParent { name_status: bool },
     CompareStatus { from: &'a str },
 }
 
@@ -904,6 +905,13 @@ impl Repository {
         Self::commit_changed_files_at(start, to, nul, CommitFileListing::CompareStatus { from })
     }
 
+    /// List changes in an exact two-parent commit relative to its first parent.
+    pub fn first_parent_changed_files_at(
+        start: &str, revision: &str, nul: bool, name_status: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::commit_changed_files_at(start, revision, nul, CommitFileListing::FirstParent { name_status })
+    }
+
     fn commit_changed_files_at(
         start: &str, revision: &str, nul: bool, listing: CommitFileListing<'_>,
     ) -> Result<Text, RepositoryError> {
@@ -947,6 +955,10 @@ impl Repository {
                     .ok_or(RepositoryError::InvalidReference)?;
                 Some(repo.read_commit(from)?.tree)
             }
+            CommitFileListing::FirstParent { .. } => match &commit.parents[..] {
+                [first, _] => Some(repo.read_commit(*first)?.tree),
+                _ => return Err(RepositoryError::UnsupportedLayout),
+            },
             _ => match &commit.parents[..] {
                 [] => None,
                 [parent] => Some(repo.read_commit(*parent)?.tree),
@@ -989,7 +1001,7 @@ impl Repository {
             {
                 repo.read_diff_blob(new, &mut read_budget)?;
             }
-            if !matches!(listing, CommitFileListing::Names) {
+            if !matches!(listing, CommitFileListing::Names | CommitFileListing::FirstParent { name_status: false }) {
                 append_name_status(&mut output, (old, new), &entry.path, nul, quote_high)?;
             } else {
                 append_listed_path(&mut output, &entry.path, nul, quote_high)?;

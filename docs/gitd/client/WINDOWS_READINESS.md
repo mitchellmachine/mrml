@@ -438,6 +438,17 @@ to separate and terminate fields with NUL and emit literal supported path bytes.
 This form requires the explicit 100% threshold. Merge commits, similarity-based
 thresholds, and ambiguous rename matches are unsupported.
 
+For a two-parent merge, place `--diff-merges=first-parent` after
+`--format= --no-renames` in an explicit `show --name-only` or
+`show --name-status` command. Supply the full merge commit ID. Put
+`-z` immediately before the ID for NUL framing. Output is relative to
+the first parent's tree, and a merge that leaves that tree unchanged
+produces empty stdout. The same ordinary and registered linked checkout,
+path and object bounds apply. The explicit form requires exactly two
+parents. The `--first-parent` shorthand, combined or other merge modes,
+octopus merges and rename detection are outside this profile. Existing
+single-commit listing forms still refuse merges.
+
 To compare two committed snapshots, use
 `mrml-git diff --name-status --no-renames FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID`.
 Both IDs must use the repository's full object format. Results are ordered by

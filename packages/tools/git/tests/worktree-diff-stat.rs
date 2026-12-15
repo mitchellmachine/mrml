@@ -81,6 +81,55 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     git(&["add", "--", "."]);
     let initial_tree = id(&["write-tree"]);
     let initial = id(&["-c", "commit.gpgSign=false", "commit-tree", &initial_tree, "-m", "Root"]);
+    if mode == "--show-first-parent" {
+        let first = id(&["-c", "commit.gpgSign=false", "commit-tree", &initial_tree, "-p", &initial, "-m", "First"]);
+        fs::write(primary.join("side.txt"), b"side\n").unwrap();
+        git(&["add", "--", "side.txt"]);
+        let side_tree = id(&["write-tree"]);
+        let side = id(&["-c", "commit.gpgSign=false", "commit-tree", &side_tree, "-p", &initial, "-m", "Side"]);
+        git(&["rm", "-q", "-f", "--", "side.txt"]);
+        fs::write(primary.join("added file.txt"), b"added\n").unwrap();
+        git(&["add", "--", "added file.txt"]);
+        let added_tree = id(&["write-tree"]);
+        let merge = |tree: &str, message: &str| id(&[
+            "-c", "commit.gpgSign=false", "commit-tree", tree, "-p", &first, "-p", &side, "-m", message,
+        ]);
+        let unchanged = merge(&initial_tree, "Keep first");
+        let added = merge(&added_tree, "Add text");
+        git(&["update-ref", "refs/heads/main", &added]);
+        git(&["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), &added]);
+        let before = ref_inventory_snapshot(&scope);
+        for (view, flag, expected) in [
+            ("--name-only", None, b"added file.txt\n".as_slice()),
+            ("--name-only", Some("-z"), b"added file.txt\0".as_slice()),
+            ("--name-status", None, b"A\tadded file.txt\n".as_slice()),
+            ("--name-status", Some("-z"), b"A\0added file.txt\0".as_slice()),
+        ] {
+            for (cwd, commit, expected) in [(&primary, &unchanged, &[][..]), (&linked, &added, expected)] {
+                let mut args = vec!["show", view, "--format=", "--no-renames", "--diff-merges=first-parent"];
+                args.extend(flag);
+                args.push(commit);
+                for exe in [stock, native] {
+                    let out = invoke(exe, cwd, &args);
+                    assert!(out.status.success() && out.stderr.is_empty(), "{format}: {out:?}");
+                    assert_eq!(out.stdout, expected, "{format}: {exe:?} {args:?}");
+                    assert_eq!(ref_inventory_snapshot(&scope), before, "{format}: query changed the fixture");
+                }
+            }
+        }
+        for args in [
+            &["show", "--name-only", "--format=", "--no-renames", added.as_str()][..],
+            &["show", "--name-status", "--format=", "--find-renames=100%", added.as_str()][..],
+            &["show", "--name-status", "--format=", "--no-renames", "--first-parent", added.as_str()][..],
+            &["show", "--name-status", "--format=", "--no-renames", "--diff-merges=first-parent", first.as_str()][..],
+        ] {
+            let out = invoke(native, &linked, args);
+            assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {out:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before, "{format}: refusal changed the fixture");
+        }
+        println!("{format}: eight first-parent merge comparisons and four refusals passed");
+        return;
+    }
     git(&["update-ref", "refs/heads/main", &initial]);
     git(&["mv", "--", "old name.txt", "z new.txt"]);
     if include_deletion {
@@ -5293,7 +5342,8 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status")) = mode.to_str()
+        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--show-first-parent"))
+            = mode.to_str()
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

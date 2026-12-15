@@ -581,6 +581,7 @@ fn help() {
         "[-C PATH] diff-ref <revision> [path]...",
         "[-C PATH] show [revision]",
         "[-C PATH] show --name-only --format= --no-renames [-z] FULL_COMMIT_ID",
+        "[-C PATH] show {--name-only|--name-status} --format= --no-renames --diff-merges=first-parent [-z] FULL_COMMIT_ID",
         "[-C PATH] show --name-status --format= --find-renames=100% [-z] FULL_COMMIT_ID",
         "[-C PATH] history <path>",
         "[-C PATH] blame <path>",
@@ -3137,6 +3138,24 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 .map_err(|e| anyhow!("{}", e))?
                 .ok_or_else(|| anyhow!("count requires complete history"))?;
             println!("{count}");
+            Ok(())
+        }
+        "show" if matches!(tail, [view, format, renames, selection, ..]
+            if (view == "--name-only" || view == "--name-status") && format == "--format="
+                && renames == "--no-renames" && selection == "--diff-merges=first-parent") =>
+        {
+            let (commit, nul) = match &tail[4..] {
+                [commit] => (commit, false),
+                [flag, commit] if flag == "-z" => (commit, true),
+                _ => return Err(anyhow!("expected [-z] FULL_COMMIT_ID after --diff-merges=first-parent")),
+            };
+            check_worktree_query_environment()?;
+            let output = Repository::first_parent_changed_files_at(
+                repository.unwrap_or("."), commit, nul, tail[0] == "--name-status",
+            ).map_err(|error| anyhow!("first-parent commit listing refused: {}", error))?;
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete first-parent commit listing"));
+            }
             Ok(())
         }
         "show" if matches!(tail, [names, format, renames, ..]
