@@ -2,7 +2,14 @@
 
 use core::ops::Range;
 
-use crate::{descriptor::WriteByteCount, input::FiniteInput};
+use crate::{
+    LinuxTermination, LinuxWaitStatus,
+    descriptor::WriteByteCount,
+    input::{
+        ConsoleRead, ConsoleReadAvailability, ConsoleReadClose, ConsoleReadSession,
+        ConsoleReadState, FiniteInput,
+    },
+};
 
 /// Progress from one hosted console drive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,6 +247,142 @@ impl<'session, 'input> ConsoleSession<'session, 'input> {
     }
 }
 
+/// A read-only view of a hosted console's terminal lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleTerminalState {
+    /// The read side must close and the write side must finish draining.
+    PendingDrain,
+    /// Both sides retired and a terminating wait observation is still needed.
+    AwaitingObservation,
+    /// The first terminating observation owned by this console lifecycle.
+    Completed(LinuxTermination),
+}
+
+/// Why a hosted console did not record another terminal observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleTerminalError {
+    PendingDrain,
+    MissingWait,
+    NonterminalWait,
+    AlreadyRecorded,
+}
+
+/// The local output discarded by consuming an unfinished hosted lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsoleCancellation {
+    /// Bytes buffered for the writer that it had not accepted.
+    pub discarded_pending_bytes: usize,
+}
+
+/// Owns both hosted console sides and the first locally observed completion.
+///
+/// The caller supplies the modeled wait status. The console's I/O state
+/// gates recording and carries no process or native wait authority.
+pub struct HostedConsoleLifecycle<'session, 'read_input, 'write_input> {
+    reader: ConsoleReadSession<'session, 'read_input>,
+    writer: ConsoleSession<'session, 'write_input>,
+    completion: Option<LinuxTermination>,
+}
+
+impl<'session, 'read_input, 'write_input>
+    HostedConsoleLifecycle<'session, 'read_input, 'write_input>
+{
+    /// Takes ownership of the two sides of one hosted console.
+    pub fn new(
+        reader: ConsoleReadSession<'session, 'read_input>,
+        writer: ConsoleSession<'session, 'write_input>,
+    ) -> Self {
+        Self {
+            reader,
+            writer,
+            completion: None,
+        }
+    }
+
+    pub fn read_status(&self) -> ConsoleReadState {
+        self.reader.status()
+    }
+
+    pub fn read_into(
+        &mut self,
+        destination: &mut [u8],
+        availability: ConsoleReadAvailability,
+    ) -> ConsoleRead {
+        self.reader.read_into(destination, availability)
+    }
+
+    pub fn close_read(&mut self) -> ConsoleReadClose {
+        self.reader.close()
+    }
+
+    pub fn write_status(&self) -> ConsoleWriteSnapshot {
+        self.writer.status()
+    }
+
+    pub fn drive_write(
+        &mut self,
+        write: impl FnOnce(&[u8]) -> Option<WriteByteCount>,
+    ) -> Result<ConsoleDrive, ConsoleWriteError> {
+        self.writer.drive(write)
+    }
+
+    pub fn finish_write(&mut self) -> ConsoleWriteFinish {
+        self.writer.finish_write()
+    }
+
+    /// Reads the session's state without consuming it or invoking an observer.
+    pub fn terminal_status(&self) -> ConsoleTerminalState {
+        if let Some(completion) = self.completion {
+            ConsoleTerminalState::Completed(completion)
+        } else if self.read_status() == ConsoleReadState::Closed
+            && self.write_status().state == ConsoleWriteState::Finished
+        {
+            ConsoleTerminalState::AwaitingObservation
+        } else {
+            ConsoleTerminalState::PendingDrain
+        }
+    }
+
+    /// Consumes an unrecorded lifecycle and discards its buffered output.
+    ///
+    /// Accepted output stays with the sink. Unread input stays unread. This
+    /// releases both borrows without driving I/O or supplying a wait result.
+    /// If completion was already recorded, returns the intact lifecycle.
+    pub fn cancel(self) -> Result<ConsoleCancellation, Self> {
+        if self.completion.is_some() {
+            return Err(self);
+        }
+
+        Ok(ConsoleCancellation {
+            discarded_pending_bytes: self.writer.pending_write_len(),
+        })
+    }
+
+    /// Calls the supplied observer only if the console is ready to record.
+    ///
+    /// A missing or nonterminal observation leaves the lifecycle ready for
+    /// another observation. Once a result is recorded, reads return the same
+    /// value and further recording attempts are refused before calling back.
+    pub fn observe_terminal(
+        &mut self,
+        observe_wait: impl FnOnce() -> Option<LinuxWaitStatus>,
+    ) -> Result<(), ConsoleTerminalError> {
+        match self.terminal_status() {
+            ConsoleTerminalState::PendingDrain => return Err(ConsoleTerminalError::PendingDrain),
+            ConsoleTerminalState::Completed(_) => {
+                return Err(ConsoleTerminalError::AlreadyRecorded);
+            }
+            ConsoleTerminalState::AwaitingObservation => {}
+        }
+        let status = observe_wait().ok_or(ConsoleTerminalError::MissingWait)?;
+        let LinuxWaitStatus::Terminated(termination) = status else {
+            return Err(ConsoleTerminalError::NonterminalWait);
+        };
+        self.completion = Some(termination);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +455,216 @@ mod tests {
         assert_eq!(
             right.drive_with_status(|_| panic!("EOF offers no write")),
             Ok(ConsoleDrive::Eof)
+        );
+    }
+}
+
+#[cfg(test)]
+mod terminal_lifecycle_tests {
+    use super::*;
+    use crate::{SignalNumber, input::SeekFrom};
+
+    #[test]
+    fn pending_drain_and_repeat_reads_preserve_each_local_completion() {
+        let mut left_input = FiniteInput::new(b"");
+        let mut left_output = FiniteInput::new(b"xy");
+        let mut left_scratch = [0; 2];
+        let mut left = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut left_input),
+            ConsoleSession::new(&mut left_output, &mut left_scratch).unwrap(),
+        );
+        let mut right_input = FiniteInput::new(b"");
+        let mut right_output = FiniteInput::new(b"");
+        let mut right_scratch = [0; 1];
+        let mut right = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut right_input),
+            ConsoleSession::new(&mut right_output, &mut right_scratch).unwrap(),
+        );
+
+        let exited = LinuxTermination::Exited(15);
+        let signaled = LinuxTermination::Signaled(SignalNumber::new(15).unwrap());
+        let mut accepted = [0; 2];
+        assert_eq!(left.terminal_status(), ConsoleTerminalState::PendingDrain);
+        assert_eq!(left.close_read(), ConsoleReadClose::Closed);
+        assert_eq!(
+            left.drive_write(|bytes| {
+                accepted[0] = bytes[0];
+                WriteByteCount::new(1)
+            }),
+            Ok(ConsoleDrive::Progress(WriteByteCount::new(1).unwrap()))
+        );
+        assert_eq!(left.finish_write(), ConsoleWriteFinish::PendingBytes(1));
+        assert_eq!(left.terminal_status(), ConsoleTerminalState::PendingDrain);
+        assert_eq!(
+            left.observe_terminal(|| panic!("pending output must not call the observer")),
+            Err(ConsoleTerminalError::PendingDrain)
+        );
+
+        assert_eq!(right.close_read(), ConsoleReadClose::Closed);
+        assert_eq!(right.drive_write(|_| unreachable!()), Ok(ConsoleDrive::Eof));
+        assert_eq!(right.finish_write(), ConsoleWriteFinish::Finished);
+        assert_eq!(
+            right.terminal_status(),
+            ConsoleTerminalState::AwaitingObservation
+        );
+        right
+            .observe_terminal(|| Some(LinuxWaitStatus::Terminated(signaled)))
+            .unwrap();
+
+        assert_eq!(
+            left.drive_write(|bytes| {
+                accepted[1] = bytes[0];
+                WriteByteCount::new(1)
+            }),
+            Ok(ConsoleDrive::Progress(WriteByteCount::new(1).unwrap()))
+        );
+        assert_eq!(accepted, *b"xy");
+        assert_eq!(left.drive_write(|_| unreachable!()), Ok(ConsoleDrive::Eof));
+        assert_eq!(left.terminal_status(), ConsoleTerminalState::PendingDrain);
+        assert_eq!(left.finish_write(), ConsoleWriteFinish::Finished);
+        assert_eq!(
+            left.terminal_status(),
+            ConsoleTerminalState::AwaitingObservation
+        );
+        left.observe_terminal(|| Some(LinuxWaitStatus::Terminated(exited)))
+            .unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(
+                left.terminal_status(),
+                ConsoleTerminalState::Completed(exited)
+            );
+            assert_eq!(
+                right.terminal_status(),
+                ConsoleTerminalState::Completed(signaled)
+            );
+        }
+        assert_eq!(
+            left.observe_terminal(|| panic!("a completed session must not call the observer")),
+            Err(ConsoleTerminalError::AlreadyRecorded)
+        );
+        assert_eq!(
+            left.terminal_status(),
+            ConsoleTerminalState::Completed(exited)
+        );
+        assert_eq!(
+            right.terminal_status(),
+            ConsoleTerminalState::Completed(signaled)
+        );
+    }
+
+    #[test]
+    fn cancelling_queued_output_returns_a_local_receipt_and_keeps_peer_completion() {
+        let mut input = FiniteInput::new(b"");
+        let mut output = FiniteInput::new(b"abc");
+        let mut scratch = [0; 2];
+        let mut console = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut input),
+            ConsoleSession::new(&mut output, &mut scratch).unwrap(),
+        );
+        let mut accepted = [0];
+        assert_eq!(
+            console.drive_write(|bytes| {
+                accepted[0] = bytes[0];
+                WriteByteCount::new(1)
+            }),
+            Ok(ConsoleDrive::Progress(WriteByteCount::new(1).unwrap()))
+        );
+        assert_eq!(
+            console.terminal_status(),
+            ConsoleTerminalState::PendingDrain
+        );
+        assert_eq!(console.write_status().pending_bytes, 1);
+
+        let mut peer_input = FiniteInput::new(b"");
+        let mut peer_output = FiniteInput::new(b"");
+        let mut peer_scratch = [0; 1];
+        let mut peer = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut peer_input),
+            ConsoleSession::new(&mut peer_output, &mut peer_scratch).unwrap(),
+        );
+        assert_eq!(peer.close_read(), ConsoleReadClose::Closed);
+        assert_eq!(peer.drive_write(|_| unreachable!()), Ok(ConsoleDrive::Eof));
+        assert_eq!(peer.finish_write(), ConsoleWriteFinish::Finished);
+        let peer_exit = LinuxTermination::Exited(7);
+        peer.observe_terminal(|| Some(LinuxWaitStatus::Terminated(peer_exit)))
+            .unwrap();
+
+        let receipt = match console.cancel() {
+            Ok(receipt) => receipt,
+            Err(_) => panic!("pending drain was not cancelled"),
+        };
+        assert_eq!(
+            receipt,
+            ConsoleCancellation {
+                discarded_pending_bytes: 1
+            }
+        );
+        assert!(accepted == *b"a");
+        let mut unread = [0];
+        assert_eq!(output.read_into(&mut unread).get(), 1);
+        assert!(unread == *b"c");
+
+        assert_eq!(
+            peer.terminal_status(),
+            ConsoleTerminalState::Completed(peer_exit)
+        );
+        let peer = match peer.cancel() {
+            Err(peer) => peer,
+            Ok(_) => panic!("cancellation replaced a recorded completion"),
+        };
+        assert_eq!(
+            peer.terminal_status(),
+            ConsoleTerminalState::Completed(peer_exit)
+        );
+    }
+
+    #[test]
+    fn dropping_a_completed_console_allows_fresh_use_of_its_backing() {
+        let mut input = FiniteInput::new(b"");
+        let mut output = FiniteInput::new_seekable(b"z");
+        let mut scratch = [0; 1];
+        let mut outcomes = [ConsoleTerminalState::PendingDrain; 2];
+
+        for (index, outcome) in outcomes.iter_mut().enumerate() {
+            output.seek(SeekFrom::Start(0)).unwrap();
+            let mut console = HostedConsoleLifecycle::new(
+                ConsoleReadSession::new(&mut input),
+                ConsoleSession::new(&mut output, &mut scratch).unwrap(),
+            );
+            assert_eq!(
+                console.terminal_status(),
+                ConsoleTerminalState::PendingDrain
+            );
+            assert_eq!(console.write_status().pending_bytes, 0);
+            assert_eq!(console.close_read(), ConsoleReadClose::Closed);
+            assert_eq!(
+                console.drive_write(|bytes| {
+                    assert_eq!(bytes, b"z");
+                    WriteByteCount::new(1)
+                }),
+                Ok(ConsoleDrive::Progress(WriteByteCount::new(1).unwrap()))
+            );
+            assert_eq!(
+                console.drive_write(|_| unreachable!()),
+                Ok(ConsoleDrive::Eof)
+            );
+            assert_eq!(console.finish_write(), ConsoleWriteFinish::Finished);
+            let code = u8::try_from(index).unwrap();
+            console
+                .observe_terminal(|| {
+                    Some(LinuxWaitStatus::Terminated(LinuxTermination::Exited(code)))
+                })
+                .unwrap();
+            *outcome = console.terminal_status();
+        }
+
+        assert_eq!(
+            outcomes,
+            [
+                ConsoleTerminalState::Completed(LinuxTermination::Exited(0)),
+                ConsoleTerminalState::Completed(LinuxTermination::Exited(1)),
+            ]
         );
     }
 }

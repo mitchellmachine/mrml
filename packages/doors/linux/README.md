@@ -482,12 +482,24 @@ The fixture never assigns guest addresses or places strings.
 
 Run the standalone workload with `--terminal-summary`. The hosted
 frontend collects the read and write statuses only after the read side
-is closed and the write side is finished. An open direction, even after
-EOF, causes refusal before the wait observer is called. Once both sides
-finish, an absent, continued or stopped wait leaves the result unset and
-allows a later observation. The session keeps the first terminating
-result and refuses further observations before calling another observer.
-An exit code and a signal with the same numeric value remain distinct.
+is closed and the write side is finished. `HostedConsoleLifecycle` owns
+those two sides and the terminal result together. Its read-only status
+reports pending drain until both sides finish, then awaiting observation
+until a terminating wait is recorded. EOF alone leaves the drain pending.
+An absent, continued or stopped wait leaves the lifecycle ready for a
+later observation. Completed status can be read repeatedly. A further
+recording attempt refuses before calling the observer. An exit code and
+a signal with the same numeric value remain distinct.
+
+Dropping a hosted lifecycle releases its borrowed input and scratch. A
+new lifecycle over that caller-owned backing starts with no completion
+and no pending output.
+
+`HostedConsoleLifecycle::cancel` consumes a lifecycle before a wait result
+is recorded. Its cancellation receipt counts the discarded buffered output.
+Already accepted output stays with the sink and unread input stays unread.
+The call releases both sides without invoking I/O or observing wait. A
+lifecycle with recorded completion is returned intact.
 
 The result contains only the two direction statuses, the pending write
 count and the observed termination. The example prints those values

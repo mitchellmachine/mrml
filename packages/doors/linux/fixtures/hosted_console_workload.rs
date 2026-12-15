@@ -8,7 +8,8 @@ use mrml_doors_linux::{
     LinuxTermination, LinuxWaitStatus,
     auxiliary::{AuxiliaryEntry, AuxiliaryVector},
     console::{
-        ConsoleDrive, ConsoleSession, ConsoleWriteFinish, ConsoleWriteSnapshot, ConsoleWriteState,
+        ConsoleDrive, ConsoleSession, ConsoleTerminalError, ConsoleTerminalState,
+        ConsoleWriteFinish, ConsoleWriteSnapshot, ConsoleWriteState, HostedConsoleLifecycle,
     },
     descriptor::WriteByteCount,
     input::{
@@ -195,57 +196,16 @@ struct TerminalResult {
     wait: LinuxTermination,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum TerminalObservationError {
-    AlreadyObserved,
-    ReadNotClosed,
-    WriteNotFinished,
-    MissingWait,
-    NonterminalWait,
-}
-
-impl TerminalObservationError {
-    fn message(self) -> &'static str {
-        match self {
-            Self::AlreadyObserved => "terminal result was already observed",
-            Self::ReadNotClosed => "terminal result requires a closed read side",
-            Self::WriteNotFinished => "terminal result requires a finished write side",
-            Self::MissingWait => "terminal result requires a wait observation",
-            Self::NonterminalWait => "terminal result requires a terminating wait observation",
+fn terminal_error_message(error: ConsoleTerminalError) -> &'static str {
+    match error {
+        ConsoleTerminalError::PendingDrain => {
+            "terminal result requires both console sides to close"
         }
-    }
-}
-
-#[derive(Default)]
-struct TerminalObservation {
-    result: Option<TerminalResult>,
-}
-
-impl TerminalObservation {
-    fn observe(
-        &mut self,
-        reader: &ConsoleReadSession<'_, '_>,
-        writer: &ConsoleSession<'_, '_>,
-        observe_wait: impl FnOnce() -> Option<LinuxWaitStatus>,
-    ) -> Result<TerminalResult, TerminalObservationError> {
-        if self.result.is_some() {
-            return Err(TerminalObservationError::AlreadyObserved);
+        ConsoleTerminalError::MissingWait => "terminal result requires a wait observation",
+        ConsoleTerminalError::NonterminalWait => {
+            "terminal result requires a terminating wait observation"
         }
-        let read = reader.status();
-        if read != ConsoleReadState::Closed {
-            return Err(TerminalObservationError::ReadNotClosed);
-        }
-        let write = writer.status();
-        if write.state != ConsoleWriteState::Finished {
-            return Err(TerminalObservationError::WriteNotFinished);
-        }
-        let status = observe_wait().ok_or(TerminalObservationError::MissingWait)?;
-        let LinuxWaitStatus::Terminated(wait) = status else {
-            return Err(TerminalObservationError::NonterminalWait);
-        };
-        let result = TerminalResult { read, write, wait };
-        self.result = Some(result);
-        Ok(result)
+        ConsoleTerminalError::AlreadyRecorded => "terminal result was already observed",
     }
 }
 
@@ -258,7 +218,6 @@ fn run_duplex(
     order: CloseOrder,
     observe_wait: impl FnOnce() -> Option<LinuxWaitStatus>,
 ) -> Result<TerminalResult, &'static str> {
-    let mut terminal = TerminalObservation::default();
     let mut read_input = FiniteInput::new_seekable(b"abc");
     let mut write_input = FiniteInput::new(b"XYZ");
     let mut scratch = [0; 3];
@@ -379,26 +338,35 @@ fn run_duplex(
     read_input
         .seek(SeekFrom::Start(1))
         .map_err(|_| "could not reposition the caller's duplex input")?;
-    let mut reopened = ConsoleReadSession::new(&mut read_input);
+    let mut lifecycle =
+        HostedConsoleLifecycle::new(ConsoleReadSession::new(&mut read_input), writer);
     let mut replay = *b"...";
-    if reopened.status() != ConsoleReadState::Open
+    if lifecycle.read_status() != ConsoleReadState::Open
         || !matches!(
-            reopened.read_into(&mut replay, ready),
+            lifecycle.read_into(&mut replay, ready),
             ConsoleRead::Progress(count) if count.get() == 2
         )
         || replay != *b"bc."
-        || reopened.status() != ConsoleReadState::Open
-        || reopened.read_into(&mut replay[2..], ready) != ConsoleRead::Eof
-        || reopened.status() != ConsoleReadState::EofObserved
-        || reopened.close() != ConsoleReadClose::Closed
-        || reopened.status() != ConsoleReadState::Closed
+        || lifecycle.read_status() != ConsoleReadState::Open
+        || lifecycle.read_into(&mut replay[2..], ready) != ConsoleRead::Eof
+        || lifecycle.read_status() != ConsoleReadState::EofObserved
+        || lifecycle.close_read() != ConsoleReadClose::Closed
+        || lifecycle.read_status() != ConsoleReadState::Closed
     {
         return Err("reopened duplex input did not read and close at its own EOF");
     }
 
-    terminal
-        .observe(&reopened, &writer, observe_wait)
-        .map_err(TerminalObservationError::message)
+    lifecycle
+        .observe_terminal(observe_wait)
+        .map_err(terminal_error_message)?;
+    let ConsoleTerminalState::Completed(wait) = lifecycle.terminal_status() else {
+        return Err("terminal lifecycle did not retain its observation");
+    };
+    Ok(TerminalResult {
+        read: lifecycle.read_status(),
+        write: lifecycle.write_status(),
+        wait,
+    })
 }
 
 #[cfg(not(test))]
@@ -731,9 +699,10 @@ mod tests {
         let mut input = FiniteInput::new(b"");
         let mut output = FiniteInput::new(b"");
         let mut scratch = [0; 1];
-        let mut reader = ConsoleReadSession::new(&mut input);
-        let mut writer = ConsoleSession::new(&mut output, &mut scratch).unwrap();
-        let mut terminal = TerminalObservation::default();
+        let mut lifecycle = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut input),
+            ConsoleSession::new(&mut output, &mut scratch).unwrap(),
+        );
         let calls = Cell::new(0);
         let observe_wait = || {
             calls.set(calls.get() + 1);
@@ -741,52 +710,49 @@ mod tests {
         };
 
         assert_eq!(
-            terminal.observe(&reader, &writer, &observe_wait),
-            Err(TerminalObservationError::ReadNotClosed)
+            lifecycle.observe_terminal(&observe_wait),
+            Err(ConsoleTerminalError::PendingDrain)
         );
         assert_eq!(
-            reader.read_into(&mut [0], ConsoleReadAvailability::Ready(NonZeroUsize::MIN)),
+            lifecycle.read_into(&mut [0], ConsoleReadAvailability::Ready(NonZeroUsize::MIN)),
             ConsoleRead::Eof
         );
-        assert_eq!(reader.status(), ConsoleReadState::EofObserved);
+        assert_eq!(lifecycle.read_status(), ConsoleReadState::EofObserved);
         assert_eq!(
-            terminal.observe(&reader, &writer, &observe_wait),
-            Err(TerminalObservationError::ReadNotClosed)
+            lifecycle.observe_terminal(&observe_wait),
+            Err(ConsoleTerminalError::PendingDrain)
         );
-        assert_eq!(reader.close(), ConsoleReadClose::Closed);
+        assert_eq!(lifecycle.close_read(), ConsoleReadClose::Closed);
         assert_eq!(
-            terminal.observe(&reader, &writer, &observe_wait),
-            Err(TerminalObservationError::WriteNotFinished)
+            lifecycle.observe_terminal(&observe_wait),
+            Err(ConsoleTerminalError::PendingDrain)
         );
         assert_eq!(
-            writer.drive(|_| panic!("no output at EOF")),
+            lifecycle.drive_write(|_| panic!("no output at EOF")),
             Ok(ConsoleDrive::Eof)
         );
         assert_eq!(
-            terminal.observe(&reader, &writer, &observe_wait),
-            Err(TerminalObservationError::WriteNotFinished)
+            lifecycle.observe_terminal(&observe_wait),
+            Err(ConsoleTerminalError::PendingDrain)
         );
         assert_eq!(calls.get(), 0);
-        assert_eq!(writer.finish_write(), ConsoleWriteFinish::Finished);
+        assert_eq!(lifecycle.finish_write(), ConsoleWriteFinish::Finished);
         assert_eq!(
-            terminal.observe(&reader, &writer, || None),
-            Err(TerminalObservationError::MissingWait)
+            lifecycle.observe_terminal(|| None),
+            Err(ConsoleTerminalError::MissingWait)
         );
         assert_eq!(
-            terminal.observe(&reader, &writer, || Some(LinuxWaitStatus::Continued)),
-            Err(TerminalObservationError::NonterminalWait)
+            lifecycle.observe_terminal(|| Some(LinuxWaitStatus::Continued)),
+            Err(ConsoleTerminalError::NonterminalWait)
         );
-        assert_eq!(terminal.result, None);
         assert_eq!(
-            terminal.observe(&reader, &writer, observe_wait),
-            Ok(TerminalResult {
-                read: ConsoleReadState::Closed,
-                write: ConsoleWriteSnapshot {
-                    state: ConsoleWriteState::Finished,
-                    pending_bytes: 0,
-                },
-                wait: LinuxTermination::Exited(37),
-            })
+            lifecycle.terminal_status(),
+            ConsoleTerminalState::AwaitingObservation
+        );
+        assert_eq!(lifecycle.observe_terminal(observe_wait), Ok(()));
+        assert_eq!(
+            lifecycle.terminal_status(),
+            ConsoleTerminalState::Completed(LinuxTermination::Exited(37))
         );
         assert_eq!(calls.get(), 1);
     }
@@ -816,28 +782,30 @@ mod tests {
             let mut input = FiniteInput::new(b"");
             let mut output = FiniteInput::new(b"");
             let mut scratch = [0; 1];
-            let mut reader = ConsoleReadSession::new(&mut input);
-            let mut writer = ConsoleSession::new(&mut output, &mut scratch).unwrap();
-            assert_eq!(reader.close(), ConsoleReadClose::Closed);
+            let mut lifecycle = HostedConsoleLifecycle::new(
+                ConsoleReadSession::new(&mut input),
+                ConsoleSession::new(&mut output, &mut scratch).unwrap(),
+            );
+            assert_eq!(lifecycle.close_read(), ConsoleReadClose::Closed);
             assert_eq!(
-                writer.drive(|_| panic!("no output at EOF")),
+                lifecycle.drive_write(|_| panic!("no output at EOF")),
                 Ok(ConsoleDrive::Eof)
             );
-            assert_eq!(writer.finish_write(), ConsoleWriteFinish::Finished);
+            assert_eq!(lifecycle.finish_write(), ConsoleWriteFinish::Finished);
 
-            let mut terminal = TerminalObservation::default();
-            let recorded = terminal
-                .observe(&reader, &writer, || LinuxWaitStatus::from_raw(first))
+            lifecycle
+                .observe_terminal(|| LinuxWaitStatus::from_raw(first))
                 .unwrap();
-            assert_eq!(terminal.result, Some(recorded));
+            let recorded = lifecycle.terminal_status();
+            assert!(matches!(recorded, ConsoleTerminalState::Completed(_)));
             assert_eq!(
-                terminal.observe(&reader, &writer, || {
+                lifecycle.observe_terminal(|| {
                     calls.set(calls.get() + 1);
                     LinuxWaitStatus::from_raw(conflict)
                 }),
-                Err(TerminalObservationError::AlreadyObserved)
+                Err(ConsoleTerminalError::AlreadyRecorded)
             );
-            assert_eq!(terminal.result, Some(recorded));
+            assert_eq!(lifecycle.terminal_status(), recorded);
         }
         assert_eq!(calls.get(), 0);
     }
@@ -870,64 +838,115 @@ mod tests {
 
     #[test]
     fn first_terminal_observations_stay_local_to_two_console_sessions() {
+        let first_startup =
+            HostedStartupRequest::new(&[b"\xff"], &[b"MODE=\x80"], b"/one").unwrap();
+        let peer_startup = HostedStartupRequest::new(&[b"\xfe"], &[b"MODE=\x81"], b"/two").unwrap();
+        let auxiliary = AuxiliaryVector::new(&[AuxiliaryEntry::Null]).unwrap();
+        let mut first_window = [0x53; 157];
+        let mut peer_window = [0x64; 157];
+        check_startup_metadata_copy(&mut first_window, &first_startup, &auxiliary, 0xff).unwrap();
+        check_startup_metadata_copy(&mut peer_window, &peer_startup, &auxiliary, 0x80).unwrap();
+        let startup_before = (first_window, peer_window);
+
         let mut first_input = FiniteInput::new(b"");
-        let mut first_output = FiniteInput::new(b"");
-        let mut first_buffer = [0; 1];
-        let mut first_reader = ConsoleReadSession::new(&mut first_input);
-        let mut first_writer = ConsoleSession::new(&mut first_output, &mut first_buffer).unwrap();
-        let mut first_terminal = TerminalObservation::default();
-
+        let mut first_output = FiniteInput::new(b"ab");
+        let mut first_buffer = [0; 2];
+        let mut first = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut first_input),
+            ConsoleSession::new(&mut first_output, &mut first_buffer).unwrap(),
+        );
         let mut peer_input = FiniteInput::new(b"");
-        let mut peer_output = FiniteInput::new(b"");
+        let mut peer_output = FiniteInput::new(b"x");
         let mut peer_buffer = [0; 1];
-        let mut peer_reader = ConsoleReadSession::new(&mut peer_input);
-        let mut peer_writer = ConsoleSession::new(&mut peer_output, &mut peer_buffer).unwrap();
-        let mut peer_terminal = TerminalObservation::default();
+        let mut peer = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut peer_input),
+            ConsoleSession::new(&mut peer_output, &mut peer_buffer).unwrap(),
+        );
+        assert_eq!(
+            peer.drive_write(|_| WriteByteCount::new(0)),
+            Ok(ConsoleDrive::WouldBlock)
+        );
+        let peer_before = (
+            peer.read_status(),
+            peer.write_status(),
+            peer.terminal_status(),
+        );
 
-        assert_eq!(first_reader.close(), ConsoleReadClose::Closed);
-        drain_and_finish(
-            &mut first_writer,
-            &mut BufferedOutput {
-                storage: &mut [],
-                occupied: 0,
-            },
-        )
-        .unwrap();
+        let mut storage = [0; 2];
+        let mut sink = BufferedOutput {
+            storage: &mut storage,
+            occupied: 0,
+        };
+        assert_eq!(first.close_read(), ConsoleReadClose::Closed);
+        assert_eq!(
+            first.drive_write(|bytes| sink.offer(bytes, 1)),
+            Ok(ConsoleDrive::Progress(WriteByteCount::new(1).unwrap()))
+        );
+        assert_eq!(first.finish_write(), ConsoleWriteFinish::PendingBytes(1));
+        assert_eq!(first.terminal_status(), ConsoleTerminalState::PendingDrain);
+        assert_eq!(
+            first.observe_terminal(|| panic!("pending output cannot invoke wait")),
+            Err(ConsoleTerminalError::PendingDrain)
+        );
+        assert_eq!(
+            first.drive_write(|bytes| sink.offer(bytes, bytes.len())),
+            Ok(ConsoleDrive::Progress(WriteByteCount::new(1).unwrap()))
+        );
+        assert_eq!(first.drive_write(|_| unreachable!()), Ok(ConsoleDrive::Eof));
+        assert!(sink.bytes() == b"ab");
+        assert_eq!(first.finish_write(), ConsoleWriteFinish::Finished);
+        assert_eq!(
+            first.terminal_status(),
+            ConsoleTerminalState::AwaitingObservation
+        );
         let exited = || LinuxWaitStatus::from_raw(15 << 8);
         let signaled = || LinuxWaitStatus::from_raw(15);
-        let first = first_terminal
-            .observe(&first_reader, &first_writer, exited)
-            .unwrap();
-        assert_eq!(first.wait, LinuxTermination::Exited(15));
-        assert_eq!(peer_terminal.result, None);
+        first.observe_terminal(exited).unwrap();
+        let first_result = ConsoleTerminalState::Completed(LinuxTermination::Exited(15));
+        assert_eq!(first.terminal_status(), first_result);
+        assert_eq!(first.terminal_status(), first_result);
         assert_eq!(
-            peer_terminal.observe(&peer_reader, &peer_writer, signaled),
-            Err(TerminalObservationError::ReadNotClosed)
+            (
+                peer.read_status(),
+                peer.write_status(),
+                peer.terminal_status()
+            ),
+            peer_before
         );
 
-        assert_eq!(peer_reader.close(), ConsoleReadClose::Closed);
-        drain_and_finish(
-            &mut peer_writer,
-            &mut BufferedOutput {
-                storage: &mut [],
-                occupied: 0,
-            },
-        )
-        .unwrap();
-        let peer = peer_terminal
-            .observe(&peer_reader, &peer_writer, signaled)
-            .unwrap();
-        assert!(matches!(peer.wait, LinuxTermination::Signaled(signal) if signal.get() == 15));
+        assert_eq!(peer.close_read(), ConsoleReadClose::Closed);
         assert_eq!(
-            first_terminal.observe(&first_reader, &first_writer, signaled),
-            Err(TerminalObservationError::AlreadyObserved)
+            peer.drive_write(|bytes| {
+                assert!(bytes == b"x");
+                WriteByteCount::new(1)
+            }),
+            Ok(ConsoleDrive::Progress(WriteByteCount::new(1).unwrap()))
+        );
+        assert_eq!(peer.drive_write(|_| unreachable!()), Ok(ConsoleDrive::Eof));
+        assert_eq!(peer.finish_write(), ConsoleWriteFinish::Finished);
+        peer.observe_terminal(signaled).unwrap();
+        let peer_result = peer.terminal_status();
+        assert!(
+            matches!(peer_result, ConsoleTerminalState::Completed(LinuxTermination::Signaled(signal)) if signal.get() == 15)
         );
         assert_eq!(
-            peer_terminal.observe(&peer_reader, &peer_writer, exited),
-            Err(TerminalObservationError::AlreadyObserved)
+            first.observe_terminal(signaled),
+            Err(ConsoleTerminalError::AlreadyRecorded)
         );
-        assert_eq!(first_terminal.result, Some(first));
-        assert_eq!(peer_terminal.result, Some(peer));
+        assert_eq!(
+            peer.observe_terminal(exited),
+            Err(ConsoleTerminalError::AlreadyRecorded)
+        );
+        assert_eq!(first.terminal_status(), first_result);
+        assert_eq!(peer.terminal_status(), peer_result);
+
+        assert!((first_window, peer_window) == startup_before);
+        assert!(first_startup.arguments().eq([&b"\xff"[..]]));
+        assert!(first_startup.environment().eq([&b"MODE=\x80"[..]]));
+        assert!(first_startup.current_directory() == b"/one");
+        assert!(peer_startup.arguments().eq([&b"\xfe"[..]]));
+        assert!(peer_startup.environment().eq([&b"MODE=\x81"[..]]));
+        assert!(peer_startup.current_directory() == b"/two");
     }
 
     #[test]
