@@ -456,10 +456,29 @@ mrml cert status --snapshot ./identity-status.snapshot --output human
 
 The human output shows `active generation`, `chain SHA-256` and `expires`
 (Unix seconds) for the active descriptor. A zero active generation and omitted
-expiry indicate an absent active descriptor. In structured output `expires`
-comes from the renewal schedule and defaults to zero when the schedule is absent.
-`status=PASS` confirms the status was read and rendered. Use the snapshot's
-capture time and source when comparing certificate generations.
+expiry indicate an absent active descriptor. When a pending schedule is present,
+`staged replacement generation` identifies it separately. For example, active
+generation 3 and staged generation 4 describe the current descriptor and its
+pending successor. Confirm activation by checking the authenticated active
+descriptor for the expected generation and chain.
+
+Use `--output structured` for the CLI's `cert-status` record. Its `generation`
+comes from the active descriptor, `expires` comes from the current renewal
+schedule and defaults to zero when the schedule is absent, and
+`renewal_in_progress` indicates a recorded lease. `status=PASS` confirms the
+snapshot was read and rendered. Automation that needs the staged generation
+should decode the original versioned binary payload (`MRMLCST1`, version 1),
+which carries the active descriptor, current schedule, lease, and staged
+schedule separately. Keep the snapshot's capture time and source with either
+text readout.
+
+Renewal planning uses the worker's authenticated saved schedule. The Compose
+`renew-acme.sh preview` reports that schedule's `identity_generation`,
+`certificate_id` and `current_renew_at_unix`. Its `schedule_generation` is the
+durable record generation used with the exact schedule to compute
+`approval_sha256` for rescheduling. Use the preview to identify the schedule
+being rescheduled. Use the active descriptor and the bound order evidence to
+confirm a completed renewal.
 
 The coordinator currently requires the replacement's absolute expiration to
 exceed the active certificate's expiration. The executor, manager and durable

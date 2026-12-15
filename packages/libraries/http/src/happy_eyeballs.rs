@@ -592,6 +592,9 @@ impl Plan {
         if expires_at.is_some_and(|expiry| now >= expiry) {
             return Err(HappyEyeballsError::NoConnection);
         }
+        let at_prefixed_origin = origin.port != 443
+            && final_question.name() == lookup.name()
+            && reply.canonical_name() == lookup.name();
         let mut service_records = false;
         for record in reply.records() {
             let DnsRecord::Https(binding) = record else {
@@ -615,12 +618,19 @@ impl Plan {
             if self.services.len() >= MAX_SERVICES {
                 return Err(HappyEyeballsError::Limit);
             }
-            let name = if binding.target_is_root() {
-                reply.canonical_name().clone()
+            let target = if binding.target_is_root() {
+                if at_prefixed_origin {
+                    // The HTTPS lookup uses a port prefix. The implicit
+                    // ServiceMode target reuses the origin's address queries.
+                    0
+                } else {
+                    self.target(reply.canonical_name().clone())?
+                }
             } else {
-                answer_https_target(binding).map_err(|_| HappyEyeballsError::Discovery)?
+                self.target(
+                    answer_https_target(binding).map_err(|_| HappyEyeballsError::Discovery)?,
+                )?
             };
-            let target = self.target(name)?;
             let hints = self.address_hints(binding)?;
             if hints.iter().any(|family| !family.is_empty()) {
                 self.first_address.get_or_insert(now);
@@ -1360,6 +1370,39 @@ mod tests {
         plan.examine(next).unwrap();
         plan.record_start(next, 1);
         assert_eq!(plan.next(at, |_| None, |_| true), Some(pending));
+    }
+
+    #[test]
+    fn implicit_service_target_reuses_origin_addresses_on_a_nondefault_port() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example:8443/").unwrap();
+        let origin_name = DnsName::parse(&origin.host).unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        assert_ne!(lookup.name(), &origin_name);
+        let mut plan = Plan::new(origin_name.clone(), false, None).unwrap();
+
+        let ipv4 = Ipv4Addr::new(192, 0, 2, 42);
+        let address = DnsQuestion::at_name(origin_name, RecordType::A);
+        let reply = reply_from_answers(&address, &[&ipv4.octets()]);
+        plan.addresses(0, address.record_type(), Ok(reply), Duration::ZERO)
+            .unwrap();
+        let now = Duration::from_millis(5);
+        assert!(plan.next(now, |_| None, |_| true).is_none());
+
+        // Priority 1, root target, and a port different from the URL's port.
+        let reply = reply_from_answers(&lookup, &[b"\0\x01\0\0\x03\0\x02\x24\xe3"]);
+        assert_eq!(reply.canonical_name(), lookup.name());
+        plan.https_answer(&origin, &lookup, &lookup, &reply, now, |_| {
+            panic!("one service needs no shuffle")
+        })
+        .unwrap();
+
+        assert_eq!(plan.targets.len(), 1);
+        let candidate = plan.next(now, |_| None, |_| true).unwrap();
+        assert_eq!(plan.services[candidate.service].priority, 1);
+        assert_eq!(candidate.endpoint, SocketAddr::new(ipv4.into(), 9443));
+        assert_eq!(origin.authority(), Text::from("origin.example:8443"));
     }
 
     #[test]
