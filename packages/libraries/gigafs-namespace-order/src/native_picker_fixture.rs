@@ -6,13 +6,11 @@ compile_error!("compile this fixture as a library object for x86_64-unknown-none
 
 mod picker_read_fixture;
 
-use picker_read_fixture::{ADMITTED_ROWS, EXPECTED, EXPECTED_BYTES, SENTINEL, run};
+use picker_read_fixture::{ADMITTED_ROWS, matches_expected};
 
 /// Compare the same fabricated outcomes and output bytes as the hosted fixture.
 /// This function is retained for object inspection and has no boot entry.
 #[unsafe(no_mangle)]
 pub fn gigafs_native_picker_fixture_matches() -> bool {
-    let mut outputs = [SENTINEL; 4];
-    let observed = run(&ADMITTED_ROWS, &mut outputs);
-    observed == EXPECTED && outputs == EXPECTED_BYTES
+    matches_expected(&ADMITTED_ROWS)
 }

@@ -27,6 +27,7 @@ pub enum Outcome {
     Read { id: FileId, written: usize },
     Unavailable,
     IdentityMismatch,
+    Capacity { needed: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,15 +69,15 @@ pub const EXPECTED: [Observation; 4] = [
     Observation { outcome: Outcome::IdentityMismatch, provider_calls: 0 },
 ];
 
-fn read_payload(row: &Row<'_>, output: &mut [u8; 2], provider_calls: &mut usize) -> usize {
+fn read_payload(row: &Row<'_>, output: &mut [u8], provider_calls: &mut usize) -> usize {
     *provider_calls += 1;
-    output.copy_from_slice(&row.bytes);
+    output[..row.bytes.len()].copy_from_slice(&row.bytes);
     row.bytes.len()
 }
 
-/// Runs the shared guide vector against caller-admitted rows and two-byte outputs.
+/// Runs the shared guide vector against caller-admitted rows and bounded outputs.
 /// The fixture caller supplies unique parent/name pairs and distinct identities.
-pub fn run(admitted: &[Row<'_>], outputs: &mut [[u8; 2]; 4]) -> [Observation; 4] {
+fn run<const N: usize>(admitted: &[Row<'_>], outputs: &mut [[u8; N]; 4]) -> [Observation; 4] {
     core::array::from_fn(|index| {
         let request = REQUESTS[index];
         let mut provider_calls = 0;
@@ -86,6 +87,7 @@ pub fn run(admitted: &[Row<'_>], outputs: &mut [[u8; 2]; 4]) -> [Observation; 4]
         let outcome = match binding {
             None => Outcome::Unavailable,
             Some(row) if row.id != request.expected => Outcome::IdentityMismatch,
+            Some(row) if N < row.bytes.len() => Outcome::Capacity { needed: row.bytes.len() },
             Some(row) => Outcome::Read {
                 id: row.id,
                 written: read_payload(row, &mut outputs[index], &mut provider_calls),
@@ -95,10 +97,23 @@ pub fn run(admitted: &[Row<'_>], outputs: &mut [[u8; 2]; 4]) -> [Observation; 4]
     })
 }
 
+/// Check exact-fit reads and one-byte-short refusals from the same vector.
+pub fn matches_expected(admitted: &[Row<'_>]) -> bool {
+    let mut exact = [SENTINEL; 4];
+    let exact_result = run(admitted, &mut exact);
+
+    let mut short = [[SENTINEL[0]; 1]; 4];
+    let short_result = run(admitted, &mut short);
+    let capacity = Observation { outcome: Outcome::Capacity { needed: 2 }, provider_calls: 0 };
+
+    exact_result == EXPECTED
+        && exact == EXPECTED_BYTES
+        && short_result == [capacity, capacity, EXPECTED[2], EXPECTED[3]]
+        && short == [[SENTINEL[0]; 1]; 4]
+}
+
 #[cfg(test)]
 #[test]
 fn fabricated_picker_reads_match_admitted_bindings() {
-    let mut outputs = [SENTINEL; 4];
-    assert_eq!(run(&ADMITTED_ROWS, &mut outputs), EXPECTED);
-    assert_eq!(outputs, EXPECTED_BYTES);
+    assert!(matches_expected(&ADMITTED_ROWS));
 }

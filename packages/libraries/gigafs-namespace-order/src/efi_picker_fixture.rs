@@ -10,7 +10,7 @@ mod picker_read_fixture;
 use core::ffi::c_void;
 use core::panic::PanicInfo;
 use mrml_gigafs_namespace_order::collect_after;
-use picker_read_fixture::{ADMITTED_ROWS, EXPECTED, EXPECTED_BYTES, Row, SENTINEL, run};
+use picker_read_fixture::{ADMITTED_ROWS, Row, matches_expected};
 
 const EFI_SUCCESS: usize = 0;
 const EFI_ABORTED: usize = (1usize << (usize::BITS - 1)) | 21;
@@ -33,9 +33,7 @@ pub extern "efiapi" fn fixture_entry(_image: *mut c_void, _system_table: *mut c_
         return EFI_ABORTED;
     };
 
-    let mut outputs = [SENTINEL; 4];
-    let observations = run(&[left, right], &mut outputs);
-    if observations == EXPECTED && outputs == EXPECTED_BYTES {
+    if matches_expected(&[left, right]) {
         EFI_SUCCESS
     } else {
         EFI_ABORTED
