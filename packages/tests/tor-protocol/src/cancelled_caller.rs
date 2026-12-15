@@ -257,3 +257,80 @@ fn dropping_after_a_partial_read_keeps_the_slot_quarantined() {
         Err(Error::Unavailable)
     ));
 }
+
+#[cfg(test)]
+#[path = "../../../libraries/tor/examples/deferred_delivery.rs"]
+mod deferred_delivery;
+
+#[cfg(test)]
+#[test]
+fn completed_reply_can_be_withdrawn_while_owner_drains() {
+    use deferred_delivery::DeferredDelivery;
+
+    struct DropMarker<'a>(&'a Cell<bool>);
+
+    impl Drop for DropMarker<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let destination = Destination::new("cancel.example", NonZeroU16::new(443).unwrap()).unwrap();
+    let first = Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::MIN),
+        deadline: 10,
+    };
+    let next = Connect {
+        deadline: 20,
+        ..first
+    };
+    let slot = ConsumerSlot::new(destination, first.isolation);
+    let signals = Signals::default();
+    let mut owner = MemoryOwner {
+        requests: [first, next],
+        now: 1,
+        issued: 0,
+        retired: 0,
+    };
+
+    let dropped = Cell::new(false);
+    for (request, id, expected) in [(first, 11, *b"done"), (next, 12, *b"next")] {
+        let mut stream = slot
+            .connect(request, |request| owner.allocate(request, &signals))
+            .unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(
+            stream.poll_write(&expected),
+            Ok(Poll::Ready(expected.len()))
+        );
+        signals.reply.set(Some(id));
+        let mut response = [0; 4];
+        assert_eq!(
+            stream.poll_read(&mut response),
+            Ok(Poll::Ready(response.len()))
+        );
+        assert_eq!(response, expected);
+
+        if id == 11 {
+            let reply = (response, DropMarker(&dropped));
+            let mut delivery = DeferredDelivery::new(stream, reply);
+            assert!(matches!(delivery.poll_complete(), Ok(Poll::Pending)));
+            assert!(!dropped.get());
+            delivery.withdraw();
+            assert!(dropped.get());
+            assert!(matches!(delivery.poll_complete(), Ok(Poll::Pending)));
+            assert_eq!(signals.fenced.get(), Some(id));
+            signals.drained.set(Some(id));
+            assert!(matches!(delivery.poll_complete(), Ok(Poll::Ready(None))));
+        } else {
+            let mut delivery = DeferredDelivery::new(stream, response);
+            assert_eq!(delivery.poll_complete(), Ok(Poll::Pending));
+            signals.drained.set(Some(id));
+            assert_eq!(delivery.poll_complete(), Ok(Poll::Ready(Some(expected))));
+            assert_eq!(delivery.poll_complete(), Err(Error::Cancelled));
+        }
+    }
+    assert_eq!((owner.issued, owner.retired), (2, 2));
+}
