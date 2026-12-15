@@ -1216,7 +1216,9 @@ impl Repository {
 
     /// Return the default Git framing for verified object payloads without text decoding.
     #[cfg(any(windows, target_os = "linux"))]
-    pub fn exact_object_batch_bytes_at(start: &str, revisions: &[&str]) -> Result<Vector<u8>, RepositoryError> {
+    pub fn exact_object_batch_bytes_at(
+        start: &str, revisions: &[&str], nul: bool,
+    ) -> Result<Vector<u8>, RepositoryError> {
         const MAX_OBJECT_OUTPUT: usize = 1 << 20;
         const MAX_BATCH_OUTPUT: usize = 4 << 20;
         let mut payload_budget = MAX_BATCH_OUTPUT;
@@ -1231,15 +1233,16 @@ impl Repository {
             Ok((kind, payload))
         })?;
 
+        let terminator = if nul { '\0' } else { '\n' };
         let mut output = Vector::new();
         for (selector, slot) in revisions.iter().zip(batch.order) {
             let (id, object) = &batch.objects[slot];
             let (header, payload) = match object {
                 Some((kind, bytes)) => (
-                    mrml_runtime::mrml_format!("{id} {} {}\n", kind.name(), bytes.len()),
+                    mrml_runtime::mrml_format!("{id} {} {}{terminator}", kind.name(), bytes.len()),
                     Some(&bytes[..]),
                 ),
-                None => (mrml_runtime::mrml_format!("{selector} missing\n"), None),
+                None => (mrml_runtime::mrml_format!("{selector} missing{terminator}"), None),
             };
             let record_len = header.len() + payload.map_or(0, |bytes| bytes.len() + 1);
             if record_len > MAX_BATCH_OUTPUT.saturating_sub(output.len()) {
@@ -1248,7 +1251,7 @@ impl Repository {
             output.try_extend_from_slice(header.as_bytes()).map_err(|_| RepositoryError::FileTooLarge)?;
             if let Some(bytes) = payload {
                 output.try_extend_from_slice(bytes).map_err(|_| RepositoryError::FileTooLarge)?;
-                output.try_extend_from_slice(b"\n").map_err(|_| RepositoryError::FileTooLarge)?;
+                output.try_extend_from_slice(&[terminator as u8]).map_err(|_| RepositoryError::FileTooLarge)?;
             }
         }
         Ok(output)

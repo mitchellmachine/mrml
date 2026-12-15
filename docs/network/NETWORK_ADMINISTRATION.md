@@ -255,6 +255,14 @@ directory selection, with separate time and same-channel leaf evidence.
   drain-only handle. [Slot and reservation](../../packages/libraries/tor/src/consumer.rs) ·
   [Public stream contract](../../packages/libraries/tor/src/lib.rs)
 
+Pass nonempty scratch to `poll_read` and consume `scratch[..count]` once
+for each positive count. The stream retains a partially read cell until
+its bytes are consumed, and the owner holds the next queued reply until
+the stream polls for it. An empty scratch slice returns `Error::EmptyBuffer`
+without consuming bytes or polling the owner. With nonempty scratch,
+`Poll::Ready(0)` reports clean peer EOF. Keep the handle until the original
+owner confirms drain. [Ordered read and EOF fixture](../../packages/libraries/tor/src/stream_lifecycle.rs)
+
 The [socket-free echo example](../../packages/libraries/tor/examples/in_memory_client.rs)
 shows this sequence with `echo.example`, scripted ticks and a fixture
 owner. It opens one request, writes `ok`, reads through one-byte scratch,
@@ -269,6 +277,18 @@ while delivery is pending and the slot is reserved, and that polling
 confirmed drain releases the result and slot. Installed use still needs
 an authenticated Network and Launcher circuit owner and independently
 supplied trust inputs.
+
+#### Advance separately admitted streams
+
+Keep one `ConsumerSlot`, owner and scratch buffer per active stream. The
+[paired in-memory example](../../packages/libraries/tor/src/stream_lifecycle.rs)
+uses two separate slots with distinct isolation labels. Each open or retire
+poll returns `Result<Poll<()>, Error>`. Each data poll returns
+`Result<Poll<usize>, Error>`. A clean EOF on one handle leaves the other
+handle open. In the example, the caller reads the other reply while the
+first result waits for drain, then sends and reads again after that drain.
+Each retirement owns its completed four-byte result and delivers it with
+`poll_complete` after its own owner confirms drain.
 
 ### Withdraw a completed response and re-admit
 

@@ -4125,7 +4125,7 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
     println!("{format}: one {storage} batch-check {framing} stock comparison, {} ordered rows; repository contents unchanged", rows.len());
 }
 
-fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, format: &str, nul: bool) {
     use std::{io::Write, process::Stdio};
 
     let scope = root.join(format);
@@ -4157,14 +4157,32 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
     let commit = id(&["rev-parse", "HEAD"]);
     let tag = id(&["rev-parse", "fixture-tag"]);
     let missing = id(&["hash-object", "unstored.txt"]).to_ascii_uppercase();
-    let requests = format!("{blob}\n{tree}\n{commit}\n{tag}\n{empty}\n{missing}\n{}\n", blob.to_ascii_uppercase());
+    let terminator = if nul { '\0' } else { '\n' };
+    let mut requests = format!(
+        "{blob}{terminator}{tree}{terminator}{commit}{terminator}{tag}{terminator}{empty}{terminator}{missing}{terminator}{}{terminator}",
+        blob.to_ascii_uppercase(),
+    );
+    let mut records = vec![
+        (&blob, Some("blob")), (&tree, Some("tree")), (&commit, Some("commit")),
+        (&tag, Some("tag")), (&empty, Some("blob")), (&missing, None), (&blob, Some("blob")),
+    ];
+    let loose;
+    if nul {
+        git(&["repack", "-ad"]);
+        let loose_payload = b"a\0b\n";
+        fs::write(primary.join("new-loose.bin"), loose_payload).unwrap();
+        loose = id(&["hash-object", "-w", "new-loose.bin"]);
+        let (prefix, suffix) = loose.split_at(2);
+        assert!(primary.join(".git/objects").join(prefix).join(suffix).is_file());
+        assert_eq!(git(&["cat-file", "blob", &loose]), loose_payload);
+        requests.push_str(&loose);
+        requests.push(terminator);
+        records.push((&loose, Some("blob")));
+    }
 
     let mut framed = Vec::new();
     let mut metadata = Vec::new();
-    for (selector, kind) in [
-        (&blob, Some("blob")), (&tree, Some("tree")), (&commit, Some("commit")),
-        (&tag, Some("tag")), (&empty, Some("blob")), (&missing, None), (&blob, Some("blob")),
-    ] {
+    for (selector, kind) in records {
         if let Some(kind) = kind {
             let body = git(&["cat-file", kind, selector]);
             if selector == &blob {
@@ -4173,19 +4191,20 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
             if selector == &empty {
                 assert!(body.is_empty());
             }
-            let header = format!("{selector} {kind} {}\n", body.len());
+            let header = format!("{selector} {kind} {}{terminator}", body.len());
             metadata.extend_from_slice(header.as_bytes());
             framed.extend_from_slice(header.as_bytes());
             framed.extend_from_slice(&body);
-            framed.push(b'\n');
+            framed.push(terminator as u8);
         } else {
-            let header = format!("{selector} missing\n");
+            let header = format!("{selector} missing{terminator}");
             metadata.extend_from_slice(header.as_bytes());
             framed.extend_from_slice(header.as_bytes());
         }
     }
 
-    for storage in ["loose", "packed"] {
+    let storages = if nul { &["mixed"][..] } else { &["loose", "packed"][..] };
+    for &storage in storages {
         if storage == "packed" {
             git(&["repack", "-ad"]);
         }
@@ -4195,20 +4214,34 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
             assert_eq!(loose_file.is_file(), storage == "loose");
         }
         let before = ref_inventory_snapshot(&scope);
-        for (flag, expected) in [("--batch", &framed), ("--batch-check", &metadata)] {
-            for binary in [stock, native] {
-                let mut child = command(binary, &primary, &scope, &["cat-file", flag])
-                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-                    .spawn().unwrap();
-                child.stdin.take().unwrap().write_all(requests.as_bytes()).unwrap();
-                let result = child.wait_with_output().unwrap();
-                assert_eq!(result.status.code(), Some(0), "{format} {storage} {flag}: {result:?}");
-                assert!(result.stderr.is_empty(), "{format} {storage} {flag}: {result:?}");
-                assert_eq!(result.stdout, *expected, "{format} {storage} {flag}: exact bytes");
-                assert_eq!(ref_inventory_snapshot(&scope), before);
+        let run = |exe: &Path, args: &[&str], input: &[u8]| {
+            let mut child = command(exe, &primary, &scope, args)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                .spawn().unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            result
+        };
+        let nul_cases = [(&["cat-file", "--batch", "-Z"][..], &framed)];
+        let lf_cases = [(&["cat-file", "--batch"][..], &framed), (&["cat-file", "--batch-check"][..], &metadata)];
+        let cases = if nul { &nul_cases[..] } else { &lf_cases[..] };
+        for &(args, expected) in cases {
+            for exe in [stock, native] {
+                let result = run(exe, args, requests.as_bytes());
+                assert_eq!(result.status.code(), Some(0), "{format} {storage} {args:?}: {result:?}");
+                assert!(result.stderr.is_empty(), "{format} {storage} {args:?}: {result:?}");
+                assert_eq!(result.stdout, *expected, "{format} {storage} {args:?}: exact bytes");
             }
         }
-        println!("{format}: {storage} --batch and --batch-check matched stock Git; seven rows each, contents unchanged");
+        if nul {
+            let refused = run(native, &["cat-file", "--batch", "-Z"], &requests.as_bytes()[..requests.len() - 1]);
+            assert!(refused.status.code().is_some_and(|code| code != 0));
+            assert!(refused.stdout.is_empty(), "{format}: unterminated batch wrote output");
+            println!("{format}: mixed raw NUL batch matched stock Git; eight rows and one refusal, contents unchanged");
+        } else {
+            println!("{format}: {storage} --batch and --batch-check matched stock Git; seven rows each, contents unchanged");
+        }
     }
 }
 
@@ -5208,7 +5241,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -5216,8 +5249,8 @@ fn main() {
         for format in ["sha1", "sha256"] {
             if mode == "--ls-tree-quoted-text" {
                 quoted_tree_name_fixture(stock, native, root, format);
-            } else if mode == "--cat-file-binary-batch" {
-                cat_file_binary_batch_fixture(stock, native, root, format);
+            } else if matches!(mode.to_str(), Some("--cat-file-binary-batch" | "--cat-file-binary-batch-nul")) {
+                cat_file_binary_batch_fixture(stock, native, root, format, mode == "--cat-file-binary-batch-nul");
             } else if matches!(mode.to_str(), Some("--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul")) {
                 cat_file_batch_check_fixture(
                     stock, native, root, format,

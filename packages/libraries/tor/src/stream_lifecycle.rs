@@ -172,6 +172,9 @@ fn paired_stream_delivers_residual_and_queued_data_before_clean_end() {
     // unread bytes from the first cell. Completion remains behind both.
     assert_eq!(stream.poll_write(b"bravo"), Ok(Poll::Ready(5)));
     peer_finished.set(true);
+    // A zero-length read leaves both the local suffix and queued DATA in place.
+    assert_eq!(stream.poll_read(&mut out[..0]), Err(Error::EmptyBuffer));
+    assert_eq!(receive_calls.get(), after_first_delivery);
     assert_eq!(stream.poll_read(&mut out), Ok(Poll::Ready(3)));
     assert_eq!(&out[..3], b"pha");
     assert_eq!(receive_calls.get(), after_first_delivery);
@@ -185,6 +188,10 @@ fn paired_stream_delivers_residual_and_queued_data_before_clean_end() {
     assert!(!fenced.get());
 
     out.fill(0xa5);
+    // An empty buffer cannot consume the waiting END or report EOF.
+    assert_eq!(stream.poll_read(&mut out[..0]), Err(Error::EmptyBuffer));
+    assert_eq!(receive_calls.get(), after_first_delivery + 1);
+    assert!(!stream.observation().peer_eof);
     assert_eq!(stream.poll_read(&mut out), Ok(Poll::Ready(0)));
     assert_eq!(out, [0xa5; 8]);
     assert_eq!(receive_calls.get(), after_first_delivery + 2);
@@ -199,6 +206,88 @@ fn paired_stream_delivers_residual_and_queued_data_before_clean_end() {
     ));
     drain_acknowledged.set(true);
     assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+}
+
+#[test]
+fn closing_one_stream_leaves_the_other_open() {
+    let destination = Destination::new("ordered.example", NonZeroU16::new(443).unwrap()).unwrap();
+    let left_request = Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::MIN),
+        deadline: 10,
+    };
+    let right_request = Connect {
+        isolation: Isolation(NonZeroU64::new(2).unwrap()),
+        deadline: 12,
+        ..left_request
+    };
+    let left_slot = ConsumerSlot::new(destination, left_request.isolation);
+    let right_slot = ConsumerSlot::new(destination, right_request.isolation);
+
+    let now = [Cell::new(1), Cell::new(1)];
+    let connected_ready = [Cell::new(true), Cell::new(true)];
+    let entropy_calls = [Cell::new(0), Cell::new(0)];
+    let begin_calls = [Cell::new(0), Cell::new(0)];
+    let peer_finished = [Cell::new(false), Cell::new(false)];
+    let receive_calls = [Cell::new(0), Cell::new(0)];
+    let fenced = [Cell::new(false), Cell::new(false)];
+    let drain_acknowledged = [Cell::new(false), Cell::new(false)];
+    let allocate = |index: usize, admitted| QueuedEcho {
+        admitted,
+        phase: ReplyPhase::AwaitingBegin,
+        queued: [0; MAX_RELAY_DATA],
+        queued_len: 0,
+        now: &now[index],
+        connected_ready: &connected_ready[index],
+        entropy_calls: &entropy_calls[index],
+        begin_calls: &begin_calls[index],
+        peer_finished: &peer_finished[index],
+        receive_calls: &receive_calls[index],
+        fenced: &fenced[index],
+        drain_acknowledged: &drain_acknowledged[index],
+    };
+
+    let mut left = left_slot
+        .connect(left_request, |request| Ok(allocate(0, request)))
+        .unwrap();
+    let mut right = right_slot
+        .connect(right_request, |request| Ok(allocate(1, request)))
+        .unwrap();
+    assert_eq!(left.poll_open(), Ok(Poll::Pending));
+    assert_eq!(right.poll_open(), Ok(Poll::Pending));
+    assert_eq!(left.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(right.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(left.poll_write(b"left"), Ok(Poll::Ready(4)));
+    assert_eq!(right.poll_write(b"open"), Ok(Poll::Ready(4)));
+
+    let mut left_reply = [0; 4];
+    let mut right_reply = [0; 4];
+    assert_eq!(left.poll_read(&mut left_reply), Ok(Poll::Ready(4)));
+    assert_eq!(&left_reply, b"left");
+    peer_finished[0].set(true);
+    assert_eq!(left.poll_read(&mut left_reply), Ok(Poll::Ready(0)));
+    assert!(left.observation().peer_eof);
+    let mut left_retirement = left.retire_with(left_reply);
+    assert_eq!(left_retirement.poll_complete(), Ok(Poll::Pending));
+
+    assert_eq!(right.observation().status, StreamStatus::Open);
+    assert_eq!(right.poll_read(&mut right_reply), Ok(Poll::Ready(4)));
+    assert_eq!(&right_reply, b"open");
+    drain_acknowledged[0].set(true);
+    assert_eq!(left_retirement.poll_complete(), Ok(Poll::Ready(*b"left")));
+    assert_eq!(left_slot.status(), crate::ConsumerSlotStatus::Available);
+    assert_eq!(right_slot.status(), crate::ConsumerSlotStatus::Reserved);
+
+    assert_eq!(right.poll_write(b"more"), Ok(Poll::Ready(4)));
+    assert_eq!(right.poll_read(&mut right_reply), Ok(Poll::Ready(4)));
+    assert_eq!(&right_reply, b"more");
+    peer_finished[1].set(true);
+    assert_eq!(right.poll_read(&mut right_reply), Ok(Poll::Ready(0)));
+    let mut right_retirement = right.retire_with(right_reply);
+    assert_eq!(right_retirement.poll_complete(), Ok(Poll::Pending));
+    drain_acknowledged[1].set(true);
+    assert_eq!(right_retirement.poll_complete(), Ok(Poll::Ready(*b"more")));
+    assert_eq!(right_slot.status(), crate::ConsumerSlotStatus::Available);
 }
 
 #[test]

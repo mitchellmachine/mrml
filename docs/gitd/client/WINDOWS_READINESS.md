@@ -667,7 +667,7 @@ packed objects can appear together in one request.
 Use `mrml-git cat-file --batch-check -Z` to replace the LF terminator with
 NUL in both stdin and stdout. Every ID must have its final NUL before EOF.
 The row fields, input and output bounds, and preflight rules are identical
-to the LF form. Lowercase `-z` and `--batch -Z` are outside this profile.
+to the LF form. Lowercase `-z` is outside this profile.
 
 The command accepts up to 64 records, each at most 64 ID bytes, with
 4,160 input bytes and 6,144 output bytes per call. Inventory scans allow
@@ -688,11 +688,18 @@ Request order and duplicate rows are preserved. Binary blobs,
 commits, trees and annotated tags are returned as verified bytes,
 with no tag peeling or text conversion.
 
+Use `mrml-git cat-file --batch -Z` for NUL-terminated input IDs, output
+headers, and payload trailers. Read exactly the number of payload bytes
+declared in each successful header, then consume one NUL. Payloads
+can contain literal NUL and LF bytes. An empty object still has a
+payload trailer. A missing ID has only its header and terminating NUL.
+
 The same local storage, input, record and decoding limits apply. The
 payload limit is 1 MiB per object, and total framed output is capped
 at 4 MiB. The full batch is validated before stdout. The command
-accepts no extra arguments and provides no custom formats, filters,
-mailmap, ref or revision resolution, or follow-on batch commands.
+accepts only the optional `-Z` argument. Custom formats, filters,
+mailmap, ref or revision resolution and follow-on batch commands are
+outside this profile.
 
 ## Listing direct entries of a single tree
 

@@ -660,7 +660,7 @@ fn help() {
         #[cfg(any(windows, target_os = "linux"))]
         "[-C PATH] cat-file --batch-check [-Z]  (full local object IDs on stdin)",
         #[cfg(any(windows, target_os = "linux"))]
-        "[-C PATH] cat-file --batch  (full local object IDs on stdin, raw bytes)",
+        "[-C PATH] cat-file --batch [-Z]  (full local object IDs on stdin, raw bytes)",
         "[-C PATH] cat-file blob <full-blob-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
@@ -923,7 +923,7 @@ fn cat_file_batch(repository: Option<&str>, include_payload: bool, nul: bool) ->
     }
 
     if include_payload {
-        let output = Repository::exact_object_batch_bytes_at(repository.unwrap_or("."), &lines)
+        let output = Repository::exact_object_batch_bytes_at(repository.unwrap_or("."), &lines, nul)
             .map_err(|error| anyhow!("{}", error))?;
         if !output.is_empty() && !mrml_runtime::write_stdout_bytes(&output) {
             return Err(anyhow!("cat-file --batch output incomplete"));
@@ -4504,10 +4504,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         #[cfg(any(windows, target_os = "linux"))]
         "cat-file" if tail.first().is_some_and(|arg| arg == "--batch" || arg.starts_with("--batch=")) => {
-            if !matches!(tail, [flag] if flag == "--batch") {
-                return Err(anyhow!("expected cat-file --batch with no additional arguments"));
-            }
-            cat_file_batch(repository, true, false)
+            let nul = match tail {
+                [flag] if flag == "--batch" => false,
+                [flag, delimiter] if flag == "--batch" && delimiter == "-Z" => true,
+                _ => return Err(anyhow!("expected cat-file --batch [-Z]")),
+            };
+            cat_file_batch(repository, true, nul)
         }
         "cat-file" if matches!(tail, [flag, _] if flag == "-e") => {
             check_exact_graph_query_environment()?;
