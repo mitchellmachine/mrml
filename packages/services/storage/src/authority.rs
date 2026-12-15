@@ -373,7 +373,6 @@ impl<const N: usize> StorageAuthorityTable<N> {
         })
     }
 
-    #[cfg(not(target_os = "uefi"))]
     pub(crate) fn authorize_file_child(
         &self, parent: StorageHandle, child: StorageHandle, owner: StoragePrincipal,
     ) -> Result<StorageObjectId, StorageAuthorityError> {

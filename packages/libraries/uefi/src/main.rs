@@ -1604,6 +1604,22 @@ unsafe fn launch_after_exit(
             halt();
         });
     }
+    #[cfg(feature = "retained-envelope-boot")]
+    if transition
+        .table_records
+        .check_retained_backing(
+            transition.root,
+            transition.boot_host_tables.map(|base| (base, BOOT_HOST_TABLE_PAGES)),
+            service.envelope().version(),
+            map_bytes,
+            descriptor_size,
+            &regions[..region_count],
+        )
+        .is_err()
+    {
+        paint_boot_stage(framebuffer, b"MRML ROOT TABLE BACKING FAIL");
+        halt();
+    }
     loader_trace(0xb1);
     paint_boot_stage(framebuffer, b"MRML MAP PASS");
     let mut acpi_memory = FirmwareAcpiMemory {

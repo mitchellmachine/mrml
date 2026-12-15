@@ -1,6 +1,8 @@
 //! Original loader page-table frame bookkeeping. This is data retained inside
 //! the loader transition, not a mapping, allocation, or kernel owner handle.
 
+use crate::{NormalizedMemoryKind, NormalizedRegion, verify_boot_host_table_backing};
+
 pub(super) const MAX_BOOT_TABLE_RECORDS: usize = 256;
 const PAGE_BYTES: u64 = 4096;
 
@@ -12,6 +14,7 @@ pub(super) enum RecordError {
     MissingRoot,
     InvalidArena,
     ArenaOverlap,
+    UnretainedFrame,
 }
 
 /// Holds the exact list moved out of the original firmware page-table store.
@@ -51,6 +54,36 @@ impl BootTableRecords {
             && self.arena == arena
             && self.release == release
             && validate(self.root, &self.frames, self.count, self.arena).is_ok()
+    }
+
+    /// Check every original allocation against the final firmware map and the
+    /// normalized map that will be handed to the kernel. This is a retention
+    /// check only: it grants neither table writes nor active-root ownership.
+    /// Refusal does not consume or alter the original records.
+    pub(super) fn check_retained_backing(
+        &self,
+        root: u64,
+        arena: Option<(u64, u16)>,
+        release: u64,
+        raw_map: &[u8],
+        descriptor_size: usize,
+        regions: &[NormalizedRegion],
+    ) -> Result<(), RecordError> {
+        if !self.matches(root, arena, release) {
+            return Err(RecordError::MissingRoot);
+        }
+        for &frame in &self.frames[..self.count] {
+            verify_boot_host_table_backing(raw_map, descriptor_size, frame, 1)
+                .map_err(|_| RecordError::UnretainedFrame)?;
+            if !regions.iter().any(|region| {
+                region.kind == NormalizedMemoryKind::Reserved
+                    && region.start <= frame
+                    && region.end() >= frame + PAGE_BYTES
+            }) {
+                return Err(RecordError::UnretainedFrame);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -167,5 +200,62 @@ mod tests {
             BootTableRecords::take(0x20_000, &mut frames, MAX_BOOT_TABLE_RECORDS, None, 17)
                 .unwrap();
         assert!(records.matches(0x20_000, None, 17));
+    }
+
+    #[test]
+    fn final_handoff_retains_every_original_frame_without_consuming_records_on_refusal() {
+        let mut frames = [0; MAX_BOOT_TABLE_RECORDS];
+        frames[..2].copy_from_slice(&[0x20_000, 0x24_000]);
+        let records = BootTableRecords::take(0x20_000, &mut frames, 2, None, 17).unwrap();
+        let mut raw = [0u8; 40];
+        raw[..4].copy_from_slice(&2u32.to_le_bytes()); // EfiLoaderData
+        raw[8..16].copy_from_slice(&0x20_000u64.to_le_bytes());
+        raw[24..32].copy_from_slice(&5u64.to_le_bytes());
+        let mut regions = [NormalizedRegion {
+            start: 0x20_000,
+            pages: 5,
+            kind: NormalizedMemoryKind::Reserved,
+        }];
+        assert_eq!(
+            records.check_retained_backing(0x20_000, None, 17, &raw, 40, &regions),
+            Ok(())
+        );
+        assert_eq!(
+            records.check_retained_backing(0x24_000, None, 17, &raw, 40, &regions),
+            Err(RecordError::MissingRoot)
+        );
+        raw[..4].copy_from_slice(&7u32.to_le_bytes()); // EfiConventionalMemory
+        assert_eq!(
+            records.check_retained_backing(0x20_000, None, 17, &raw, 40, &regions),
+            Err(RecordError::UnretainedFrame)
+        );
+        raw[..4].copy_from_slice(&2u32.to_le_bytes());
+        regions[0].kind = NormalizedMemoryKind::Free;
+        assert_eq!(
+            records.check_retained_backing(0x20_000, None, 17, &raw, 40, &regions),
+            Err(RecordError::UnretainedFrame)
+        );
+        regions[0].kind = NormalizedMemoryKind::Reserved;
+        let partly_free = [
+            NormalizedRegion {
+                start: 0x20_000,
+                pages: 1,
+                kind: NormalizedMemoryKind::Reserved,
+            },
+            NormalizedRegion {
+                start: 0x21_000,
+                pages: 4,
+                kind: NormalizedMemoryKind::Free,
+            },
+        ];
+        assert_eq!(
+            records.check_retained_backing(0x20_000, None, 17, &raw, 40, &partly_free),
+            Err(RecordError::UnretainedFrame)
+        );
+        assert_eq!(
+            records.check_retained_backing(0x20_000, None, 17, &raw, 40, &regions),
+            Ok(())
+        );
+        assert_eq!(records.frames[..records.count], [0x20_000, 0x24_000]);
     }
 }
