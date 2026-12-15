@@ -318,7 +318,7 @@ response uses the existing transport's application I/O lifetime.
 | --- | --- |
 | Discovery | Independent HTTPS, AAAA and A queries, bounded AliasMode and target lookups, address hints until scoped address answers arrive, TTL filtering for unstarted choices. The client waits for the authenticated HTTPS service decision before TLS and gives the preferred family up to a 25 ms resolution delay after usable addresses appear. It does not retain a DNS cache or refresh expired replies within an operation. |
 | Endpoints | Apply compatible ServiceMode ALPNs and ports, then ascending service priority and destination preference. Use the default precedence and scope of [RFC 6724](https://datatracker.ietf.org/doc/html/rfc6724#section-6) as updated by [RFC 10076](https://datatracker.ietf.org/doc/html/rfc10076#section-3.1). If the existing route owner supplies a selected source for every eligible candidate in a service, also compare matching scope, preferred source, matching label and the same-family common prefix. Preserve resolver order on ties, and alternate families starting with the best destination and after each actual attempt. |
-| Connections | Admit each exact endpoint and transport with the caller's policy. Stagger fresh TCP/TLS and QUIC v1 attempts by 250 ms, with bounded concurrency, immediate advance on a failure of the latest attempt, and extra time for TLS after TCP connects. Only an authenticated usable winner sends an HTTP request. Outstanding workers are cancelled and joined before that request. |
+| Connections | Admit each exact endpoint and transport with the caller's policy. Stagger fresh TCP/TLS and QUIC v1 attempts by 250 ms, with bounded concurrency, immediate advance on a failure of the latest attempt, and extra time for TLS after TCP connects, capped by that attempt's original deadline. Only an authenticated usable winner sends an HTTP request. Outstanding workers are cancelled and joined before that request. |
 | Identity | TLS and HTTP retain the original hostname and authority. The existing certificate, OCSP and TLS requirements apply. Protected HTTPS lookup failure and advertised ECH fail closed, since ECH is unavailable. The profile sends no cleartext and makes no ambient resolver or route selection. |
 | Network scope | State belongs to one selected route and is discarded if that selection changes. The client rechecks the selection after draining and after final endpoint approval before writing the request. The route owner either supplies its PREF64 or opts in to RFC 7050 using the same configured resolver. RFC 6052 synthesis applies when the owner reports no IPv4 route. Known synthesized answers are sorted as IPv4; eligible translations preserve the endpoint port and the existing endpoint authorization check. |
 
@@ -329,6 +329,11 @@ The published port and hints apply only to the advertised alternative.
 Origin-bound records, alias results, and other incompatibilities keep their
 existing handling, including refusal when ECH is advertised. This is a
 bounded opt-in fallback rule.
+
+A service group with no ready endpoint yields to ready groups in ascending
+numeric priority. The planner takes available candidates from each group
+before moving to the next. Unassociated origin addresses remain at the end
+of that order. Candidates are reconsidered as new answers arrive.
 
 The source observation comes from the existing route policy and does not bind
 the outgoing socket. A service with any missing source observation uses only
@@ -344,6 +349,13 @@ Optional PREF64 discovery has a one-second budget within the original
 deadline. Native candidates can start while it runs. A network-specific
 prefix supplied by the route owner uses the existing endpoint admission
 policy. Native IPv4 eligibility is independent of synthesis.
+
+The 25 ms resolution delay starts when the first usable address or HTTPS
+address hint is received. The planner uses the earliest receipt time across
+the usable answers it processes, even when queues are drained out of order.
+An explicit failure of the latest attempt can advance connection pacing.
+The next candidate still has to meet its own address-family and service
+readiness conditions.
 
 Positive HTTPS alias-hop and address-record lifetimes start at receipt.
 Expiry limits new attempts while existing attempts can finish. Services with
@@ -367,7 +379,14 @@ of the GET on all three HTTP versions.
 
 Before dispatch, the client checks joins for initial DNS and all outstanding
 connection and address jobs, then confirms the route and checks the original
-monotonic deadline again. Worker cancellation is cooperative. The selected
-HTTP protocol continues with its existing application-data timeouts. This
-API does not follow redirects, migrate QUIC paths, add a proxy route, or
-substitute for Tor, updater or capability-scoped routing.
+monotonic deadline again. Ordinary candidate exhaustion before the cutoff
+returns the applicable connection error. At or after the cutoff it returns
+`Deadline`, as does a completed connection whose cleanup or final route
+check uses the remaining budget. The authenticated winner is detached from
+the race's cancellation signal before cleanup. A DNS lookup already in
+progress may finish while workers are being joined. Queued losing
+connections are discarded before dispatch and later results do not reopen
+selection. The selected HTTP protocol continues with its existing
+application-data timeouts. This API does not follow redirects, migrate QUIC
+paths, add a proxy route, or substitute for Tor, updater or capability-scoped
+routing.

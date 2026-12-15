@@ -177,6 +177,18 @@ impl DnsDiscovery {
         Ok(batch)
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_for_test<F>(
+        origin: &Url,
+        budget: IoBudget,
+        query: F,
+    ) -> Result<Self, DiscoveryError>
+    where
+        F: Fn(&DnsQuestion) -> Result<DnsReply, DnsError> + Send + Sync + 'static,
+    {
+        Self::start_with(origin, Some(budget), query)
+    }
+
     /// Reads batch status without consuming an observation or joining a worker.
     /// A stop request takes precedence, including after the batch is drained.
     /// Use the answer methods for observation delivery and worker errors.

@@ -184,6 +184,7 @@ pub struct DnsReply {
     nonexistent: bool,
     minimum_ttl: Option<u32>,
     minimum_positive_ttl: Option<u32>,
+    discovery_received_at: Option<core::time::Duration>,
     discovery_expires_at: Option<core::time::Duration>,
 }
 
@@ -200,11 +201,16 @@ impl DnsReply {
         self.minimum_ttl
     }
 
+    pub(crate) fn discovery_received_at(&self) -> Option<core::time::Duration> {
+        self.discovery_received_at
+    }
+
     pub(crate) fn discovery_expires_at(&self) -> Option<core::time::Duration> {
         self.discovery_expires_at
     }
 
     pub(crate) fn stamp_discovery_receipt(&mut self, received: core::time::Duration) {
+        self.discovery_received_at = Some(received);
         self.discovery_expires_at = self.minimum_positive_ttl.map(|ttl| {
             received.saturating_add(core::time::Duration::from_secs(u64::from(ttl)))
         });
@@ -351,6 +357,7 @@ impl DnsReply {
                         nonexistent: code == 3,
                         minimum_ttl,
                         minimum_positive_ttl,
+                        discovery_received_at: None,
                         discovery_expires_at: None,
                     });
                 }

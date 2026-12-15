@@ -495,6 +495,14 @@ path = "packages/tools/git/tests/shadow-selected-history.rs"
 reason = "Launch explicitly supplied native Git and stock Git oracle executables in a disposable offline test repository."
 
 [[build_input]]
+fingerprint = "fnv1a64:2313fd6aaf114146"
+id = "external-command.offline-fixture.shadow-selected-history.487"
+kind = "external-command"
+line = 487
+path = "packages/tools/git/tests/shadow-selected-history.rs"
+reason = "Launch explicitly supplied native Git and stock Git oracle executables in a disposable offline test repository."
+
+[[build_input]]
 fingerprint = "fnv1a64:c6927e9228f8c46f"
 id = "external-command.offline-fixture.worktree-diff-stat.9"
 kind = "external-command"

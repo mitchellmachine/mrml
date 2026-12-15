@@ -16,8 +16,9 @@ pub use direct_network_snapshot::{
     SourceDeprecationObservation,
 };
 use crate::dns::{
-    DiscoveryAnswer, DnsDiscoveryPoll, DnsError, DnsName, DnsObservation, DnsQuestion, DnsRecord,
-    DnsReply, EncryptedResolver, RecordType, answer_https_target, sample_record_index,
+    DiscoveryAnswer, DiscoveryError, DnsDiscovery, DnsDiscoveryPoll, DnsError, DnsName,
+    DnsObservation, DnsQuestion, DnsRecord, DnsReply, EncryptedResolver, RecordType,
+    answer_https_target, sample_record_index,
     start_bounded_discovery,
 };
 use crate::service_binding::{
@@ -31,8 +32,8 @@ use crate::{
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::time::Duration;
 use mrml_runtime::{
-    IoBudget, JoinHandle, OrderedMap, Shared, Text, Vector, blocking_channel, sleep_millis,
-    spawn_joinable,
+    IoBudget, JoinHandle, OrderedMap, Receiver, Sender, Shared, Text, Vector, blocking_channel,
+    sleep_millis, spawn_joinable,
 };
 use mrml_tls::{QuicAlpn, TlsClientStream};
 
@@ -291,6 +292,104 @@ impl Connection {
     }
 }
 
+// The race owns scheduling and cancellation. The I/O implementation supplies
+// only discovery, establishment and application dispatch for that race.
+trait RaceIo: Clone + Send + 'static {
+    type Established: Send;
+    type Response;
+
+    fn discover(
+        &self,
+        origin: &Url,
+        budget: IoBudget,
+        sockets: &SocketRoute,
+    ) -> Result<DnsDiscovery, DiscoveryError>;
+
+    fn query(
+        &self,
+        question: &DnsQuestion,
+        budget: IoBudget,
+        sockets: &SocketRoute,
+    ) -> Result<DnsReply, DnsError>;
+
+    fn establish(
+        &self,
+        origin: &str,
+        candidate: Candidate,
+        budget: IoBudget,
+        tcp_connected: impl FnOnce(),
+        sockets: &SocketRoute,
+    ) -> Result<Self::Established, HttpError>;
+
+    fn detach(&self, connection: &mut Self::Established) -> Result<(), HttpError>;
+
+    fn dispatch_get(
+        &self,
+        client: &Client,
+        origin: &Url,
+        headers: &[(&str, &str)],
+        connection: Self::Established,
+    ) -> Result<Self::Response, HttpError>;
+}
+
+impl RaceIo for Shared<EncryptedResolver> {
+    type Established = Connection;
+    type Response = DirectResponse;
+
+    fn discover(
+        &self,
+        origin: &Url,
+        budget: IoBudget,
+        sockets: &SocketRoute,
+    ) -> Result<DnsDiscovery, DiscoveryError> {
+        start_bounded_discovery(origin, self.clone(), budget, sockets.clone())
+    }
+
+    fn query(
+        &self,
+        question: &DnsQuestion,
+        budget: IoBudget,
+        sockets: &SocketRoute,
+    ) -> Result<DnsReply, DnsError> {
+        self.query_bounded(question, budget, sockets)
+    }
+
+    fn establish(
+        &self,
+        origin: &str,
+        candidate: Candidate,
+        budget: IoBudget,
+        tcp_connected: impl FnOnce(),
+        sockets: &SocketRoute,
+    ) -> Result<Connection, HttpError> {
+        Connection::establish(origin, candidate, budget, tcp_connected, sockets)
+    }
+
+    fn detach(&self, connection: &mut Connection) -> Result<(), HttpError> {
+        connection.finish_bounded_io()
+    }
+
+    fn dispatch_get(
+        &self,
+        client: &Client,
+        origin: &Url,
+        headers: &[(&str, &str)],
+        connection: Connection,
+    ) -> Result<DirectResponse, HttpError> {
+        match connection {
+            Connection::Http1(tls) => client
+                .request_on_stream(origin, tls, "GET", headers, true, &[])
+                .map(DirectResponse::Http1),
+            Connection::Http2(mut h2) => h2
+                .request("GET", &origin.authority(), &origin.target, headers)
+                .map(DirectResponse::Http2),
+            Connection::Http3(mut h3) => h3
+                .request("GET", &origin.authority(), &origin.target, headers)
+                .map(DirectResponse::Http3),
+        }
+    }
+}
+
 impl Client {
     /// Explicit direct HTTPS GET using one configured encrypted resolver and route.
     /// The budget covers discovery and establishment. Application I/O uses
@@ -332,13 +431,25 @@ impl Client {
         timeout: Duration,
         sockets: SocketRoute,
     ) -> Result<(DirectResponse, DirectAddressSource), HappyEyeballsError> {
+        self.get_happy_eyeballs_with_io(url, headers, resolver, route, timeout, sockets)
+    }
+
+    fn get_happy_eyeballs_with_io<I: RaceIo>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        io: I,
+        route: &mut impl DirectRoutePolicy,
+        timeout: Duration,
+        sockets: SocketRoute,
+    ) -> Result<(I::Response, DirectAddressSource), HappyEyeballsError> {
         let origin = Url::parse(url)?;
         validate_request_head(&origin, &self.user_agent, headers)?;
         if timeout.is_zero() || timeout > MAX_BUDGET {
             return Err(HappyEyeballsError::Deadline);
         }
         let budget = IoBudget::new(timeout);
-        let result = connect(&origin, resolver, route, budget.clone(), &sockets);
+        let result = connect(&origin, &io, route, budget.clone(), &sockets);
         if matches!(&sockets, SocketRoute::Owner(_))
             && (!route.network_is_current() || !sockets.is_current())
         {
@@ -354,23 +465,24 @@ impl Client {
         }
         // Cleanup cancels the workers' shared signal. Elapsed time still
         // measures the original deadline, including the final route check.
-        if budget.elapsed() >= budget.duration() {
-            return Err(HappyEyeballsError::Deadline);
-        }
-        match connection {
-            Connection::Http1(tls) => self
-                .request_on_stream(&origin, tls, "GET", headers, true, &[])
-                .map(DirectResponse::Http1),
-            Connection::Http2(mut h2) => h2
-                .request("GET", &origin.authority(), &origin.target, headers)
-                .map(DirectResponse::Http2),
-            Connection::Http3(mut h3) => h3
-                .request("GET", &origin.authority(), &origin.target, headers)
-                .map(DirectResponse::Http3),
-        }
-        .map(|response| (response, winner.address_source))
-        .map_err(Into::into)
+        finish_establishment(budget.elapsed(), budget.duration(), Ok(()))?;
+        io.dispatch_get(self, &origin, headers, connection)
+            .map(|response| (response, winner.address_source))
+            .map_err(Into::into)
     }
+}
+
+// The operation budget still applies when the final observation is made,
+// including after workers have drained and policy callbacks have completed.
+fn finish_establishment<T>(
+    elapsed: Duration,
+    timeout: Duration,
+    outcome: Result<T, HappyEyeballsError>,
+) -> Result<T, HappyEyeballsError> {
+    if elapsed >= timeout {
+        return Err(HappyEyeballsError::Deadline);
+    }
+    outcome
 }
 
 fn validate_request_head(
@@ -569,10 +681,16 @@ impl Plan {
             }
         }
         if !addresses.is_empty() && expires.is_none_or(|expiry| now < expiry) {
-            self.first_address.get_or_insert(now);
+            self.note_address_receipt(&reply, now);
         }
         self.targets[target].answers[family] = Some(AddressAnswer { addresses, expires });
         Ok(())
+    }
+
+    fn note_address_receipt(&mut self, reply: &DnsReply, now: Duration) {
+        let received = reply.discovery_received_at().unwrap_or(now);
+        // Independent resolver queues may be drained out of receipt order.
+        self.first_address = Some(self.first_address.map_or(received, |first| first.min(received)));
     }
 
     fn set_nat64(&mut self, prefix: Option<Nat64Prefix>) {
@@ -669,7 +787,7 @@ impl Plan {
             };
             let hints = self.address_hints(binding)?;
             if hints.iter().any(|family| !family.is_empty()) {
-                self.first_address.get_or_insert(now);
+                self.note_address_receipt(reply, now);
             }
             self.services
                 .try_push(Service {
@@ -1022,9 +1140,9 @@ impl Pacing {
         self.tls_until = Duration::ZERO;
     }
 
-    fn tcp_connected(&mut self, serial: usize, now: Duration) {
+    fn tcp_connected(&mut self, serial: usize, now: Duration, attempt_deadline: Duration) {
         if self.newest.is_some_and(|(latest, _)| latest == serial) {
-            self.tls_until = now.saturating_add(TLS_PROGRESS_DELAY);
+            self.tls_until = now.saturating_add(TLS_PROGRESS_DELAY).min(attempt_deadline);
         }
     }
 
@@ -1035,9 +1153,13 @@ impl Pacing {
     }
 }
 
-enum AttemptEvent {
-    TcpConnected(usize, Duration),
-    Finished(usize, Candidate, Result<Connection, HttpError>),
+enum AttemptEvent<T> {
+    TcpConnected {
+        serial: usize,
+        when: Duration,
+        attempt_deadline: Duration,
+    },
+    Finished(usize, Candidate, Result<T, HttpError>),
 }
 
 struct Workers {
@@ -1061,6 +1183,23 @@ impl Workers {
         } else {
             Err(HappyEyeballsError::Worker)
         }
+    }
+
+    fn retire_after_winner<T>(
+        &mut self,
+        discovery: &mut DnsDiscovery,
+        attempt_tx: Sender<AttemptEvent<T>>,
+        attempts: Receiver<AttemptEvent<T>>,
+    ) -> Result<(), HappyEyeballsError> {
+        discovery.request_stop();
+        let race_drained = self.drain();
+        let discovery_drained = discovery.stop_and_join();
+        // Keep the receiver alive until all senders have finished. This
+        // discards completed losers without processing them as candidates.
+        drop(attempt_tx);
+        drop(attempts);
+        race_drained?;
+        discovery_drained.map_err(|_| HappyEyeballsError::Worker)
     }
 
     fn drain(&mut self) -> Result<(), HappyEyeballsError> {
@@ -1088,13 +1227,13 @@ impl Drop for Workers {
     }
 }
 
-fn connect<R: DirectRoutePolicy>(
+fn connect<I: RaceIo, R: DirectRoutePolicy>(
     origin: &Url,
-    resolver: Shared<EncryptedResolver>,
+    io: &I,
     route: &mut R,
     budget: IoBudget,
     sockets: &SocketRoute,
-) -> Result<(Candidate, Connection), HappyEyeballsError> {
+) -> Result<(Candidate, I::Established), HappyEyeballsError> {
     if !route.network_is_current() || !sockets.is_current() {
         return Err(HappyEyeballsError::NetworkChanged);
     }
@@ -1105,12 +1244,12 @@ fn connect<R: DirectRoutePolicy>(
     )?;
     let https_lookup =
         DnsQuestion::for_https_origin(origin).map_err(|_| HappyEyeballsError::Discovery)?;
-    let mut discovery =
-        start_bounded_discovery(origin, resolver.clone(), budget.clone(), sockets.clone())
-            .map_err(|_| HappyEyeballsError::Discovery)?;
+    let mut discovery = io
+        .discover(origin, budget.clone(), sockets)
+        .map_err(|_| HappyEyeballsError::Discovery)?;
     let timeout = budget.duration();
     let (answer_tx, answers) = blocking_channel(2 * MAX_TARGETS);
-    let (attempt_tx, attempts) = blocking_channel::<AttemptEvent>(2 * MAX_ACTIVE);
+    let (attempt_tx, attempts) = blocking_channel::<AttemptEvent<I::Established>>(2 * MAX_ACTIVE);
     let mut workers = Workers {
         budget: budget.clone(),
         jobs: [const { None }; MAX_ACTIVE],
@@ -1121,14 +1260,14 @@ fn connect<R: DirectRoutePolicy>(
     let (prefix_tx, prefix_rx) = blocking_channel(1);
     let mut prefix_deadline = None;
     if plan.nat64.is_none() && route.discover_nat64() {
-        let resolver = resolver.clone();
+        let io = io.clone();
         let sockets = sockets.clone();
         let budget = budget.capped(PREF64_TIMEOUT);
         prefix_deadline = Some(budget.duration());
         let worker = spawn_joinable(move || {
             let prefix = DnsQuestion::new("ipv4only.arpa", RecordType::Aaaa)
                 .ok()
-                .and_then(|question| resolver.query_bounded(&question, budget.clone(), &sockets).ok())
+                .and_then(|question| io.query(&question, budget.clone(), &sockets).ok())
                 .and_then(|reply| {
                     let mut addresses = [None; MAX_ADDRESSES];
                     for (slot, record) in addresses.iter_mut().zip(reply.records()) {
@@ -1180,12 +1319,12 @@ fn connect<R: DirectRoutePolicy>(
                                         plan.targets[index].name.clone(),
                                         family,
                                     );
-                                    let resolver = resolver.clone();
+                                    let io = io.clone();
                                     let sockets = sockets.clone();
                                     let budget = budget.capped(Duration::from_secs(3));
                                     let output = answer_tx.clone();
                                     let worker = spawn_joinable(move || {
-                                        let answer = resolver.query_bounded(&question, budget.clone(), &sockets).map(|mut reply| {
+                                        let answer = io.query(&question, budget.clone(), &sockets).map(|mut reply| {
                                             reply.stamp_discovery_receipt(budget.elapsed());
                                             reply
                                         });
@@ -1217,8 +1356,8 @@ fn connect<R: DirectRoutePolicy>(
         }
         while let Ok(event) = attempts.try_recv() {
             let (serial, candidate, result) = match event {
-                AttemptEvent::TcpConnected(serial, when) => {
-                    pacing.tcp_connected(serial, when);
+                AttemptEvent::TcpConnected { serial, when, attempt_deadline } => {
+                    pacing.tcp_connected(serial, when, attempt_deadline);
                     continue;
                 }
                 AttemptEvent::Finished(serial, candidate, result) => (serial, candidate, result),
@@ -1232,24 +1371,18 @@ fn connect<R: DirectRoutePolicy>(
                     return Err(HappyEyeballsError::NetworkChanged);
                 }
                 if route.permits_endpoint(origin, candidate.endpoint, candidate.transport)
-                    && stream.finish_bounded_io().is_ok()
+                    && io.detach(&mut stream).is_ok()
                 {
                     // Detach the authenticated winner before fencing all remaining I/O.
-                    discovery.request_stop();
-                    let race_drained = workers.drain();
-                    let discovery_drained = discovery.stop_and_join();
-                    // Finished losers may already be queued with their streams.
-                    drop(attempt_tx);
-                    drop(attempts);
-                    race_drained?;
-                    discovery_drained.map_err(|_| HappyEyeballsError::Worker)?;
+                    workers.retire_after_winner(&mut discovery, attempt_tx, attempts)?;
                     if !route.network_is_current() {
                         return Err(HappyEyeballsError::NetworkChanged);
                     }
-                    if budget.elapsed() >= timeout {
-                        return Err(HappyEyeballsError::Deadline);
-                    }
-                    return Ok((candidate, stream));
+                    return finish_establishment(
+                        budget.elapsed(),
+                        timeout,
+                        Ok((candidate, stream)),
+                    );
                 }
             }
             pacing.failed(serial);
@@ -1320,12 +1453,17 @@ fn connect<R: DirectRoutePolicy>(
                     .find(|slot| slot.is_none())
                     .ok_or(HappyEyeballsError::Worker)?;
                 let sockets = sockets.clone();
+                let io = io.clone();
                 let worker = spawn_joinable(move || {
                     let tcp_connected = || {
-                        let _ = tx.try_send(AttemptEvent::TcpConnected(serial, budget.elapsed()));
+                        let _ = tx.try_send(AttemptEvent::TcpConnected {
+                            serial,
+                            when: budget.elapsed(),
+                            attempt_deadline: budget.duration(),
+                        });
                     };
                     let result =
-                        Connection::establish(&host, candidate, budget.clone(), tcp_connected, &sockets);
+                        io.establish(&host, candidate, budget.clone(), tcp_connected, &sockets);
                     let _ = tx.try_send(AttemptEvent::Finished(serial, candidate, result));
                 })
                 .map_err(|_| HappyEyeballsError::Worker)?;
@@ -1350,11 +1488,12 @@ fn connect<R: DirectRoutePolicy>(
                     })
                     .is_some())
         {
-            return Err(if no_ipv4_route {
+            let exhausted = if no_ipv4_route {
                 HappyEyeballsError::NoUsableIpv4Route
             } else {
                 HappyEyeballsError::NoConnection
-            });
+            };
+            return finish_establishment(budget.elapsed(), timeout, Err(exhausted));
         }
         sleep_millis(2);
     }
@@ -1362,6 +1501,349 @@ fn connect<R: DirectRoutePolicy>(
 
 #[cfg(test)]
 mod tests {
+    mod client_integration {
+        use super::*;
+        use crate::dns::reply_from_answers;
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy)]
+        enum Scenario {
+            Ready,
+            ProtectedError,
+            Ech,
+        }
+
+        #[derive(Default)]
+        struct Events {
+            empty_answers: AtomicUsize,
+            aaaa_pending: AtomicBool,
+            aaaa_joined: AtomicBool,
+            attempts: AtomicUsize,
+            dispatches: AtomicUsize,
+        }
+
+        #[derive(Clone)]
+        struct InMemoryIo {
+            scenario: Scenario,
+            events: Shared<Events>,
+        }
+
+        struct Established {
+            endpoint: SocketAddr,
+            detached: bool,
+        }
+
+        struct FixtureRoute;
+
+        impl DirectRoutePolicy for FixtureRoute {
+            fn network_is_current(&mut self) -> bool {
+                true
+            }
+
+            fn permits_endpoint(&mut self, _: &Url, _: SocketAddr, _: DirectTransport) -> bool {
+                true
+            }
+
+            fn prefer_ipv6(&self) -> bool {
+                false
+            }
+
+            fn ipv4_route_available(&self, _: Ipv4Addr) -> bool {
+                true
+            }
+
+            fn nat64_prefix(&self) -> Option<Nat64Prefix> {
+                None
+            }
+        }
+
+        impl RaceIo for InMemoryIo {
+            type Established = Established;
+            type Response = (SocketAddr, Text);
+
+            fn discover(
+                &self,
+                origin: &Url,
+                budget: IoBudget,
+                sockets: &SocketRoute,
+            ) -> Result<DnsDiscovery, DiscoveryError> {
+                let io = self.clone();
+                let sockets = sockets.clone();
+                DnsDiscovery::start_for_test(origin, budget.clone(), move |question| {
+                    io.query(question, budget.clone(), &sockets)
+                })
+            }
+
+            fn query(
+                &self,
+                question: &DnsQuestion,
+                budget: IoBudget,
+                _: &SocketRoute,
+            ) -> Result<DnsReply, DnsError> {
+                let kind = question.record_type();
+                if kind == RecordType::Https {
+                    return match self.scenario {
+                        Scenario::Ready => Ok(reply_from_answers(
+                            question,
+                            &[
+                                b"\0\x01\x05empty\x07example\0",
+                                b"\0\x02\x05ready\x07example\0\0\x03\0\x02\x24\xe3",
+                            ],
+                        )),
+                        Scenario::ProtectedError => Err(DnsError::Transport(HttpError::Io)),
+                        Scenario::Ech => {
+                            Ok(reply_from_answers(question, &[b"\0\x01\0\0\x05\0\x01\x01"]))
+                        }
+                    };
+                }
+                if question.name() == &DnsName::parse("empty.example").unwrap() {
+                    let reply = reply_from_answers(question, &[]);
+                    self.events.empty_answers.fetch_add(1, Ordering::Release);
+                    return Ok(reply);
+                }
+                if question.name() == &DnsName::parse("ready.example").unwrap() && kind == RecordType::A {
+                    while self.events.empty_answers.load(Ordering::Acquire) != 2 {
+                        if budget.remaining_millis().is_none() {
+                            return Err(DnsError::DiscoveryCancelled);
+                        }
+                        sleep_millis(1);
+                    }
+                    return Ok(reply_from_answers(question, &[&[192, 0, 2, 42]]));
+                }
+                if question.name() == &DnsName::parse("origin.example").unwrap() {
+                    if kind == RecordType::A && !matches!(self.scenario, Scenario::Ready) {
+                        // An otherwise usable origin address must not relax either refusal.
+                        return Ok(reply_from_answers(question, &[&[192, 0, 2, 10]]));
+                    }
+                    if kind == RecordType::Aaaa && matches!(self.scenario, Scenario::Ready) {
+                        self.events.aaaa_pending.store(true, Ordering::Release);
+                        // Wait cooperatively on the exact race budget, with the original
+                        // deadline bounding the wait even if the test regresses.
+                        while budget.remaining_millis().is_some() {
+                            sleep_millis(1);
+                        }
+                        assert!(budget.elapsed() < budget.duration());
+                        let ip: Ipv6Addr = "2001:db8::41".parse().unwrap();
+                        let reply = reply_from_answers(question, &[&ip.octets()]);
+                        self.events.aaaa_joined.store(true, Ordering::Release);
+                        return Ok(reply);
+                    }
+                }
+                Ok(reply_from_answers(question, &[]))
+            }
+
+            fn establish(
+                &self,
+                origin: &str,
+                candidate: Candidate,
+                budget: IoBudget,
+                tcp_connected: impl FnOnce(),
+                _: &SocketRoute,
+            ) -> Result<Established, HttpError> {
+                self.events.attempts.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(origin, "origin.example");
+                assert_eq!(candidate.transport, DirectTransport::Tcp);
+                assert_eq!(candidate.endpoint, SocketAddr::from(([192, 0, 2, 42], 9443)));
+                while !self.events.aaaa_pending.load(Ordering::Acquire) {
+                    if budget.remaining_millis().is_none() {
+                        return Err(HttpError::Io);
+                    }
+                    sleep_millis(1);
+                }
+                tcp_connected();
+                Ok(Established { endpoint: candidate.endpoint, detached: false })
+            }
+
+            fn detach(&self, connection: &mut Established) -> Result<(), HttpError> {
+                assert!(!self.events.aaaa_joined.load(Ordering::Acquire));
+                connection.detached = true;
+                Ok(())
+            }
+
+            fn dispatch_get(
+                &self,
+                _: &Client,
+                origin: &Url,
+                _: &[(&str, &str)],
+                connection: Established,
+            ) -> Result<Self::Response, HttpError> {
+                assert!(connection.detached);
+                assert!(self.events.aaaa_joined.load(Ordering::Acquire));
+                self.events.dispatches.fetch_add(1, Ordering::Relaxed);
+                Ok((connection.endpoint, origin.authority()))
+            }
+        }
+
+        fn run(scenario: Scenario, events: Shared<Events>) -> Result<
+            ((SocketAddr, Text), DirectAddressSource),
+            HappyEyeballsError,
+        > {
+            Client::new().get_happy_eyeballs_with_io(
+                "https://origin.example:8443/",
+                &[],
+                InMemoryIo { scenario, events },
+                &mut FixtureRoute,
+                Duration::from_secs(10),
+                SocketRoute::Runtime,
+            )
+        }
+
+        #[test]
+        fn client_keeps_winner_after_empty_group_and_pending_lookup() {
+            let events = Shared::new(Events::default());
+            let ((endpoint, authority), source) = run(Scenario::Ready, events.clone()).unwrap();
+            assert_eq!(endpoint, SocketAddr::from(([192, 0, 2, 42], 9443)));
+            assert_eq!(authority, Text::from("origin.example:8443"));
+            assert_eq!(source, DirectAddressSource::AddressRecord);
+            assert_eq!(events.empty_answers.load(Ordering::Acquire), 2);
+            assert_eq!(events.attempts.load(Ordering::Relaxed), 1);
+            assert_eq!(events.dispatches.load(Ordering::Relaxed), 1);
+        }
+
+        #[test]
+        fn client_keeps_protected_dns_and_ech_refusals() {
+            for (scenario, expected) in [
+                (Scenario::ProtectedError, HappyEyeballsError::Discovery),
+                (Scenario::Ech, HappyEyeballsError::UnsupportedService),
+            ] {
+                let events = Shared::new(Events::default());
+                assert_eq!(run(scenario, events.clone()).err(), Some(expected));
+                assert_eq!(events.attempts.load(Ordering::Relaxed), 0);
+                assert_eq!(events.dispatches.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+
+    #[test]
+    fn winner_joins_pending_discovery_and_discards_a_later_success() {
+        use crate::dns::{DnsDiscoveryStatus, reply_from_answers};
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Completion(Shared<AtomicUsize>);
+
+        impl Drop for Completion {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let budget = IoBudget::new(Duration::from_secs(30));
+        let (aaaa_started, wait_for_aaaa) = blocking_channel(1);
+        let (resume_aaaa, aaaa_gate) = blocking_channel(1);
+        let aaaa_finished = Shared::new(AtomicBool::new(false));
+        let callback_finished = aaaa_finished.clone();
+        let mut discovery =
+            DnsDiscovery::start_for_test(&origin, budget.clone(), move |question| {
+                Ok(match question.record_type() {
+                    RecordType::A => {
+                        reply_from_answers(question, &[&[192, 0, 2, 41], &[192, 0, 2, 42]])
+                    }
+                    RecordType::Aaaa => {
+                        aaaa_started.try_send(()).unwrap();
+                        aaaa_gate.recv().unwrap();
+                        let ip: Ipv6Addr = "2001:db8::41".parse().unwrap();
+                        let reply = reply_from_answers(question, &[&ip.octets()]);
+                        callback_finished.store(true, Ordering::Relaxed);
+                        reply
+                    }
+                    RecordType::Https => reply_from_answers(question, &[]),
+                })
+            })
+            .unwrap();
+
+        wait_for_aaaa.recv().unwrap();
+        let mut plan = Plan::new(lookup.name().clone(), false, None).unwrap();
+        let now = Duration::from_millis(8);
+        for _ in 0..2 {
+            let DnsObservation { question, answer } = discovery.next_answer().unwrap().unwrap();
+            let DiscoveryAnswer::Reply(reply) = answer.unwrap() else {
+                panic!("expected a normal discovery reply");
+            };
+            if question.record_type() == RecordType::Https {
+                plan.https_answer(&origin, &lookup, &question, &reply, now, |_| Ok(0))
+                    .unwrap();
+            } else {
+                assert_eq!(question.record_type(), RecordType::A);
+                plan.addresses(0, RecordType::A, Ok(reply), now).unwrap();
+            }
+        }
+        assert!(matches!(discovery.poll_answer(), Ok(DnsDiscoveryPoll::Pending)));
+        let first = plan.next(now, |_| None, |_| true).unwrap();
+        plan.examine(first).unwrap();
+        plan.record_start(first, 1);
+        let second = plan.next(now, |_| None, |_| true).unwrap();
+        plan.examine(second).unwrap();
+        plan.record_start(second, 1);
+
+        let winner_drops = Shared::new(AtomicUsize::new(0));
+        let loser_drops = Shared::new(AtomicUsize::new(0));
+        let winner = Completion(winner_drops.clone());
+        let loser = Completion(loser_drops.clone());
+        let (attempt_tx, attempts) = blocking_channel(2);
+        let first_tx = attempt_tx.clone();
+        let first_worker = spawn_joinable(move || {
+            first_tx.try_send(AttemptEvent::Finished(0, first, Ok(winner))).unwrap();
+        })
+        .unwrap_or_else(|_| panic!("fixture first worker starts"));
+        let second_tx = attempt_tx.clone();
+        let (release_loser, wait_for_winner) = blocking_channel(1);
+        let second_worker = spawn_joinable(move || {
+            wait_for_winner.recv().unwrap();
+            second_tx.try_send(AttemptEvent::Finished(1, second, Ok(loser))).unwrap();
+            resume_aaaa.try_send(()).unwrap();
+        })
+        .unwrap_or_else(|_| panic!("fixture second worker starts"));
+
+        let mut workers = Workers {
+            budget: budget.clone(),
+            jobs: [const { None }; MAX_ACTIVE],
+            address_jobs: Vector::new(),
+            active: 2,
+        };
+        workers.jobs[0] = Some((0, first_worker));
+        workers.jobs[1] = Some((1, second_worker));
+
+        let AttemptEvent::Finished(serial, selected, Ok(winner)) = attempts.recv().unwrap() else {
+            panic!("expected the established first attempt");
+        };
+        workers.join_attempt(serial).unwrap();
+        assert_eq!(serial, 0);
+        assert_eq!(selected.endpoint, first.endpoint);
+        assert!(!aaaa_finished.load(Ordering::Relaxed));
+        assert!(matches!(attempts.try_recv(), Err(mrml_runtime::TryRecvError::Empty)));
+
+        // The second attempt can now finish normally. It cannot re-enter
+        // selection because the production winner path owns the receiver.
+        release_loser.try_send(()).unwrap();
+        workers.retire_after_winner(&mut discovery, attempt_tx, attempts).unwrap();
+
+        assert_eq!(discovery.status(), DnsDiscoveryStatus::StopRequested);
+        assert!(aaaa_finished.load(Ordering::Relaxed));
+        assert!(budget.remaining_millis().is_none());
+        assert!(workers.jobs.iter().all(Option::is_none));
+        assert_eq!(loser_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(winner_drops.load(Ordering::Relaxed), 0);
+        drop(winner);
+        assert_eq!(winner_drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn non_opt_in_requests_keep_their_preconnection_errors() {
+        let client = Client::new();
+        assert!(matches!(
+            client.get("http://origin.example/", &[]),
+            Err(HttpError::UnsupportedScheme)
+        ));
+        let wrong_port = SocketAddr::from(([192, 0, 2, 41], 443));
+        assert!(matches!(
+            client.get_endpoint("https://origin.example:8443/", wrong_port, &[]),
+            Err(HttpError::InvalidUrl)
+        ));
+    }
+
     #[test]
     fn late_ipv4_answer_interleaves_with_remaining_https_service_hints() {
         use crate::dns::reply_from_answers;
@@ -1651,6 +2133,168 @@ mod tests {
         assert_eq!(plan.services[selected.service].priority, 1);
         assert_eq!(plan.services[selected.service].target, primary);
         assert_eq!(selected.endpoint, SocketAddr::new(ipv4.into(), 443));
+    }
+
+    #[test]
+    fn empty_service_group_leaves_ready_groups_in_priority_order() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let mut plan = Plan::new(lookup.name().clone(), false, None).unwrap();
+        let https = reply_from_answers(
+            &lookup,
+            &[
+                b"\0\x03\x04last\x07example\0\0\x03\0\x02\x24\xe4",
+                b"\0\x01\x05empty\x07example\0",
+                b"\0\x02\x05ready\x07example\0\0\x03\0\x02\x24\xe3",
+            ],
+        );
+        plan.https_answer(&origin, &lookup, &lookup, &https, Duration::ZERO, |_| {
+            panic!("distinct service priorities need no shuffle")
+        })
+        .unwrap();
+
+        let empty = DnsName::parse("empty.example").unwrap();
+        let empty_target = plan.targets.iter().position(|target| target.name == empty).unwrap();
+        let now = Duration::from_millis(5);
+        for family in [RecordType::Aaaa, RecordType::A] {
+            let q = DnsQuestion::at_name(empty.clone(), family);
+            let reply = reply_from_answers(&q, &[]);
+            plan.addresses(empty_target, q.record_type(), Ok(reply), now)
+                .unwrap();
+        }
+
+        // The lowest-priority service answers before the preferred ready service.
+        for (host, addresses) in [
+            ("last.example", &[&[198, 51, 100, 30][..]][..]),
+            ("ready.example", &[&[192, 0, 2, 20][..], &[192, 0, 2, 21][..]][..]),
+            ("origin.example", &[&[203, 0, 113, 10][..]][..]),
+        ] {
+            let name = DnsName::parse(host).unwrap();
+            let target = plan.targets.iter().position(|target| target.name == name).unwrap();
+            let q = DnsQuestion::at_name(name, RecordType::A);
+            let reply = reply_from_answers(&q, addresses);
+            plan.addresses(target, q.record_type(), Ok(reply), now).unwrap();
+        }
+
+        for (ip, port, priority) in [
+            (Ipv4Addr::new(192, 0, 2, 20), 9443, 2),
+            (Ipv4Addr::new(192, 0, 2, 21), 9443, 2),
+            (Ipv4Addr::new(198, 51, 100, 30), 9444, 3),
+            (Ipv4Addr::new(203, 0, 113, 10), 443, u32::MAX),
+        ] {
+            let candidate = plan.next(now, |_| None, |_| true).unwrap();
+            assert_eq!(candidate.endpoint, SocketAddr::new(ip.into(), port));
+            assert_eq!(plan.services[candidate.service].priority, priority);
+            plan.examine(candidate).unwrap();
+            plan.record_start(candidate, 1);
+        }
+        assert!(plan.next(now, |_| None, |_| true).is_none());
+    }
+
+    #[test]
+    fn resolution_delay_uses_the_first_receipt_across_service_groups() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let mut plan = Plan::new(lookup.name().clone(), true, None).unwrap();
+        let services = reply_from_answers(
+            &lookup,
+            &[b"\0\x01\x04edge\x07example\0", b"\0\x02\0"],
+        );
+        plan.https_answer(&origin, &lookup, &lookup, &services, Duration::ZERO, |_| {
+            panic!("distinct priorities need no shuffle")
+        })
+        .unwrap();
+
+        let drained = Duration::from_millis(24);
+        // The origin queue is drained before the alternate-target queue.
+        // The alternate address actually arrived first.
+        let origin_q = DnsQuestion::at_name(lookup.name().clone(), RecordType::A);
+        let mut origin_reply = reply_from_answers(&origin_q, &[&[192, 0, 2, 20]]);
+        origin_reply.stamp_discovery_receipt(Duration::from_millis(18));
+        plan.addresses(0, origin_q.record_type(), Ok(origin_reply), drained)
+            .unwrap();
+        let edge_q = DnsQuestion::new("edge.example", RecordType::A).unwrap();
+        assert_eq!(&plan.targets[1].name, edge_q.name());
+        let mut edge_reply = reply_from_answers(&edge_q, &[&[198, 51, 100, 30]]);
+        edge_reply.stamp_discovery_receipt(Duration::ZERO);
+        plan.addresses(1, edge_q.record_type(), Ok(edge_reply), drained)
+            .unwrap();
+
+        assert!(plan.next(drained, |_| None, |_| true).is_none());
+        let candidate = plan
+            .next(Duration::from_millis(25), |_| None, |_| true)
+            .expect("the resolution delay has elapsed since the first receipt");
+        assert_eq!(plan.services[candidate.service].priority, 1);
+        assert_eq!(
+            candidate.endpoint,
+            SocketAddr::new(Ipv4Addr::new(198, 51, 100, 30).into(), 443)
+        );
+    }
+
+    #[test]
+    fn newest_failure_can_use_lower_group_after_its_other_query_completes() {
+        use crate::dns::reply_from_answers;
+
+        let ipv4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42));
+        let ipv6: IpAddr = "2001:db8::42".parse().unwrap();
+        for (prefer_ipv6, first_family, other_family, first_ip, other_ip) in [
+            (true, RecordType::Aaaa, RecordType::A, ipv6, ipv4),
+            (false, RecordType::A, RecordType::Aaaa, ipv4, ipv6),
+        ] {
+            let origin = Url::parse("https://origin.example/").unwrap();
+            let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+            let mut plan = Plan::new(lookup.name().clone(), prefer_ipv6, None).unwrap();
+            let services = reply_from_answers(
+                &lookup,
+                &[b"\0\x01\0", b"\0\x02\x04edge\x07example\0"],
+            );
+            plan.https_answer(&origin, &lookup, &lookup, &services, Duration::ZERO, |_| {
+                panic!("distinct priorities need no shuffle")
+            })
+            .unwrap();
+
+            for (target, family, ip) in [(0, first_family, first_ip), (1, other_family, other_ip)] {
+                let q = DnsQuestion::at_name(plan.targets[target].name.clone(), family);
+                let mut reply = match ip {
+                    IpAddr::V4(ip) => reply_from_answers(&q, &[&ip.octets()]),
+                    IpAddr::V6(ip) => reply_from_answers(&q, &[&ip.octets()]),
+                };
+                reply.stamp_discovery_receipt(Duration::ZERO);
+                plan.addresses(target, family, Ok(reply), Duration::ZERO).unwrap();
+            }
+
+            let mut pacing = Pacing::default();
+            let first = plan.next(Duration::ZERO, |_| None, |_| true).unwrap();
+            assert_eq!(plan.services[first.service].priority, 1);
+            assert_eq!(first.endpoint.ip(), first_ip);
+            plan.examine(first).unwrap();
+            plan.record_start(first, usize::from(first_ip.is_ipv4()));
+            pacing.started(0, Duration::ZERO);
+
+            let failed = Duration::from_millis(8);
+            assert!(!pacing.allows_start(failed));
+            pacing.failed(0);
+            assert!(pacing.allows_start(failed));
+            assert!(plan.next(failed, |_| None, |_| true).is_none());
+
+            // A bounded address query can complete with a transport error.
+            let completed = Duration::from_millis(12);
+            plan.addresses(1, first_family, Err(DnsError::Transport(HttpError::Io)), completed)
+                .unwrap();
+            assert!(pacing.allows_start(completed));
+            let next = plan.next(completed, |_| None, |_| true).unwrap();
+            assert_eq!(plan.services[next.service].priority, 2);
+            assert_eq!(next.endpoint.ip(), other_ip);
+
+            plan.examine(next).unwrap();
+            plan.record_start(next, usize::from(other_ip.is_ipv4()));
+            pacing.started(1, completed);
+            assert!(!pacing.allows_start(completed));
+        }
     }
 
     #[test]
@@ -2243,6 +2887,140 @@ mod tests {
     }
 
     #[test]
+    fn exhaustion_after_candidate_evaluation_keeps_the_original_deadline() {
+        let timeout = Duration::from_millis(100);
+        let clock = core::cell::Cell::new(timeout - Duration::from_millis(1));
+        let mut plan = Plan::new(DnsName::parse("origin.example").unwrap(), false, None).unwrap();
+        let lookup = DnsQuestion::new("origin.example", RecordType::A).unwrap();
+        let answer = crate::dns::reply_from_answers(&lookup, &[&[192, 0, 2, 42]]);
+        plan.addresses(0, RecordType::A, Ok(answer), clock.get()).unwrap();
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let https = DnsQuestion::for_https_origin(&origin).unwrap();
+        let empty = crate::dns::reply_from_answers(&https, &[]);
+        plan.https_answer(&origin, &https, &https, &empty, clock.get(), |_| Ok(0))
+            .unwrap();
+        let candidate = plan.next(clock.get(), |_| None, |_| true).unwrap();
+        plan.examine(candidate).unwrap();
+
+        for error in [HappyEyeballsError::NoConnection, HappyEyeballsError::NoUsableIpv4Route] {
+            assert_eq!(
+                finish_establishment::<()>(clock.get(), timeout, Err(error)),
+                Err(error)
+            );
+        }
+
+        // Ordinary candidate evaluation used the last millisecond without
+        // starting an attempt. The operation now ends at its original limit.
+        clock.set(timeout);
+        assert_eq!(plan.attempts_started, 0);
+        assert!(plan.next(clock.get(), |_| None, |_| true).is_none());
+        for error in [HappyEyeballsError::NoConnection, HappyEyeballsError::NoUsableIpv4Route] {
+            assert_eq!(
+                finish_establishment::<()>(clock.get(), timeout, Err(error)),
+                Err(HappyEyeballsError::Deadline)
+            );
+        }
+    }
+
+    #[test]
+    fn simultaneous_address_replies_keep_the_started_winner_until_the_deadline() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example:8443/").unwrap();
+        let https = DnsQuestion::for_https_origin(&origin).unwrap();
+        let name = DnsName::parse(&origin.host).unwrap();
+        let ipv4 = DnsQuestion::at_name(name.clone(), RecordType::A);
+        let ipv6 = DnsQuestion::at_name(name.clone(), RecordType::Aaaa);
+        let timeout = Duration::from_millis(100);
+        let received_at = timeout - Duration::from_millis(1);
+        let clock = core::cell::Cell::new(Duration::ZERO);
+        let first_ipv4 = Ipv4Addr::new(192, 0, 2, 41);
+        let first_ipv6: Ipv6Addr = "2001:db8::41".parse().unwrap();
+        let late_ipv4 = Ipv4Addr::new(192, 0, 2, 42);
+        let late_ipv6: Ipv6Addr = "2001:db8::42".parse().unwrap();
+        for prefer_ipv6 in [false, true] {
+            clock.set(Duration::ZERO);
+            let mut plan = Plan::new(name.clone(), prefer_ipv6, None).unwrap();
+            let service = reply_from_answers(&https, &[b"\0\x01\0\0\x03\0\x02\x24\xe3"]);
+            plan.https_answer(&origin, &https, &https, &service, clock.get(), |_| Ok(0))
+                .unwrap();
+            let first_family = if prefer_ipv6 { &ipv6 } else { &ipv4 };
+            let initial = if prefer_ipv6 {
+                reply_from_answers(&ipv6, &[&first_ipv6.octets()])
+            } else {
+                reply_from_answers(&ipv4, &[&first_ipv4.octets()])
+            };
+            plan.addresses(0, first_family.record_type(), Ok(initial), clock.get())
+                .unwrap();
+            let started = plan.next(clock.get(), |_| None, |_| true).unwrap();
+            plan.examine(started).unwrap();
+            plan.record_start(started, usize::from(started.endpoint.is_ipv4()));
+
+            // Both replies and the already-started connection complete in this
+            // observation. As in the loop, fold the replies in first.
+            clock.set(received_at);
+            for (question, mut answer) in [
+                (&ipv4, reply_from_answers(&ipv4, &[&late_ipv4.octets()])),
+                (&ipv6, reply_from_answers(&ipv6, &[&late_ipv6.octets()])),
+            ] {
+                answer.stamp_discovery_receipt(clock.get());
+                plan.addresses(0, question.record_type(), Ok(answer), clock.get())
+                    .unwrap();
+            }
+            let next = plan.next(clock.get(), |_| None, |_| true).unwrap();
+            assert_ne!(next.endpoint, started.endpoint);
+            let completed_ip: IpAddr = if prefer_ipv6 {
+                first_ipv6.into()
+            } else {
+                first_ipv4.into()
+            };
+            let offered = (started.endpoint, origin.authority());
+            assert_eq!(
+                finish_establishment(clock.get(), timeout, Ok(offered)),
+                Ok((
+                    SocketAddr::new(completed_ip, 9443),
+                    Text::from("origin.example:8443"),
+                ))
+            );
+
+            // The same completion is too late if cleanup or the final route
+            // observation uses the last millisecond of the original budget.
+            clock.set(timeout);
+            assert_eq!(
+                finish_establishment(clock.get(), timeout, Ok(started.endpoint)),
+                Err(HappyEyeballsError::Deadline)
+            );
+            assert_eq!(plan.attempts_started, 1);
+        }
+    }
+
+
+    #[test]
+    fn late_tcp_progress_leaves_fallback_ready_at_the_attempt_cutoff() {
+        let mut pacing = Pacing::default();
+        let attempt_cutoff = Duration::from_secs(3);
+        pacing.started(0, Duration::ZERO);
+        pacing.tcp_connected(0, attempt_cutoff - Duration::from_millis(50), attempt_cutoff);
+
+        assert!(!pacing.allows_start(attempt_cutoff - Duration::from_millis(1)));
+        assert!(
+            pacing.allows_start(attempt_cutoff),
+            "the expired attempt must not keep its fallback pending"
+        );
+    }
+
+    #[test]
+    fn timely_tcp_progress_still_delays_the_next_attempt() {
+        let mut pacing = Pacing::default();
+        pacing.started(0, Duration::ZERO);
+        pacing.tcp_connected(0, Duration::from_millis(100), Duration::from_secs(3));
+
+        assert!(!pacing.allows_start(Duration::from_millis(349)));
+        assert!(pacing.allows_start(Duration::from_millis(350)));
+    }
+
+
+    #[test]
     fn newest_explicit_failure_advances_pacing_without_restarting_old_timer() {
         let mut pacing = Pacing::default();
         assert!(pacing.allows_start(Duration::ZERO));
@@ -2250,7 +3028,7 @@ mod tests {
         assert!(!pacing.allows_start(Duration::from_millis(249)));
         assert!(pacing.allows_start(Duration::from_millis(250)));
         pacing.started(1, Duration::from_millis(250));
-        pacing.tcp_connected(1, Duration::from_millis(300));
+        pacing.tcp_connected(1, Duration::from_millis(300), Duration::from_millis(3250));
         assert!(!pacing.allows_start(Duration::from_millis(500)));
         pacing.failed(0);
         assert!(!pacing.allows_start(Duration::from_millis(251)));
@@ -2274,7 +3052,7 @@ mod tests {
         tick(&mut pacing, &mut starts, 0, 1);
         tick(&mut pacing, &mut starts, 249, 1);
         tick(&mut pacing, &mut starts, 250, 2);
-        pacing.tcp_connected(1, Duration::from_millis(300));
+        pacing.tcp_connected(1, Duration::from_millis(300), Duration::from_millis(3250));
         pacing.failed(0);
         tick(&mut pacing, &mut starts, 320, 2);
         tick(&mut pacing, &mut starts, 500, 2);
