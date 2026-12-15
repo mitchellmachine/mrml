@@ -7,6 +7,7 @@ use command_line::{CommandLineError, ConsoleCommandLine};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod command_line;
+pub mod hosted;
 pub mod x64;
 
 pub use console_bytes::MAX_CONSOLE_BYTES;
@@ -159,6 +160,24 @@ impl<'a> ConsoleFixture<'a> {
         self.written = console_bytes::append(output, self.written, MAX_CONSOLE_BYTES, bytes)
             .ok_or(FixtureError::OutputLimit)?;
         Ok(bytes.len())
+    }
+
+    /// Writes the portion that fits in the existing stdout grant.
+    ///
+    /// Hosted callers can advance by the returned count and retain the suffix.
+    /// At capacity this reports zero progress, including for nonempty input.
+    /// It uses the same handle and running-state checks as `write_file`.
+    pub fn write_stdout_prefix(
+        &mut self,
+        handle: StdoutHandle,
+        bytes: &[u8],
+    ) -> Result<usize, FixtureError> {
+        let budget = self
+            .output
+            .as_ref()
+            .map_or(0, |output| output.len().min(MAX_CONSOLE_BYTES));
+        let accepted = bytes.len().min(budget - self.written);
+        self.write_file(handle, &bytes[..accepted])
     }
 
     pub fn output(&self) -> &[u8] {

@@ -69,6 +69,127 @@ and cumulative bounds. The release build of this library using
 compiled for `x86_64-unknown-none`. Gigakernel, KVM and WHPX runtime
 qualification remains pending.
 
+## Hosted stdout progress
+
+The [portable stdout helper](../packages/doors/core/src/lib.rs) accepts the
+prefix that fits the current fixture's stdout buffer and returns its byte
+count. A full buffer returns zero progress, and a zero-byte request succeeds
+with zero progress. A caller retains any unwritten suffix. The helper
+requires the existing fixture-issued stdout token and running state. The
+synchronous `WriteFile` adapter still accepts an entire request or refuses
+it in full. Microsoft's short-write example concerns a nonblocking
+byte-mode pipe. [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)
+
+The [hosted developer program](../packages/doors/core/fixtures/hosted_stdout_prefix.rs)
+uses two separate stdout grants. A short write fills the first buffer,
+while the second accepts its own bytes. Retrying the first suffix yields
+zero progress. The standard-error selector is unsupported for both
+fixtures, and the exit values are supplied to the two fixture instances.
+[GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) ·
+[Modeled stderr collector coverage](WINE_APPLICATION_RESULT.md#hosted-stderr-reference)
+
+Build `org.mrml.library.windows-compat` with the pinned MRML frontend
+using `--target windows --release` or `--target linux --release`. Set
+`ARTIFACTS` to that host's `target/mrml-native/<host>/release` directory.
+Use pinned `RUSTC` and set `TARGET` to `x86_64-pc-windows-gnullvm` or
+`x86_64-unknown-linux-gnu`. On Windows, set `LINKER` to the bundled
+`x86_64-w64-mingw32-clang.exe` and give `REPLAY` an `.exe` suffix. On
+Debian, use `/usr/bin/cc`. Run the hosted program with no arguments.
+
+~~~text
+RUSTC --edition 2024 --target TARGET -D warnings -C linker=LINKER -C panic=abort -C opt-level=3 -L dependency=ARTIFACTS --extern mrml_windows_compat=ARTIFACTS/libmrml_windows_compat.rlib packages/doors/core/fixtures/hosted_stdout_prefix.rs -o REPLAY
+REPLAY
+~~~
+
+Expected stdout:
+
+~~~text
+first stdout: "alp", accepted 3/5, retry 0, empty 0
+second stdout: "note", accepted 4/4
+stderr: unsupported for both sessions
+modeled exits: 0, 37
+~~~
+
+The program exercises caller-owned buffers and typed fixture results.
+Live standard-handle delivery, native rendering, and authenticated
+termination still require their respective owners.
+
+## Explicit hosted stderr grant
+
+[HostedConsole](../packages/doors/core/src/hosted.rs) accepts separate
+optional mutable slices for stdout and stderr. A supplied stderr slice
+gets its own typed token, bound to the session. Its length and the
+fixture ceiling bound accepted bytes independently from stdout. Each
+prefix write reports the accepted count so the caller can retain its
+suffix. An explicitly granted empty stderr buffer reports zero progress.
+A session with no stderr grant still refuses the standard-error selector.
+
+The [two-stream developer program](../packages/doors/core/fixtures/hosted_console_streams.rs)
+interleaves writes on two hosted sessions with different stream budgets.
+It demonstrates that one stream can be full while the other stream and
+the other session accept their own bytes. Use the pinned build and link
+recipe in [Hosted stdout progress](#hosted-stdout-progress), with
+`packages/doors/core/fixtures/hosted_console_streams.rs` as the source.
+
+Expected stdout:
+
+~~~text
+first stdout: "alp", accepted 3/5, retry 0
+first stderr: "wa", accepted 2/4, retry 0
+second stdout: "n", accepted 1/4, retry 0
+second stderr: "diag", accepted 4/5, retry 0
+modeled exits: 0, 37
+~~~
+
+The separate stderr token is for caller-owned memory in this hosted
+wrapper. Guest-local `GetStdHandle` still resolves only stdout. The
+[modeled stderr collector](WINE_APPLICATION_RESULT.md#hosted-stderr-reference)
+has a separate owner contract for lifecycle and result sequencing.
+
+## Explicit hosted stdin grant
+
+The hosted owner can lend [HostedConsole](../packages/doors/core/src/hosted.rs)
+an immutable, finite input slice alongside its independent stdout and
+stderr buffers. `stdin_handle` returns a session-local token only when the
+input was granted. Each `read_stdin` copies the available prefix that fits
+the destination and advances only the input cursor. An empty destination
+reports an empty request. A nonempty request on exhausted input reports
+stable EOF. An absent grant reports `ConsoleNotGranted` when asked for its
+token, while an explicitly granted empty slice can be read to EOF.
+
+The numeric `STD_INPUT_HANDLE` selector remains unsupported. The hosted
+read uses the separate token. Guest `ReadFile` and `ReadConsole` dispatch,
+line input, and installed stdin delivery require their own ABI and owner
+work. The hosted results describe only the lent byte slice.
+[GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) ·
+[ReadFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile) ·
+[ReadConsole](https://learn.microsoft.com/en-us/windows/console/readconsole)
+
+Run the [hosted input developer program](../packages/doors/core/fixtures/hosted_console_input.rs)
+with the pinned build and link recipe in [Hosted stdout progress](#hosted-stdout-progress),
+using `packages/doors/core/fixtures/hosted_console_input.rs` as the source.
+The program interleaves two sessions with separate input cursors and
+output budgets. The first stdout accepts only part of its final chunk,
+then accepts zero bytes when retried. Its stderr fills while the second
+session still accepts output. The first session reaches EOF and exits
+before the second reads its remaining input and supplies its own exit.
+The program also checks absent hosted grants and the guest-facing
+fixture's refusal of both numeric input and error selectors.
+
+Expected stdout:
+
+~~~text
+session A: read 4+2, stable EOF, stdout "alpha", stderr "wa", exit 0x00000025
+session B: read 2+4, EOF, stdout "ready\n", stderr "ok\n", exit 0x80000025
+no hosted stdin or stderr grant: refused
+guest numeric stdin and stderr selectors: unsupported
+~~~
+
+The example uses caller-owned slices and modeled exit values.
+Installed stream delivery, launch, and authentic exit and retirement
+evidence remain owner responsibilities.
+
+
 ## Backend readiness
 
 | Backend | Existing MRML path at the verified baseline | Windows guest status and next dependency |

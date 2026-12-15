@@ -188,3 +188,60 @@ fn bounds_output_even_when_the_grant_is_larger_than_the_fixture_profile() {
     assert_eq!(fixture.output(), full);
     assert_eq!(buffer[MAX_CONSOLE_BYTES], b'!');
 }
+
+#[test]
+fn hosted_stdout_prefix_counts_only_accepted_bytes() {
+    let mut output = [b'.'; 4];
+    let mut fixture = ConsoleFixture::new(Some(&mut output)).unwrap();
+    let stdout = fixture.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+    assert_eq!(
+        fixture.write_file(stdout, b"hello"),
+        Err(FixtureError::OutputLimit)
+    );
+    assert!(fixture.output().is_empty());
+
+    assert_eq!(fixture.write_stdout_prefix(stdout, b""), Ok(0));
+    assert_eq!(fixture.write_stdout_prefix(stdout, b"hello"), Ok(4));
+    assert_eq!(fixture.write_stdout_prefix(stdout, b"o"), Ok(0));
+    assert_eq!(fixture.write_stdout_prefix(stdout, b""), Ok(0));
+    assert_eq!(fixture.output(), b"hell");
+}
+
+#[test]
+fn hosted_stdout_prefix_respects_the_fixture_ceiling() {
+    let mut output = [b'.'; MAX_CONSOLE_BYTES + 1];
+    let mut fixture = ConsoleFixture::new(Some(&mut output)).unwrap();
+    let stdout = fixture.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+    let prefix = [b'x'; MAX_CONSOLE_BYTES - 1];
+    assert_eq!(fixture.write_file(stdout, &prefix), Ok(prefix.len()));
+
+    assert_eq!(fixture.write_stdout_prefix(stdout, b"yz"), Ok(1));
+    assert_eq!(fixture.write_stdout_prefix(stdout, b"z"), Ok(0));
+    assert_eq!(fixture.output().len(), MAX_CONSOLE_BYTES);
+    assert_eq!(fixture.output()[MAX_CONSOLE_BYTES - 1], b'y');
+    assert_eq!(output[MAX_CONSOLE_BYTES], b'.');
+}
+
+#[test]
+fn hosted_stdout_prefix_preserves_stream_and_lifetime_refusals() {
+    let mut output = [b'.'; 2];
+    let mut fixture = ConsoleFixture::new(Some(&mut output)).unwrap();
+    let stdout = fixture.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+    let std_error_handle = (-12_i32) as u32;
+    assert_eq!(
+        fixture.get_std_handle(std_error_handle),
+        Err(FixtureError::UnsupportedSelector)
+    );
+    assert_eq!(fixture.write_stdout_prefix(stdout, b"ab"), Ok(2));
+    assert_eq!(fixture.exit_process(37), Ok(()));
+    assert_eq!(
+        fixture.write_stdout_prefix(stdout, b""),
+        Err(FixtureError::Exited)
+    );
+    assert_eq!(
+        fixture.write_stdout_prefix(stdout, b"c"),
+        Err(FixtureError::Exited)
+    );
+    assert_eq!(fixture.output(), b"ab");
+    assert_eq!(fixture.exit_status(), Some(37));
+}

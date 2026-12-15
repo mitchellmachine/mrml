@@ -250,10 +250,70 @@ consults its separately supplied wait observer after that result. The
 session uses caller-owned I/O values and grants no console or lifecycle
 authority.
 
-Run the resumable client controls from that same harness.
+The [interleaved fixture](fixtures/hosted_console_interleaved.rs) gives two
+sessions separate input, scratch storage, output budgets and wait observers.
+A full two-byte budget leaves the first session's suffix pending. Its peer
+still offers its own next bytes, reaches EOF and observes its own exit
+while the first session is blocked. When the caller makes the remaining
+space available in the first sink, that session finishes and observes a
+different exit. Stable EOF calls neither write nor observe wait again.
+
+Build the fixture with the pinned test-harness recipe above, replacing the
+source path with `packages/doors/linux/fixtures/hosted_console_interleaved.rs`.
+The selector is
+`REPLAY saturated_session_preserves_peer_progress_and_independent_waits --exact --test-threads=1`.
+
+Run the resumable client controls from the original hosted console client
+harness.
 
 ~~~text
 REPLAY resumes_the_retained_tail_after_short_and_zero_writes --exact --test-threads=1
 REPLAY resumed_client_observes_wait_after_drained_eof --exact --test-threads=1
 REPLAY independent_console_sessions_keep_distinct_pending_bytes_and_eof --exact --test-threads=1
 ~~~
+
+## Run the standalone hosted console workload
+
+The [standalone workload](fixtures/hosted_console_workload.rs) starts at
+offset one of the synthetic input `#hello\n` and saves a position
+snapshot. Its bounded sink first accepts two of four offered bytes, then
+accepts zero. The next drive supplies a ready sink for the same stream and
+resumes with the retained suffix. The final drive reports EOF without
+offering a write. The workload then encodes the saved snapshot and the
+current position and consults a separate observer that supplies a clean
+wait status.
+
+Use the pinned MRML frontend to build this opt-in host tool. The build
+selects the Common and Linux libraries automatically. Run the resulting
+executable with no arguments.
+
+On Windows:
+
+~~~powershell
+mrml build org.mrml.tool.doors-linux-console-workload --target windows --release
+.\target\mrml-native\windows\release\mrml-doors-linux-console-workload.exe
+~~~
+
+On Linux:
+
+~~~sh
+mrml build org.mrml.tool.doors-linux-console-workload --target linux --release
+./target/mrml-native/linux/release/mrml-doors-linux-console-workload
+~~~
+
+The workload exits with status zero and prints the following.
+
+~~~text
+short write: 2/4 bytes
+would block: 2 bytes pending
+resumed: 4 bytes
+snapshot: [01, 00, 00, 00, 00, 00, 00, 00]
+EOF: 6 bytes, position [07, 00, 00, 00, 00, 00, 00, 00]
+console: "hello\n"
+wait: exited 0
+~~~
+
+The input, pause and wait value are supplied by the workload. It exercises
+the caller's use of the hosted library. Installed console delivery, host
+readiness, native syscall dispatch and authenticated termination require
+separate evidence.

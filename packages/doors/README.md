@@ -48,6 +48,14 @@ volumes stay outside Git. The hosted test entry point is
 `mrml test org.mrml.library.windows-compat --target windows --release`.
 Use `--target linux` for the non-root Debian replay.
 
+## Hosted Linux developer checks
+
+Use the pinned MRML frontend to build the
+[opt-in console workload](linux/README.md#run-the-standalone-hosted-console-workload).
+For the exact saturation and separate wait fixture, see
+[interleaved console sessions](linux/README.md#resume-a-console-session-across-drives).
+Both operate on caller-provided bytes and modeled wait values.
+
 ## Synthetic command-line input
 
 The portable core accepts an exact NUL-terminated UTF-16 fixture buffer of
