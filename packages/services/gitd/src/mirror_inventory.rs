@@ -358,6 +358,39 @@ mod tests {
     }
 
     #[test]
+    fn reports_default_branch_rename_at_the_same_tip() {
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let transition = expected(&repository, format);
+            let tip = object(format, 0x11);
+            let previous = format!("refs/heads/main {tip}\n");
+            let candidate = format!("refs/heads/trunk {tip}\n");
+            let delta = compare_snapshot_inventories(
+                transition,
+                inventory(transition, 7, &previous, MAIN),
+                inventory(transition, 9, &candidate, "refs/heads/trunk\n"),
+            ).unwrap();
+
+            assert_eq!(delta.previous_head.as_str(), "refs/heads/main");
+            assert_eq!(delta.candidate_head.as_str(), "refs/heads/trunk");
+            assert_eq!(delta.counts, RefCounts { added: 1, removed: 1, ..RefCounts::default() });
+            assert_eq!(
+                delta.changes,
+                [
+                    RefDelta {
+                        name: FullRefName::parse("refs/heads/main").unwrap(),
+                        change: RefChange::Removed(tip),
+                    },
+                    RefDelta {
+                        name: FullRefName::parse("refs/heads/trunk").unwrap(),
+                        change: RefChange::Added(tip),
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
     fn refuses_unexpected_repository_format_and_generations() {
         use SnapshotComparisonError::{GenerationMismatch, ScopeMismatch};
         let repository = RepositoryIdentity::parse("owner/fixture").unwrap();

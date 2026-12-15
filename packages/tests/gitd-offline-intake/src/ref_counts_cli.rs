@@ -58,11 +58,13 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (cli, selector) = match args.as_slice() {
         [cli] => (cli, None),
-        [cli, selector] if selector == "--help-only" || selector == "--scope-only" => {
+        [cli, selector]
+            if selector == "--help-only" || selector == "--scope-only" || selector == "--head-only" =>
+        {
             (cli, selector.to_str())
         }
         _ => return Err(
-            "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH [--help-only|--scope-only]".into(),
+            "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH [--help-only|--scope-only|--head-only]".into(),
         ),
     };
     let cli = Path::new(cli);
@@ -177,6 +179,22 @@ fn main() -> Result<()> {
     let summary = |format: &str, counts: &str| {
         format!("result=ok format={format} previous=7 candidate=9 {counts}")
     };
+    let head_only = |label: &str, format: &str, inventory: &str| {
+        counts(
+            label,
+            format,
+            ["7", "9"],
+            [inventory, "main-head", inventory, "early-head"],
+            0,
+            &summary(format, HEAD_ONLY),
+        )
+    };
+    if selector == Some("--head-only") {
+        head_only("head-only-change", sha1.format, "sha1-new")?;
+        head_only("sha256-head-only-change", sha256.format, "sha256-new")?;
+        return assert_inventory_inputs(&scratch.0, &files);
+    }
+
     for (format, previous, candidate) in [
         (sha1.format, "sha1-old", "sha1-new"),
         (sha256.format, "sha256-old", "sha256-new"),
@@ -198,14 +216,7 @@ fn main() -> Result<()> {
             &summary(format, UNCHANGED),
         )?;
     }
-    counts(
-        "head-only-change",
-        "sha1",
-        ["7", "9"],
-        ["sha1-new", "main-head", "sha1-new", "early-head"],
-        0,
-        &summary("sha1", HEAD_ONLY),
-    )?;
+    head_only("head-only-change", sha1.format, "sha1-new")?;
     counts(
         "generation-usage",
         "sha1",
@@ -246,12 +257,16 @@ fn main() -> Result<()> {
         64,
         "mirror-compare-v1 result=usage",
     )?;
-    for (name, bytes) in files {
-        if fs::read(scratch.0.join(name))? != bytes.as_bytes() {
+    assert_inventory_inputs(&scratch.0, &files)
+}
+
+fn assert_inventory_inputs(root: &Path, files: &[(&str, &str)]) -> Result<()> {
+    for &(name, bytes) in files {
+        if fs::read(root.join(name))? != bytes.as_bytes() {
             return Err("Gitd changed a private inventory file".into());
         }
     }
-    if fs::read_dir(&scratch.0)?.count() != files.len() {
+    if fs::read_dir(root)?.count() != files.len() {
         return Err("Gitd created unexpected private fixture state".into());
     }
     Ok(())
