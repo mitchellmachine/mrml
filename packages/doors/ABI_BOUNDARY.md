@@ -322,6 +322,33 @@ borrowed description during its use.
 [Linux lseek](https://man7.org/linux/man-pages/man2/lseek.2.html) ·
 [Linux read](https://man7.org/linux/man-pages/man2/read.2.html)
 
+### Directory enumeration and cursor ownership
+
+[`InputPosition`](linux/src/input.rs#L41) describes a byte-input offset
+or a sequential-only input. Directory enumeration uses a separate
+continuation. [Storage's typed page API](../services/storage/src/directory.rs#L1366)
+checks the current `ENUMERATE` grant on each request and returns the
+number of rows written and an optional continuation for the same parent
+and generation. An empty row buffer on a nonempty directory returns
+`Capacity`. The continuation grants no access.
+
+A future Linux directory adapter needs to distinguish the start of a
+listing, a saved continuation, and an exhausted listing. `None` on input
+starts a listing. `None` on a successful reply means the page was final,
+including a reply that still contains rows. After delivering that last
+page, record exhaustion so the next call does not restart the listing.
+The process-local descriptor owner would retain this state on the open
+directory description. Aliases would share it, and an independent open
+would start its own listing.
+
+The [Linux `getdents64` contract](https://man7.org/linux/man-pages/man2/getdents.2.html)
+uses the number of bytes delivered as the successful result and zero
+at end of directory. Its `d_off` field is an opaque directory-stream
+position. The Storage row count and continuation stay with the directory
+owner. The hosted [Storage pagination fixtures](../../docs/gigafs/NAMESPACE_MODEL.md#portable-adapter-ownership)
+cover the typed page result. Doors Linux has no directory descriptor,
+`getdents64` adapter, or directory cookie mapping yet.
+
 ### First-console admission evidence
 
 For the single-write fixture, record the exact expected output bytes and

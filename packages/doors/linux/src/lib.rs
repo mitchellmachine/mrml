@@ -5,6 +5,7 @@
 
 pub mod auxiliary;
 pub mod descriptor;
+pub mod directory;
 pub mod input;
 pub mod startup;
 pub mod time;
