@@ -1,3 +1,4 @@
+use crate::fse_table::{predefined_probabilities, Kind};
 use crate::bits::ReverseBitWriter;
 use crate::reverse_bits::ReverseBits;
 use crate::fse::{
@@ -59,13 +60,6 @@ impl EncoderState {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Literals,
-    Offset,
-    Match,
-}
-
 pub(super) fn decode(
     bytes: &[u8],
     state: &mut State,
@@ -114,25 +108,13 @@ pub(super) fn decode(
         let literal_entry = literal_state.entry(literal_table.view());
         let offset_entry = offset_state.entry(offset_table.view());
         let match_entry = match_state.entry(match_table.view());
-        let (literal_base, literal_bits) = *LITERAL_LENGTHS
-            .get(literal_entry.symbol as usize)
-            .ok_or(Error::InvalidSequencesSection)?;
-        let (match_base, match_bits) = *MATCH_LENGTHS
-            .get(match_entry.symbol as usize)
-            .ok_or(Error::InvalidSequencesSection)?;
-        let offset_code = offset_entry.symbol as u8;
-        if offset_code >= 32 {
-            return Err(Error::InvalidSequencesSection);
-        }
-        let offset_value = (1u32 << offset_code) + bits.read(offset_code)?;
-        let match_length = match_base + bits.read(match_bits)?;
-        let literal_length = literal_base + bits.read(literal_bits)?;
-        let offset = resolve_offset(offset_value, literal_length, &mut state.offsets)?;
-        output.push(Sequence {
-            literals: literal_length,
-            length: match_length,
-            offset,
-        });
+        output.push(read_command(
+            literal_entry,
+            offset_entry,
+            match_entry,
+            &mut bits,
+            &mut state.offsets,
+        )?);
         if index + 1 != count {
             advance(&mut literal_state, literal_entry, literal_table.view(), &mut bits)?;
             advance(&mut match_state, match_entry, match_table.view(), &mut bits)?;
@@ -143,6 +125,34 @@ pub(super) fn decode(
     state.offset_table = Some(offset_table);
     state.match_table = Some(match_table);
     Ok(output)
+}
+
+fn read_command(
+    literal_entry: Entry,
+    offset_entry: Entry,
+    match_entry: Entry,
+    bits: &mut ReverseBits<'_>,
+    offsets: &mut [u32; 3],
+) -> Result<Sequence> {
+    let (literal_base, literal_bits) = *LITERAL_LENGTHS
+        .get(literal_entry.symbol as usize)
+        .ok_or(Error::InvalidSequencesSection)?;
+    let (match_base, match_bits) = *MATCH_LENGTHS
+        .get(match_entry.symbol as usize)
+        .ok_or(Error::InvalidSequencesSection)?;
+    let offset_code = offset_entry.symbol as u8;
+    if offset_code >= 32 {
+        return Err(Error::InvalidSequencesSection);
+    }
+    let offset_value = (1u32 << offset_code) + bits.read(offset_code)?;
+    let match_length = match_base + bits.read(match_bits)?;
+    let literal_length = literal_base + bits.read(literal_bits)?;
+    let offset = resolve_offset(offset_value, literal_length, offsets)?;
+    Ok(Sequence {
+        literals: literal_length,
+        length: match_length,
+        offset,
+    })
 }
 
 fn advance(
@@ -222,29 +232,8 @@ fn resolve(
 }
 
 fn predefined(kind: Kind) -> Result<Table> {
-    match kind {
-        Kind::Literals => Table::from_probabilities(
-            &[
-                4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1,
-                1, 1, 1, 1, -1, -1, -1, -1,
-            ],
-            6,
-        ),
-        Kind::Offset => Table::from_probabilities(
-            &[
-                1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1,
-                -1, -1,
-            ],
-            5,
-        ),
-        Kind::Match => Table::from_probabilities(
-            &[
-                1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
-            ],
-            6,
-        ),
-    }
+    let (probabilities, accuracy) = predefined_probabilities(kind);
+    Table::from_probabilities(probabilities, accuracy)
 }
 
 pub(crate) fn encode(sequences: &[Sequence], state: &mut EncoderState) -> Result<Vector<u8>> {

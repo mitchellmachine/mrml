@@ -6,6 +6,8 @@ mod bits;
 #[cfg(any(windows, unix))]
 mod fse;
 #[cfg(any(windows, unix))]
+mod fse_table;
+#[cfg(any(windows, unix))]
 mod huffman;
 #[cfg(any(windows, unix))]
 mod reverse_bits;

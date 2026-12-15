@@ -1,14 +1,8 @@
 use crate::bits::{ForwardBitWriter, ForwardBits};
-use crate::reverse_bits::ReverseBits;
+pub(crate) use crate::fse_table::{Entry, State, TableView};
+use crate::fse_table::{fill_entries, spread_symbols};
 use crate::{Error, Result};
 use mrml_runtime::Vector;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Entry {
-    pub(crate) symbol: u16,
-    pub(crate) bits: u8,
-    pub(crate) baseline: u16,
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Table {
@@ -16,25 +10,9 @@ pub(crate) struct Table {
     pub(crate) entries: Vector<Entry>,
 }
 
-/// Read-only FSE state input. The owner keeps the entries alive.
-#[derive(Clone, Copy)]
-pub(crate) struct TableView<'a> {
-    accuracy: u8,
-    entries: &'a [Entry],
-}
-
-impl TableView<'_> {
-    pub(crate) fn len(self) -> usize {
-        self.entries.len()
-    }
-}
-
 impl Table {
     pub(crate) fn view(&self) -> TableView<'_> {
-        TableView {
-            accuracy: self.accuracy,
-            entries: &self.entries,
-        }
+        TableView::new(self.accuracy, &self.entries)
     }
 
     pub(crate) fn from_probabilities(probabilities: &[i16], accuracy: u8) -> Result<Self> {
@@ -52,82 +30,6 @@ impl Table {
         fill_entries(probabilities, accuracy, &symbols, &mut next, &mut entries)?;
         Ok(Self { accuracy, entries })
     }
-}
-
-fn spread_symbols(probabilities: &[i16], symbols: &mut [u16]) -> Result<()> {
-    let size = symbols.len();
-    let mut high = size;
-    for (symbol, probability) in probabilities.iter().enumerate() {
-        if *probability == -1 {
-            high = high.checked_sub(1).ok_or(Error::InvalidFseTable)?;
-            symbols[high] = symbol as u16;
-        }
-    }
-    let step = (size >> 1) + (size >> 3) + 3;
-    let mut position = 0usize;
-    for (symbol, probability) in probabilities.iter().enumerate() {
-        if *probability <= 0 {
-            continue;
-        }
-        for _ in 0..*probability as usize {
-            while symbols[position] != u16::MAX {
-                position = (position + step) & (size - 1);
-            }
-            symbols[position] = symbol as u16;
-            position = (position + step) & (size - 1);
-        }
-    }
-    if symbols.iter().any(|symbol| *symbol == u16::MAX) {
-        return Err(Error::InvalidFseTable);
-    }
-    Ok(())
-}
-
-fn fill_entries(
-    probabilities: &[i16],
-    accuracy: u8,
-    symbols: &[u16],
-    next: &mut [u32],
-    entries: &mut [Entry],
-) -> Result<()> {
-    let size = 1usize << accuracy;
-    if symbols.len() != size || entries.len() != size || next.len() != probabilities.len() {
-        return Err(Error::InvalidFseTable);
-    }
-    for (symbol, probability) in probabilities.iter().enumerate() {
-        next[symbol] = if *probability == -1 {
-            1
-        } else {
-            (*probability).max(0) as u32
-        };
-    }
-    for state in 0..size {
-        let symbol = symbols[state] as usize;
-        if probabilities[symbol] == -1 {
-            entries[state] = Entry {
-                symbol: symbol as u16,
-                bits: accuracy,
-                baseline: 0,
-            };
-            continue;
-        }
-        let value = next[symbol];
-        next[symbol] += 1;
-        if value == 0 {
-            return Err(Error::InvalidFseTable);
-        }
-        let bits = accuracy - (31 - value.leading_zeros()) as u8;
-        let baseline = (value << bits) as i32 - size as i32;
-        if !(0..size as i32).contains(&baseline) {
-            return Err(Error::InvalidFseTable);
-        }
-        entries[state] = Entry {
-            symbol: symbol as u16,
-            bits,
-            baseline: baseline as u16,
-        };
-    }
-    Ok(())
 }
 
 /// A deterministic inverse walk through an FSE decoding table.
@@ -354,6 +256,7 @@ pub(crate) fn serialize_probabilities(probabilities: &[i16], accuracy: u8) -> Re
 mod encode_tests {
     use super::*;
     use crate::bits::ReverseBitWriter;
+    use crate::reverse_bits::ReverseBits;
 
     #[test]
     fn normalized_counts_serialize_and_parse_exactly() {
@@ -421,37 +324,5 @@ mod encode_tests {
             CompressionPath::for_symbols(&table, &[2]),
             Err(Error::InvalidFseState)
         ));
-    }
-}
-
-pub(crate) struct State {
-    value: u16,
-}
-
-impl State {
-    pub(crate) const fn from_value(value: u16) -> Self {
-        Self { value }
-    }
-    pub(crate) fn new(table: TableView<'_>, bits: &mut ReverseBits<'_>) -> Result<Self> {
-        let value = bits.read(table.accuracy)? as u16;
-        if value as usize >= table.entries.len() {
-            return Err(Error::InvalidFseState);
-        }
-        Ok(Self { value })
-    }
-    pub(crate) fn symbol(&self, table: TableView<'_>) -> u16 {
-        table.entries[self.value as usize].symbol
-    }
-    pub(crate) fn entry(&self, table: TableView<'_>) -> Entry {
-        table.entries[self.value as usize]
-    }
-    pub(crate) fn advance(&mut self, table: TableView<'_>, bits: &mut ReverseBits<'_>) -> Result<()> {
-        let entry = table.entries[self.value as usize];
-        let value = entry.baseline as u32 + bits.read(entry.bits)?;
-        if value as usize >= table.entries.len() {
-            return Err(Error::InvalidFseState);
-        }
-        self.value = value as u16;
-        Ok(())
     }
 }

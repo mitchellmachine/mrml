@@ -463,6 +463,22 @@ for just the changed paths. Put `-z` immediately before the IDs for
 literal NUL-terminated paths. The same full-ID and checkout rules apply.
 Equal snapshots produce empty output. A moved file appears as two paths.
 
+The name-only command also accepts one literal file or directory after
+`--`. The selector is relative to the current directory inside the checkout,
+including the effective directory selected by `-C`. Output paths remain
+checkout-relative. A selector with no changed paths produces empty output.
+Use a slash-separated path, for example:
+
+```text
+mrml-git diff --name-only --no-renames FROM_COMMIT TO_COMMIT -- nested/
+mrml-git -C nested diff --name-only --no-renames -z FROM_COMMIT TO_COMMIT -- "café.txt"
+```
+
+Replace both operands with full IDs. This form keeps the same tree limits
+and accepts a single file or directory selector up to 4,096 bytes. Patterns,
+pathspec magic, traversal, multiple selectors and status output with a
+selector are outside this profile.
+
 ## Exporting a local ref inventory
 
 The offline fetch fixture consumes the fixed inventory form

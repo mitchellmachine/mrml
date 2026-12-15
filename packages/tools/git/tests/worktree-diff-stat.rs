@@ -46,7 +46,8 @@ fn checked(result: Output) -> Vec<u8> {
 
 fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
     let compare_names = mode == "--diff-two-commit-names";
-    let compare_commits = compare_names || mode == "--diff-two-commit-status";
+    let compare_path = mode == "--diff-two-commit-literal-path";
+    let compare_commits = compare_names || compare_path || mode == "--diff-two-commit-status";
     let name_status = mode == "--show-exact-name-status";
     let include_deletion = name_status || compare_commits;
     let scope = root.join(format);
@@ -139,6 +140,10 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     fs::write(primary.join("nested/edit.txt"), b"edited\n").unwrap();
     fs::write(primary.join("café.txt"), b"added\n").unwrap();
     git(&["add", "--", "nested/edit.txt", "café.txt"]);
+    if compare_path {
+        fs::write(primary.join("nested/café.txt"), b"nested addition\n").unwrap();
+        git(&["add", "--", "nested/café.txt"]);
+    }
     let child_tree = id(&["write-tree"]);
     let child = id(&[
         "-c", "commit.gpgSign=false", "commit-tree", &child_tree, "-p", &initial, "-m", "Changes",
@@ -161,6 +166,38 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     ];
     let snapshot = || files.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
     let before = snapshot();
+    if compare_path {
+        let nested = linked.join("nested");
+        for (cwd, from, to, path, nul, expected) in [
+            (&primary, &initial, &unchanged, "nested/", false, "\"nested/caf\\303\\251.txt\"\nnested/edit.txt\n"),
+            (&nested, &unchanged, &initial, "café.txt", true, "nested/café.txt\0"),
+            (&primary, &initial, &unchanged, "nested/missing.txt", false, ""),
+            (&nested, &child, &unchanged, "café.txt", true, ""),
+        ] {
+            let mut args = vec!["diff", "--name-only", "--no-renames"];
+            if nul {
+                args.push("-z");
+            }
+            args.extend([from.as_str(), to.as_str(), "--", path]);
+            for exe in [stock, native] {
+                let result = invoke(exe, cwd, &args);
+                assert!(result.status.success() && result.stderr.is_empty(), "{format}: {result:?}");
+                assert_eq!(result.stdout, expected.as_bytes(), "{format}: {exe:?} {args:?}");
+                assert_eq!(snapshot(), before, "{format}: comparison changed fixture state");
+            }
+        }
+        for args in [
+            &["diff", "--name-only", "--no-renames", &initial, &child, "--", "nested/*.txt"][..],
+            &["diff", "--name-only", "--no-renames", &initial, &child, "--", "../stay.txt"][..],
+            &["diff", "--name-only", "--no-renames", &initial, &child, "--", "nested", "stay.txt"][..],
+        ] {
+            let result = invoke(native, &linked, args);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {result:?}");
+            assert_eq!(snapshot(), before, "{format}: refusal changed fixture state");
+        }
+        println!("{format}: four literal comparison path cases and three refusals passed");
+        return;
+    }
     if compare_commits {
         let nested = linked.join("nested");
         let status_cases = [
@@ -5364,7 +5401,7 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--diff-two-commit-names" | "--show-first-parent"))
+        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--diff-two-commit-names" | "--diff-two-commit-literal-path" | "--show-first-parent"))
             = mode.to_str()
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);

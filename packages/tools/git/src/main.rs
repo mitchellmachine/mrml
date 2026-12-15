@@ -573,6 +573,7 @@ fn help() {
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-status {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff {--name-only|--name-status} --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID",
+        "[-C PATH] diff --name-only --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID -- PATH",
         "[-C PATH] diff --cached --shortstat {--no-renames|--find-renames=100%} [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --no-renames [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --find-renames=100% [-- PATH...]",
@@ -2829,15 +2830,25 @@ fn dispatch(cli: &Cli) -> Result<()> {
             if (view == "--name-only" || view == "--name-status") && renames == "--no-renames" && match operands {
                 [from, to] => !from.starts_with('-') && !to.starts_with('-'),
                 [nul, from, to] if nul == "-z" => !from.starts_with('-') && !to.starts_with('-'),
+                [from, to, sep, _] if view == "--name-only" && sep == "--" =>
+                    !from.starts_with('-') && !to.starts_with('-'),
+                [nul, from, to, sep, _] if view == "--name-only" && nul == "-z" && sep == "--" =>
+                    !from.starts_with('-') && !to.starts_with('-'),
                 _ => false,
             }) =>
         {
-            let nul = tail.len() == 5;
-            let from = &tail[tail.len() - 2];
-            let to = &tail[tail.len() - 1];
+            let (operands, path) = match &tail[2..] {
+                [head @ .., sep, path] if sep == "--" => (head, Some(path)),
+                head => (head, None),
+            };
+            let nul = operands.len() == 3;
+            let from = &operands[operands.len() - 2];
+            let to = &operands[operands.len() - 1];
             check_worktree_query_environment()?;
             let start = repository.unwrap_or(".");
-            let output = if tail[0] == "--name-only" {
+            let output = if let Some(path) = path {
+                Repository::compare_commit_names_under_path_at(start, from, to, nul, path)
+            } else if tail[0] == "--name-only" {
                 Repository::compare_commit_names_at(start, from, to, nul)
             } else {
                 Repository::compare_commit_name_status_at(start, from, to, nul)

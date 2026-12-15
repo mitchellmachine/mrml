@@ -229,7 +229,7 @@ enum CommitFileListing<'a> {
     Names,
     ExactRenameStatus,
     FirstParent { name_status: bool },
-    Compare { from: &'a str, name_status: bool },
+    Compare { from: &'a str, name_status: bool, path: Option<&'a Text> },
 }
 
 type ComparedEntries<'a> = (Option<&'a IndexEntry>, Option<&'a IndexEntry>);
@@ -902,14 +902,21 @@ impl Repository {
     pub fn compare_commit_name_status_at(
         start: &str, from: &str, to: &str, nul: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status: true })
+        Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status: true, path: None })
     }
 
     /// List changed regular-file paths between two explicitly selected commits.
     pub fn compare_commit_names_at(
         start: &str, from: &str, to: &str, nul: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status: false })
+        Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status: false, path: None })
+    }
+
+    /// List changed paths under one literal path relative to the chosen checkout directory.
+    pub fn compare_commit_names_under_path_at(
+        start: &str, from: &str, to: &str, nul: bool, path: &Text,
+    ) -> Result<Text, RepositoryError> {
+        Self::commit_changed_files_at(start, to, nul, CommitFileListing::Compare { from, name_status: false, path: Some(path) })
     }
 
     /// List changes in an exact two-parent commit relative to its first parent.
@@ -931,6 +938,15 @@ impl Repository {
             }
         }
         let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        let (prefix, selectors) = if let CommitFileListing::Compare { path: Some(path), .. } = &listing {
+            if matches!(path.as_str(), "." | "./") {
+                return Err(RepositoryError::InvalidWorktreePath);
+            }
+            (repo.worktree_relative_prefix(start)?, listing_selectors(core::slice::from_ref(*path))?)
+        } else {
+            (Text::new(), Vector::new())
+        };
+        let selection = ListingSelection { prefix: &prefix, selectors: &selectors };
         let id = ObjectId::parse_for(repo.object_format, revision)
             .ok_or(RepositoryError::InvalidReference)?;
         #[cfg(windows)]
@@ -986,7 +1002,10 @@ impl Repository {
         let after = load_tree(Some(commit.tree))?;
         let mut changes = Vector::new();
         for (old, new) in ordered_entry_pairs(&before, &after) {
-            if matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode) {
+            let entry = new.or(old).ok_or(RepositoryError::UnsupportedLayout)?;
+            if !selection.relative(&entry.path).is_some_and(|path| selection.selects(path))
+                || matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode)
+            {
                 continue;
             }
             if changes.len() == MAX_STAT_ROWS {
