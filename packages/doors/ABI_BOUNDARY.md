@@ -373,6 +373,16 @@ continuation. This fixture uses fabricated rows and stream positions. An
 installed directory owner would still have to supply the admitted rows
 and their guest-visible positions.
 
+[`read_dirent64_page`](linux/src/directory.rs) combines complete records
+in one caller-owned byte slice. Supply one admitted row and its successor
+cursor per provider call. Storage can supply that pair with a one-row
+typed page. The listing saves a successor only after its record is written.
+A non-fitting row stays pending for retry. The result carries the written
+byte prefix and a stop reason, so a full buffer stays distinct from EOF.
+An error after earlier records preserves their bytes and advances only
+through those records. The [hosted multi-record fixture](linux/fixtures/dirent64_page_hosted.rs)
+uses fabricated rows and cursors to check these transitions.
+
 ### First-console admission evidence
 
 For the single-write fixture, record the exact expected output bytes and

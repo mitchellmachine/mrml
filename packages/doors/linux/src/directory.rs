@@ -1,5 +1,7 @@
 //! Hosted continuation state for one caller-admitted directory listing.
 
+use crate::dirent::{Dirent64Entry, Dirent64WriteError, write_record};
+
 enum Position<Cursor> {
     Initial,
     Continue(Cursor),
@@ -20,6 +22,26 @@ impl<Cursor> Default for DirectoryListing<Cursor> {
             position: Position::Initial,
         }
     }
+}
+
+/// Why a directory record page stopped after its completed prefix.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Dirent64PageEnd<Error> {
+    /// The provider reached the end of the admitted listing.
+    Exhausted,
+    /// There is insufficient space for another complete record.
+    BufferFull,
+    /// The next entry's name length cannot be represented.
+    InvalidNameLength,
+    /// The caller's provider failed to supply the next entry.
+    ProviderError(Error),
+}
+
+/// A completed record prefix and the reason the page ended.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Dirent64Page<Error> {
+    pub bytes_written: usize,
+    pub end: Dirent64PageEnd<Error>,
 }
 
 impl<Cursor> DirectoryListing<Cursor> {
@@ -46,5 +68,53 @@ impl<Cursor> DirectoryListing<Cursor> {
             None => Position::Exhausted,
         };
         Ok(written)
+    }
+
+    /// Writes as many complete records as fit in the caller's output slice.
+    ///
+    /// The provider returns one admitted entry and its optional successor cursor.
+    /// `None` in place of an entry means EOF. The caller retains admission and
+    /// supplies an already validated name and any guest-visible position.
+    /// The cursor advances only after a complete write. A record that does not
+    /// fit stays pending, and a provider or encoding error reports any prefix
+    /// already committed. Only that prefix changes in the output.
+    pub fn read_dirent64_page<Name: AsRef<[u8]>, Error>(
+        &mut self,
+        output: &mut [u8],
+        mut provider: impl FnMut(Option<&Cursor>) -> Result<Option<(Dirent64Entry<Name>, Option<Cursor>)>, Error>,
+    ) -> Dirent64Page<Error> {
+        let mut bytes_written = 0;
+        let end = loop {
+            if matches!(&self.position, Position::Exhausted) {
+                break Dirent64PageEnd::Exhausted;
+            }
+            if bytes_written == output.len() {
+                break Dirent64PageEnd::BufferFull;
+            }
+
+            let result = self.read_page(&mut output[bytes_written..], |cursor, space| {
+                let Some((entry, next)) = provider(cursor).map_err(Dirent64PageEnd::ProviderError)?
+                else {
+                    return Ok((0, None));
+                };
+                let count = write_record(
+                    space,
+                    entry.inode,
+                    entry.stream_position,
+                    entry.file_type,
+                    entry.name.as_ref(),
+                )
+                .map_err(|error| match error {
+                    Dirent64WriteError::NameLength => Dirent64PageEnd::InvalidNameLength,
+                    Dirent64WriteError::DestinationTooShort => Dirent64PageEnd::BufferFull,
+                })?;
+                Ok((count, next))
+            });
+            match result {
+                Ok(count) => bytes_written += count,
+                Err(end) => break end,
+            }
+        };
+        Dirent64Page { bytes_written, end }
     }
 }

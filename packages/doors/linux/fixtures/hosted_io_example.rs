@@ -125,3 +125,31 @@ fn drains_short_writes_and_forwards_only_the_final_short_read() {
     assert_eq!(occupied, INPUT.len());
     assert_eq!(&sink, b"abcd\n...");
 }
+
+#[test]
+fn reads_to_eof_and_observes_clean_exit_after_a_buffered_write() {
+    use mrml_doors_linux::{LinuxTermination, LinuxWaitStatus};
+
+    let mut input = FiniteInput::new(b"ok\n");
+    let mut buffer = [b'.'; 4];
+    let mut sink = [b'.'; 5];
+
+    let read = input.read_into(&mut buffer).get();
+    assert_eq!(read, 3);
+    let requested = &buffer[..usize::try_from(read).unwrap()];
+    let written_end = append(&mut sink, 0, 3, requested).unwrap();
+    let written =
+        WriteByteCount::from_prefix_growth(requested.len() as u64, 0, written_end as u64).unwrap();
+    assert_eq!(written.get(), 3);
+
+    assert_eq!(input.read_into(&mut buffer).get(), 0);
+    assert_eq!(&buffer, b"ok\n.");
+
+    // The hosted lifecycle supplies its normal-exit status independently.
+    let status = LinuxWaitStatus::from_raw(0);
+    assert_eq!(
+        status,
+        Some(LinuxWaitStatus::Terminated(LinuxTermination::Exited(0)))
+    );
+    assert_eq!(&sink, b"ok\n..");
+}

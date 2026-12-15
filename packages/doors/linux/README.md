@@ -189,3 +189,23 @@ Byte counts (sequential 3, empty 0, positional 1, accepted output 2, resumed 2, 
 
 The example uses a local scratch sink. The printed counts grant no access to
 an installed stdin or stdout endpoint.
+
+## Observe clean exit after buffered output and EOF
+
+The hosted fixture reads `ok\n` into a four-byte buffer and appends only
+the three bytes reported by `FiniteInput::read_into`. `WriteByteCount`
+reports three bytes accepted into the caller-owned sink. A subsequent
+nonempty read reports zero at EOF and preserves the read buffer. The
+fixture then decodes a separately supplied ordinary wait status as
+`LinuxTermination::Exited(0)` and checks the retained output.
+
+An installed caller still needs authenticated console delivery and
+termination for the same admitted launch. These checks use in-memory
+bytes and a supplied wait value.
+[Linux read](https://man7.org/linux/man-pages/man2/read.2.html) ·
+[Linux write](https://man7.org/linux/man-pages/man2/write.2.html) ·
+[Linux wait](https://man7.org/linux/man-pages/man2/wait.2.html)
+
+Build the same example as a test harness by adding `--test
+-Zpanic-abort-tests` to the command above. Run just
+`REPLAY reads_to_eof_and_observes_clean_exit_after_a_buffered_write --exact --test-threads=1`.

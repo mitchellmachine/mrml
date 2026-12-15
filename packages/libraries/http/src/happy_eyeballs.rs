@@ -21,7 +21,8 @@ use crate::dns::{
     start_bounded_discovery,
 };
 use crate::service_binding::{
-    ALPN, ECH, HttpsAlpnSupport, IPV4_HINT, IPV6_HINT, NO_DEFAULT_ALPN, PORT, ServiceBinding,
+    ALPN, ECH, HttpsAlpnSupport, HttpsServiceProtocolError, IPV4_HINT, IPV6_HINT,
+    NO_DEFAULT_ALPN, PORT, ServiceBinding,
 };
 use crate::{
     Client, Http2ClientConnection, Http2Response, Http3ClientConnection, Http3Response, HttpError,
@@ -215,6 +216,15 @@ impl Nat64Prefix {
     }
 }
 
+/// DNS input that supplied the winning candidate's address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectAddressSource {
+    /// A or AAAA answer for the chosen target.
+    AddressRecord,
+    /// An address hint in an HTTPS ServiceMode record.
+    HttpsHint,
+}
+
 /// Winning HTTP response. HTTP/1.1 streams its body. HTTP/2 and HTTP/3 use
 /// their already bounded buffered response paths.
 pub enum DirectResponse {
@@ -296,6 +306,20 @@ impl Client {
         route: &mut impl DirectRoutePolicy,
         timeout: Duration,
     ) -> Result<DirectResponse, HappyEyeballsError> {
+        self.get_happy_eyeballs_with_address_source(url, headers, resolver, route, timeout)
+            .map(|(response, _)| response)
+    }
+
+    /// Run the same explicit GET and return the winning address's DNS input.
+    /// This observation carries no destination identity or route authority.
+    pub fn get_happy_eyeballs_with_address_source(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        resolver: Shared<EncryptedResolver>,
+        route: &mut impl DirectRoutePolicy,
+        timeout: Duration,
+    ) -> Result<(DirectResponse, DirectAddressSource), HappyEyeballsError> {
         self.get_happy_eyeballs_via(url, headers, resolver, route, timeout, SocketRoute::Runtime)
     }
 
@@ -307,7 +331,7 @@ impl Client {
         route: &mut impl DirectRoutePolicy,
         timeout: Duration,
         sockets: SocketRoute,
-    ) -> Result<DirectResponse, HappyEyeballsError> {
+    ) -> Result<(DirectResponse, DirectAddressSource), HappyEyeballsError> {
         let origin = Url::parse(url)?;
         validate_request_head(&origin, &self.user_agent, headers)?;
         if timeout.is_zero() || timeout > MAX_BUDGET {
@@ -344,6 +368,7 @@ impl Client {
                 .request("GET", &origin.authority(), &origin.target, headers)
                 .map(DirectResponse::Http3),
         }
+        .map(|response| (response, winner.address_source))
         .map_err(Into::into)
     }
 }
@@ -431,6 +456,7 @@ struct Candidate {
     transport: DirectTransport,
     require_alpn: bool,
     address_expires: Option<Duration>,
+    address_source: DirectAddressSource,
 }
 
 impl Candidate {
@@ -592,19 +618,18 @@ impl Plan {
         if expires_at.is_some_and(|expiry| now >= expiry) {
             return Err(HappyEyeballsError::NoConnection);
         }
-        let at_prefixed_origin = origin.port != 443
-            && final_question.name() == lookup.name()
+        let direct_reply = final_question.name() == lookup.name()
             && reply.canonical_name() == lookup.name();
-        let mut service_records = false;
+        let at_prefixed_origin = origin.port != 443 && direct_reply;
+        let mut fallback_blocked = false;
         for record in reply.records() {
             let DnsRecord::Https(binding) = record else {
                 return Err(HappyEyeballsError::Discovery);
             };
-            service_records = true;
             if binding.parameter(ECH).is_some() {
                 return Err(HappyEyeballsError::UnsupportedService);
             }
-            let Ok(protocols) = binding.https_protocols(
+            let protocols = match binding.https_protocols(
                 origin.port,
                 HttpsAlpnSupport {
                     http1: true,
@@ -612,8 +637,19 @@ impl Plan {
                     http3: true,
                 },
                 &[ALPN, NO_DEFAULT_ALPN, PORT, IPV4_HINT, IPV6_HINT],
-            ) else {
-                continue;
+            ) {
+                Ok(protocols) => protocols,
+                Err(error) => {
+                    // A direct reply can describe distinct alternatives that
+                    // only lack a shared ALPN. Keep the authority fallback in
+                    // that case and preserve refusal for other failures.
+                    fallback_blocked |= error != HttpsServiceProtocolError::NoSupportedTransport
+                        || !direct_reply
+                        || binding.target_is_root()
+                        || !answer_https_target(binding)
+                            .is_ok_and(|target| target != self.targets[0].name);
+                    continue;
+                }
             };
             if self.services.len() >= MAX_SERVICES {
                 return Err(HappyEyeballsError::Limit);
@@ -648,7 +684,7 @@ impl Plan {
                 .map_err(|_| HappyEyeballsError::Limit)?;
         }
         if self.services.is_empty() {
-            if service_records {
+            if fallback_blocked {
                 return Err(HappyEyeballsError::UnsupportedService);
             }
             if reply.is_nxdomain() && origin.port == 443 && final_question.name() == lookup.name() {
@@ -737,11 +773,20 @@ impl Plan {
                 let mut deprecation_complete = true;
                 let mut deprecation_by_source = OrderedMap::new();
                 let mut paths_complete = true;
-                let addresses_with_expiry = (0..2).flat_map(|family| {
-                    let expiry = target.answers[family].as_ref().and_then(|answer| answer.expires);
-                    addresses(family).iter().copied().map(move |ip| (ip, expiry))
+                let address_options = (0..2).flat_map(|family| {
+                    let answer = target.answers[family].as_ref();
+                    let expiry = answer.and_then(|answer| answer.expires);
+                    let source = if answer.is_some() {
+                        DirectAddressSource::AddressRecord
+                    } else {
+                        DirectAddressSource::HttpsHint
+                    };
+                    addresses(family)
+                        .iter()
+                        .copied()
+                        .map(move |ip| (ip, expiry, source))
                 });
-                for (ip, address_expires) in addresses_with_expiry {
+                for (ip, address_expires, address_source) in address_options {
                     if !ready(ip) {
                         continue;
                     }
@@ -765,6 +810,7 @@ impl Plan {
                             transport,
                             require_alpn: service.require_alpn,
                             address_expires,
+                            address_source,
                         };
                         let source =
                             selected_source(candidate).and_then(|source| source.for_family(ip));
@@ -1476,6 +1522,43 @@ mod tests {
         assert_eq!(service.target, 1);
         assert_eq!(service.priority, 1);
         assert_eq!(selected.endpoint, SocketAddr::new(ip.into(), 9443));
+        assert_eq!(origin.authority(), Text::from("origin.example:8443"));
+    }
+
+    #[test]
+    fn unsupported_alpn_on_distinct_service_keeps_the_origin_fallback() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example:8443/").unwrap();
+        let origin_name = DnsName::parse(&origin.host).unwrap();
+        let https = DnsQuestion::for_https_origin(&origin).unwrap();
+        let mut plan = Plan::new(origin_name.clone(), false, None).unwrap();
+
+        let origin_ip = Ipv4Addr::new(192, 0, 2, 42);
+        let question = DnsQuestion::at_name(origin_name, RecordType::A);
+        let reply = reply_from_answers(&question, &[&origin_ip.octets()]);
+        plan.addresses(0, question.record_type(), Ok(reply), Duration::ZERO)
+            .unwrap();
+        assert!(plan.next(Duration::ZERO, |_| None, |_| true).is_none());
+
+        // alt.example advertises an unsupported ALPN, no-default-alpn,
+        // port 9443, and an IPv4 hint of 198.51.100.19.
+        let reply = reply_from_answers(
+            &https,
+            &[b"\0\x01\x03alt\x07example\0\0\x01\0\x05\x04h3-x\
+               \0\x02\0\0\0\x03\0\x02\x24\xe3\0\x04\0\x04\xc6\x33\x64\x13"],
+        );
+        let received = Duration::from_millis(5);
+        plan.https_answer(&origin, &https, &https, &reply, received, |_| {
+            panic!("there is no service group to shuffle")
+        })
+        .unwrap();
+
+        assert_eq!(plan.targets.len(), 1);
+        assert_eq!(plan.services.len(), 1);
+        let candidate = plan.next(received, |_| None, |_| true).unwrap();
+        assert_eq!(candidate.endpoint, SocketAddr::new(origin_ip.into(), 8443));
+        assert_eq!(candidate.transport, DirectTransport::Tcp);
         assert_eq!(origin.authority(), Text::from("origin.example:8443"));
     }
 
@@ -2204,6 +2287,37 @@ mod tests {
         tick(&mut pacing, &mut starts, 804, 4);
         tick(&mut pacing, &mut starts, 805, 5);
         assert_eq!(&starts[..], &[0, 250, 550, 555, 805]);
+    }
+
+    #[test]
+    fn selected_address_source_tracks_an_answer_replacing_a_hint() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let mut plan = Plan::new(lookup.name().clone(), false, None).unwrap();
+        let ip = Ipv4Addr::new(192, 0, 2, 42);
+        let https = reply_from_answers(&lookup, &[b"\0\x01\0\0\x04\0\x04\xc0\0\x02\x2a"]);
+        plan.https_answer(&origin, &lookup, &lookup, &https, Duration::ZERO, |_| {
+            panic!("one service needs no shuffle")
+        })
+        .unwrap();
+
+        let hint = plan.next(Duration::ZERO, |_| None, |_| true).unwrap();
+        assert_eq!(hint.endpoint, SocketAddr::new(ip.into(), 443));
+        assert_eq!(hint.address_source, DirectAddressSource::HttpsHint);
+
+        let received = Duration::from_millis(8);
+        let question = DnsQuestion::at_name(lookup.name().clone(), RecordType::A);
+        let reply = reply_from_answers(&question, &[&ip.octets()]);
+        plan.addresses(0, question.record_type(), Ok(reply), received)
+            .unwrap();
+        let answer = plan.next(received, |_| None, |_| true).unwrap();
+        assert_eq!(answer.endpoint, hint.endpoint);
+        assert_eq!(answer.transport, hint.transport);
+        assert_eq!(answer.service, hint.service);
+        assert_eq!(answer.address_source, DirectAddressSource::AddressRecord);
+        assert_eq!(hint.address_source, DirectAddressSource::HttpsHint);
     }
 
     #[test]

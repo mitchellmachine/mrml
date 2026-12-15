@@ -270,6 +270,13 @@ their prior resolver and behavior. The returned `DirectResponse` wraps
 the existing HTTP/1.1 streaming response or the bounded HTTP/2 or HTTP/3
 response.
 
+Callers of the opt-in GET can use
+`Client::get_happy_eyeballs_with_address_source` to also receive a
+`DirectAddressSource`. It distinguishes an A or AAAA answer from an HTTPS
+ServiceMode address hint for the same selected response. The category carries
+no hostname, address, port, resolver identifier, or route capability. Reading
+it requires no additional lookups or connection attempts.
+
 `Client::get_happy_eyeballs_on_snapshot` also accepts a
 `DirectNetworkSnapshot` captured from one `DirectNetworkOwner`. The owner
 supplies the configured resolver for its active network and admission
@@ -314,6 +321,14 @@ response uses the existing transport's application I/O lifetime.
 | Connections | Admit each exact endpoint and transport with the caller's policy. Stagger fresh TCP/TLS and QUIC v1 attempts by 250 ms, with bounded concurrency, immediate advance on a failure of the latest attempt, and extra time for TLS after TCP connects. Only an authenticated usable winner sends an HTTP request. Outstanding workers are cancelled and joined before that request. |
 | Identity | TLS and HTTP retain the original hostname and authority. The existing certificate, OCSP and TLS requirements apply. Protected HTTPS lookup failure and advertised ECH fail closed, since ECH is unavailable. The profile sends no cleartext and makes no ambient resolver or route selection. |
 | Network scope | State belongs to one selected route and is discarded if that selection changes. The client rechecks the selection after draining and after final endpoint approval before writing the request. The route owner either supplies its PREF64 or opts in to RFC 7050 using the same configured resolver. RFC 6052 synthesis applies when the owner reports no IPv4 route. Known synthesized answers are sorted as IPv4; eligible translations preserve the endpoint port and the existing endpoint authorization check. |
+
+If a direct HTTPS reply lists only explicitly named alternative hosts with
+no shared ALPN, this profile skips those alternatives and keeps the original
+host and port eligible for authenticated TCP/TLS through the caller's route.
+The published port and hints apply only to the advertised alternative.
+Origin-bound records, alias results, and other incompatibilities keep their
+existing handling, including refusal when ECH is advertised. This is a
+bounded opt-in fallback rule.
 
 The source observation comes from the existing route policy and does not bind
 the outgoing socket. A service with any missing source observation uses only

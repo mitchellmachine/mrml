@@ -95,3 +95,11 @@ pub fn write_record(
     record[layout.terminator_offset()..].fill(0);
     Ok(record_len)
 }
+
+/// Values supplied by the caller for a single admitted directory entry.
+pub struct Dirent64Entry<Name> {
+    pub inode: u64,
+    pub stream_position: i64,
+    pub file_type: u8,
+    pub name: Name,
+}

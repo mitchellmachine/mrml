@@ -376,6 +376,7 @@ impl Client {
             timeout,
             SocketRoute::Owner(provider),
         )
+        .map(|(response, _)| response)
     }
 }
 
