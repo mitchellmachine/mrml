@@ -1340,6 +1340,95 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     println!("{format}: 24 status byte comparisons and 13 empty-output refusals passed with unchanged metadata");
 }
 
+fn status_v1_branch_framing_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let repo = scope.join("repo");
+    let nested = repo.join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(scope.join("xdg/git")).unwrap();
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        command(exe, cwd, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", scope.join("xdg"))
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap()
+    };
+    let git = |args: &[&str]| checked(invoke(stock, &repo, args));
+    let snapshot = || {
+        [".git/index", ".git/HEAD", ".git/config", ".git/refs/heads/main",
+         ".git/refs/remotes/fixture/main", "root.txt", "sub/inside.txt", "sub/new file.txt"]
+            .map(|name| match fs::read(repo.join(name)) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("{name}: {error}"),
+            })
+    };
+    let compare = |cwd: &Path, args: &[&str], expected: &[u8]| {
+        let before = snapshot();
+        let oracle = invoke(stock, cwd, args);
+        assert!(oracle.status.success() && oracle.stderr.is_empty(), "{format}: {args:?}: {oracle:?}");
+        assert_eq!(oracle.stdout, expected, "{format}: stock {args:?}");
+        let actual = invoke(native, cwd, args);
+        assert!(actual.status.success() && actual.stderr.is_empty(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, oracle.stdout, "{format}: native {args:?}");
+        assert_eq!(snapshot(), before);
+    };
+    let line = ["status", "--porcelain=v1", "--branch"];
+    let nul = ["status", "--porcelain=v1", "--branch", "-z"];
+    let short_nul = ["status", "--short", "--branch", "-z"];
+
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&["config", "--local", "core.autocrlf", "false"]);
+    compare(&repo, &line, b"## No commits yet on main\n");
+    compare(&repo, &nul, b"## No commits yet on main\0");
+    compare(&repo, &short_nul, b"## No commits yet on main\0");
+
+    fs::write(repo.join("root.txt"), b"base\n").unwrap();
+    fs::write(nested.join("inside.txt"), b"base\n").unwrap();
+    git(&["add", "--", "root.txt", "sub/inside.txt"]);
+    git(&["commit", "-qm", "Base"]);
+    fs::write(repo.join("root.txt"), b"changed\n").unwrap();
+    fs::write(nested.join("new file.txt"), b"untracked\n").unwrap();
+
+    compare(&nested, &line, b"## main\n M root.txt\n?? \"sub/new file.txt\"\n");
+    compare(&nested, &nul, b"## main\0 M root.txt\0?? sub/new file.txt\0");
+    compare(&nested, &short_nul, b"## main\0 M root.txt\0?? sub/new file.txt\0");
+    compare(&nested, &["status", "-z", "-b", "-s", "-uno"], b"## main\0 M root.txt\0");
+    compare(&nested, &["status", "--short", "--branch"],
+        b"## main\n M ../root.txt\n?? \"new file.txt\"\n");
+
+    git(&["config", "--local", "remote.fixture.fetch", "+refs/heads/*:refs/remotes/fixture/*"]);
+    git(&["config", "--local", "branch.main.remote", "fixture"]);
+    git(&["config", "--local", "branch.main.merge", "refs/heads/main"]);
+    git(&["update-ref", "refs/remotes/fixture/main", "HEAD"]);
+    git(&["commit", "-qm", "Advance local tip", "--allow-empty"]);
+    compare(&nested, &line, b"## main...fixture/main [ahead 1]\n M root.txt\n?? \"sub/new file.txt\"\n");
+    compare(&nested, &nul, b"## main...fixture/main [ahead 1]\0 M root.txt\0?? sub/new file.txt\0");
+    compare(&nested, &short_nul, b"## main...fixture/main [ahead 1]\0 M root.txt\0?? sub/new file.txt\0");
+
+    git(&["switch", "-q", "--detach", "HEAD"]);
+    compare(&repo, &line, b"## HEAD (no branch)\n M root.txt\n?? \"sub/new file.txt\"\n");
+    compare(&repo, &nul, b"## HEAD (no branch)\0 M root.txt\0?? sub/new file.txt\0");
+    compare(&repo, &short_nul, b"## HEAD (no branch)\0 M root.txt\0?? sub/new file.txt\0");
+
+    for args in [
+        &["status", "--short", "-z"][..],
+        &["status", "--short", "--branch", "-z", "--porcelain=v1"][..],
+        &["status", "--porcelain=v1", "--branch", "--no-ahead-behind"][..],
+    ] {
+        let before = snapshot();
+        let refused = invoke(native, &repo, args);
+        assert!(!refused.status.success() && refused.stdout.is_empty() && !refused.stderr.is_empty(),
+            "{format}: {args:?}: {refused:?}");
+        assert_eq!(snapshot(), before);
+    }
+    println!("{format}: 14 status branch byte comparisons and 3 refusals with unchanged metadata");
+}
+
+
 fn status_no_ahead_behind_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let repo = scope.join("repo");
@@ -4431,6 +4520,16 @@ fn main() {
         }
         return;
     }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-v1-branch-framing" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_v1_branch_framing_fixture(stock, native, root, format);
+        }
+        return;
+    }
+
     if let [stock, native, root, mode] = args.as_slice() && mode == "--status-no-ahead-behind" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
