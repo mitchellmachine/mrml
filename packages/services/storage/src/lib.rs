@@ -133,7 +133,8 @@ pub use filesystem_mount::{
 };
 pub use filesystem_open::{
     ApplicationFileProtocol, ApplicationFileRead, ApplicationFileReadError, ApplicationFileRecipient,
-    ApplicationReadNames, MAX_APPLICATION_FILE_READ,
+    ApplicationReadNames, CheckedOpenedFileSnapshot, RetainedFileVersion,
+    MAX_APPLICATION_FILE_READ,
     AuthenticatedFilesystemLookup, FilesystemOpenBroker, FilesystemOpenError, FilesystemOpenKind,
     FilesystemOpenReservation,
 };

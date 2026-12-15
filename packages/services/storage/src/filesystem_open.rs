@@ -5,12 +5,13 @@ pub use read_protocol::{ApplicationFileProtocol, ApplicationReadNames};
 mod application_read_tests;
 pub use application_read::{
     ApplicationFileRead, ApplicationFileReadError, ApplicationFileRecipient,
-    MAX_APPLICATION_FILE_READ,
+    CheckedOpenedFileSnapshot, RetainedFileVersion, MAX_APPLICATION_FILE_READ,
 };
 
 use crate::{
-    StorageAuthorityError, StorageAuthorityReservation, StorageAuthorityTable, StorageHandle,
-    StorageObjectId, StorageObjectKind, StoragePrincipal, StorageRights, VolumeId,
+    DirectoryState, StorageAuthorityError, StorageAuthorityReservation, StorageAuthorityTable,
+    StorageHandle, StorageName, StorageObjectId, StorageObjectKind, StoragePrincipal,
+    StorageRights, VolumeId,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,6 +97,7 @@ struct FilesystemOpenRecord {
     volume: VolumeId,
     mount_generation: u64,
     owner: StoragePrincipal,
+    child_generation: Option<u64>,
     state: FilesystemOpenState,
 }
 
@@ -172,6 +174,7 @@ impl<const N: usize> FilesystemOpenBroker<N> {
             volume: lookup.volume,
             mount_generation: lookup.mount_generation,
             owner,
+            child_generation: None,
             state: FilesystemOpenState::Reserved(authority_handle),
         });
         Ok(FilesystemOpenReservation {
@@ -195,6 +198,7 @@ impl<const N: usize> FilesystemOpenBroker<N> {
             volume: reservation.volume,
             mount_generation: reservation.mount_generation,
             owner: reservation.owner,
+            child_generation: None,
             state: FilesystemOpenState::Reserved(authority_handle),
         };
         if self.opened.get(slot).copied().flatten() != Some(expected)
@@ -225,6 +229,7 @@ impl<const N: usize> FilesystemOpenBroker<N> {
             volume: reservation.volume,
             mount_generation: reservation.mount_generation,
             owner: reservation.owner,
+            child_generation: None,
             state: FilesystemOpenState::Reserved(authority_handle),
         };
         if self.opened.get(slot).copied().flatten() != Some(expected) {
@@ -247,6 +252,58 @@ impl<const N: usize> FilesystemOpenBroker<N> {
     ) -> Result<StorageHandle, FilesystemOpenError> {
         let reservation = self.reserve_child(authorities, parent, owner, lookup, requested)?;
         self.activate_child(authorities, reservation)
+    }
+
+    /// Records the original READ child granted by this Storage directory. It
+    /// creates no authority and pins the directory's exact child generation for
+    /// subsequent retained-snapshot checks. A mounted provider needs its own
+    /// live route check before this local directory path can represent it.
+    pub fn track_local_directory_file<const A: usize, const D: usize>(
+        &mut self,
+        authorities: &StorageAuthorityTable<A>,
+        directory: &DirectoryState<D>,
+        parent: StorageHandle,
+        owner: StoragePrincipal,
+        name: StorageName,
+        child: StorageHandle,
+    ) -> Result<StorageHandle, FilesystemOpenError> {
+        let parent_object = authorities
+            .authorize(
+                parent,
+                owner,
+                StorageObjectKind::Directory,
+                StorageRights::LOOKUP,
+            )
+            .map_err(FilesystemOpenError::Authority)?;
+        if parent_object != directory.object() {
+            return Err(FilesystemOpenError::WrongParent);
+        }
+        let entry = directory
+            .lookup(authorities, parent, owner, name)
+            .map_err(|_| FilesystemOpenError::WrongParent)?;
+        if entry.kind() != StorageObjectKind::File
+            || authorities.authorize_file_child(parent, child, owner) != Ok(entry.object())
+        {
+            return Err(FilesystemOpenError::WrongParent);
+        }
+        if self.opened.iter().flatten().any(|record| {
+            record.owner == owner && record.state == FilesystemOpenState::Active(child)
+        }) {
+            return Err(FilesystemOpenError::InvalidReservation);
+        }
+        let slot = self
+            .opened
+            .iter()
+            .position(Option::is_none)
+            .ok_or(FilesystemOpenError::Capacity)?;
+        self.opened[slot] = Some(FilesystemOpenRecord {
+            volume: entry.object().volume(),
+            mount_generation: 0,
+            owner,
+            child_generation: Some(entry.metadata_generation()),
+            state: FilesystemOpenState::Active(child),
+        });
+        Ok(child)
     }
 
     pub fn revoke_mount<const A: usize>(

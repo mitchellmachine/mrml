@@ -4,7 +4,7 @@
 use super::{FilesystemOpenBroker, FilesystemOpenState};
 use crate::{
     FileReadBackend, FileReadError, FileState, StorageAuthorityTable, StorageHandle,
-    StorageObjectKind, StoragePrincipal, StorageRights,
+    StorageObjectId, StorageObjectKind, StoragePrincipal, StorageRights,
 };
 use core::cell::RefCell;
 use mrml_kernel::{
@@ -20,6 +20,136 @@ pub enum ApplicationFileReadError<E> {
     Busy,
     TooLarge,
     File(FileReadError<E>),
+}
+
+/// Identity observed from the retained Storage snapshot, not a READ grant or
+/// an authenticated Deployment member-to-file association.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetainedFileVersion {
+    object: StorageObjectId,
+    generation: u64,
+    length: u64,
+}
+
+impl RetainedFileVersion {
+    pub const fn object(self) -> StorageObjectId {
+        self.object
+    }
+
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    pub const fn length(self) -> u64 {
+        self.length
+    }
+}
+
+/// Borrows the original opened handle, retained snapshot and backing before
+/// a guest exists. This does not select a signed application member or grant
+/// access to a child. The owner must retain all inputs for this borrow's life.
+pub struct CheckedOpenedFileSnapshot<'a, B, const N: usize, const A: usize, const E: usize> {
+    broker: &'a FilesystemOpenBroker<N>,
+    authorities: &'a RefCell<StorageAuthorityTable<A>>,
+    opened: StorageHandle,
+    owner: StoragePrincipal,
+    snapshot: &'a FileState<E>,
+    backing: &'a mut B,
+}
+
+impl<const N: usize> FilesystemOpenBroker<N> {
+    /// Checks the original active open and READ authority without constructing
+    /// a recipient or an application byte loan.
+    pub fn checked_opened_file<'a, B: FileReadBackend, const A: usize, const E: usize>(
+        &'a self,
+        authorities: &'a RefCell<StorageAuthorityTable<A>>,
+        opened: StorageHandle,
+        owner: StoragePrincipal,
+        snapshot: &'a FileState<E>,
+        backing: &'a mut B,
+    ) -> Result<CheckedOpenedFileSnapshot<'a, B, N, A, E>, ApplicationFileReadError<B::Error>> {
+        let checked = CheckedOpenedFileSnapshot {
+            broker: self,
+            authorities,
+            opened,
+            owner,
+            snapshot,
+            backing,
+        };
+        checked.version()?;
+        Ok(checked)
+    }
+}
+
+impl<B: FileReadBackend, const N: usize, const A: usize, const E: usize>
+    CheckedOpenedFileSnapshot<'_, B, N, A, E>
+{
+    /// Rechecks the same open and principal. A returned value is descriptive;
+    /// it cannot by itself authorize a read or prove catalog provenance.
+    pub fn version(&self) -> Result<RetainedFileVersion, ApplicationFileReadError<B::Error>> {
+        if !self.broker.opened.iter().flatten().any(|record| {
+            record.owner == self.owner
+                && record.state == FilesystemOpenState::Active(self.opened)
+                && record.volume == self.snapshot.object().volume()
+                && record
+                    .child_generation
+                    .is_none_or(|generation| generation == self.snapshot.generation())
+        }) {
+            return Err(ApplicationFileReadError::Denied);
+        }
+        let authorities = self
+            .authorities
+            .try_borrow()
+            .map_err(|_| ApplicationFileReadError::Busy)?;
+        if authorities.authorize(
+            self.opened,
+            self.owner,
+            StorageObjectKind::File,
+            StorageRights::READ,
+        ) != Ok(self.snapshot.object())
+        {
+            return Err(ApplicationFileReadError::Denied);
+        }
+        Ok(RetainedFileVersion {
+            object: self.snapshot.object(),
+            generation: self.snapshot.generation(),
+            length: self.snapshot.length(),
+        })
+    }
+
+    /// Reads only through the original READ grant and the retained version's
+    /// verified extents. Refusal clears the destination and retains the owner.
+    pub fn read_at(
+        &mut self,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<(), ApplicationFileReadError<B::Error>> {
+        let result = (|| {
+            if output.len() > MAX_APPLICATION_FILE_READ {
+                return Err(ApplicationFileReadError::TooLarge);
+            }
+            self.version()?;
+            let authorities = self
+                .authorities
+                .try_borrow()
+                .map_err(|_| ApplicationFileReadError::Busy)?;
+            self.snapshot
+                .read(
+                    &authorities,
+                    self.opened,
+                    self.owner,
+                    offset,
+                    output,
+                    self.backing,
+                )
+                .map_err(ApplicationFileReadError::File)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            output.fill(0);
+        }
+        result
+    }
 }
 
 /// The exact route and its authoritative, live supervisor state. These inputs
@@ -76,6 +206,8 @@ impl<const N: usize> FilesystemOpenBroker<N> {
                 r.owner == owner
                     && r.state == FilesystemOpenState::Active(opened)
                     && r.volume == snapshot.object().volume()
+                    && r.child_generation
+                        .is_none_or(|generation| generation == snapshot.generation())
             })
             .ok_or(ApplicationFileReadError::Denied)?;
         let source = *recipient.route.endpoint();

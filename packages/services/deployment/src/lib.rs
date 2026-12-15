@@ -7,6 +7,12 @@
 //! inspection. Activation is a two-phase, one-use transaction; stale tokens
 //! never select or resurrect a generation.
 
+mod application_file;
+pub use application_file::{
+    ApplicationImageInstallation, ApplicationImageLoan, ApplicationImageLoanError, ApplicationMemberRequest,
+    PreparedApplicationImageLoan,
+};
+
 use core::array;
 
 use mrml_crypto::Sha3_256;
@@ -1898,6 +1904,7 @@ mod tests {
 
     struct StableBackend {
         bytes: [u8; BLOCK_BYTES],
+        read_generation: u64,
     }
 
     unsafe impl FileWriteBackend for StableBackend {
@@ -1961,7 +1968,7 @@ mod tests {
             output: &mut [u8],
         ) -> Result<(), Self::Error> {
             if record.file() != object(9)
-                || record.metadata_generation() != 2
+                || record.metadata_generation() != self.read_generation
                 || record.content_digest() != digest(&self.bytes)
             {
                 return Err(4);
@@ -2428,6 +2435,233 @@ mod tests {
     }
 
     #[test]
+    fn exact_opened_application_bytes_bind_to_current_signed_member_only() {
+        use core::cell::RefCell;
+        use mrml_kernel::{artifact_statement, ArtifactKind, TrustRoot};
+        use mrml_storage::{DirectoryEntry, DirectoryState, FilesystemOpenBroker, StorageName};
+
+        let image = b"inert-application-data";
+        let image_digest = Sha3_512::digest(image);
+        let private = [0x39; LAMPORT_PRIVATE_KEY_BYTES];
+        let mut public = [0; LAMPORT_PUBLIC_KEY_BYTES];
+        lamport_public_key(&private, &mut public).unwrap();
+        let mut signature = [0; LAMPORT_SIGNATURE_BYTES];
+        lamport_sign(
+            &private,
+            &artifact_statement(ArtifactKind::ApplicationImage, 3, image.len() as u64, image_digest),
+            &mut signature,
+        )
+        .unwrap();
+        let verified = TrustRoot::new(ArtifactKind::ApplicationImage, Sha3_512::digest(&public), 3)
+            .verify(3, image, &public, &signature)
+            .unwrap();
+        let (candidate, _, release, release_length) = signed_runtime_candidate_with_digest(
+            "org.mrml.app.fixture",
+            image_digest,
+            &[0x3a; LAMPORT_PRIVATE_KEY_BYTES],
+        );
+        let (capabilities, control, inspect) = authority();
+        let mut service = DeploymentService::<1>::new(ObjectId(0x4445_504c_4f59)).unwrap();
+        let id = service.stage(&capabilities, control, candidate).unwrap();
+        let activation = service.prepare_activation(&capabilities, control, id, None).unwrap();
+        service.commit_activation(&capabilities, control, activation).unwrap();
+
+        let file_object = object(9);
+        let owner = principal();
+        let parent = object(1);
+        let mut authorities = StorageAuthorityTable::<2>::new();
+        let directory = authorities
+            .insert(
+                parent,
+                StorageObjectKind::Directory,
+                StorageRights::OPEN_CHILD.union(StorageRights::LOOKUP),
+                owner,
+            )
+            .unwrap();
+        let name = StorageName::new("APP.MRP").unwrap();
+        let entry = DirectoryEntry::new(name, file_object, StorageObjectKind::File, 2).unwrap();
+        let directory_state = DirectoryState::<1>::new(parent, 1, &[entry]).unwrap();
+        let (_, original_grant) = directory_state
+            .open_child(&mut authorities, directory, owner, name, StorageRights::READ)
+            .unwrap();
+        let mut broker = FilesystemOpenBroker::<1>::new();
+        assert!(broker
+            .track_local_directory_file(
+                &authorities,
+                &directory_state,
+                directory,
+                StoragePrincipal::new(8).unwrap(),
+                name,
+                original_grant,
+            )
+            .is_err());
+        let opened = broker
+            .track_local_directory_file(
+                &authorities, &directory_state, directory, owner, name, original_grant,
+            )
+            .unwrap();
+        let authorities = RefCell::new(authorities);
+        let mut block = [0; BLOCK_BYTES];
+        block[..image.len()].copy_from_slice(image);
+        let extent = ExtentRecord::data(file_object, 2, 0, 1, 10, digest(&block)).unwrap();
+        let extents = ExtentMap::<1>::build(header(), file_object, 2, image.len() as u64, &[extent])
+            .unwrap();
+        let snapshot = FileState::new(file_object, 2, image.len() as u64, extents).unwrap();
+        let mut backing = StableBackend { bytes: block, read_generation: 2 };
+        let mut output = [0xff; 64];
+
+        let mut wrong_block = block;
+        wrong_block[0] ^= 1;
+        let wrong_extent = ExtentRecord::data(file_object, 2, 0, 1, 10, digest(&wrong_block)).unwrap();
+        let wrong_extents = ExtentMap::<1>::build(
+            header(), file_object, 2, image.len() as u64, &[wrong_extent],
+        ).unwrap();
+        let wrong_snapshot = FileState::new(file_object, 2, image.len() as u64, wrong_extents).unwrap();
+        let mut wrong_backing = StableBackend { bytes: wrong_block, read_generation: 2 };
+        let wrong_checked = broker
+            .checked_opened_file(&authorities, opened, owner, &wrong_snapshot, &mut wrong_backing)
+            .unwrap();
+        let wrong_result = service.prepare_application_image_loan(
+            ApplicationMemberRequest::new(
+                &capabilities, inspect, &release[..release_length],
+                "org.mrml.app.fixture", &verified,
+            ),
+            wrong_checked,
+            &mut output,
+        );
+        let wrong_error = wrong_result.err().expect("different bytes must be refused");
+        assert_eq!(wrong_error, ApplicationImageLoanError::WrongContent);
+        assert_eq!(output, [0; 64]);
+
+        let wrong_image = b"another-inert-app-data";
+        let wrong_digest = Sha3_512::digest(wrong_image);
+        lamport_sign(
+            &private,
+            &artifact_statement(
+                ArtifactKind::ApplicationImage, 3, wrong_image.len() as u64, wrong_digest,
+            ),
+            &mut signature,
+        )
+        .unwrap();
+        let wrong_verified = TrustRoot::new(
+            ArtifactKind::ApplicationImage, Sha3_512::digest(&public), 3,
+        )
+        .verify(3, wrong_image, &public, &signature)
+        .unwrap();
+        let checked = broker
+            .checked_opened_file(&authorities, opened, owner, &snapshot, &mut backing)
+            .unwrap();
+        let wrong_member = service.prepare_application_image_loan(
+            ApplicationMemberRequest::new(
+                &capabilities, inspect, &release[..release_length],
+                "org.mrml.app.fixture", &wrong_verified,
+            ),
+            checked,
+            &mut output,
+        );
+        assert!(matches!(wrong_member.err(), Some(ApplicationImageLoanError::Member(_))));
+        assert_eq!(output, [0; 64]);
+
+        let checked = broker
+            .checked_opened_file(&authorities, opened, owner, &snapshot, &mut backing)
+            .unwrap();
+        let prepared = service
+            .prepare_application_image_loan(
+                ApplicationMemberRequest::new(
+                    &capabilities, inspect, &release[..release_length],
+                    "org.mrml.app.fixture", &verified,
+                ),
+                checked,
+                &mut output,
+            )
+            .unwrap();
+        drop(prepared);
+        assert_eq!(output, [0; 64]);
+
+        let mut installation = ApplicationImageInstallation::<StableBackend, 1, 3, 1, 2, 1>::empty();
+        assert!(matches!(
+            installation.with_image(|_, _| ()),
+            Err(ApplicationImageLoanError::MissingImport)
+        ));
+        let (_, _, stale_release, stale_length) = signed_runtime_candidate();
+        let checked = broker
+            .checked_opened_file(&authorities, opened, owner, &snapshot, &mut backing)
+            .unwrap();
+        let stale = service.prepare_application_image_loan(
+            ApplicationMemberRequest::new(
+                &capabilities, inspect, &stale_release[..stale_length],
+                "org.mrml.app.fixture", &verified,
+            ),
+            checked,
+            &mut output,
+        );
+        assert!(matches!(
+            stale.err(),
+            Some(ApplicationImageLoanError::Member(DeploymentError::StaleActiveGeneration))
+        ));
+        assert!(matches!(installation.with_image(|_, _| ()), Err(ApplicationImageLoanError::MissingImport)));
+
+        let checked = broker
+            .checked_opened_file(&authorities, opened, owner, &snapshot, &mut backing)
+            .unwrap();
+        let prepared = service
+            .prepare_application_image_loan(
+                ApplicationMemberRequest::new(
+                    &capabilities, inspect, &release[..release_length],
+                    "org.mrml.app.fixture", &verified,
+                ),
+                checked,
+                &mut output,
+            )
+            .unwrap();
+        let original = prepared.seal(&service, &capabilities).unwrap();
+        assert!(installation.import_once(original).is_ok());
+        installation.with_image(|bytes, version| {
+            assert_eq!(bytes, image);
+            assert_eq!(version.object(), file_object);
+            assert_eq!(version.generation(), 2);
+        }).unwrap();
+
+        let replacement_extent = ExtentRecord::data(file_object, 3, 0, 1, 10, digest(&block)).unwrap();
+        let replacement_extents = ExtentMap::<1>::build(
+            header(), file_object, 3, image.len() as u64, &[replacement_extent],
+        ).unwrap();
+        let replacement = FileState::new(file_object, 3, image.len() as u64, replacement_extents).unwrap();
+        let mut replacement_backing = StableBackend { bytes: block, read_generation: 3 };
+        assert!(broker
+            .checked_opened_file(&authorities, opened, owner, &replacement, &mut replacement_backing)
+            .is_err());
+        let mut second_backing = StableBackend { bytes: block, read_generation: 2 };
+        let second_checked = broker
+            .checked_opened_file(&authorities, opened, owner, &snapshot, &mut second_backing)
+            .unwrap();
+        let mut replacement_output = [0xff; 64];
+        let replacement_prepared = service
+            .prepare_application_image_loan(
+                ApplicationMemberRequest::new(
+                    &capabilities, inspect, &release[..release_length],
+                    "org.mrml.app.fixture", &verified,
+                ),
+                second_checked,
+                &mut replacement_output,
+            )
+            .unwrap();
+        let replacement_loan = replacement_prepared.seal(&service, &capabilities).unwrap();
+        let rejected = installation.import_once(replacement_loan).err().expect("one owner keeps its first version");
+        assert_eq!(rejected.version().generation(), 2);
+        drop(rejected);
+        installation.with_image(|bytes, version| {
+            assert_eq!(bytes, image);
+            assert_eq!(version.generation(), 2);
+        }).unwrap();
+        authorities.borrow_mut().revoke(opened, owner).unwrap();
+        assert!(matches!(installation.with_image(|_, _| ()), Err(ApplicationImageLoanError::File(_))));
+        drop(installation);
+        assert_eq!(output, [0; 64]);
+        assert_eq!(replacement_output, [0; 64]);
+    }
+
+    #[test]
     fn signed_runtime_identity_survives_activation_checkpoint_and_recovery() {
         let (mut capabilities, control, inspect) = authority();
         let root = ObjectId(0x4445_504c_4f59);
@@ -2739,6 +2973,7 @@ mod tests {
         let inspect = capabilities.insert(root, Rights::READ).unwrap();
         let mut checkpoint_backend = StableBackend {
             bytes: checkpoint_block,
+            read_generation: 2,
         };
         release_backend.fail = false;
         let mut recovered_output = [0xa5; TEST_RUNTIME_RELEASE_BYTES];
@@ -3103,6 +3338,7 @@ mod tests {
             .unwrap();
         let mut backend = StableBackend {
             bytes: [0; BLOCK_BYTES],
+            read_generation: 2,
         };
         let stable = prepare_stable_activation(
             &service,
@@ -3316,6 +3552,7 @@ mod tests {
             .unwrap();
         let mut backend = StableBackend {
             bytes: [0; BLOCK_BYTES],
+            read_generation: 2,
         };
         let prepared = prepare_stable_activation(
             &service,

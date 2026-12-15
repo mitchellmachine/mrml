@@ -62,6 +62,63 @@ type TestRead<'a, const A: usize> = ApplicationFileRead<
     3,
 >;
 
+#[test]
+fn checked_prelaunch_snapshot_keeps_original_read_owner_and_version() {
+    let (snapshot, mut backing) = state();
+    let exact = snapshot.object();
+    let volume = exact.volume();
+    let parent = StorageObjectId::new(volume, 1).unwrap();
+    let owner = StoragePrincipal::new(17).unwrap();
+    let mut table = StorageAuthorityTable::<2>::new();
+    let directory = table
+        .insert(
+            parent,
+            StorageObjectKind::Directory,
+            StorageRights::OPEN_CHILD,
+            owner,
+        )
+        .unwrap();
+    let mut broker = FilesystemOpenBroker::<1>::new();
+    let opened = broker
+        .open_child(
+            &mut table,
+            directory,
+            owner,
+            lookup(volume, parent, exact),
+            StorageRights::READ,
+        )
+        .unwrap();
+    let table = RefCell::new(table);
+    assert!(matches!(
+        broker.checked_opened_file(
+            &table,
+            opened,
+            StoragePrincipal::new(19).unwrap(),
+            &snapshot,
+            &mut backing,
+        ),
+        Err(ApplicationFileReadError::Denied)
+    ));
+    let mut checked = broker
+        .checked_opened_file(&table, opened, owner, &snapshot, &mut backing)
+        .unwrap();
+    let version = checked.version().unwrap();
+    assert_eq!(version.object(), exact);
+    assert_eq!(version.generation(), snapshot.generation());
+    assert_eq!(version.length(), snapshot.length());
+    let mut bytes = [0xff; 8];
+    checked.read_at(4092, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"AAAA\0\0\0\0");
+    table.borrow_mut().revoke(opened, owner).unwrap();
+    assert!(matches!(checked.version(), Err(ApplicationFileReadError::Denied)));
+    bytes.fill(0xff);
+    assert!(matches!(
+        checked.read_at(4092, &mut bytes),
+        Err(ApplicationFileReadError::Denied)
+    ));
+    assert_eq!(bytes, [0; 8]);
+}
+
 struct Source<'g, 'a, const A: usize> {
     file: &'g mut TestRead<'a, A>,
     caller: ApplicationMicrovmEndpoint,

@@ -379,7 +379,16 @@ fn supervised_child_lookup_open_and_withdrawal_use_the_dedicated_inbox() {
         (volume, root.generation, open, 1, input)
     );
     assert_eq!(accept(&reply), Err(MountRegistrationError::WrongReply));
-    *dir.borrow_mut() = DirectoryState::new(parent_object, 4, &[entry]).unwrap();
+    child::with_current_open(
+        || Ok((state.get().checked_open(&parent)?, writable)),
+        |opened, original, live| {
+            assert_eq!((opened.child(), original), (child, writable));
+            assert!(live());
+            *dir.borrow_mut() = DirectoryState::new(parent_object, 4, &[entry]).unwrap();
+            assert!(!live());
+        },
+    )
+    .unwrap();
     assert_eq!(
         state.get().checked_open(&parent),
         Err(MountRegistrationError::StaleDirectory)

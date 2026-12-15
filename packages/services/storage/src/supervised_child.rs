@@ -183,6 +183,18 @@ pub struct SupervisedFileOpen {
     provider_file: fs::OpaqueHandle,
 }
 
+/// A lookup observation is useful only while the same mounted provider and
+/// original child grant still answer. The callback is synchronous and creates
+/// neither a Storage READ grant nor a retained-file snapshot.
+pub(super) fn with_current_open<R>(
+    prepare: impl Fn() -> Result<(SupervisedFileOpen, StorageHandle), MountRegistrationError>,
+    operation: impl FnOnce(SupervisedFileOpen, StorageHandle, &dyn Fn() -> bool) -> R,
+) -> Result<R, MountRegistrationError> {
+    let (open, grant) = prepare()?;
+    let live = || prepare().is_ok_and(|current| current == (open, grant));
+    Ok(operation(open, grant, &live))
+}
+
 impl SupervisedFileOpen {
     pub fn child(&self) -> StorageObjectId {
         self.child
@@ -352,5 +364,27 @@ impl<
         let route = self.instance();
         route.check_route(self.association())?;
         route.state.get().checked_open(&route.parent)
+    }
+
+    /// Borrows the authenticated provider result with the original child
+    /// grant. The liveness check must be used at the future Storage owner
+    /// operation; copying these identities cannot authorize a file read.
+    /// The provider's opaque volume handle is not a `VolumeId`, so this does
+    /// not yet bind a retained Storage snapshot to that mounted volume.
+    pub fn with_child_open<R>(
+        &self,
+        operation: impl FnOnce(SupervisedFileOpen, StorageHandle, &dyn Fn() -> bool) -> R,
+    ) -> Result<R, MountRegistrationError> {
+        with_current_open(
+            || {
+                let open = self.child_open()?;
+                let route = self.instance();
+                let MountState::Child { selected, .. } = route.state.get() else {
+                    return Err(MountRegistrationError::ProviderUnavailable);
+                };
+                Ok((open, selected.grant))
+            },
+            operation,
+        )
     }
 }
