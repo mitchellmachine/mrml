@@ -1,6 +1,6 @@
 # Permission contracts
 
-[Design index](README.md) · **PLANNED**. These are acceptance rules for
+[Design index](README.md) ┬╖ **PLANNED**. These are acceptance rules for
 explicit compatibility profiles. They describe a subset. Deny any operation
 whose complete semantics cannot be decided.
 
@@ -200,3 +200,55 @@ and [file contexts](https://man7.org/linux/man-pages/man3/setfilecon.3.html).
   access. Bind a mutation's audit intent to the root and reconcile pending
   outcomes after recovery. If required recording fails, withhold success,
   report audit failure and keep denials denied.
+
+## Synthetic metadata lookup
+
+The [hosted profile inventory example](../../packages/services/storage/examples/gigafs_profile_inventory.rs)
+uses the in-memory namespace to look up a stable ID within a caller-selected
+view. `lookup_profile_metadata_in_view` checks the binding before calling the
+provider with the exact ID. The example provider queries a fixed caller-owned
+array. The view root has no binding within its own view.
+The caller distinguishes an unavailable binding from a visible binding with
+no record. A rename preserves the same record, and a same-name sibling
+outside the view contributes no result.
+
+The example returns recorded POSIX fields, opaque Windows-style ACL bytes
+and SELinux label bytes separately. Its terminal output uses fixed profile
+labels and never prints the trustee, security context, or native name.
+The published Storage model has no complete native ACL record or admitted
+profile-metadata read operation. These fabricated fields establish no
+translation, policy evaluation, or authorization. A real Storage owner
+would still need to bind a read to the authorized view and security revision
+before disclosing metadata.
+
+### Presence-only inventory
+
+`inventory_profile_presence_in_view` accepts a list of stable IDs and a caller
+buffer. It writes one row per request in request order, including repeats.
+Each row distinguishes an unavailable binding, a visible binding without a
+record, and a record with independent POSIX, Windows ACL, and SELinux
+presence flags. Empty fields carry no default or synthesized policy.
+ACL and label bytes stay with the typed provider.
+
+The input limit is `D * N` for a model with `D` directory slots and `N`
+entries per directory. Short output, oversized requests, and invalid views
+leave the buffer untouched. One bounded subtree walk establishes visibility
+before provider calls. The caller discards the output prefix if traversal
+fails. Provider calls then follow request order for visible IDs only.
+The example covers rename, repeated IDs, a same-name sibling outside the
+view, a missing record, short output, and a move out of view.
+
+### Platform adapter guidance
+
+A hosted adapter should supply an already-selected view and a provider scoped
+to that view's admitted identity domain and security revision. Refresh both
+when the namespace or provider observation changes. Windows adapters retain
+their own descriptor and SID semantics. Linux adapters retain UID/GID, mode,
+ACL and SELinux provenance separately. A recorded field carries neither an
+allow decision nor a mapping into another platform's policy.
+
+The hosted checks exercise fabricated records on Windows and Debian.
+Gigakernel and EFI still need an owner-provided admitted view and a defined
+record lifetime. Use only presence outcomes for a presentation summary and
+keep the provider's raw ACL and label bytes out of display. The inventory
+does not create grants or access authority.

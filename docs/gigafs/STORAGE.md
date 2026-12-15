@@ -1,6 +1,6 @@
 # Storage invariants and recovery
 
-[Design index](README.md) · **PLANNED**. Extend the existing native
+[Design index](README.md) ┬╖ **PLANNED**. Extend the existing native
 Storage service. Keep the [VFS and provider split](BOUNDARIES.md) even
 in a single-writer prototype. This is a logical contract. Encoding and
 profile admission remain open under [review](REVIEW.md).
@@ -164,7 +164,132 @@ A valid result remains available when the other copy has an unsupported version.
 The report leaves generation selection to the caller and conveys inspection
 results only. It grants no activation, mount, or write authority.
 
+Use `metadata_report()` to get the validated block size, block count, exact
+byte extent, both declared slot addresses, and both typed outcomes in one
+caller-owned value. It reads the two canonical record prefixes and requires
+no scratch buffer or allocation. It exposes neither directory names nor
+display labels. The hosted example starts its output with these diagnostic
+lines for the synthetic five-block image:
+
+```text
+block_size=4096 block_count=5 extent_bytes=20480
+primary block=1 error=Metadata(UnsupportedVersion)
+secondary block=4 generation=2
+```
+
+The output is an example presentation. Consumers can use the typed report
+directly. The report does not validate the rest of the image or select a
+generation.
+
 The [hosted in-memory example](../../packages/services/storage/examples/gigafs_in_memory.rs)
 builds a synthetic image and reads its final block. The view borrows memory
 without allocating or issuing I/O. Gigakernel and EFI require separate target
 and owner integration evidence.
+
+## Hosted file inspector
+
+Build the registered opt-in [`gigafs-inspect` tool](../../packages/services/storage/examples/mrml.toml)
+with the pinned hosted compiler. Its only direct project dependency is Storage.
+
+```sh
+mrml build org.mrml.tool.gigafs-inspect
+gigafs_inspect --help
+gigafs_inspect SYNTHETIC_IMAGE
+gigafs_inspect --memory SYNTHETIC_IMAGE
+```
+
+Run the resulting executable from the build output. Both modes share the
+same report code. The default seeks over the regular file. The memory mode
+loads the same bounded fixture and seeks over a memory cursor.
+
+Use an unchanged synthetic regular file. The input limit is 1 MiB inclusive.
+The inspector checks the open file's extent, reads the header and two
+superblock prefixes at bounded offsets, then rechecks the file length.
+A bad header, extent mismatch, or size refusal produces an error on stderr
+and no report. An unsupported superblock copy appears as an independent
+error in the report with the other copy's result intact. Successful output
+uses three LF-terminated lines in the order shown above. The command opens
+the input for reading and reports metadata without choosing a generation.
+
+### Caller-supplied random access
+
+`GigaFsImageReader` accepts a caller-owned `GigaFsReadAt` and an exact byte
+extent. Each request is bounded and makes one source call. The reader reports
+a short transfer separately from a source error or an invalid byte count.
+Full-block reads take a separate caller-owned scratch slice and publish to
+the output only after an exact transfer. Superblock inspection reads the
+canonical prefix and preserves the existing decoder and digest checks.
+
+The hosted inspector supplies a regular-file source. Its unchanged-input
+requirement remains in force because a length check cannot detect concurrent
+same-size edits. A future Gigakernel or EFI owner would supply a stable,
+admitted source, extent and scratch. This interface grants no device access
+and establishes no boot, recovery or runtime support.
+
+### Bounded byte ranges
+
+`read_range_exact` takes a byte offset, an output slice of at most one
+logical block, and separate scratch of at least that length. A range may
+cross a block boundary. Overflowing or out-of-extent ranges are refused
+before reading. An empty range at or within the extent performs no read.
+A short transfer or source error may alter scratch and leaves output intact.
+
+The opt-in [range check](../../packages/services/storage/examples/gigafs_range_check.rs)
+uses the same synthetic five-block image through memory and regular-file
+adapters. Build it with the hosted Storage archive in the same way as
+`gigafs_inspect`, then pass the synthetic image path. The example deliberately
+limits one source transfer and injects one source error in both adapters.
+
+### Inspect a root directory prefix
+
+`gigafs_inspect [--memory] --root-primary IMAGE` inspects the root directory
+prefix named by the primary slot. Use `--root-secondary` for the other slot.
+The call reads the header, the explicitly requested superblock and one root
+prefix. It checks that the decoded directory has the superblock's root ID and
+no parent. It does not visit entries, padding or allocation metadata.
+
+The portable `inspect_root_directory` method runs at most two reads after
+the header and reuses scratch large enough for either canonical record
+prefix. A short scratch slice is refused before any additional source call.
+A future Gigakernel or EFI adapter must supply an admitted stable extent,
+byte reads at the exact offsets and caller scratch. This evidence concerns
+diagnostic records only and supplies no activation or volume recovery decision.
+
+### Inspect immediate root entries
+
+`gigafs_inspect [--memory] --entries-primary IMAGE` decodes immediate root
+entries in stored order. Use `--entries-secondary` to choose the other slot.
+The hosted example limits output to eight entries and prints only ordinal,
+object ID and kind. The portable call uses a caller-controlled record capacity
+and one block of caller scratch. It refuses multiblock entry extents, overlap
+with the header, superblocks, root metadata or allocation metadata, and a
+declared entry count above the configured limit before reading the entries.
+
+The read path reuses the existing directory image decoder and its format and
+digest checks. It checks the decoded count against the root prefix and returns
+typed records only after decoding succeeds. The header plus the selected
+superblock, root prefix and one entries block are the only reads. It does not
+follow children, select a generation, or supply mount or recovery authority.
+
+### Run the joined diagnostic workflow
+
+Build `org.mrml.tool.gigafs-inspect` and run the resulting executable's
+`--help`. For the same unchanged synthetic image and explicit slot, compare:
+
+```sh
+gigafs_inspect --root-primary SYNTHETIC_IMAGE
+gigafs_inspect --entries-primary SYNTHETIC_IMAGE
+gigafs_inspect --memory --entries-primary SYNTHETIC_IMAGE
+```
+
+For immediate entries, the maximum source-read budget is four calls: a
+96-byte volume header, a 128-byte selected superblock prefix, a 128-byte
+root prefix, and one logical entries block. The hosted mode limits the
+entries result to eight records. Unsupported entry formats and count
+refusals return an error before printing a report. The report exposes
+ordinal, stable object ID and kind. It does not print raw names.
+
+The Windows and Debian developer checks compare the seek and memory reports
+using the same fabricated image. A read log verifies each offset and length,
+including that the count refusal issues no entries read. The memory mode's
+bounded fixture load is separate from the reader's four-call budget.

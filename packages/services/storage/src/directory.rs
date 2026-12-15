@@ -10,6 +10,8 @@ use crate::{
 
 mod gigafs_model;
 mod gigafs_nested;
+mod gigafs_profile;
+pub use gigafs_profile::{GigaFsPosixProfile, GigaFsProfileLookup, GigaFsProfileMetadata, GigaFsProfilePresence};
 #[cfg(test)]
 mod gigafs_lifecycle_tests;
 pub use gigafs_nested::{GigaFsChildSummary, GigaFsDepthCounts, GigaFsInventory, GigaFsLocatedInventory, GigaFsNestedModel};

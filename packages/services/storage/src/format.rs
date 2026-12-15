@@ -280,6 +280,18 @@ pub struct GigaFsSuperblockReport {
     pub secondary: Result<Superblock, GigaFsImageReadError>,
 }
 
+/// Diagnostic metadata from one exact, borrowed image.
+/// Contains no active generation, names, or access decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GigaFsImageMetadataReport {
+    pub block_size: u32,
+    pub block_count: u64,
+    pub extent_bytes: usize,
+    pub primary_block: u64,
+    pub secondary_block: u64,
+    pub superblocks: GigaFsSuperblockReport,
+}
+
 impl<'a> GigaFsImageView<'a> {
     /// Decode the existing header at byte zero and require its declared extent
     /// to match the supplied slice exactly.
@@ -333,6 +345,19 @@ impl<'a> GigaFsImageView<'a> {
         GigaFsSuperblockReport {
             primary: self.inspect_superblock(false),
             secondary: self.inspect_superblock(true),
+        }
+    }
+
+    /// Summarize geometry and inspect both declared copies independently.
+    /// The value owns its results and does not borrow the image or allocate.
+    pub fn metadata_report(&self) -> GigaFsImageMetadataReport {
+        GigaFsImageMetadataReport {
+            block_size: self.header.block_size(),
+            block_count: self.header.block_count(),
+            extent_bytes: self.image.len(),
+            primary_block: self.header.primary_superblock(),
+            secondary_block: self.header.secondary_superblock(),
+            superblocks: self.inspect_superblocks(),
         }
     }
 

@@ -24,6 +24,7 @@ mod filesystem_open;
 #[cfg(not(target_os = "uefi"))]
 mod filesystem_provider_launch;
 mod format;
+mod gigafs_image_reader;
 mod identity;
 mod kernel_transport;
 mod microvm_block_read;
@@ -116,6 +117,7 @@ pub use directory::{
     StorageObjectAllocator, prepare_initial_directory, prove_directory_move_ancestry,
     prove_directory_mutation_ancestry,
 };
+pub use directory::{GigaFsPosixProfile, GigaFsProfileLookup, GigaFsProfileMetadata, GigaFsProfilePresence};
 pub use extent::{
     EXTENT_IMAGE_HEADER_BYTES, EXTENT_RECORD_BYTES, ExtentError, ExtentImage, ExtentKind,
     ExtentLocation, ExtentMap, ExtentRecord, MAX_EXTENT_BLOCKS,
@@ -185,10 +187,11 @@ pub use filesystem_provider_launch::{
 };
 pub use format::{
     DIRECTORY_ENTRY_BYTES, DIRECTORY_METADATA_BYTES, DirectoryEntry, DirectoryMetadata,
-    FILE_METADATA_BYTES, FileMetadata, GigaFsImageReadError, GigaFsImageView,
+    FILE_METADATA_BYTES, FileMetadata, GigaFsImageMetadataReport, GigaFsImageReadError, GigaFsImageView,
     GigaFsSuperblockReport, MAX_METADATA_BLOCKS, MAX_STORAGE_NAME_BYTES, MetadataError,
     MetadataPointer, SUPERBLOCK_BYTES, StorageName, Superblock, VOLUME_HEADER_BYTES, VolumeHeader,
 };
+pub use gigafs_image_reader::{GigaFsImageReader, GigaFsReadAt, GigaFsReadAtError, GigaFsRootEntriesError};
 pub use identity::{StorageIdentityError, StorageObjectId, VolumeId};
 pub use kernel_transport::{BlockKernelTransport, BlockKernelTransportError};
 pub use microvm_block_read::{

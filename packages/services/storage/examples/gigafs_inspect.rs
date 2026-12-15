@@ -1,0 +1,295 @@
+//! Read-only diagnostics for an explicitly supplied synthetic GigaFS image.
+
+use std::{
+    env, ffi::OsStr, fs,
+    io::{self, Cursor, Read, Seek, SeekFrom, Write},
+    path::Path,
+    process::ExitCode,
+};
+use mrml_storage::{DIRECTORY_METADATA_BYTES, GigaFsImageReader, GigaFsReadAt, GigaFsReadAtError, GigaFsRootEntriesError, SUPERBLOCK_BYTES};
+
+const MAX_IMAGE_BYTES: u64 = 1024 * 1024;
+const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n";
+
+#[derive(Clone, Copy)]
+enum Inspection {
+    Superblocks,
+    Root(bool),
+    Entries(bool),
+}
+
+struct SeekSource<R>(R);
+
+impl<R: Read + Seek> GigaFsReadAt for SeekSource<R> {
+    type Error = io::Error;
+
+    fn read_at(&mut self, offset: u64, output: &mut [u8]) -> io::Result<usize> {
+        self.0.seek(SeekFrom::Start(offset))?;
+        self.0.read(output)
+    }
+}
+
+fn inspect(path: &Path, memory: bool, inspection: Inspection) -> Result<String, &'static str> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| "cannot inspect input file")?;
+    if !metadata.is_file() {
+        return Err("input must be a regular file");
+    }
+    if metadata.len() > MAX_IMAGE_BYTES {
+        return Err("input exceeds 1 MiB");
+    }
+    let mut file = fs::File::open(path).map_err(|_| "cannot open input file")?;
+    let opened = file.metadata().map_err(|_| "cannot inspect open file")?;
+    if !opened.is_file() {
+        return Err("input must be a regular file");
+    }
+    let extent = opened.len();
+    if extent > MAX_IMAGE_BYTES {
+        return Err("input exceeds 1 MiB");
+    }
+    let output = if memory {
+        let mut bytes = Vec::new();
+        (&mut file).take(extent + 1).read_to_end(&mut bytes)
+            .map_err(|_| "cannot read input into memory")?;
+        if bytes.len() as u64 != extent {
+            return Err("input extent changed during inspection");
+        }
+        report(&mut SeekSource(Cursor::new(bytes)), extent, inspection)?
+    } else {
+        report(&mut SeekSource(&mut file), extent, inspection)?
+    };
+    if file.metadata().map_err(|_| "cannot recheck input extent")?.len() != extent {
+        return Err("input extent changed during inspection");
+    }
+    Ok(output)
+}
+
+fn report(source: &mut impl GigaFsReadAt, extent: u64, inspection: Inspection) -> Result<String, &'static str> {
+    let mut reader = GigaFsImageReader::new(source, extent).map_err(|error| match error {
+        GigaFsReadAtError::Source(_) => "cannot read input header",
+        GigaFsReadAtError::ShortRead { .. } => "short input header read",
+        _ => "unsupported image header or invalid extent",
+    })?;
+    if let Inspection::Root(secondary) = inspection {
+        const SCRATCH: usize = if SUPERBLOCK_BYTES > DIRECTORY_METADATA_BYTES {
+            SUPERBLOCK_BYTES
+        } else {
+            DIRECTORY_METADATA_BYTES
+        };
+        let root = reader.inspect_root_directory(secondary, &mut [0; SCRATCH])
+            .map_err(|error| match error {
+                GigaFsReadAtError::Source(_) => "cannot read root metadata",
+                GigaFsReadAtError::ShortRead { .. } => "short root metadata read",
+                _ => "invalid root directory prefix",
+            })?;
+        let copy = if secondary { "secondary" } else { "primary" };
+        return Ok(format!(
+            "root copy={copy} object={} generation={} entries={}\n",
+            root.object().local(), root.generation(), root.entry_count()
+        ));
+    }
+    if let Inspection::Entries(secondary) = inspection {
+        // VolumeHeader limits a logical block to 64 KiB.
+        let mut scratch = vec![0; reader.header().block_size() as usize];
+        let entries = reader.inspect_root_entries::<8>(secondary, &mut scratch).map_err(|error| {
+            match error {
+                GigaFsRootEntriesError::UnsupportedExtent => "unsupported directory entries extent",
+                GigaFsRootEntriesError::EntryLimit => "root directory entry limit exceeded",
+                GigaFsRootEntriesError::Directory(mrml_storage::DirectoryImageError::UnsupportedVersion) =>
+                    "unsupported directory entries version",
+                GigaFsRootEntriesError::Read(GigaFsReadAtError::ShortRead { .. }) => "short directory inspection read",
+                GigaFsRootEntriesError::Read(GigaFsReadAtError::Source(_)) => "cannot read directory records",
+                _ => "invalid directory entries image",
+            }
+        })?;
+        let state = entries.state();
+        let copy = if secondary { "secondary" } else { "primary" };
+        let mut output = format!("root copy={copy} entries={}\n", state.len());
+        for index in 0..state.len() {
+            use std::fmt::Write as _;
+            let entry = state.entry(index).expect("decoded directory has one entry per slot");
+            writeln!(output, "entry={} object={} kind={:?}", index, entry.object().local(), entry.kind())
+                .expect("writing to a String cannot fail");
+        }
+        return Ok(output);
+    }
+    let header = reader.header();
+    let mut output = format!(
+        "block_size={} block_count={} extent_bytes={extent}\n",
+        header.block_size(), header.block_count(),
+    );
+    for (copy, block, secondary) in [
+        ("primary", header.primary_superblock(), false),
+        ("secondary", header.secondary_superblock(), true),
+    ] {
+        use std::fmt::Write as _;
+        match reader.inspect_superblock(secondary) {
+            Ok(record) => writeln!(output, "{copy} block={block} generation={}", record.generation()),
+            Err(GigaFsReadAtError::Image(error)) => writeln!(output, "{copy} block={block} error={error:?}"),
+            Err(GigaFsReadAtError::ShortRead { expected, actual }) =>
+                writeln!(output, "{copy} block={block} error=ShortRead expected={expected} actual={actual}"),
+            Err(GigaFsReadAtError::Source(_)) => writeln!(output, "{copy} block={block} error=SourceReadFailed"),
+            Err(GigaFsReadAtError::InvalidReadCount) => writeln!(output, "{copy} block={block} error=InvalidReadCount"),
+        }
+        .expect("writing to a String cannot fail");
+    }
+    Ok(output)
+}
+
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1).peekable();
+    let memory = args.next_if(|arg| arg == "--memory").is_some();
+    let inspection = args.next_if(|arg| {
+        ["--root-primary", "--root-secondary", "--entries-primary", "--entries-secondary"]
+            .iter().any(|mode| arg == *mode)
+    }).map_or(Inspection::Superblocks, |arg| {
+        if arg == "--root-primary" || arg == "--root-secondary" {
+            Inspection::Root(arg == "--root-secondary")
+        } else {
+            Inspection::Entries(arg == "--entries-secondary")
+        }
+    });
+    let result = match (args.next(), args.next()) {
+        (Some(arg), None)
+            if !memory && matches!(inspection, Inspection::Superblocks) && (arg == OsStr::new("--help") || arg == OsStr::new("-h")) =>
+        {
+            Ok(HELP.to_owned())
+        }
+        (Some(path), None) => inspect(Path::new(&path), memory, inspection),
+        _ => Err("expected one image path; see --help"),
+    };
+    match result {
+        Ok(output) => match io::stdout().lock().write_all(output.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        },
+        Err(error) => {
+            eprintln!("gigafs_inspect: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[test]
+fn bounded_read_at_distinguishes_short_transfer_from_source_failure() {
+    use mrml_storage::{GigaFsImageReadError, VOLUME_HEADER_BYTES, VolumeHeader, VolumeId};
+
+    const SIZE: usize = 4096;
+    struct Fixture {
+        header: [u8; VOLUME_HEADER_BYTES],
+        reads: usize,
+    }
+    impl GigaFsReadAt for Fixture {
+        type Error = u8;
+
+        fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, u8> {
+            self.reads += 1;
+            match offset {
+                0 => {
+                    output.copy_from_slice(&self.header);
+                    Ok(output.len())
+                }
+                4096 => {
+                    output[0] = 0xaa;
+                    Ok(1)
+                }
+                8192 => {
+                    output[0] = 0xbb;
+                    Err(7)
+                }
+                12288 => {
+                    output.fill(0xcc);
+                    Ok(output.len())
+                }
+                _ => panic!("unexpected source offset"),
+            }
+        }
+    }
+
+    let mut source = Fixture { header: [0; VOLUME_HEADER_BYTES], reads: 0 };
+    VolumeHeader::new(VolumeId::new([3; 16]).unwrap(), SIZE as u32, 4, 1, 3)
+        .unwrap()
+        .encode(&mut source.header);
+    let mut reader = GigaFsImageReader::new(&mut source, 4 * SIZE as u64).unwrap();
+    let mut scratch = [0; SIZE];
+    let mut output = [0x5a; SIZE];
+    assert_eq!(
+        reader.read_block_exact(4, &mut scratch, &mut output),
+        Err(GigaFsReadAtError::Image(GigaFsImageReadError::BlockOutOfRange))
+    );
+    assert_eq!(
+        reader.read_block_exact(1, &mut scratch[..SIZE - 1], &mut output),
+        Err(GigaFsReadAtError::Image(GigaFsImageReadError::WrongBufferLength))
+    );
+    assert_eq!(
+        reader.read_block_exact(1, &mut scratch, &mut output),
+        Err(GigaFsReadAtError::ShortRead { expected: SIZE, actual: 1 })
+    );
+    assert_eq!(output, [0x5a; SIZE]);
+    assert_eq!(
+        reader.read_block_exact(2, &mut scratch, &mut output),
+        Err(GigaFsReadAtError::Source(7))
+    );
+    assert_eq!(output, [0x5a; SIZE]);
+    reader.read_block_exact(3, &mut scratch, &mut output).unwrap();
+    assert_eq!(output, [0xcc; SIZE]);
+    assert_eq!(source.reads, 4);
+}
+
+#[cfg(test)]
+fn root_fixture() -> [u8; 5 * 4096] {
+    use mrml_storage::{DirectoryMetadata, MetadataPointer, StorageObjectId, Superblock, VolumeHeader, VolumeId, SUPERBLOCK_BYTES, VOLUME_HEADER_BYTES};
+
+    const BLOCK: usize = 4096;
+    let volume = VolumeId::new([42; 16]).unwrap();
+    let header = VolumeHeader::new(volume, BLOCK as u32, 5, 1, 4).unwrap();
+    let root = StorageObjectId::new(volume, 1).unwrap();
+    let metadata = MetadataPointer::new(2, 1).unwrap();
+    let entries = MetadataPointer::new(3, 1).unwrap();
+    let mut image = [0; 5 * BLOCK];
+
+    let mut header_bytes = [0; VOLUME_HEADER_BYTES];
+    header.encode(&mut header_bytes);
+    image[..VOLUME_HEADER_BYTES].copy_from_slice(&header_bytes);
+    for (slot, generation) in [(1, 3), (4, 2)] {
+        let mut bytes = [0; SUPERBLOCK_BYTES];
+        Superblock::new(header, generation, generation - 1, root, metadata, entries)
+            .unwrap().encode(&mut bytes);
+        image[slot * BLOCK..slot * BLOCK + SUPERBLOCK_BYTES].copy_from_slice(&bytes);
+    }
+    let mut bytes = [0; mrml_storage::DIRECTORY_METADATA_BYTES];
+    DirectoryMetadata::new(header, root, 2, None, 0, entries).unwrap().encode(&mut bytes);
+    image[2 * BLOCK..2 * BLOCK + bytes.len()].copy_from_slice(&bytes);
+    image
+}
+
+#[test]
+fn root_prefix_walk_checks_scratch_and_reads_only_explicit_slot_and_root() {
+    struct Counted<'a> {
+        source: SeekSource<Cursor<&'a [u8]>>,
+        calls: [(u64, usize); 3],
+        count: usize,
+    }
+    impl GigaFsReadAt for Counted<'_> {
+        type Error = io::Error;
+
+        fn read_at(&mut self, offset: u64, output: &mut [u8]) -> io::Result<usize> {
+            self.calls[self.count] = (offset, output.len());
+            self.count += 1;
+            self.source.read_at(offset, output)
+        }
+    }
+
+    let image = root_fixture();
+    let mut source = Counted { source: SeekSource(Cursor::new(image.as_slice())), calls: [(0, 0); 3], count: 0 };
+    let mut reader = GigaFsImageReader::new(&mut source, image.len() as u64).unwrap();
+    let mut short = [0x5a; 1];
+    assert!(matches!(reader.inspect_root_directory(true, &mut short),
+        Err(GigaFsReadAtError::Image(mrml_storage::GigaFsImageReadError::WrongBufferLength))));
+    assert_eq!(short, [0x5a]);
+    let root = reader.inspect_root_directory(true, &mut [0; DIRECTORY_METADATA_BYTES]).unwrap();
+    assert_eq!(root.object().local(), 1);
+    assert_eq!(root.parent(), None);
+    assert_eq!(root.entry_count(), 0);
+    assert_eq!(source.count, 3);
+    assert_eq!(source.calls, [(0, mrml_storage::VOLUME_HEADER_BYTES), (4 * 4096, SUPERBLOCK_BYTES), (2 * 4096, DIRECTORY_METADATA_BYTES)]);
+}

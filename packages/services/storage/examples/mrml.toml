@@ -1,0 +1,39 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.tool.gigafs-inspect"
+kind = "tool"
+name = "gigafs-inspect"
+profile = "host-tool"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "bin"
+name = "gigafs_inspect"
+
+[rust]
+crate_name = "gigafs_inspect_action"
+crate_type = "none"
+source = "-"
+
+[[dependency]]
+alias = "mrml_storage"
+compile_name = "mrml-storage"
+package = "org.mrml.service.storage"
+scope = "compile"
+
+[[binary]]
+crate_name = "gigafs_inspect"
+output = "gigafs_inspect"
+self_extern = false
+source = "packages/services/storage/examples/gigafs_inspect.rs"

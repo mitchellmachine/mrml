@@ -206,7 +206,7 @@ fn inspect_synthetic_image() {
     assert_eq!(view.inspect_superblock(true), Ok(record));
 }
 
-fn report_synthetic_superblocks() {
+fn report_synthetic_superblocks() -> mrml_storage::GigaFsImageMetadataReport {
     use mrml_storage::{
         GigaFsImageReadError, GigaFsImageView, MetadataError, MetadataPointer, SUPERBLOCK_BYTES,
         Superblock, VOLUME_HEADER_BYTES, VolumeHeader,
@@ -239,7 +239,12 @@ fn report_synthetic_superblocks() {
     // The existing decoder checks the record version before checking its digest.
     image[BLOCK + 8..BLOCK + 10].copy_from_slice(&u16::MAX.to_le_bytes());
     let view = GigaFsImageView::new(&image).unwrap();
-    let report = view.inspect_superblocks();
+    let metadata = view.metadata_report();
+    assert_eq!(metadata.block_size, BLOCK as u32);
+    assert_eq!(metadata.block_count, 5);
+    assert_eq!(metadata.extent_bytes, image.len());
+    assert_eq!((metadata.primary_block, metadata.secondary_block), (1, 4));
+    let report = metadata.superblocks;
     assert_eq!(
         report.primary,
         Err(GigaFsImageReadError::Metadata(MetadataError::UnsupportedVersion))
@@ -255,11 +260,25 @@ fn report_synthetic_superblocks() {
     view.read_block_exact(4, &mut output).unwrap();
     assert_eq!(&output[..SUPERBLOCK_BYTES], &secondary_bytes);
     assert!(output[SUPERBLOCK_BYTES..].iter().all(|&byte| byte == 0));
+    metadata
 }
 
 fn main() {
     inspect_synthetic_image();
-    report_synthetic_superblocks();
+    let report = report_synthetic_superblocks();
+    println!(
+        "block_size={} block_count={} extent_bytes={}",
+        report.block_size, report.block_count, report.extent_bytes
+    );
+    for (copy, block, result) in [
+        ("primary", report.primary_block, report.superblocks.primary),
+        ("secondary", report.secondary_block, report.superblocks.secondary),
+    ] {
+        match result {
+            Ok(record) => println!("{copy} block={block} generation={}", record.generation()),
+            Err(error) => println!("{copy} block={block} error={error:?}"),
+        }
+    }
     let volume = VolumeId::new([42; 16]).expect("a synthetic volume ID");
     let mut namespace = GigaFsNestedModel::<3, 2>::new(volume).expect("room for the root");
     let root = namespace.root();
