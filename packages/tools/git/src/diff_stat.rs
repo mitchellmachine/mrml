@@ -425,6 +425,25 @@ fn append_diff_status(output: &mut Text, status: &str, nul: bool) -> Result<(), 
     output.try_push(if nul { '\0' } else { '\t' }).map_err(|_| RepositoryError::FileTooLarge)
 }
 
+fn append_name_status(
+    output: &mut Text, entries: ComparedEntries<'_>, path: &str, nul: bool, quote_high: bool,
+) -> Result<(), RepositoryError> {
+    let status = match entries {
+        (None, Some(_)) => "A",
+        (Some(_), None) => "D",
+        (Some(old), Some(new)) if old.path != new.path => "R100",
+        (Some(_), Some(_)) => "M",
+        (None, None) => return Err(RepositoryError::UnsupportedLayout),
+    };
+    append_diff_status(output, status, nul)?;
+    if let Some(old) = entries.0
+        && status == "R100"
+    {
+        append_path_field(output, &old.path, if nul { '\0' } else { '\t' }, quote_high)?;
+    }
+    append_listed_path(output, path, nul, quote_high)
+}
+
 const ZERO_OBJECT_ID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn patch_too_large<T>(_: T) -> RepositoryError { RepositoryError::FileTooLarge }
@@ -862,6 +881,19 @@ impl Repository {
     }
     /// List changed regular-file paths for one exact root or single-parent commit.
     pub fn commit_changed_names_at(start: &str, revision: &str, nul: bool) -> Result<Text, RepositoryError> {
+        Self::commit_changed_files_at(start, revision, nul, false)
+    }
+
+    /// List changed regular-file statuses with bounded exact-content rename detection.
+    pub fn commit_changed_name_status_at(
+        start: &str, revision: &str, nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::commit_changed_files_at(start, revision, nul, true)
+    }
+
+    fn commit_changed_files_at(
+        start: &str, revision: &str, nul: bool, name_status: bool,
+    ) -> Result<Text, RepositoryError> {
         for name in [
             "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
             "GIT_SHALLOW_FILE", "GIT_CONFIG_SYSTEM", "GIT_DIFF_OPTS",
@@ -913,13 +945,22 @@ impl Repository {
         };
         let before = load_tree(parent_tree)?;
         let after = load_tree(Some(commit.tree))?;
-        let mut output = Text::new();
-        let mut remaining_rows = MAX_STAT_ROWS;
+        let mut changes = Vector::new();
         for (old, new) in ordered_entry_pairs(&before, &after) {
             if matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode) {
                 continue;
             }
-            remaining_rows = remaining_rows.checked_sub(1).ok_or(RepositoryError::FileTooLarge)?;
+            if changes.len() == MAX_STAT_ROWS {
+                return Err(RepositoryError::FileTooLarge);
+            }
+            changes.push((old, new));
+        }
+        if name_status && parent_tree.is_some() {
+            pair_exact_renames(&mut changes)?;
+        }
+        let mut output = Text::new();
+        for (old, new) in changes {
+            let Some(entry) = new.or(old) else { continue };
             if let Some(old) = old {
                 repo.read_diff_blob(old, &mut read_budget)?;
             }
@@ -928,8 +969,11 @@ impl Repository {
             {
                 repo.read_diff_blob(new, &mut read_budget)?;
             }
-            let entry = new.or(old).ok_or(RepositoryError::UnsupportedLayout)?;
-            append_listed_path(&mut output, &entry.path, nul, quote_high)?;
+            if name_status {
+                append_name_status(&mut output, (old, new), &entry.path, nul, quote_high)?;
+            } else {
+                append_listed_path(&mut output, &entry.path, nul, quote_high)?;
+            }
         }
         if common.read_required("config", 1 << 20)? != config || read_global()? != global {
             return Err(RepositoryError::CheckpointChanged);
@@ -1105,23 +1149,7 @@ impl Repository {
                         continue;
                     }
                     if let StagedMetadataReport::NameStatus { nul, .. } = report {
-                        if let Some((source, destination)) = rename {
-                            append_diff_status(&mut output, "R100", nul)?;
-                            append_bounded_path_field(
-                                &mut output, &source.path, Some(if nul { '\0' } else { '\t' }),
-                                quote_high, crate::diff::MAX_DIFF_OUTPUT,
-                            )?;
-                            append_listed_path(&mut output, &destination.path, nul, quote_high)?;
-                            continue;
-                        }
-                        let status = match (old, new) {
-                            (None, Some(_)) => "A",
-                            (Some(_), None) => "D",
-                            (Some(_), Some(_)) => "M",
-                            (None, None) => return Err(RepositoryError::UnsupportedLayout),
-                        };
-                        append_diff_status(&mut output, status, nul)?;
-                        append_listed_path(&mut output, path, nul, quote_high)?;
+                        append_name_status(&mut output, (old, new), path, nul, quote_high)?;
                     } else if let Some((old, new)) = rename {
                         let display = staged_rename_display(&old.path, &new.path, quote_high)?;
                         append_staged_rename_summary(&mut output, &display, old.mode, new.mode)?;

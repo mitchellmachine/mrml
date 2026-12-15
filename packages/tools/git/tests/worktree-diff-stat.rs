@@ -44,7 +44,7 @@ fn checked(result: Output) -> Vec<u8> {
     result.stdout
 }
 
-fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str, name_status: bool) {
     let scope = root.join(format);
     let primary = scope.join("a");
     let linked = scope.join("b");
@@ -72,11 +72,17 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     for path in ["nested/edit.txt", "old name.txt", "stay.txt"] {
         fs::write(primary.join(path), b"base\n").unwrap();
     }
+    if name_status {
+        fs::write(primary.join("b drop.txt"), b"delete only\n").unwrap();
+    }
     git(&["add", "--", "."]);
     let initial_tree = id(&["write-tree"]);
     let initial = id(&["-c", "commit.gpgSign=false", "commit-tree", &initial_tree, "-m", "Root"]);
     git(&["update-ref", "refs/heads/main", &initial]);
     git(&["mv", "--", "old name.txt", "z new.txt"]);
+    if name_status {
+        git(&["rm", "--", "b drop.txt"]);
+    }
     fs::write(primary.join("nested/edit.txt"), b"edited\n").unwrap();
     fs::write(primary.join("café.txt"), b"added\n").unwrap();
     git(&["add", "--", "nested/edit.txt", "café.txt"]);
@@ -102,13 +108,22 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     ];
     let snapshot = || files.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
     let before = snapshot();
-    let prefix = ["show", "--name-only", "--format=", "--no-renames"];
-    for (cwd, commit, nul, wanted) in [
-        (&primary, &initial, false, "nested/edit.txt\nold name.txt\nstay.txt\n"),
-        (&linked, &child, false, "\"caf\\303\\251.txt\"\nnested/edit.txt\nold name.txt\nz new.txt\n"),
-        (&linked, &child, true, "café.txt\0nested/edit.txt\0old name.txt\0z new.txt\0"),
-        (&linked, &unchanged, false, ""),
-    ] {
+    let (prefix, cases) = if name_status {
+        (["show", "--name-status", "--format=", "--find-renames=100%"], [
+            (&primary, &initial, false, "A\tb drop.txt\nA\tnested/edit.txt\nA\told name.txt\nA\tstay.txt\n"),
+            (&linked, &child, false, "D\tb drop.txt\nA\t\"caf\\303\\251.txt\"\nM\tnested/edit.txt\nR100\told name.txt\tz new.txt\n"),
+            (&linked, &child, true, "D\0b drop.txt\0A\0café.txt\0M\0nested/edit.txt\0R100\0old name.txt\0z new.txt\0"),
+            (&linked, &unchanged, false, ""),
+        ])
+    } else {
+        (["show", "--name-only", "--format=", "--no-renames"], [
+            (&primary, &initial, false, "nested/edit.txt\nold name.txt\nstay.txt\n"),
+            (&linked, &child, false, "\"caf\\303\\251.txt\"\nnested/edit.txt\nold name.txt\nz new.txt\n"),
+            (&linked, &child, true, "café.txt\0nested/edit.txt\0old name.txt\0z new.txt\0"),
+            (&linked, &unchanged, false, ""),
+        ])
+    };
+    for (cwd, commit, nul, wanted) in cases {
         let mut args = prefix.to_vec();
         if nul {
             args.push("-z");
@@ -121,10 +136,19 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
             assert_eq!(snapshot(), before, "{format}: show changed fixture state");
         }
     }
-    let refused = invoke(native, &linked, &["show", "--name-only", "--format=", "--no-renames", "HEAD"]);
+    let mut refused_args = prefix.to_vec();
+    refused_args.push("HEAD");
+    let refused = invoke(native, &linked, &refused_args);
     assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {refused:?}");
     assert_eq!(snapshot(), before, "{format}: refused show changed fixture state");
-    println!("{format}: four committed name-list comparisons and one exact-ID refusal passed");
+    if name_status {
+        let refused = invoke(native, &linked, &["show", "--name-status", "--format=", "--find-renames=90%", &child]);
+        assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {refused:?}");
+        assert_eq!(snapshot(), before, "{format}: refused threshold changed fixture state");
+        println!("{format}: four exact commit name-status comparisons and two refusals passed");
+    } else {
+        println!("{format}: four committed name-list comparisons and one exact-ID refusal passed");
+    }
 }
 
 fn staged_numstat_text_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
@@ -5237,12 +5261,14 @@ fn main() {
         }
         return;
     }
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--show-changed-names" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && (mode == "--show-changed-names" || mode == "--show-exact-name-status")
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            show_changed_names_fixture(stock, native, root, format);
+            show_changed_names_fixture(stock, native, root, format, mode == "--show-exact-name-status");
         }
         return;
     }

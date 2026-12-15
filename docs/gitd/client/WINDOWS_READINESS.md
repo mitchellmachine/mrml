@@ -428,6 +428,16 @@ or SHA-256 format. Merge commits, symbolic revisions, additional path
 selection, other pretty formats and rename detection are outside this
 profile.
 
+For status codes and exact-content renames, run
+`mrml-git show --name-status --format= --find-renames=100% FULL_COMMIT_ID`.
+The same checkout, commit and path bounds apply. The output reports additions,
+deletions, modifications and unambiguous exact renames. An `R100` record lists
+the original path and then the destination path. By default, fields are
+tab-separated and each record ends with a newline. Put `-z` before the full ID
+to separate and terminate fields with NUL and emit literal supported path bytes.
+This form requires the explicit 100% threshold. Merge commits, similarity-based
+thresholds, and ambiguous rename matches are unsupported.
+
 ## Exporting a local ref inventory
 
 The offline fetch fixture consumes the fixed inventory form

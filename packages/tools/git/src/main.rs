@@ -580,6 +580,7 @@ fn help() {
         "[-C PATH] diff-ref <revision> [path]...",
         "[-C PATH] show [revision]",
         "[-C PATH] show --name-only --format= --no-renames [-z] FULL_COMMIT_ID",
+        "[-C PATH] show --name-status --format= --find-renames=100% [-z] FULL_COMMIT_ID",
         "[-C PATH] history <path>",
         "[-C PATH] blame <path>",
         "[-C PATH] conflicts",
@@ -3120,16 +3121,27 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "show" if matches!(tail, [names, format, renames, ..]
-            if names == "--name-only" && format == "--format=" && renames == "--no-renames") =>
+            if format == "--format=" && (
+                (names == "--name-only" && renames == "--no-renames")
+                    || (names == "--name-status" && renames == "--find-renames=100%")
+            )) =>
         {
+            let name_status = tail[0] == "--name-status";
             let (commit, nul) = match &tail[3..] {
                 [commit] => (commit, false),
                 [flag, commit] if flag == "-z" => (commit, true),
+                _ if name_status => return Err(anyhow!(
+                    "expected show --name-status --format= --find-renames=100% [-z] FULL_COMMIT_ID"
+                )),
                 _ => return Err(anyhow!("expected show --name-only --format= --no-renames [-z] FULL_COMMIT_ID")),
             };
             check_worktree_query_environment()?;
-            let output = Repository::commit_changed_names_at(repository.unwrap_or("."), commit, nul)
-                .map_err(|error| anyhow!("commit name listing refused: {}", error))?;
+            let start = repository.unwrap_or(".");
+            let output = if name_status {
+                Repository::commit_changed_name_status_at(start, commit, nul)
+            } else {
+                Repository::commit_changed_names_at(start, commit, nul)
+            }.map_err(|error| anyhow!("commit name listing refused: {}", error))?;
             if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
                 return Err(anyhow!("incomplete commit name listing"));
             }
