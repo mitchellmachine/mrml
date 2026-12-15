@@ -108,7 +108,7 @@ fn record(out: &mut Text, x: char, y: char, path: &str, prefix: &str, nul: bool)
 
 enum StatusOutput {
     ShortBranch,
-    V1 { nul: bool },
+    V1 { branch: bool, nul: bool },
     V2 { branch: bool, nul: bool, renames: StatusRenames, no_ahead_behind: bool, show_stash: bool },
 }
 
@@ -398,7 +398,15 @@ impl Repository {
         untracked: Option<StatusUntracked>,
         nul: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V1 { nul })
+        Self::status_rows_at(start, untracked, StatusOutput::V1 { branch: false, nul })
+    }
+
+    pub fn release_porcelain_v1_branch_at(
+        start: &str,
+        untracked: Option<StatusUntracked>,
+        nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::status_rows_at(start, untracked, StatusOutput::V1 { branch: true, nul })
     }
 
     pub fn release_porcelain_v2_at(
@@ -603,8 +611,10 @@ impl Repository {
         let v2 = matches!(output, StatusOutput::V2 { .. });
         let exact_renames = matches!(output, StatusOutput::V2 { renames: StatusRenames::Exact, .. });
         let no_renames = matches!(output, StatusOutput::V2 { renames: StatusRenames::Disabled, .. });
-        let print_branch = short_branch || matches!(output, StatusOutput::V2 { branch: true, .. });
-        let nul = matches!(output, StatusOutput::V1 { nul: true } | StatusOutput::V2 { nul: true, .. });
+        let short_header = short_branch || matches!(output, StatusOutput::V1 { branch: true, .. });
+        let read_branch = short_header || v2;
+        let print_branch = short_header || matches!(output, StatusOutput::V2 { branch: true, .. });
+        let nul = matches!(output, StatusOutput::V1 { nul: true, .. } | StatusOutput::V2 { nul: true, .. });
         #[cfg(windows)]
         let mut status_directory_pins = Vector::new();
         let (repo, prefix) = if short_branch {
@@ -723,7 +733,7 @@ impl Repository {
         let conflict_profile = cfg!(target_os = "linux") && v2 && nul && !exact_renames && !show_stash;
         let read_merge = || short_status_file(repo.worktree_admin(), "MERGE_HEAD", 128);
         let merge_image = if conflict_profile { read_merge()? } else { None };
-        let branch = (short_branch || v2).then(|| repo.short_status_head(merge_image.is_some())).transpose()?;
+        let branch = read_branch.then(|| repo.short_status_head(merge_image.is_some())).transpose()?;
         let head = if let Some((_, id)) = &branch {
             *id
         } else {
@@ -735,7 +745,7 @@ impl Repository {
         };
         let index_path = join_path(repo.worktree_admin(), "index");
         let read_index = || {
-            if short_branch || v2 {
+            if read_branch {
                 short_status_file(repo.worktree_admin(), "index", MAX_INDEX_BYTES)
             } else {
                 Ok(Some(read_open_file_bounded(File::open_regular(&index_path)?, MAX_INDEX_BYTES)?))
@@ -825,8 +835,8 @@ impl Repository {
                 tracking = Some((reference, target));
             }
             out
-        } else if short_branch {
-            match &branch {
+        } else if short_header {
+            let mut header = match &branch {
                 Some((Some(name), id)) => match repo.short_tracking_ref(&config, name)? {
                     Some((upstream, reference)) => {
                         let local = id.ok_or(RepositoryError::UnsupportedLayout)?;
@@ -839,14 +849,16 @@ impl Repository {
                             Some((ahead, behind)) => mrml_runtime::mrml_format!(" [ahead {ahead}, behind {behind}]"),
                         };
                         tracking = Some((reference, target));
-                        mrml_runtime::mrml_format!("## {name}...{upstream}{suffix}\n")
+                        mrml_runtime::mrml_format!("## {name}...{upstream}{suffix}")
                     }
-                    None if id.is_none() => mrml_runtime::mrml_format!("## No commits yet on {name}\n"),
-                    None => mrml_runtime::mrml_format!("## {name}\n"),
+                    None if id.is_none() => mrml_runtime::mrml_format!("## No commits yet on {name}"),
+                    None => mrml_runtime::mrml_format!("## {name}"),
                 },
-                Some((None, _)) => Text::from("## HEAD (no branch)\n"),
-                None => Text::new(),
-            }
+                Some((None, _)) => Text::from("## HEAD (no branch)"),
+                None => return Err(RepositoryError::UnsupportedLayout),
+            };
+            header.push(if nul { '\0' } else { '\n' });
+            header
         } else {
             Text::new()
         };
@@ -967,7 +979,7 @@ impl Repository {
                 }
             }
         }
-        let head_changed = if short_branch || v2 {
+        let head_changed = if read_branch {
             Some(repo.short_status_head(merge_image.is_some())?) != branch
         } else {
             repo.head()? != head

@@ -583,7 +583,8 @@ fn help() {
         "[-C PATH] conflicts",
         "[-C PATH] branch [new-name]",
         #[cfg(windows)]
-        "[-C PATH] status --porcelain=v1 [-z] [--untracked-files=no|normal|all]",
+        "[-C PATH] status --porcelain=v1 [--branch] [-z] [--untracked-files=no|normal|all]",
+        "[-C PATH] status --short --branch -z [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 [--branch [--show-stash]] [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 -z [--no-renames|--find-renames=100%] [--branch] [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 --branch --no-ahead-behind [--find-renames=100%|--show-stash] [-z] [--untracked-files=no|normal|all]",
@@ -2247,7 +2248,8 @@ enum StatusUsage<'a> {
     UnsupportedOption(&'a str),
     InvalidUntrackedMode(&'a str),
     MissingPorcelain,
-    BranchRequiresV2,
+    BranchRequiresPorcelain,
+    ShortRequiresBranchNul,
     ExactRenamesRequireV2Nul,
     NoRenamesRequiresV2Nul,
     NoAheadBehindRequiresBranchV2,
@@ -2260,7 +2262,8 @@ impl core::fmt::Display for StatusUsage<'_> {
             Self::UnsupportedOption(option) => write!(f, "unsupported status option '{option}'"),
             Self::InvalidUntrackedMode(mode) => write!(f, "invalid untracked files mode '{mode}'"),
             Self::MissingPorcelain => f.write_str("status options require --porcelain or -z"),
-            Self::BranchRequiresV2 => f.write_str("--branch requires --porcelain=v2"),
+            Self::BranchRequiresPorcelain => f.write_str("--branch requires an explicit porcelain format or --short -z"),
+            Self::ShortRequiresBranchNul => f.write_str("short status options require --short --branch -z without --porcelain"),
             Self::ExactRenamesRequireV2Nul => f.write_str("--find-renames=100% requires --porcelain=v2 -z"),
             Self::NoRenamesRequiresV2Nul => f.write_str("--no-renames requires --porcelain=v2 -z"),
             Self::NoAheadBehindRequiresBranchV2 =>
@@ -2279,6 +2282,7 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
         return Ok(Some(InspectionStatus::Branch));
     }
     let (mut porcelain, mut nul, mut branch) = (None, false, None);
+    let mut short = false;
     let mut exact_renames = false;
     let mut no_renames = false;
     let mut no_ahead_behind = false;
@@ -2289,6 +2293,7 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
         match option {
             "--porcelain" | "--porcelain=v1" => porcelain = Some(false),
             "--porcelain=v2" => porcelain = Some(true),
+            "--short" | "-s" => short = true,
             "--find-renames=100%" => exact_renames = true,
             "--no-renames" => no_renames = true,
             "--no-ahead-behind" => no_ahead_behind = true,
@@ -2306,14 +2311,17 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
             }
         }
     }
+    if short && (porcelain.is_some() || branch != Some(true) || !nul) {
+        return Err(StatusUsage::ShortRequiresBranchNul);
+    }
     if porcelain.is_none() && !nul {
         return Err(StatusUsage::MissingPorcelain);
     }
     let untracked = untracked_mode.map(|mode| StatusUntracked::parse(mode)
         .ok_or(StatusUsage::InvalidUntrackedMode(mode))).transpose()?;
     let v2 = porcelain.unwrap_or(false);
-    if !v2 && branch.is_some() {
-        return Err(StatusUsage::BranchRequiresV2);
+    if !v2 && branch.is_some() && !(branch == Some(true) && (porcelain.is_some() || short)) {
+        return Err(StatusUsage::BranchRequiresPorcelain);
     }
     if exact_renames && (!v2 || (!nul && !no_ahead_behind)) {
         return Err(StatusUsage::ExactRenamesRequireV2Nul);
@@ -2605,7 +2613,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let start = repository.unwrap_or(".");
             let text = match mode {
                 InspectionStatus::Branch => Repository::short_branch_status_at(start),
-                InspectionStatus::Porcelain { untracked, nul, v2: false, .. } =>
+                InspectionStatus::Porcelain { untracked, nul, v2: false, branch: true, .. } =>
+                    Repository::release_porcelain_v1_branch_at(start, untracked, nul),
+                InspectionStatus::Porcelain { untracked, nul, v2: false, branch: false, .. } =>
                     Repository::release_porcelain_with_options(start, untracked, nul),
                 InspectionStatus::Porcelain { untracked, nul, exact_renames, show_stash, no_ahead_behind: true, .. } =>
                     Repository::release_porcelain_v2_without_ahead_behind_at(start, untracked, nul, exact_renames, show_stash),

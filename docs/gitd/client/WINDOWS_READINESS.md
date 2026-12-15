@@ -323,6 +323,14 @@ the whole checkout using its own HEAD and index. Displayed paths are relative
 to the invocation directory. On Windows, the client checks the spelling
 against the retained directory identity. It refuses ambiguous case matches.
 
+For checkout-relative paths and a branch header, use
+`status --porcelain=v1 --branch` with optional `-z`. In the NUL form,
+`status --short --branch -z` emits the same bytes, including a NUL after
+`##` and after each file record. Without `-z`, the short branch form
+keeps its invocation-relative paths. Both new forms use the existing
+ordinary status and upstream bounds. Additional short output modes and
+mixing `--short` with `--porcelain` are outside this profile.
+
 Use the same isolated configuration scope as the release status command.
 Set `GIT_CONFIG_NOSYSTEM=1`, `GIT_ATTR_NOSYSTEM=1`, and
 `GIT_CONFIG_GLOBAL=NUL` on Windows or `/dev/null` on Linux. Set
