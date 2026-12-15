@@ -185,7 +185,7 @@ struct ListingSelection<'a> {
 }
 
 const MAX_LISTING_SELECTORS: usize = 64;
-const MAX_LISTING_SELECTOR_BYTES: usize = 4096;
+pub(super) const MAX_LISTING_SELECTOR_BYTES: usize = 4096;
 
 fn listing_selectors(paths: &[Text]) -> Result<Vector<(&str, bool)>, RepositoryError> {
     if paths.len() > MAX_LISTING_SELECTORS || paths.iter().any(|path| path.len() > MAX_LISTING_SELECTOR_BYTES) {
@@ -548,7 +548,7 @@ impl StatDirectory {
     }
 }
 
-fn stat_path_selected(
+pub(super) fn stat_path_selected(
     path: &str,
     selected: &[Text],
     ignore_case: bool,
@@ -1145,7 +1145,7 @@ impl Repository {
         }
         Ok(output)
     }
-    fn stat_selection(&self, start: &str, paths: &[Text]) -> Result<Vector<Text>, RepositoryError> {
+    pub(super) fn stat_selection(&self, start: &str, paths: &[Text]) -> Result<Vector<Text>, RepositoryError> {
         let cwd = canonical_path(start)?;
         let prefix = if cwd == self.worktree {
             Text::new()

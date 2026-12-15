@@ -106,8 +106,9 @@ fn record(out: &mut Text, x: char, y: char, path: &str, prefix: &str, nul: bool)
     Ok(())
 }
 
-enum StatusOutput {
+enum StatusOutput<'a> {
     ShortBranch,
+    V1Literal { path: &'a Text, nul: bool },
     V1 { branch: bool, nul: bool },
     V2 { branch: bool, nul: bool, renames: StatusRenames, no_ahead_behind: bool, show_stash: bool },
 }
@@ -401,6 +402,13 @@ impl Repository {
         Self::status_rows_at(start, untracked, StatusOutput::V1 { branch: false, nul })
     }
 
+    pub fn release_status_literal_at(start: &str, path: &Text, nul: bool) -> Result<Text, RepositoryError> {
+        if path.len() > diff_stat::MAX_LISTING_SELECTOR_BYTES {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        Self::status_rows_at(start, Some(StatusUntracked::No), StatusOutput::V1Literal { path, nul })
+    }
+
     pub fn release_porcelain_v1_branch_at(
         start: &str,
         untracked: Option<StatusUntracked>,
@@ -540,6 +548,32 @@ impl Repository {
         Ok(count)
     }
 
+    fn check_local_tracking_label(&self, branch: &str) -> Result<(), RepositoryError> {
+        if !ordinary(branch) || branch.split('/').count() > MAX_DEPTH {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let first = branch.split('/').next().ok_or(RepositoryError::UnsupportedLayout)?;
+        if read_directory(self.worktree_admin())?.iter().any(|entry| same_query_ref(&entry.name, first))
+            || (self.linked_admin.is_some()
+                && read_directory(&self.git_dir)?.iter().any(|entry| same_query_ref(&entry.name, first)))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        // Stock Git may lengthen a label when another namespace resolves it.
+        // This profile only emits an unambiguous short label.
+        for candidate in [
+            mrml_runtime::mrml_format!("refs/{branch}"),
+            mrml_runtime::mrml_format!("refs/tags/{branch}"),
+            mrml_runtime::mrml_format!("refs/remotes/{branch}"),
+            mrml_runtime::mrml_format!("refs/remotes/{branch}/HEAD"),
+        ] {
+            if self.short_status_ref(&candidate)?.is_some() {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        Ok(())
+    }
+
     fn short_tracking_ref(&self, config: &str, branch: &str) -> Result<Option<(Text, Text)>, RepositoryError> {
         let section = mrml_runtime::mrml_format!("[branch \"{branch}\"]");
         let remote = tracking_value(config, &section, "remote")?;
@@ -549,11 +583,15 @@ impl Repository {
             (Some(remote), Some(merge)) => (remote, merge),
             _ => return Err(RepositoryError::UnsupportedLayout),
         };
+        let remote_branch = merge.strip_prefix("refs/heads/").ok_or(RepositoryError::UnsupportedLayout)?;
+        validate_reference(merge)?;
+        if remote == "." {
+            self.check_local_tracking_label(remote_branch)?;
+            return Ok(Some((remote_branch.into(), merge.into())));
+        }
         if !ordinary(remote) || remote.contains(['/', ' ']) {
             return Err(RepositoryError::UnsupportedLayout);
         }
-        let remote_branch = merge.strip_prefix("refs/heads/").ok_or(RepositoryError::UnsupportedLayout)?;
-        validate_reference(merge)?;
         let remote_section = mrml_runtime::mrml_format!("[remote \"{remote}\"]");
         let fetch = tracking_value(config, &remote_section, "fetch")?.ok_or(RepositoryError::UnsupportedLayout)?;
         let expected = mrml_runtime::mrml_format!("refs/heads/*:refs/remotes/{remote}/*");
@@ -605,7 +643,7 @@ impl Repository {
     fn status_rows_at(
         start: &str,
         untracked_override: Option<StatusUntracked>,
-        output: StatusOutput,
+        output: StatusOutput<'_>,
     ) -> Result<Text, RepositoryError> {
         let short_branch = matches!(output, StatusOutput::ShortBranch);
         let v2 = matches!(output, StatusOutput::V2 { .. });
@@ -614,7 +652,8 @@ impl Repository {
         let short_header = short_branch || matches!(output, StatusOutput::V1 { branch: true, .. });
         let read_branch = short_header || v2;
         let print_branch = short_header || matches!(output, StatusOutput::V2 { branch: true, .. });
-        let nul = matches!(output, StatusOutput::V1 { nul: true, .. } | StatusOutput::V2 { nul: true, .. });
+        let nul = matches!(output, StatusOutput::V1 { nul: true, .. }
+            | StatusOutput::V1Literal { nul: true, .. } | StatusOutput::V2 { nul: true, .. });
         #[cfg(windows)]
         let mut status_directory_pins = Vector::new();
         let (repo, prefix) = if short_branch {
@@ -649,6 +688,11 @@ impl Repository {
             (repo, prefix)
         } else {
             (Self::discover_layout(start, true)?, Text::new())
+        };
+        let literal = if let StatusOutput::V1Literal { path, .. } = output {
+            Some((repo.stat_selection(start, core::slice::from_ref(path))?, path.ends_with('/')))
+        } else {
+            None
         };
         let config = status_config(&repo.git_dir)?;
         let mut configured_untracked = None;
@@ -879,14 +923,30 @@ impl Repository {
                 (Some(a),Some(b)) if a.id != b.id || a.mode != b.mode => 'M',
                 _ => ' ',
             };
+            if let Some((selected, directory_only)) = &literal
+                && (!diff_stat::stat_path_selected(path, selected, ignore_case)?
+                    || (*directory_only && selected.first().is_some_and(|name| name.as_str() == path.as_str())))
+            {
+                continue;
+            }
             let mut y = ' ';
             let mut worktree_mode = 0;
             if let Some(entry) = i {
-                match repo.read_tracked_worktree_file(path, MAX_WORKTREE_FILE)? {
+                let working = repo.with_tracked_worktree_file(path, |file| {
+                    let Some(file) = file else { return Ok(None) };
+                    let mode = entry.mode;
+                    #[cfg(target_os = "linux")]
+                    let mode = if monitors_mode {
+                        if file.metadata()?.mode & 0o100 != 0 { 0o100755 } else { 0o100644 }
+                    } else {
+                        mode
+                    };
+                    Ok(Some((read_open_file_bounded(file, MAX_WORKTREE_FILE)?, mode)))
+                })?;
+                match working {
                     None => y = 'D',
-                    Some(bytes) => {
-                        worktree_mode = entry.mode;
-                        let mut bytes = bytes;
+                    Some((mut bytes, observed_mode)) => {
+                        worktree_mode = observed_mode;
                         // Git treats a differing nonzero cached worktree size as modified
                         // before comparing the cleaned blob.
                         if entry.size != 0 && bytes.len() != entry.size as usize { y = 'M'; }
@@ -903,13 +963,10 @@ impl Repository {
                             }
                             bytes.truncate(write);
                         }
-                        if ObjectId::blob_with_format(repo.object_format,&bytes) != entry.id { y = 'M'; }
-                        #[cfg(target_os="linux")]
-                        if monitors_mode {
-                            let file = DirectoryCapability::open_root(&repo.worktree)?.open_regular(path)?;
-                            let observed = if file.metadata()?.mode & 0o100 != 0 { 0o100755 } else { 0o100644 };
-                            if observed != entry.mode { y = 'M'; }
-                            worktree_mode = observed;
+                        if observed_mode != entry.mode
+                            || ObjectId::blob_with_format(repo.object_format, &bytes) != entry.id
+                        {
+                            y = 'M';
                         }
                     }
                 }
@@ -985,7 +1042,12 @@ impl Repository {
             repo.head()? != head
         };
         let upstream_changed = match tracking {
-            Some((reference, target)) => repo.short_status_ref(&reference)? != target,
+            Some((reference, target)) => {
+                if let Some(branch) = reference.strip_prefix("refs/heads/") {
+                    repo.check_local_tracking_label(branch)?;
+                }
+                repo.short_status_ref(&reference)? != target
+            }
             None => false,
         };
         if repo.read_tracked_worktree_file(".gitattributes",65536)? != attrs

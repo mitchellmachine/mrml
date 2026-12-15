@@ -584,6 +584,7 @@ fn help() {
         "[-C PATH] branch [new-name]",
         #[cfg(windows)]
         "[-C PATH] status --porcelain=v1 [--branch] [-z] [--untracked-files=no|normal|all]",
+        "[-C PATH] status --porcelain=v1 [-z] --untracked-files=no -- PATH",
         "[-C PATH] status --short --branch -z [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 [--branch [--show-stash]] [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 -z [--no-renames|--find-renames=100%] [--branch] [--untracked-files=no|normal|all]",
@@ -2230,8 +2231,9 @@ fn print_signing_status(repository: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-enum InspectionStatus {
+enum InspectionStatus<'a> {
     Branch,
+    Literal { path: &'a Text, nul: bool },
     Porcelain {
         untracked: Option<StatusUntracked>,
         nul: bool,
@@ -2247,6 +2249,7 @@ enum InspectionStatus {
 enum StatusUsage<'a> {
     UnsupportedOption(&'a str),
     InvalidUntrackedMode(&'a str),
+    UnsupportedLiteralProfile,
     MissingPorcelain,
     BranchRequiresPorcelain,
     ShortRequiresBranchNul,
@@ -2261,6 +2264,8 @@ impl core::fmt::Display for StatusUsage<'_> {
         match self {
             Self::UnsupportedOption(option) => write!(f, "unsupported status option '{option}'"),
             Self::InvalidUntrackedMode(mode) => write!(f, "invalid untracked files mode '{mode}'"),
+            Self::UnsupportedLiteralProfile =>
+                f.write_str("literal status requires --porcelain=v1 --untracked-files=no [-z] -- PATH"),
             Self::MissingPorcelain => f.write_str("status options require --porcelain or -z"),
             Self::BranchRequiresPorcelain => f.write_str("--branch requires an explicit porcelain format or --short -z"),
             Self::ShortRequiresBranchNul => f.write_str("short status options require --short --branch -z without --porcelain"),
@@ -2274,12 +2279,26 @@ impl core::fmt::Display for StatusUsage<'_> {
     }
 }
 
-fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionStatus>, StatusUsage<'_>> {
+fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionStatus<'_>>, StatusUsage<'_>> {
     if args.is_empty() {
         return Ok(None);
     }
     if matches!(args, [short, branch] if short == "--short" && branch == "--branch") {
         return Ok(Some(InspectionStatus::Branch));
+    }
+    if let Some(separator) = args.iter().position(|option| option == "--") {
+        let [path] = &args[separator + 1..] else {
+            return Err(StatusUsage::UnsupportedLiteralProfile);
+        };
+        let options = &args[..separator];
+        let nul = options.iter().any(|arg| arg == "-z");
+        if options.len() != 2 + usize::from(nul)
+            || !options.iter().any(|arg| arg == "--porcelain=v1" || arg == "--porcelain")
+            || !options.iter().any(|arg| arg == "--untracked-files=no" || arg == "-uno")
+        {
+            return Err(StatusUsage::UnsupportedLiteralProfile);
+        }
+        return Ok(Some(InspectionStatus::Literal { path, nul }));
     }
     let (mut porcelain, mut nul, mut branch) = (None, false, None);
     let mut short = false;
@@ -2607,12 +2626,20 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     }
                 }
             }
+            if matches!(mode, InspectionStatus::Literal { .. }) {
+                for key in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+                    if mrml_runtime::environment_variable(key).is_some() {
+                        return Err(anyhow!("unsupported Git pathspec override"));
+                    }
+                }
+            }
             for key in ["GIT_DIR","GIT_COMMON_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY","GIT_ALTERNATE_OBJECT_DIRECTORIES","GIT_CONFIG_COUNT","GIT_CONFIG_PARAMETERS","GIT_ATTR_SOURCE","GIT_CONFIG_SYSTEM","GIT_NAMESPACE","GIT_REPLACE_REF_BASE"] {
                 if mrml_runtime::environment_variable(key).is_some() { return Err(anyhow!("unsupported Git environment override")); }
             }
             let start = repository.unwrap_or(".");
             let text = match mode {
                 InspectionStatus::Branch => Repository::short_branch_status_at(start),
+                InspectionStatus::Literal { path, nul } => Repository::release_status_literal_at(start, path, nul),
                 InspectionStatus::Porcelain { untracked, nul, v2: false, branch: true, .. } =>
                     Repository::release_porcelain_v1_branch_at(start, untracked, nul),
                 InspectionStatus::Porcelain { untracked, nul, v2: false, branch: false, .. } =>
@@ -2632,7 +2659,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 }
                 anyhow!("status refused: {}", error)
             })?;
-            if matches!(mode, InspectionStatus::Porcelain { nul: true, .. }) {
+            if matches!(mode, InspectionStatus::Porcelain { nul: true, .. } | InspectionStatus::Literal { nul: true, .. }) {
                 if !mrml_runtime::write_stdout_bytes(text.as_bytes()) {
                     return Err(anyhow!("incomplete status output"));
                 }

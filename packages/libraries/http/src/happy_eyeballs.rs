@@ -1395,6 +1395,134 @@ mod tests {
     }
 
     #[test]
+    fn empty_preferred_family_reply_restores_higher_service_priority() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let mut reply = reply_from_answers(
+            &lookup,
+            &[
+                b"\0\x02\x06backup\x07example\0",
+                b"\0\x01\x07primary\x07example\0",
+            ],
+        );
+        reply.stamp_discovery_receipt(Duration::ZERO);
+        let mut plan = Plan::new(lookup.name().clone(), true, None).unwrap();
+        plan.https_answer(&origin, &lookup, &lookup, &reply, Duration::ZERO, |_| {
+            panic!("distinct service priorities need no shuffle")
+        })
+        .unwrap();
+
+        let backup_name = DnsName::parse("backup.example").unwrap();
+        let primary_name = DnsName::parse("primary.example").unwrap();
+        let backup = plan.targets.iter().position(|target| target.name == backup_name).unwrap();
+        let primary = plan.targets.iter().position(|target| target.name == primary_name).unwrap();
+        let ipv6: Ipv6Addr = "2001:db8::22".parse().unwrap();
+        let ipv4 = Ipv4Addr::new(192, 0, 2, 31);
+
+        let first = Duration::from_millis(1);
+        let question = DnsQuestion::at_name(backup_name, RecordType::Aaaa);
+        let mut reply = reply_from_answers(&question, &[&ipv6.octets()]);
+        reply.stamp_discovery_receipt(first);
+        plan.addresses(backup, question.record_type(), Ok(reply), first).unwrap();
+
+        let second = Duration::from_millis(2);
+        let question = DnsQuestion::at_name(primary_name.clone(), RecordType::A);
+        let mut reply = reply_from_answers(&question, &[&ipv4.octets()]);
+        reply.stamp_discovery_receipt(second);
+        plan.addresses(primary, question.record_type(), Ok(reply), second).unwrap();
+
+        let before_delay = Duration::from_millis(5);
+        let pending = plan.next(before_delay, |_| None, |_| true).unwrap();
+        assert_eq!(plan.services[pending.service].priority, 2);
+        assert_eq!(plan.services[pending.service].target, backup);
+        assert_eq!(pending.endpoint, SocketAddr::new(ipv6.into(), 443));
+
+        let question = DnsQuestion::at_name(primary_name, RecordType::Aaaa);
+        let mut reply = reply_from_answers(&question, &[]);
+        assert!(!reply.is_nxdomain());
+        assert_eq!(reply.records().count(), 0);
+        reply.stamp_discovery_receipt(before_delay);
+        plan.addresses(primary, question.record_type(), Ok(reply), before_delay)
+            .unwrap();
+
+        let selected = plan.next(before_delay, |_| None, |_| true).unwrap();
+        assert_eq!(plan.services[selected.service].priority, 1);
+        assert_eq!(plan.services[selected.service].target, primary);
+        assert_eq!(selected.endpoint, SocketAddr::new(ipv4.into(), 443));
+    }
+
+    #[test]
+    fn same_time_address_replies_preserve_first_family_in_either_order() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let v4 = Ipv4Addr::new(192, 0, 2, 20).octets();
+        let ipv6: Ipv6Addr = "2001:db8::20".parse().unwrap();
+        let v6 = ipv6.octets();
+        let a = DnsQuestion::at_name(lookup.name().clone(), RecordType::A);
+        let aaaa = DnsQuestion::at_name(lookup.name().clone(), RecordType::Aaaa);
+        let answer_a = (&a, &v4[..]);
+        let answer_aaaa = (&aaaa, &v6[..]);
+
+        for answers in [[answer_a, answer_aaaa], [answer_aaaa, answer_a]] {
+            let mut plan = Plan::new(lookup.name().clone(), true, None).unwrap();
+            let reply = reply_from_answers(&lookup, &[b"\0\x01\0"]);
+            plan.https_answer(&origin, &lookup, &lookup, &reply, Duration::ZERO, |_| {
+                panic!("one service needs no shuffle")
+            })
+            .unwrap();
+
+            let observed = Duration::from_millis(5);
+            for (question, record) in answers {
+                let mut reply = reply_from_answers(question, &[record]);
+                reply.stamp_discovery_receipt(observed);
+                plan.addresses(0, question.record_type(), Ok(reply), observed)
+                    .unwrap();
+            }
+
+            let selected = plan.next(observed, |_| None, |_| true).unwrap();
+            assert_eq!(plan.services[selected.service].priority, 1);
+            assert_eq!(selected.endpoint, SocketAddr::new(ipv6.into(), 443));
+        }
+    }
+
+    #[test]
+    fn service_keeps_resolver_order_across_equally_ranked_addresses() {
+        use crate::dns::reply_from_answers;
+
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let lookup = DnsQuestion::for_https_origin(&origin).unwrap();
+        let reply = reply_from_answers(&lookup, &[b"\0\x01\0"]);
+        let mut plan = Plan::new(lookup.name().clone(), true, None).unwrap();
+        plan.https_answer(&origin, &lookup, &lookup, &reply, Duration::ZERO, |_| {
+            panic!("one service needs no shuffle")
+        })
+        .unwrap();
+
+        let addresses = [9, 3, 7].map(|suffix| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, suffix));
+        let wire = addresses.map(|address| address.octets());
+        let question = DnsQuestion::at_name(lookup.name().clone(), RecordType::Aaaa);
+        let received = Duration::from_millis(5);
+        let mut reply = reply_from_answers(&question, &[&wire[0], &wire[1], &wire[2]]);
+        reply.stamp_discovery_receipt(received);
+        plan.addresses(0, question.record_type(), Ok(reply), received)
+            .unwrap();
+
+        for (index, address) in addresses.into_iter().enumerate() {
+            let now = received + ATTEMPT_DELAY * index as u32;
+            let selected = plan.next(now, |_| None, |_| true).unwrap();
+            assert_eq!(plan.services[selected.service].priority, 1);
+            assert_eq!(selected.endpoint, SocketAddr::new(address.into(), 443));
+            plan.examine(selected).unwrap();
+            plan.record_start(selected, 0);
+        }
+        assert!(plan.next(received + ATTEMPT_DELAY * 3, |_| None, |_| true).is_none());
+    }
+
+    #[test]
     fn equal_priority_shuffle_preserves_service_priority_and_group_membership() {
         let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
         plan.https = true;

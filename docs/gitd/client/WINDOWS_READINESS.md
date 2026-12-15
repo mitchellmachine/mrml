@@ -314,6 +314,28 @@ accepts `diff --staged -- PATH`. Pathspec magic, globs, and paths outside
 the worktree are refused. Pass `--path-detail` to the Rust fixture for the
 Windows path selection comparison.
 
+## Mode-only changes in status
+
+For ordinary tracked files, the staged column compares the index mode
+with the HEAD tree mode. With `core.filemode=false`, working-tree
+execute-bit changes are ignored and porcelain v2 uses the index mode
+for a present regular file. On Linux with mode monitoring enabled,
+status reads the owner execute bit and contents from the same admitted
+file handle. The result uses the mode reported by that filesystem.
+Windows status continues to refuse mode monitoring because the current
+reader cannot establish the working-file execute bit for that profile.
+
+## Literal tracked status selection
+
+Use `status --porcelain=v1 --untracked-files=no -- PATH` with optional
+`-z` to report one ordinary literal file or directory. The selector
+is relative to the invocation directory. The output still names paths
+relative to the checkout root. A directory selects only its descendants,
+and a trailing slash requires a directory match. A missing selection
+produces empty output. Globs, pathspec modifiers, upward traversal,
+multiple operands, untracked selection, and other status formats are
+outside this profile.
+
 ## Recovery status with a branch header
 
 Run `mrml-git status --short --branch` from the root or an ordinary nested
@@ -322,6 +344,11 @@ HEAD, or unborn branch above the ordinary short file status. The scan covers
 the whole checkout using its own HEAD and index. Displayed paths are relative
 to the invocation directory. On Windows, the client checks the spelling
 against the retained directory identity. It refuses ambiguous case matches.
+
+For a committed checkout, the HEAD tree must be available in the
+admitted object store. This includes the canonical empty tree. A
+checkout whose commit refers to an absent empty tree is refused before
+output. Stock Git can supply this tree implicitly.
 
 For checkout-relative paths and a branch header, use
 `status --porcelain=v1 --branch` with optional `-z`. In the NUL form,
@@ -336,6 +363,13 @@ Set `GIT_CONFIG_NOSYSTEM=1`, `GIT_ATTR_NOSYSTEM=1`, and
 `GIT_CONFIG_GLOBAL=NUL` on Windows or `/dev/null` on Linux. Set
 `XDG_CONFIG_HOME` to an existing private directory with an empty `git`
 subdirectory. These settings are scoped to the invocation.
+
+A checkout with a commit can also track an ordinary local branch through
+`branch.<name>.remote = .` and one exact `refs/heads/…` merge setting.
+Short and porcelain v1 branch headers report `[gone]` when that ref is
+absent. Porcelain v2 still names the upstream and omits `branch.ab`.
+For a present ref, the existing bounded ancestry check supplies the
+counts. Ambiguous short upstream labels are refused before output.
 
 For an ordinary configured upstream, the command reads the corresponding
 local remote-tracking ref. It supports equal, ahead, behind, diverged, and
