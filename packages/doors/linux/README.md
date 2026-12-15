@@ -451,16 +451,48 @@ nothing about availability for the next operation. The existing
 `--duplex` workload checks these observations before and after both
 closure orders and still takes wait status from its separate observer.
 
+## Check independent hosted startup snapshots
+
+Run the hosted console workload with `--startup-sessions`. It opens two
+caller-owned byte snapshots and reads them again in reverse order using
+the existing startup argument-table planner. The smaller table's exact
+capacity admits only that table. Each lookup checks the original argument,
+environment and directory bytes internally. The mode prints only counts
+and sizes.
+
+Startup snapshots and the terminal result have separate owners in this
+fixture. The terminal tests exercise two local console sessions and check
+that recording or refusing a result in one session does not change its
+peer. They do not use startup data to associate a result with a session.
+
+## Copy planned startup metadata locally
+
+Run the hosted console workload with `--startup-copy` to copy opaque
+metadata bytes between two disjoint layouts in one local window per
+session. It exercises populated and empty tables, short and overlapping
+destination refusal, exact-fit retry, and unchanged bytes outside the
+destination. The output contains only argument-prefix and auxiliary
+byte counts. It also checks that a zero-length window and a same-size
+layout with different slot counts leave both buffers intact. Alternating
+between two sessions with equal layout shapes copies each session's own
+record and preserves both windows outside the selected destination.
+The fixture never assigns guest addresses or places strings.
+
 ## Collect a terminal result without input text
 
 Run the standalone workload with `--terminal-summary`. The hosted
 frontend collects the read and write statuses only after the read side
-is closed and the write side is finished. It then calls the caller's
-wait observer once and accepts only a terminating observation. An open
-direction causes refusal before the observer is called. A continued or
-stopped wait value does not imply termination.
+is closed and the write side is finished. An open direction, even after
+EOF, causes refusal before the wait observer is called. Once both sides
+finish, an absent, continued or stopped wait leaves the result unset and
+allows a later observation. The session keeps the first terminating
+result and refuses further observations before calling another observer.
+An exit code and a signal with the same numeric value remain distinct.
 
 The result contains only the two direction statuses, the pending write
 count and the observed termination. The example prints those values
-without copying input or output bytes into the result. This local example
-does not establish any relationship to an installed process.
+without copying input or output bytes into the result. Add
+`--signal` to the `--terminal-summary` command to supply a modeled signal
+15 and report `wait signaled 15`. The default summary reports the separately
+modeled `wait exited 7`. This local example does not establish any
+relationship to an installed process.

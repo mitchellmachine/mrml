@@ -68,6 +68,22 @@ and backing separately. This contract returns only offsets. ELF loading,
 slot values, stack placement, syscall execution, and runtime qualification
 remain outside this checkpoint.
 
+## Own the hosted Linux startup values
+
+[HostedStartupRequest](linux/src/startup.rs) copies the ordered arguments,
+environment entries and absolute current-directory path supplied for one
+hosted session. It preserves raw Linux bytes, including non-UTF-8 bytes,
+empty arguments and values, and repeated environment names. Each environment
+entry has a nonempty name before its first '='. The fields exclude NUL.
+This fixture profile admits up to 32 combined argument and environment
+entries and 4,096 combined bytes including the path. Its empty argument
+list remains empty. These are hosted fixture limits.
+
+The request supplies its stored counts to the existing argument-table
+planner without writing slots or strings. The directory is stored as
+supplied, without lookup or normalization. The fixture uses no host
+startup state and creates no installed process or filesystem authority.
+
 ## Linux auxiliary-vector subset
 
 The [scalar auxiliary-vector description](linux/src/auxiliary.rs) accepts up
@@ -197,6 +213,16 @@ an empty environment. The auxiliary view includes the planned `AT_NULL`
 slot. The byte views leave content validation and ownership with the caller.
 An installed launcher still needs a complete ABI vector with verified
 address-bearing entries and owner-bound backing for the exact launch.
+
+### Copy hosted metadata bytes within one local window
+
+`StartupMetadataLayout::copy_within` copies a caller-populated extent into
+another planned extent in the same caller-owned slice. The two layouts
+must have equal argument and environment slot counts and equal auxiliary
+byte lengths. The method checks both full extents and rejects overlap
+before writing. A successful retry writes only the destination extent.
+The copy preserves opaque bytes without assigning pointers, placing
+strings, or constructing a guest stack.
 
 ## First headless Linux console profile
 

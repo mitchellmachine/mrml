@@ -1,4 +1,4 @@
-//! Run a hosted console transfer, position snapshot, and wait observation.
+//! Run hosted console, startup, and wait observations.
 
 #![forbid(unsafe_code)]
 
@@ -6,6 +6,7 @@ use core::num::NonZeroUsize;
 use mrml_doors_common::console_bytes::append;
 use mrml_doors_linux::{
     LinuxTermination, LinuxWaitStatus,
+    auxiliary::{AuxiliaryEntry, AuxiliaryVector},
     console::{
         ConsoleDrive, ConsoleSession, ConsoleWriteFinish, ConsoleWriteSnapshot, ConsoleWriteState,
     },
@@ -13,6 +14,9 @@ use mrml_doors_linux::{
     input::{
         ConsoleRead, ConsoleReadAvailability, ConsoleReadClose, ConsoleReadSession,
         ConsoleReadState, FiniteInput, InputPosition, SeekFrom,
+    },
+    startup::{
+        HostedStartupRequest, StartupArgumentTable, StartupMetadataCopyError, StartupMetadataLayout,
     },
 };
 
@@ -184,30 +188,65 @@ fn run_workload(
     Ok(())
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TerminalResult {
     read: ConsoleReadState,
     write: ConsoleWriteSnapshot,
     wait: LinuxTermination,
 }
 
-fn collect_terminal_result(
-    reader: &ConsoleReadSession<'_, '_>,
-    writer: &ConsoleSession<'_, '_>,
-    observe_wait: impl FnOnce() -> LinuxWaitStatus,
-) -> Result<TerminalResult, &'static str> {
-    let read = reader.status();
-    if read != ConsoleReadState::Closed {
-        return Err("terminal result requires a closed read side");
+#[derive(Debug, Eq, PartialEq)]
+enum TerminalObservationError {
+    AlreadyObserved,
+    ReadNotClosed,
+    WriteNotFinished,
+    MissingWait,
+    NonterminalWait,
+}
+
+impl TerminalObservationError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::AlreadyObserved => "terminal result was already observed",
+            Self::ReadNotClosed => "terminal result requires a closed read side",
+            Self::WriteNotFinished => "terminal result requires a finished write side",
+            Self::MissingWait => "terminal result requires a wait observation",
+            Self::NonterminalWait => "terminal result requires a terminating wait observation",
+        }
     }
-    let write = writer.status();
-    if write.state != ConsoleWriteState::Finished {
-        return Err("terminal result requires a finished write side");
+}
+
+#[derive(Default)]
+struct TerminalObservation {
+    result: Option<TerminalResult>,
+}
+
+impl TerminalObservation {
+    fn observe(
+        &mut self,
+        reader: &ConsoleReadSession<'_, '_>,
+        writer: &ConsoleSession<'_, '_>,
+        observe_wait: impl FnOnce() -> Option<LinuxWaitStatus>,
+    ) -> Result<TerminalResult, TerminalObservationError> {
+        if self.result.is_some() {
+            return Err(TerminalObservationError::AlreadyObserved);
+        }
+        let read = reader.status();
+        if read != ConsoleReadState::Closed {
+            return Err(TerminalObservationError::ReadNotClosed);
+        }
+        let write = writer.status();
+        if write.state != ConsoleWriteState::Finished {
+            return Err(TerminalObservationError::WriteNotFinished);
+        }
+        let status = observe_wait().ok_or(TerminalObservationError::MissingWait)?;
+        let LinuxWaitStatus::Terminated(wait) = status else {
+            return Err(TerminalObservationError::NonterminalWait);
+        };
+        let result = TerminalResult { read, write, wait };
+        self.result = Some(result);
+        Ok(result)
     }
-    let LinuxWaitStatus::Terminated(wait) = observe_wait() else {
-        return Err("terminal result requires a terminating wait observation");
-    };
-    Ok(TerminalResult { read, write, wait })
 }
 
 enum CloseOrder {
@@ -217,8 +256,9 @@ enum CloseOrder {
 
 fn run_duplex(
     order: CloseOrder,
-    observe_wait: impl FnOnce() -> LinuxWaitStatus,
+    observe_wait: impl FnOnce() -> Option<LinuxWaitStatus>,
 ) -> Result<TerminalResult, &'static str> {
+    let mut terminal = TerminalObservation::default();
     let mut read_input = FiniteInput::new_seekable(b"abc");
     let mut write_input = FiniteInput::new(b"XYZ");
     let mut scratch = [0; 3];
@@ -356,7 +396,9 @@ fn run_duplex(
         return Err("reopened duplex input did not read and close at its own EOF");
     }
 
-    collect_terminal_result(&reopened, &writer, observe_wait)
+    terminal
+        .observe(&reopened, &writer, observe_wait)
+        .map_err(TerminalObservationError::message)
 }
 
 #[cfg(not(test))]
@@ -365,7 +407,7 @@ fn print_duplex() -> Result<(), &'static str> {
         (CloseOrder::ReadFirst, "read-first", 7),
         (CloseOrder::WriteFirst, "write-first", 9),
     ] {
-        let result = run_duplex(order, || LinuxWaitStatus::from_raw(exit << 8).unwrap())?;
+        let result = run_duplex(order, || LinuxWaitStatus::from_raw(exit << 8))?;
         let LinuxTermination::Exited(code) = result.wait else {
             return Err("duplex lifecycle observer did not supply a normal exit");
         };
@@ -377,31 +419,303 @@ fn print_duplex() -> Result<(), &'static str> {
 }
 
 #[cfg(not(test))]
-fn print_terminal_summary() -> Result<(), &'static str> {
-    let result = run_duplex(CloseOrder::ReadFirst, || {
-        LinuxWaitStatus::from_raw(7 << 8).unwrap()
-    })?;
-    let LinuxTermination::Exited(code) = result.wait else {
-        return Err("terminal summary example expected a normal exit");
+fn print_terminal_summary(wait: Option<LinuxWaitStatus>) -> Result<(), &'static str> {
+    let result = run_duplex(CloseOrder::ReadFirst, || wait)?;
+    let (kind, value) = match result.wait {
+        LinuxTermination::Exited(code) => ("exited", code),
+        LinuxTermination::Signaled(signal) => ("signaled", signal.get()),
     };
     println!(
-        "Terminal result: read {:?}, write {:?}, pending {}, wait exited {code}",
+        "Terminal result: read {:?}, write {:?}, pending {}, wait {kind} {value}",
         result.read, result.write.state, result.write.pending_bytes
     );
     Ok(())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct StartupSummary {
+    arguments: usize,
+    environment: usize,
+    directory_bytes: usize,
+    table_bytes: usize,
+}
+
+fn read_startup_summary(
+    request: &HostedStartupRequest,
+    arguments: &[&[u8]],
+    environment: &[&[u8]],
+    directory: &[u8],
+    window: &[u8],
+) -> Result<StartupSummary, &'static str> {
+    if !request.arguments().eq(arguments.iter().copied())
+        || !request.environment().eq(environment.iter().copied())
+        || request.current_directory() != directory
+    {
+        return Err("startup snapshot did not preserve its original bytes");
+    }
+
+    let table = request
+        .argument_table(window, 0)
+        .ok_or("startup argument table did not fit")?;
+    let summary = StartupSummary {
+        arguments: table.argv().len() / StartupArgumentTable::WORD_BYTES,
+        environment: table.envp().len() / StartupArgumentTable::WORD_BYTES,
+        directory_bytes: request.current_directory().len(),
+        table_bytes: table.prefix().len(),
+    };
+    if summary.arguments != arguments.len() || summary.environment != environment.len() {
+        return Err("startup argument table disagreed with the snapshot counts");
+    }
+    Ok(summary)
+}
+
+fn run_startup_sessions() -> Result<[StartupSummary; 2], &'static str> {
+    let first_arguments: &[&[u8]] = &[b"fixture", b"\xff"];
+    let first_environment: &[&[u8]] = &[b"MODE=\x80"];
+    let first_directory = b"/one/\x81";
+    let second_arguments: &[&[u8]] = &[b"\xfd"];
+    let second_environment: &[&[u8]] = &[b"MODE=\xfe", b"EMPTY=", b"MODE=two"];
+    let second_directory = b"/work/two/\x82";
+
+    let first = HostedStartupRequest::new(first_arguments, first_environment, first_directory)
+        .map_err(|_| "first startup request was refused")?;
+    let second = HostedStartupRequest::new(second_arguments, second_environment, second_directory)
+        .map_err(|_| "second startup request was refused")?;
+    let window = [0x5a; 56];
+    let read_first = || {
+        read_startup_summary(
+            &first,
+            first_arguments,
+            first_environment,
+            first_directory,
+            &window,
+        )
+    };
+    let read_second = || {
+        read_startup_summary(
+            &second,
+            second_arguments,
+            second_environment,
+            second_directory,
+            &window,
+        )
+    };
+
+    let first_summary = read_first()?;
+    let second_summary = read_second()?;
+    let tight_window = &window[..first_summary.table_bytes];
+    if first.argument_table(tight_window, 0).is_none()
+        || second.argument_table(tight_window, 0).is_some()
+    {
+        return Err("startup table capacity did not follow each request's counts");
+    }
+    if read_second()? != second_summary || read_first()? != first_summary {
+        return Err("reordered startup reads did not preserve each summary");
+    }
+    Ok([first_summary, second_summary])
+}
+
+#[cfg(not(test))]
+fn print_startup_sessions() -> Result<(), &'static str> {
+    for (index, summary) in run_startup_sessions()?.iter().enumerate() {
+        println!(
+            "Startup {}: arguments {}, environment {}, directory bytes {}, table bytes {}",
+            index + 1,
+            summary.arguments,
+            summary.environment,
+            summary.directory_bytes,
+            summary.table_bytes,
+        );
+    }
+    Ok(())
+}
+
+fn check_startup_metadata_copy<const N: usize>(
+    window: &mut [u8; N],
+    request: &HostedStartupRequest,
+    auxiliary: &AuxiliaryVector<'_>,
+    marker: u8,
+) -> Result<(usize, usize), &'static str> {
+    let layout = |start| {
+        StartupMetadataLayout::in_slice(
+            window,
+            start,
+            request.arguments().len(),
+            request.environment().len(),
+            auxiliary,
+        )
+        .ok_or("hosted metadata fixture does not fit")
+    };
+    let source = layout(0)?;
+    let overlapping = layout(16)?;
+    let destination = layout(96)?;
+    let source_range = source.extent();
+    let target_range = destination.extent();
+
+    // Use opaque marker bytes, independent of the request's argument strings.
+    for (index, byte) in window[source_range].iter_mut().enumerate() {
+        *byte = marker.wrapping_add(index as u8);
+    }
+    let before = *window;
+    if source.copy_within(window, &overlapping) != Err(StartupMetadataCopyError::OverlappingExtents)
+        || *window != before
+    {
+        return Err("overlapping metadata copy was not refused without changes");
+    }
+    if source.copy_within(&mut window[..target_range.end - 1], &destination)
+        != Err(StartupMetadataCopyError::ShortWindow)
+        || *window != before
+    {
+        return Err("short metadata copy was not refused without changes");
+    }
+
+    source
+        .copy_within(&mut window[..target_range.end], &destination)
+        .map_err(|_| "metadata retry did not fit its exact local window")?;
+    let expected = source
+        .view(&before)
+        .ok_or("source metadata view was absent")?;
+    if destination.view(window) != Some(expected)
+        || window[..target_range.start] != before[..target_range.start]
+        || window[target_range.end..] != before[target_range.end..]
+    {
+        return Err("metadata copy did not preserve bytes and window bounds");
+    }
+    Ok((expected.0.len(), expected.1.len()))
+}
+
+fn check_startup_copy_session_switches() -> Result<(), &'static str> {
+    let requests = [
+        HostedStartupRequest::new(&[b"\xff"], &[b"MODE=\x80"], b"/one"),
+        HostedStartupRequest::new(&[b"\xfe"], &[b"MODE=\x81"], b"/two"),
+    ];
+    let auxiliary =
+        AuxiliaryVector::new(&[AuxiliaryEntry::Null]).ok_or("auxiliary fixture was invalid")?;
+    // These are different, opaque caller records with the same planned shape.
+    let records: [[u8; 56]; 2] = [
+        core::array::from_fn(|index| 0xff - index as u8),
+        core::array::from_fn(|index| 0x80 + index as u8),
+    ];
+    let mut windows = [[0x51; 128], [0x62; 128]];
+    let plan = |index: usize, start| {
+        let request = requests[index]
+            .as_ref()
+            .map_err(|_| "startup session request was invalid")?;
+        StartupMetadataLayout::in_slice(
+            &windows[index],
+            start,
+            request.arguments().len(),
+            request.environment().len(),
+            &auxiliary,
+        )
+        .ok_or("startup session layout did not fit")
+    };
+    let layouts = [(plan(0, 0)?, plan(0, 64)?), (plan(1, 0)?, plan(1, 64)?)];
+
+    for (index, (source, _)) in layouts.iter().enumerate() {
+        if source.extent().len() != records[index].len() {
+            return Err("startup session record had the wrong size");
+        }
+        windows[index][source.extent()].copy_from_slice(&records[index]);
+    }
+
+    let mismatched = StartupMetadataLayout::in_slice(&windows[0], 64, 2, 0, &auxiliary)
+        .ok_or("mismatched startup layout did not fit")?;
+    let before = windows;
+    let (first_source, first_destination) = layouts[0];
+    if first_source.copy_within(&mut windows[0], &mismatched)
+        != Err(StartupMetadataCopyError::LayoutMismatch)
+        || windows != before
+    {
+        return Err("different slot counts did not leave both session windows intact");
+    }
+    if StartupMetadataLayout::in_slice(&[], 0, 0, 0, &auxiliary).is_some()
+        || first_source.copy_within(&mut windows[0][..0], &first_destination)
+            != Err(StartupMetadataCopyError::ShortWindow)
+        || windows != before
+    {
+        return Err("empty window did not leave both session windows intact");
+    }
+
+    let mut expected = before;
+    for index in [0, 1, 0] {
+        let (source, destination) = layouts[index];
+        let target = destination.extent();
+        // Clear the selected destination so returning to it requires a real copy.
+        windows[index][target.clone()].fill(0);
+        source
+            .copy_within(&mut windows[index][..target.end], &destination)
+            .map_err(|_| "startup session copy did not fit its exact window")?;
+        expected[index][target].copy_from_slice(&records[index]);
+        if windows != expected {
+            return Err("startup session copy changed bytes outside its own destination");
+        }
+    }
+    Ok(())
+}
+
+fn run_startup_metadata_copy() -> Result<[(usize, usize); 2], &'static str> {
+    check_startup_copy_session_switches()?;
+    let first = HostedStartupRequest::new(&[b"\xff", b""], &[b"MODE=\x80"], b"/one")
+        .map_err(|_| "populated startup request was refused")?;
+    let empty = HostedStartupRequest::new(&[], &[], b"/two")
+        .map_err(|_| "empty startup request was refused")?;
+    let populated_aux = AuxiliaryVector::new(&[AuxiliaryEntry::PageSize4KiB, AuxiliaryEntry::Null])
+        .ok_or("populated auxiliary fixture was invalid")?;
+    let empty_aux = AuxiliaryVector::new(&[AuxiliaryEntry::Null])
+        .ok_or("empty auxiliary fixture was invalid")?;
+    let mut first_window = [0x53; 181];
+    let mut second_window = [0x64; 141];
+
+    let populated = check_startup_metadata_copy(&mut first_window, &first, &populated_aux, 0xff)?;
+    let retained = first_window;
+    let second = check_startup_metadata_copy(&mut second_window, &empty, &empty_aux, 0x80)?;
+    if first_window != retained {
+        return Err("peer metadata copy changed the first session's window");
+    }
+    Ok([populated, second])
+}
+
+#[cfg(not(test))]
+fn print_startup_metadata_copy() -> Result<(), &'static str> {
+    for (index, (arguments, auxiliary)) in run_startup_metadata_copy()?.iter().enumerate() {
+        println!(
+            "Startup metadata {}: argument bytes {}, auxiliary bytes {}",
+            index + 1,
+            arguments,
+            auxiliary
+        );
+    }
+    Ok(())
+}
+
 #[cfg(not(test))]
 fn main() -> Result<(), &'static str> {
+    const USAGE: &str = concat!(
+        "usage: hosted_console_workload ",
+        "[--duplex | --startup-sessions | --startup-copy | --terminal-summary [--signal]]"
+    );
+
     let mut args = std::env::args_os().skip(1);
     if let Some(mode) = args.next() {
         if mode == "--duplex" && args.next().is_none() {
             return print_duplex();
         }
-        if mode == "--terminal-summary" && args.next().is_none() {
-            return print_terminal_summary();
+        if mode == "--startup-sessions" && args.next().is_none() {
+            return print_startup_sessions();
         }
-        return Err("usage: hosted_console_workload [--duplex | --terminal-summary]");
+        if mode == "--startup-copy" && args.next().is_none() {
+            return print_startup_metadata_copy();
+        }
+        if mode == "--terminal-summary" {
+            let raw_wait = match args.next() {
+                None => 7 << 8,
+                Some(option) if option == "--signal" && args.next().is_none() => 15,
+                _ => return Err(USAGE),
+            };
+            return print_terminal_summary(LinuxWaitStatus::from_raw(raw_wait));
+        }
+        return Err(USAGE);
     }
 
     run_workload(|| LinuxWaitStatus::from_raw(0))
@@ -419,30 +733,52 @@ mod tests {
         let mut scratch = [0; 1];
         let mut reader = ConsoleReadSession::new(&mut input);
         let mut writer = ConsoleSession::new(&mut output, &mut scratch).unwrap();
+        let mut terminal = TerminalObservation::default();
         let calls = Cell::new(0);
         let observe_wait = || {
             calls.set(calls.get() + 1);
-            LinuxWaitStatus::from_raw(37 << 8).unwrap()
+            LinuxWaitStatus::from_raw(37 << 8)
         };
 
         assert_eq!(
-            collect_terminal_result(&reader, &writer, &observe_wait),
-            Err("terminal result requires a closed read side")
+            terminal.observe(&reader, &writer, &observe_wait),
+            Err(TerminalObservationError::ReadNotClosed)
+        );
+        assert_eq!(
+            reader.read_into(&mut [0], ConsoleReadAvailability::Ready(NonZeroUsize::MIN)),
+            ConsoleRead::Eof
+        );
+        assert_eq!(reader.status(), ConsoleReadState::EofObserved);
+        assert_eq!(
+            terminal.observe(&reader, &writer, &observe_wait),
+            Err(TerminalObservationError::ReadNotClosed)
         );
         assert_eq!(reader.close(), ConsoleReadClose::Closed);
         assert_eq!(
-            collect_terminal_result(&reader, &writer, &observe_wait),
-            Err("terminal result requires a finished write side")
+            terminal.observe(&reader, &writer, &observe_wait),
+            Err(TerminalObservationError::WriteNotFinished)
         );
-        assert_eq!(calls.get(), 0);
-
         assert_eq!(
             writer.drive(|_| panic!("no output at EOF")),
             Ok(ConsoleDrive::Eof)
         );
+        assert_eq!(
+            terminal.observe(&reader, &writer, &observe_wait),
+            Err(TerminalObservationError::WriteNotFinished)
+        );
+        assert_eq!(calls.get(), 0);
         assert_eq!(writer.finish_write(), ConsoleWriteFinish::Finished);
         assert_eq!(
-            collect_terminal_result(&reader, &writer, observe_wait),
+            terminal.observe(&reader, &writer, || None),
+            Err(TerminalObservationError::MissingWait)
+        );
+        assert_eq!(
+            terminal.observe(&reader, &writer, || Some(LinuxWaitStatus::Continued)),
+            Err(TerminalObservationError::NonterminalWait)
+        );
+        assert_eq!(terminal.result, None);
+        assert_eq!(
+            terminal.observe(&reader, &writer, observe_wait),
             Ok(TerminalResult {
                 read: ConsoleReadState::Closed,
                 write: ConsoleWriteSnapshot {
@@ -456,10 +792,149 @@ mod tests {
     }
 
     #[test]
+    fn terminal_result_keeps_the_observed_signal_distinct_from_an_exit_code() {
+        let signaled =
+            run_duplex(CloseOrder::WriteFirst, || LinuxWaitStatus::from_raw(15)).unwrap();
+        let exited = run_duplex(CloseOrder::WriteFirst, || {
+            LinuxWaitStatus::from_raw(15 << 8)
+        })
+        .unwrap();
+
+        assert_eq!(signaled.read, ConsoleReadState::Closed);
+        assert_eq!(signaled.write.state, ConsoleWriteState::Finished);
+        assert_eq!(signaled.write.pending_bytes, 0);
+        assert_eq!(signaled.read, exited.read);
+        assert_eq!(signaled.write, exited.write);
+        assert_eq!(exited.wait, LinuxTermination::Exited(15));
+        assert!(matches!(signaled.wait, LinuxTermination::Signaled(signal) if signal.get() == 15));
+    }
+
+    #[test]
+    fn second_observer_cannot_replace_either_terminal_outcome() {
+        let calls = Cell::new(0);
+        for (first, conflict) in [(15, 15 << 8), (15 << 8, 15)] {
+            let mut input = FiniteInput::new(b"");
+            let mut output = FiniteInput::new(b"");
+            let mut scratch = [0; 1];
+            let mut reader = ConsoleReadSession::new(&mut input);
+            let mut writer = ConsoleSession::new(&mut output, &mut scratch).unwrap();
+            assert_eq!(reader.close(), ConsoleReadClose::Closed);
+            assert_eq!(
+                writer.drive(|_| panic!("no output at EOF")),
+                Ok(ConsoleDrive::Eof)
+            );
+            assert_eq!(writer.finish_write(), ConsoleWriteFinish::Finished);
+
+            let mut terminal = TerminalObservation::default();
+            let recorded = terminal
+                .observe(&reader, &writer, || LinuxWaitStatus::from_raw(first))
+                .unwrap();
+            assert_eq!(terminal.result, Some(recorded));
+            assert_eq!(
+                terminal.observe(&reader, &writer, || {
+                    calls.set(calls.get() + 1);
+                    LinuxWaitStatus::from_raw(conflict)
+                }),
+                Err(TerminalObservationError::AlreadyObserved)
+            );
+            assert_eq!(terminal.result, Some(recorded));
+        }
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn startup_session_reads_reorder_without_exposing_shared_contents() {
+        assert_eq!(
+            run_startup_sessions().unwrap(),
+            [
+                StartupSummary {
+                    arguments: 2,
+                    environment: 1,
+                    directory_bytes: 6,
+                    table_bytes: 48,
+                },
+                StartupSummary {
+                    arguments: 1,
+                    environment: 3,
+                    directory_bytes: 11,
+                    table_bytes: 56,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_metadata_copies_round_trip_separate_local_windows() {
+        assert_eq!(run_startup_metadata_copy().unwrap(), [(48, 32), (24, 16)]);
+    }
+
+    #[test]
+    fn first_terminal_observations_stay_local_to_two_console_sessions() {
+        let mut first_input = FiniteInput::new(b"");
+        let mut first_output = FiniteInput::new(b"");
+        let mut first_buffer = [0; 1];
+        let mut first_reader = ConsoleReadSession::new(&mut first_input);
+        let mut first_writer = ConsoleSession::new(&mut first_output, &mut first_buffer).unwrap();
+        let mut first_terminal = TerminalObservation::default();
+
+        let mut peer_input = FiniteInput::new(b"");
+        let mut peer_output = FiniteInput::new(b"");
+        let mut peer_buffer = [0; 1];
+        let mut peer_reader = ConsoleReadSession::new(&mut peer_input);
+        let mut peer_writer = ConsoleSession::new(&mut peer_output, &mut peer_buffer).unwrap();
+        let mut peer_terminal = TerminalObservation::default();
+
+        assert_eq!(first_reader.close(), ConsoleReadClose::Closed);
+        drain_and_finish(
+            &mut first_writer,
+            &mut BufferedOutput {
+                storage: &mut [],
+                occupied: 0,
+            },
+        )
+        .unwrap();
+        let exited = || LinuxWaitStatus::from_raw(15 << 8);
+        let signaled = || LinuxWaitStatus::from_raw(15);
+        let first = first_terminal
+            .observe(&first_reader, &first_writer, exited)
+            .unwrap();
+        assert_eq!(first.wait, LinuxTermination::Exited(15));
+        assert_eq!(peer_terminal.result, None);
+        assert_eq!(
+            peer_terminal.observe(&peer_reader, &peer_writer, signaled),
+            Err(TerminalObservationError::ReadNotClosed)
+        );
+
+        assert_eq!(peer_reader.close(), ConsoleReadClose::Closed);
+        drain_and_finish(
+            &mut peer_writer,
+            &mut BufferedOutput {
+                storage: &mut [],
+                occupied: 0,
+            },
+        )
+        .unwrap();
+        let peer = peer_terminal
+            .observe(&peer_reader, &peer_writer, signaled)
+            .unwrap();
+        assert!(matches!(peer.wait, LinuxTermination::Signaled(signal) if signal.get() == 15));
+        assert_eq!(
+            first_terminal.observe(&first_reader, &first_writer, signaled),
+            Err(TerminalObservationError::AlreadyObserved)
+        );
+        assert_eq!(
+            peer_terminal.observe(&peer_reader, &peer_writer, exited),
+            Err(TerminalObservationError::AlreadyObserved)
+        );
+        assert_eq!(first_terminal.result, Some(first));
+        assert_eq!(peer_terminal.result, Some(peer));
+    }
+
+    #[test]
     fn closed_directions_do_not_turn_continued_wait_into_termination() {
         for order in [CloseOrder::ReadFirst, CloseOrder::WriteFirst] {
             assert_eq!(
-                run_duplex(order, || LinuxWaitStatus::Continued),
+                run_duplex(order, || Some(LinuxWaitStatus::Continued)),
                 Err("terminal result requires a terminating wait observation")
             );
         }
