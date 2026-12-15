@@ -231,3 +231,31 @@ Host-gated `decode_bounded` and `encode_http` and the
 reuse candidates. Native entropy decoding, bounded storage encoding,
 checksum enforcement, work metering and protected extent integration need
 their own evidence. See [offline gates](ACCEPTANCE.md).
+
+### Raw-frame target compilation
+
+On commit `6d619ca5ec0bea42a19128635fe0c67b439c28e0`, the pinned
+[Oracle 6 r2 compiler](../compiler/oracles/ORACLE-0006.md) compiled
+the allocation-free [Zstandard library](../../packages/libraries/zstd-core/src/lib.rs)
+and a separate decode-only consumer for each target below. Both consumers
+embedded the 17-byte, checksum-free stock libzstd 1.5.7 raw frame from
+`decodes_stock_libzstd_1_5_7_raw_frame` and supplied eight bytes of
+caller scratch. The builds used neither hosted runtime features nor
+host libzstd.
+
+| Compiler target | Compile-only result |
+| --- | --- |
+| `x86_64-unknown-none` | Target-matched Rust library archive and standalone ELF64 x86-64 relocatable consumer object. No installed Gigakernel image was produced. |
+| `x86_64-unknown-uefi` | Target-matched Rust library archive and x86-64 COFF consumer object. No EFI binary was linked. |
+
+Object inspection found the consumer entry and its reference to
+`decode_into`. This check established no final-image linkage, boot,
+execution, native Storage access, checksum verification, or compatibility
+with entropy-coded compressed blocks. The hosted raw-frame selector was
+outside this compile-only check.
+
+A later linkage check needs a reviewed entry point, target-matched library
+and linker inputs for the intended final image. Any Storage integration
+also needs an admitted owner to furnish bounded input and scratch with an
+explicit lifetime. The [namespace adapter boundary](NAMESPACE_MODEL.md)
+describes the separate ownership requirement.
