@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision fa6b66b64db40e75d17689d7d0e736e56d7e096b (committed 2026-12-15T07:22:14-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 25038b2bc793596418ae847a0efd94129e81934d (committed 2026-12-15T07:37:17-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,23 +28,23 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 233 | 219143 | 7974567 | 7974571 | 1594914–3987284 | 79.746–199.364 | Uncalibrated |
-| High | 656 | 514258 | 19519162 | 19519346 | 3903833–9759581 | 195.192–487.979 | Uncalibrated |
+| Critical | 233 | 219232 | 7978058 | 7978062 | 1595612–3989029 | 79.781–199.451 | Uncalibrated |
+| High | 656 | 514285 | 19520267 | 19520451 | 3904054–9760134 | 195.203–488.007 | Uncalibrated |
 | Medium | 216 | 109714 | 3914210 | 3914685 | 782842–1957105 | 39.142–97.855 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 204 | 59141 | 2418221 | 2418708 | 483645–1209111 | 24.182–60.456 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1315 | 903555 | 33867923 | 33869140 | 6773585–16933962 | 338.679–846.698 | Uncalibrated |
+| **Total** | 1315 | 903671 | 33872519 | 33873736 | 6774504–16936260 | 338.725–846.813 | Uncalibrated |
 
 ## Trust boundaries
 
 | Impact | Area | Rust files | Physical LOC | One-read tokens | Purchased credits | Pro 500 weekly pp | Impact rationale |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Critical | Boot trust and recovery | 30 | 32920 | 248068–620168 | 12.403–31.008 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
-| Critical | Hypervisor and platform execution | 37 | 36919 | 278037–695093 | 13.902–34.755 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
+| Critical | Hypervisor and platform execution | 37 | 37008 | 278736–696838 | 13.937–34.842 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 72 | 95168 | 674619–1686547 | 33.731–84.327 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 94 | 54136 | 394191–985477 | 19.710–49.274 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
-| High | Compiler and build integrity | 33 | 164900 | 1376479–3441198 | 68.824–172.060 | Uncalibrated | Generated code and build inputs shared by trusted software |
+| High | Compiler and build integrity | 33 | 164927 | 1376700–3441750 | 68.835–172.088 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 40149 | 284715–711786 | 14.236–35.589 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 186 | 120208 | 903447–2258617 | 45.172–112.931 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 123 | 49721 | 347725–869311 | 17.386–43.466 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
