@@ -154,6 +154,9 @@ impl<C: ScopedCircuitTransport> CircuitTransport for OwnerCircuit<'_, C> {
 impl ConsumerSlot<'_> {
     /// Claim the owner's exact circuit once. An absent proof is unavailable.
     /// The current owner scope authorizes the default DNS address-family policy.
+    /// After an idle owner retires, obtain a fresh proof before reopening.
+    /// A refused connection returns no stream to poll. Pending from
+    /// [OutboundStream::poll_open] applies after a successful claim.
     /// This path has no allocator or alternate transport. A refused claim
     /// keeps the original handle in issuer custody.
     pub fn connect_owner<'s, 'r, C: ScopedCircuitTransport>(

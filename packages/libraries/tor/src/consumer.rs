@@ -1039,6 +1039,94 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn idle_owner_retirement_requires_fresh_admission_before_reopening() {
+        let first = fixture_scope();
+        let request = stream_request(first).unwrap();
+        let slot = ConsumerSlot::new(request.destination, request.isolation);
+        let mut arranged = first;
+        arranged.binding.circuit = NonZeroU64::new(2).unwrap();
+        arranged.binding.operation.operation = arranged.binding.circuit;
+        let mut replacement = arranged;
+        replacement.binding.circuit = NonZeroU64::new(3).unwrap();
+        replacement.binding.operation.operation = replacement.binding.circuit;
+        replacement.binding.operation.provider_generation = NonZeroU64::new(2).unwrap();
+        replacement.route.control_object = NonZeroU64::new(20).unwrap();
+        replacement.route.reply_object = NonZeroU64::new(21).unwrap();
+        replacement.deadline += 1;
+
+        let current = Cell::new(Some(first.binding.operation.provider_generation));
+        let now = Cell::new(2);
+        let mailboxes = [Cell::new(None), Cell::new(None), Cell::new(None)];
+        let fences = [Cell::new(0), Cell::new(0), Cell::new(0)];
+        let drains = [Cell::new(0), Cell::new(0), Cell::new(0)];
+        let drain_error = Cell::new(false);
+        let owner_proof = |scope, index: usize| {
+            OwnerAdmission::fixture(
+                scope,
+                now.get(),
+                FixtureOwner {
+                    owner_scope: Some((scope, &current)),
+                    request: stream_request(scope).unwrap(),
+                    now: &now,
+                    connected: false,
+                    fenced: false,
+                    reply: Reply::Echo(&mailboxes[index]),
+                    fence_calls: &fences[index],
+                    drain_error: &drain_error,
+                    drain_calls: &drains[index],
+                },
+            )
+        };
+        fn exchange<C: CircuitTransport>(mut stream: OutboundStream<'_, C>, body: &[u8; 4]) {
+            assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+            assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+            assert_eq!(stream.poll_write(body), Ok(Poll::Ready(body.len())));
+            let mut reply = [0; 4];
+            assert_eq!(stream.poll_read(&mut reply), Ok(Poll::Ready(body.len())));
+            let mut retiring = stream.retire_with(reply);
+            assert_eq!(retiring.poll_complete(), Ok(Poll::Pending));
+            assert_eq!(retiring.poll_complete(), Ok(Poll::Ready(*body)));
+        }
+
+        let mut initial = owner_proof(first, 0);
+        exchange(
+            slot.connect_owner(first, Some(&mut initial)).unwrap(),
+            b"old!",
+        );
+        assert_eq!((fences[0].get(), drains[0].get()), (1, 2));
+
+        // The slot is idle. The owner retires with an unclaimed arrangement.
+        let mut retired = owner_proof(arranged, 1);
+        current.set(None);
+        assert!(matches!(
+            slot.connect_owner::<FixtureOwner<'_>>(arranged, None),
+            Err(Error::Unavailable)
+        ));
+        assert!(matches!(
+            slot.connect_owner(arranged, Some(&mut retired)),
+            Err(Error::Unauthorized)
+        ));
+
+        current.set(Some(replacement.binding.operation.provider_generation));
+        let mut fresh = owner_proof(replacement, 2);
+        let mut old_route = replacement;
+        old_route.route = arranged.route;
+        assert!(matches!(
+            slot.connect_owner(old_route, Some(&mut fresh)),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            slot.connect_owner(arranged, Some(&mut retired)),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!((fences[1].get(), drains[1].get()), (0, 0));
+
+        let stream = slot.connect_owner(replacement, Some(&mut fresh)).unwrap();
+        exchange(stream, b"new!");
+        assert_eq!((fences[2].get(), drains[2].get()), (1, 2));
+    }
+
+    #[test]
     fn owner_proof_refuses_revocation_and_expiry_without_reactivation() {
         let scope = fixture_scope();
         for (active, original_time, same_circuit, error) in [
