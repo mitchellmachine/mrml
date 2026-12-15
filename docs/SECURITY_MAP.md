@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 62c072c4b157d0f450d48264b5fe1c4743ca8fd6 (committed 2026-12-15T02:52:50-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision dc6eb45fac5fc2873df763815ff2bdfb1d15de12 (committed 2026-12-15T03:02:49-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -32,9 +32,9 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | 654 | 513412 | 19482556 | 19482740 | 3896512–9741278 | 194.826–487.064 | Uncalibrated |
 | Medium | 213 | 109527 | 3908692 | 3909167 | 781739–1954346 | 39.087–97.717 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 200 | 58281 | 2376470 | 2376946 | 475294–1188235 | 23.765–59.412 | Uncalibrated |
+| Very Low | 200 | 58321 | 2377853 | 2378329 | 475571–1188927 | 23.779–59.446 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1306 | 901575 | 33780423 | 33781629 | 6756085–16890212 | 337.804–844.511 | Uncalibrated |
+| **Total** | 1306 | 901615 | 33781806 | 33783012 | 6756362–16890903 | 337.818–844.545 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 82 | 68615 | 496835–1242087 | 24.842–62.104 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 197 | 57304 | 468203–1170508 | 23.410–58.525 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 197 | 57344 | 468480–1171199 | 23.424–58.560 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
