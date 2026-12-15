@@ -4062,6 +4062,79 @@ fn exact_object_fixture(
     println!("{format}: 10 full-ID blob/tag comparisons; 14 refusals; metadata unchanged");
 }
 
+fn ordered_directory_pair_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("primary checkout");
+    let linked = scope.join("linked checkout");
+    fs::create_dir_all(&primary).unwrap();
+    let git = |args: &[&str]| {
+        checked(command(stock, &primary, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    let object_format = format!("--object-format={format}");
+    git(&["init", "-q", "-b", "main", &object_format]);
+    fs::write(primary.join("tracked"), b"fixture\n").unwrap();
+    git(&["add", "--", "tracked"]);
+    git(&["commit", "-qm", "Fixture"]);
+    git(&["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    let primary_nested = primary.join("nested space");
+    let linked_nested = linked.join("nested space");
+    for path in [&primary_nested, &linked_nested] {
+        fs::create_dir(path).unwrap();
+    }
+
+    let both = "--git-common-dir";
+    let private = "--git-dir";
+    let always_absolute = "--absolute-git-dir";
+    let relative = "--path-format=relative";
+    let absolute = "--path-format=absolute";
+    let cases = [
+        &[relative, both, absolute, private][..],
+        &[absolute, both, relative, private][..],
+        &[relative, both, always_absolute][..],
+        &[relative, always_absolute, both][..],
+        &[both, relative, private][..],
+        &[absolute, both, private][..],
+    ];
+    let before = ref_inventory_snapshot(&scope);
+    for cwd in [&primary, &primary_nested, &linked, &linked_nested] {
+        for selectors in cases {
+            let mut args = vec!["-C", cwd.to_str().unwrap(), "rev-parse"];
+            args.extend_from_slice(selectors);
+            let expected = run(stock, &primary, &scope, &args);
+            let actual = run(native, &primary, &scope, &args);
+            assert_eq!(expected.status.code(), Some(0), "{format} {args:?}: {expected:?}");
+            assert_eq!(actual.status.code(), Some(0), "{format} {args:?}: {actual:?}");
+            assert!(expected.stderr.is_empty() && actual.stderr.is_empty(), "{format} {args:?}");
+            assert_eq!(actual.stdout, expected.stdout, "{format} {args:?}");
+            assert_eq!(actual.stdout.iter().filter(|&&b| b == b'\n').count(), 2, "{format} {args:?}");
+        }
+    }
+
+    for selectors in [
+        &[both, private][..],
+        &[relative, both, both][..],
+        &["--path-format=short", both, private][..],
+        &[relative, both, private, always_absolute][..],
+        &[relative, both, private, absolute][..],
+        &[relative, both, "--git-path", "HEAD"][..],
+        &[relative, both, "--verify", "HEAD"][..],
+        &[relative, both, "--", private][..],
+    ] {
+        let mut args = vec!["rev-parse"];
+        args.extend_from_slice(selectors);
+        let result = run(native, &primary, &scope, &args);
+        assert!(!result.status.success(), "{format} {args:?}: {result:?}");
+        assert!(result.stdout.is_empty(), "{format} {args:?}: {result:?}");
+    }
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 24 ordered Git-directory stock comparisons; 8 empty-output refusals; metadata unchanged");
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [stock, native, root, mode] = args.as_slice()
@@ -4232,6 +4305,16 @@ fn main() {
                 WorktreeLocationScope::All
             };
             worktree_location_fixture(stock, native, root, format, test_scope);
+        }
+        return;
+    }
+
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--rev-parse-directory-pair" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            ordered_directory_pair_fixture(stock, native, root, format);
         }
         return;
     }

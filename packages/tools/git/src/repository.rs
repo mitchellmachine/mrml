@@ -908,8 +908,29 @@ impl Repository {
         relative: Option<bool>,
     ) -> Result<Text, RepositoryError> {
         let (repo, directory) = Self::inspect_worktree_at(start, true)?;
-        let target = if common { repo.git_dir.as_str() } else { repo.worktree_admin() };
-        let use_relative = relative.unwrap_or(repo.linked_admin.is_none() && (common || directory == repo.worktree));
+        repo.git_directory_path(&directory, common, relative)
+    }
+
+    /// Formats one common and one private directory from the same admitted worktree.
+    pub fn git_directory_pair_at(
+        start: &str,
+        common_first: bool,
+        relative: [Option<bool>; 2],
+    ) -> Result<[Text; 2], RepositoryError> {
+        let (repo, directory) = Self::inspect_worktree_at(start, true)?;
+        let first = repo.git_directory_path(&directory, common_first, relative[0])?;
+        let second = repo.git_directory_path(&directory, !common_first, relative[1])?;
+        Ok([first, second])
+    }
+
+    fn git_directory_path(
+        &self,
+        directory: &str,
+        common: bool,
+        relative: Option<bool>,
+    ) -> Result<Text, RepositoryError> {
+        let target = if common { self.git_dir.as_str() } else { self.worktree_admin() };
+        let use_relative = relative.unwrap_or(self.linked_admin.is_none() && (common || directory == self.worktree.as_str()));
         Self::format_git_metadata_directory(directory, target, use_relative)
     }
 
@@ -932,14 +953,14 @@ impl Repository {
 
         let target = if common { repo.git_dir.as_str() } else { repo.worktree_admin() };
         let use_relative = relative.unwrap_or(repo.linked_admin.is_none());
-        let mut path = Self::format_git_metadata_directory(directory, target, use_relative)?;
+        let mut path = Self::format_git_metadata_directory(&directory, target, use_relative)?;
         path.push('/');
         path.push_str(selector);
         Ok(path)
     }
 
     fn format_git_metadata_directory(
-        directory: Text,
+        directory: &str,
         target: &str,
         use_relative: bool,
     ) -> Result<Text, RepositoryError> {

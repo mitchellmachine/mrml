@@ -622,6 +622,8 @@ fn help() {
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-dir",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|logs/HEAD|ORIG_HEAD|config|objects|refs|packed-refs>",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-common-dir",
+        "[-C PATH] rev-parse [--path-format=absolute|relative] PATH-QUERY [--path-format=absolute|relative] PATH-QUERY",
+        "  PATH-QUERY pair: one common and one private directory query, with at least one format",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse --is-inside-work-tree --show-prefix (either order)",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --show-toplevel",
@@ -2513,9 +2515,59 @@ fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput, selected: &[T
     Ok(())
 }
 
+struct RevParseDirectoryPair {
+    common_first: bool,
+    relative: [Option<bool>; 2],
+}
+
+// Admit precisely two named directory queries with at least one format marker.
+// Operands belonging to other rev-parse forms never enter this grammar.
+fn rev_parse_directory_pair(tail: &[Text]) -> Option<RevParseDirectoryPair> {
+    if !(3..=4).contains(&tail.len()) {
+        return None;
+    }
+    let mut args = tail.iter().map(Text::as_str).peekable();
+    let mut active_relative = None;
+    let mut common = [false; 2];
+    let mut relative = [None; 2];
+
+    for (common, relative) in common.iter_mut().zip(relative.iter_mut()) {
+        let format = match args.peek().copied() {
+            Some("--path-format=absolute") => Some(false),
+            Some("--path-format=relative") => Some(true),
+            _ => None,
+        };
+        if let Some(relative) = format {
+            let _ = args.next();
+            active_relative = Some(relative);
+        }
+        match args.next()? {
+            "--git-common-dir" => {
+                *common = true;
+                *relative = active_relative;
+            }
+            "--git-dir" => *relative = active_relative,
+            "--absolute-git-dir" => *relative = Some(false),
+            _ => return None,
+        }
+    }
+    if args.next().is_some() || common[0] == common[1] {
+        return None;
+    }
+    Some(RevParseDirectoryPair { common_first: common[0], relative })
+}
+
 fn dispatch(cli: &Cli) -> Result<()> {
     let repository = cli.repository.as_deref();
     let tail: &[Text] = &cli.arguments;
+    if cli.command.as_str() == "rev-parse" && let Some(pair) = rev_parse_directory_pair(tail) {
+        check_worktree_query_environment()?;
+        let [first, second] = Repository::git_directory_pair_at(
+            repository.unwrap_or("."), pair.common_first, pair.relative,
+        ).map_err(|error| anyhow!("{}", error))?;
+        return mrml_runtime::write_stdout(format_args!("{first}\n{second}\n"))
+            .map_err(|error| anyhow!("{}", error));
+    }
     if cli.command.as_str() == "status" && let Some(mode) = inspection_status(tail).map_err(fatal_status_usage)? {
             // A clean release verdict requires a known external config and attribute scope.
             let global = mrml_runtime::environment_variable("GIT_CONFIG_GLOBAL");

@@ -742,6 +742,25 @@ The selector uses the ordinary primary and registered linked checkout
 scope. Missing or unsupported objects, ref names, shortened IDs, and
 compound expressions are refused before stdout.
 
+## Reporting an ordered pair of Git directories
+
+One invocation can report both `--git-common-dir` and either `--git-dir` or
+`--absolute-git-dir`. Use each query once, in either order, and include at
+least one `--path-format=absolute` or `--path-format=relative` immediately
+before a query. A format applies to subsequent queries until the next format
+option. A query before the first format uses its normal default.
+`--absolute-git-dir` stays absolute without clearing the active format.
+Both paths are derived from a single admitted checkout and printed in query
+order only after both queries succeed.
+
+```text
+mrml-git -C CHECKOUT rev-parse --path-format=relative --git-common-dir --path-format=absolute --git-dir
+```
+
+This pair supports only the named directory queries. Other path and revision
+operands, `--`, repeated directory queries, and extra format markers are
+outside the pair grammar. The existing singleton forms retain their own rules.
+
 ## Reporting the Git directory of an admitted worktree
 
 `rev-parse --git-dir` prints `.git` at the root of an ordinary
