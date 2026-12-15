@@ -479,6 +479,16 @@ owner history, record reconciliation as **history unavailable**. Reserve
 **pending** for an owner-authenticated unresolved attempt. Leave capacity
 release to the storage owner in every case.
 
+The synthetic example's `prepared` result is a logical request.
+It leaves `backing=unverified` and supplies no reservation or durability
+evidence. An authenticated selection after a final-sync error is a
+separate observation. Preserve the attempt diagnostic and its owner
+record. Before considering another write, the owner must reconcile
+the prior attempt, confirm the durability boundary, and determine
+which retention and recovery obligations still apply. A visible
+previous generation or an unavailable observation does not establish
+that the attempted write had no effect.
+
 #### Smallest read-only consumer
 
 Add this view only when a storage owner supplies authenticated publication
