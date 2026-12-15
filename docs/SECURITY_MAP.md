@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 7749dd4803f2c2034fecc5214c852361c44d31af (committed 2026-12-14T20:41:13-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision f05ed35294a3f1bfd9f5258cfb8871e7404724a2 (committed 2026-12-14T20:51:57-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 218934 | 7966522 | 7966526 | 1593305–3983261 | 79.665–199.163 | Uncalibrated |
-| High | 649 | 510399 | 19357005 | 19357189 | 3871401–9678503 | 193.570–483.925 | Uncalibrated |
+| High | 653 | 510899 | 19376821 | 19377005 | 3875365–9688411 | 193.768–484.421 | Uncalibrated |
 | Medium | 213 | 109334 | 3900285 | 3900760 | 780057–1950143 | 39.003–97.507 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 192 | 56559 | 2301446 | 2301742 | 460290–1150723 | 23.014–57.536 | Uncalibrated |
+| Very Low | 192 | 56636 | 2304086 | 2304382 | 460818–1152043 | 23.041–57.602 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1293 | 896525 | 33567021 | 33568047 | 6713405–16783511 | 335.670–839.176 | Uncalibrated |
+| **Total** | 1297 | 897102 | 33589477 | 33590503 | 6717896–16794739 | 335.895–839.737 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -46,16 +46,16 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Signing and release authority | 94 | 54066 | 393681–984201 | 19.684–49.210 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164900 | 1376479–3441198 | 68.824–172.060 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 39989 | 283386–708464 | 14.169–35.423 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 185 | 117858 | 883165–2207913 | 44.158–110.396 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Network and repository inputs | 186 | 118175 | 885884–2214708 | 44.294–110.735 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 121 | 49247 | 343981–859951 | 17.199–42.998 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38302 | 290449–726123 | 14.522–36.306 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
-| High | Storage and devices | 162 | 100103 | 693943–1734856 | 34.697–86.743 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
+| High | Storage and devices | 165 | 100286 | 695188–1737969 | 34.759–86.898 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 15083 | 104100–260249 | 5.205–13.012 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 189 | 55582 | 453199–1132996 | 22.660–56.650 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 189 | 55659 | 453727–1134316 | 22.686–56.716 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -137,7 +137,10 @@ None.
 - <code>packages/libraries/crypto/src/ml_dsa87.rs</code>
 - <code>packages/libraries/crypto/src/ml_dsa_core.rs</code>
 - <code>packages/libraries/crypto/src/p521.rs</code>
+- <code>packages/libraries/gigafs-namespace-order/src/efi_picker_fixture.rs</code>
 - <code>packages/libraries/gigafs-namespace-order/src/lib.rs</code>
+- <code>packages/libraries/gigafs-namespace-order/src/native_picker_fixture.rs</code>
+- <code>packages/libraries/gigafs-namespace-order/src/picker_read_fixture.rs</code>
 - <code>packages/libraries/git-core/src/deflate.rs</code>
 - <code>packages/libraries/git-core/src/deflate/incremental.rs</code>
 - <code>packages/libraries/git-core/src/inflate.rs</code>
@@ -174,6 +177,7 @@ None.
 - <code>packages/libraries/tls/src/guest_metadata.rs</code>
 - <code>packages/libraries/tls/src/guest_metadata_fixture.rs</code>
 - <code>packages/libraries/tor/examples/cell_feed_pull.rs</code>
+- <code>packages/libraries/tor/examples/deferred_delivery.rs</code>
 - <code>packages/libraries/tor/examples/echo_exchange.rs</code>
 - <code>packages/libraries/tor/examples/in_memory_client.rs</code>
 - <code>packages/libraries/tor/examples/initial_versions_handoff.rs</code>
