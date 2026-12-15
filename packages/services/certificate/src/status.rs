@@ -541,6 +541,30 @@ mod tests {
     }
 
     #[test]
+    fn cached_status_preserves_due_unleased_renewal() {
+        let mut cached = status();
+        let mut schedule = cached.renewal.unwrap();
+        schedule.source = RenewalSource::LifetimeFallback;
+        schedule.failure_count = 0;
+        schedule.health = ExpiryHealth::Healthy;
+        cached.renewal = Some(schedule);
+        cached.renewal_lease = None;
+
+        let mut output = [0u8; MAX_MANAGED_STATUS_BYTES];
+        let written = encode_managed_identity_status(cached, &mut output).unwrap();
+        let decoded = decode_managed_identity_status(&output[..written]).unwrap();
+        let observed_at_unix = 80;
+
+        let active = decoded.active.unwrap();
+        assert_eq!(active.generation, 3);
+        assert!(observed_at_unix < active.not_after);
+        assert!(decoded.renewal == Some(schedule));
+        assert!(decoded.renewal.unwrap().is_due_at(observed_at_unix));
+        assert!(!decoded.renewal_in_progress());
+        assert!(decoded.replacement.is_none());
+    }
+
+    #[test]
     fn mutation_truncation_and_trailing_data_fail_closed() {
         let mut output = [0u8; MAX_MANAGED_STATUS_BYTES];
         let written = encode_managed_identity_status(status(), &mut output).unwrap();
