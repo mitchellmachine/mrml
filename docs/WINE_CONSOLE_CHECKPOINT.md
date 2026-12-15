@@ -468,6 +468,74 @@ modeled exits: 0x80000103, 0xdeadbeef
 repeat retirement: already retired; external backing: unverified
 ~~~
 
+### Hosted startup with bounded stdout progress
+
+A validated [StartupSession](../packages/doors/core/src/startup_session.rs)
+can also write the longest prefix that fits its granted capture through
+`write_stdout_prefix`. The count reports the bytes accepted by that session.
+The caller retains any unwritten suffix. A full capture accepts zero bytes,
+and `write_stdout` still accepts all bytes or returns an error.
+
+Run the [startup prefix developer program](../packages/doors/core/fixtures/hosted_startup_prefix.rs)
+with the pinned recipe in [Hosted stdout progress](#hosted-stdout-progress).
+One caller renews its own write credit and retries the suffix while a peer
+fills its separate capture. Each session retains its own modeled DWORD exit
+and can return its borrowed capture once. External backing remains unverified.
+
+~~~text
+first accepted: 2, 0, 4; capture bytes: 6; exit: 0x80000103
+peer accepted: 3, 0; capture bytes: 3; exit: 0xdeadbeef
+~~~
+
+### Separate stdout and stderr at startup
+
+`StartupSession::start_with_stderr` lends a second caller-owned output
+buffer to the same validated startup session. Each write reports the prefix
+accepted by its own stream. The caller keeps the unwritten suffix, and a
+full stderr capture leaves stdout capacity available. The ordinary
+`StartupSession::start` retains its stdout-only behavior.
+
+Retirement returns the two borrowed prefixes together with that session's
+modeled DWORD exit. `RetiredCapture::stderr` returns `None` for a
+stdout-only session and `Some` with an empty slice for an empty separate
+grant. Exit observation remains independent of capture retirement. The
+guest numeric stderr selector is still unsupported, and external backing
+remains unverified.
+
+Build the [startup streams developer program](../packages/doors/core/fixtures/hosted_startup_streams.rs)
+with the pinned recipe in [Hosted stdout progress](#hosted-stdout-progress).
+The program checks each capture and its guard bytes after segmented writes
+and retries. It retires one session while the peer can still write, then
+starts a replacement in the first caller buffers and sees an empty capture.
+
+~~~text
+first: stdout 5 bytes, stderr 2 + 2 bytes; exit 0x80000103
+peer: stdout 1 + 2 bytes, stderr 2 bytes; exit 0xdeadbeef
+stdout-only stderr absent; explicit empty stderr retained
+replacement capture: empty; exit 0x00000025
+~~~
+
+### Retain a hosted terminal summary
+
+After reading the returned streams, consume the capture with
+`RetiredCapture::into_summary`. Its `TerminalSummary` keeps the accepted
+byte counts and exact modeled DWORD exit without borrowing either stream.
+An absent stderr grant has no count. An empty granted stream has count zero.
+Once the session and other borrows have ended, callers can reuse both output
+buffers while keeping the summary. External backing remains unverified.
+
+Build the [terminal summary developer program](../packages/doors/core/fixtures/hosted_terminal_summary.rs)
+with the pinned recipe in [Hosted stdout progress](#hosted-stdout-progress).
+It retries a refused startup with the same output buffers, finishes the peer
+while the first caller's exit is pending, and checks that reuse leaves both
+summaries intact.
+
+~~~text
+invalid environment refused; both buffers reused on retry
+peer retired first: stdout 2, stderr 1, exit 0x00000103
+caller retired: stdout 5, stderr 3, exit 0xffffffff
+~~~
+
 ## Backend readiness
 
 | Backend | Existing MRML path at the verified baseline | Windows guest status and next dependency |

@@ -1,0 +1,134 @@
+//! A caller keeps hosted terminal metadata after reclaiming both output buffers.
+
+#![forbid(unsafe_code)]
+
+use mrml_windows_compat::{
+    hosted_startup::EnvironmentBlockError,
+    startup_session::{
+        CaptureRetirementError, ExitObservation, ExternalBackingStatus, StartupSession,
+        StartupSessionError, TerminalSummary,
+    },
+};
+
+const COMMAND: &[u16] = &[65, 0];
+const DIRECTORY: &[u16] = &[81, 58, 92, 0];
+const ENVIRONMENT: &[u16] = &[0, 0];
+
+fn start<'a>(out: &'a mut [u8], err: &'a mut [u8]) -> StartupSession<'a> {
+    StartupSession::start_with_stderr(COMMAND, ENVIRONMENT, DIRECTORY, Some(out), err).unwrap()
+}
+
+fn verify(summary: TerminalSummary, stdout: usize, stderr: Option<usize>, exit: u32) {
+    assert_eq!(summary.stdout_bytes(), stdout);
+    assert_eq!(summary.stderr_bytes(), stderr);
+    assert_eq!(summary.exit_status(), exit);
+    assert_eq!(
+        summary.external_backing(),
+        ExternalBackingStatus::Unverified
+    );
+}
+
+fn main() {
+    let mut out = [0xa5; 6];
+    let mut err = [0xa5; 4];
+    let mut peer_out = [0x7e; 4];
+    let mut peer_err = [0x7e; 3];
+
+    assert!(matches!(
+        StartupSession::start_with_stderr(COMMAND, &[0], DIRECTORY, Some(&mut out), &mut err),
+        Err(StartupSessionError::Environment(
+            EnvironmentBlockError::MissingTerminator
+        ))
+    ));
+    assert_eq!(out, [0xa5; 6]);
+    assert_eq!(err, [0xa5; 4]);
+
+    let (summary, peer_summary) = {
+        let mut caller = start(&mut out[..5], &mut err[..3]);
+        let text = b"hello";
+        let prefix = caller.write_stdout_prefix(&text[..2]).unwrap();
+        assert_eq!(prefix, 2);
+        assert_eq!(caller.observe_exit(), ExitObservation::Pending);
+        assert!(matches!(
+            caller.retire_capture(),
+            Err(CaptureRetirementError::PendingExit)
+        ));
+
+        let peer_summary = {
+            let mut peer = start(&mut peer_out[..3], &mut peer_err[..2]);
+            assert_eq!(peer.write_stdout_prefix(b"ok"), Ok(2));
+            assert_eq!(peer.write_stderr_prefix(b"."), Ok(1));
+            peer.exit_process(259).unwrap();
+            let capture = peer.retire_capture().unwrap();
+            assert_eq!(peer.observe_exit(), ExitObservation::Exited(259));
+            assert_eq!(capture.stdout(), b"ok");
+            assert_eq!(capture.stderr(), Some(b".".as_slice()));
+            capture.into_summary()
+        };
+        assert_eq!(&peer_out, b"ok~~");
+        assert_eq!(&peer_err, b".~~");
+        peer_out.fill(0x11);
+        peer_err.fill(0x22);
+        verify(peer_summary, 2, Some(1), 259);
+
+        assert_eq!(caller.observe_exit(), ExitObservation::Pending);
+        assert_eq!(caller.write_stdout_prefix(&text[prefix..]), Ok(3));
+        let diagnostic = b"note";
+        let diagnostic_count = caller.write_stderr_prefix(diagnostic).unwrap();
+        assert_eq!(diagnostic_count, 3);
+        assert_eq!(
+            caller.write_stderr_prefix(&diagnostic[diagnostic_count..]),
+            Ok(0)
+        );
+
+        caller.exit_process(u32::MAX).unwrap();
+        assert_eq!(caller.observe_exit(), ExitObservation::Exited(u32::MAX));
+        let capture = caller.retire_capture().unwrap();
+        assert_eq!(capture.stdout(), text);
+        assert_eq!(capture.stderr(), Some(b"not".as_slice()));
+        (capture.into_summary(), peer_summary)
+    };
+    assert_eq!(&out, b"hello\xa5");
+    assert_eq!(&err, b"not\xa5");
+    {
+        let mut replacement = start(&mut out, &mut err);
+        assert_eq!(replacement.write_stdout_prefix(b"reset!"), Ok(6));
+        assert_eq!(replacement.write_stderr_prefix(b"new!"), Ok(4));
+        replacement.exit_process(0).unwrap();
+        let capture = replacement.retire_capture().unwrap();
+        assert_eq!(capture.stdout(), b"reset!");
+        assert_eq!(capture.stderr(), Some(b"new!".as_slice()));
+    }
+
+    {
+        let mut empty = start(&mut out, &mut err[..0]);
+        empty.exit_process(0).unwrap();
+        verify(
+            empty.retire_capture().unwrap().into_summary(),
+            0,
+            Some(0),
+            0,
+        );
+    }
+    {
+        let mut absent = StartupSession::start(COMMAND, ENVIRONMENT, DIRECTORY, None).unwrap();
+        absent.exit_process(0).unwrap();
+        verify(absent.retire_capture().unwrap().into_summary(), 0, None, 0);
+    }
+
+    verify(summary, 5, Some(3), u32::MAX);
+    verify(peer_summary, 2, Some(1), 259);
+    println!("invalid environment refused; both buffers reused on retry");
+    println!(
+        "peer retired first: stdout {}, stderr {}, exit {:#010x}",
+        peer_summary.stdout_bytes(),
+        peer_summary.stderr_bytes().unwrap(),
+        peer_summary.exit_status()
+    );
+    println!(
+        "caller retired: stdout {}, stderr {}, exit {:#010x}",
+        summary.stdout_bytes(),
+        summary.stderr_bytes().unwrap(),
+        summary.exit_status()
+    );
+}

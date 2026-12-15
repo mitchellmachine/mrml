@@ -81,7 +81,13 @@ impl<'a> HostedConsole<'a> {
         stdout: Option<&'a mut [u8]>,
         stderr: Option<&'a mut [u8]>,
     ) -> Result<Self, FixtureError> {
-        let console = ConsoleFixture::new(stdout)?;
+        Self::with_fixture(ConsoleFixture::new(stdout)?, stderr)
+    }
+
+    pub(super) fn with_fixture(
+        console: ConsoleFixture<'a>,
+        stderr: Option<&'a mut [u8]>,
+    ) -> Result<Self, FixtureError> {
         let stderr = match stderr {
             Some(output) => Some(StderrBuffer {
                 handle: StderrHandle(allocate_fixture_handle()?),
@@ -256,6 +262,30 @@ impl<'a> HostedConsole<'a> {
         self.stderr
             .as_ref()
             .map(|grant| &grant.output[..grant.written])
+    }
+
+    pub(super) fn process(&self) -> &ConsoleFixture<'a> {
+        &self.console
+    }
+
+    pub(super) fn write_stdout(&mut self, bytes: &[u8]) -> Result<usize, FixtureError> {
+        let handle = self.console.get_std_handle(STD_OUTPUT_HANDLE)?;
+        if self.stdout_closed {
+            return Err(FixtureError::ConsoleNotGranted);
+        }
+        self.console.write_file(handle, bytes)
+    }
+
+    pub(super) fn take_output_captures(&mut self) -> (&'a [u8], Option<&'a [u8]>) {
+        let stdout = match self.console.output.take() {
+            Some(buffer) => &buffer[..self.console.written],
+            None => &[],
+        };
+        let stderr = self
+            .stderr
+            .take()
+            .map(|grant| &grant.output[..grant.written]);
+        (stdout, stderr)
     }
 
     pub fn exit_process(&mut self, status: u32) -> Result<(), FixtureError> {

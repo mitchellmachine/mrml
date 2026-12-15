@@ -3,6 +3,7 @@
 use crate::{
     ConsoleFixture, FixtureError, FixtureStartError, STD_OUTPUT_HANDLE,
     current_directory::{CurrentDirectory, CurrentDirectoryError, MAX_CURRENT_DIRECTORY_UNITS},
+    hosted::{HostedConsole, STD_ERROR_HANDLE},
     hosted_startup::{EnvironmentBlock, EnvironmentBlockError, MAX_ENVIRONMENT_UNITS},
 };
 
@@ -37,19 +38,66 @@ pub enum ExternalBackingStatus {
     Unverified,
 }
 
-/// The exact stdout prefix and retained modeled exit from one local session.
+/// The exact output prefixes and retained modeled exit from one local session.
 ///
-/// Its read-only stdout borrows the original caller-supplied buffer. This
+/// Its read-only streams borrow their original caller-supplied buffers. This
 /// capture carries no receipt for installed backing or guest retirement.
 #[derive(Debug)]
 pub struct RetiredCapture<'a> {
     stdout: &'a [u8],
+    stderr: Option<&'a [u8]>,
     exit_status: u32,
 }
 
 impl<'a> RetiredCapture<'a> {
     pub fn stdout(&self) -> &'a [u8] {
         self.stdout
+    }
+
+    /// The exact stderr prefix if a separate stderr buffer was granted.
+    pub fn stderr(&self) -> Option<&'a [u8]> {
+        self.stderr
+    }
+
+    pub fn exit_status(&self) -> u32 {
+        self.exit_status
+    }
+
+    pub fn external_backing(&self) -> ExternalBackingStatus {
+        ExternalBackingStatus::Unverified
+    }
+
+    /// Consumes the borrowed capture and retains only counts and the modeled exit.
+    ///
+    /// The caller can keep the summary while reusing the original buffers once
+    /// the startup session and other borrows have ended.
+    pub fn into_summary(self) -> TerminalSummary {
+        TerminalSummary {
+            stdout_bytes: self.stdout.len(),
+            stderr_bytes: self.stderr.map(<[u8]>::len),
+            exit_status: self.exit_status,
+        }
+    }
+}
+
+/// The byte counts and modeled exit from a retired hosted capture.
+///
+/// This value carries no output data or borrowing lifetime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TerminalSummary {
+    stdout_bytes: usize,
+    stderr_bytes: Option<usize>,
+    exit_status: u32,
+}
+
+impl TerminalSummary {
+    pub fn stdout_bytes(&self) -> usize {
+        self.stdout_bytes
+    }
+
+    /// The accepted stderr count, including zero if a grant was present and empty.
+    pub fn stderr_bytes(&self) -> Option<usize> {
+        self.stderr_bytes
     }
 
     pub fn exit_status(&self) -> u32 {
@@ -64,9 +112,9 @@ impl<'a> RetiredCapture<'a> {
 /// An in-memory process fixture with an immutable, independently owned startup snapshot.
 ///
 /// The arguments, environment, and directory come from explicit caller inputs.
-/// Only the optional stdout buffer stays borrowed from the caller.
+/// The optional output buffers stay separately borrowed from the caller.
 pub struct StartupSession<'a> {
-    process: ConsoleFixture<'a>,
+    console: HostedConsole<'a>,
     environment: [u16; MAX_ENVIRONMENT_UNITS],
     environment_len: usize,
     directory: [u16; MAX_CURRENT_DIRECTORY_UNITS],
@@ -82,13 +130,39 @@ impl<'a> StartupSession<'a> {
         directory: &[u16],
         stdout: Option<&'a mut [u8]>,
     ) -> Result<Self, StartupSessionError> {
+        Self::start_with_outputs(command_line, environment, directory, stdout, None)
+    }
+
+    /// Starts with a separate caller-owned stderr buffer.
+    ///
+    /// Stdout can be omitted. Each lent buffer has its own capacity even when
+    /// one is empty. The process view keeps the original guest selectors.
+    pub fn start_with_stderr(
+        command_line: &[u16],
+        environment: &[u16],
+        directory: &[u16],
+        stdout: Option<&'a mut [u8]>,
+        stderr: &'a mut [u8],
+    ) -> Result<Self, StartupSessionError> {
+        Self::start_with_outputs(command_line, environment, directory, stdout, Some(stderr))
+    }
+
+    fn start_with_outputs(
+        command_line: &[u16],
+        environment: &[u16],
+        directory: &[u16],
+        stdout: Option<&'a mut [u8]>,
+        stderr: Option<&'a mut [u8]>,
+    ) -> Result<Self, StartupSessionError> {
         EnvironmentBlock::parse(environment).map_err(StartupSessionError::Environment)?;
         CurrentDirectory::parse(directory).map_err(StartupSessionError::CurrentDirectory)?;
         let process = ConsoleFixture::with_command_line(stdout, command_line)
             .map_err(StartupSessionError::Process)?;
+        let console = HostedConsole::with_fixture(process, stderr)
+            .map_err(|error| StartupSessionError::Process(FixtureStartError::Fixture(error)))?;
 
         let mut snapshot = Self {
-            process,
+            console,
             environment: [0; MAX_ENVIRONMENT_UNITS],
             environment_len: environment.len(),
             directory: [0; MAX_CURRENT_DIRECTORY_UNITS],
@@ -115,20 +189,37 @@ impl<'a> StartupSession<'a> {
 
     /// Observes the existing parsed arguments, captured bytes, and modeled terminal state.
     pub fn process(&self) -> &ConsoleFixture<'a> {
-        &self.process
+        self.console.process()
     }
 
     /// Writes through this session's own explicitly supplied stdout grant.
     pub fn write_stdout(&mut self, bytes: &[u8]) -> Result<usize, FixtureError> {
-        let handle = self.process.get_std_handle(STD_OUTPUT_HANDLE)?;
-        self.process.write_file(handle, bytes)
+        self.console.write_stdout(bytes)
+    }
+
+    /// Writes the longest prefix that fits this session's granted stdout buffer.
+    ///
+    /// The caller keeps the unwritten suffix. A full capture accepts zero bytes.
+    /// This uses the same stdout grant and exit checks as [Self::write_stdout].
+    pub fn write_stdout_prefix(&mut self, bytes: &[u8]) -> Result<usize, FixtureError> {
+        let handle = self.console.get_std_handle(STD_OUTPUT_HANDLE)?;
+        self.console.write_prefix(handle, bytes)
+    }
+
+    /// Writes the longest prefix that fits this session's separate stderr grant.
+    ///
+    /// The caller keeps any unwritten suffix. Without stderr this returns
+    /// [FixtureError::UnsupportedSelector], as in the hosted stream adapter.
+    pub fn write_stderr_prefix(&mut self, bytes: &[u8]) -> Result<usize, FixtureError> {
+        let handle = self.console.get_std_handle(STD_ERROR_HANDLE)?;
+        self.console.write_prefix(handle, bytes)
     }
 
     /// Observes the session's modeled exit once, without blocking.
     ///
     /// This leaves the process's retained exit status and captured output intact.
     pub fn observe_exit(&mut self) -> ExitObservation {
-        let Some(status) = self.process.exit_status() else {
+        let Some(status) = self.console.exit_status() else {
             return ExitObservation::Pending;
         };
         if self.exit_observed {
@@ -140,29 +231,27 @@ impl<'a> StartupSession<'a> {
 
     /// Takes the exact local capture once, after the caller supplies an exit.
     ///
-    /// The session detaches its stdout grant and retains the modeled status.
+    /// The session detaches both output grants and retains the modeled status.
     /// Wait observation is independent and can occur before or after this call.
     pub fn retire_capture(&mut self) -> Result<RetiredCapture<'a>, CaptureRetirementError> {
         let status = self
-            .process
+            .console
             .exit_status()
             .ok_or(CaptureRetirementError::PendingExit)?;
         if self.capture_retired {
             return Err(CaptureRetirementError::AlreadyRetired);
         }
-        let stdout = match self.process.output.take() {
-            Some(buffer) => &buffer[..self.process.written],
-            None => &[],
-        };
+        let (stdout, stderr) = self.console.take_output_captures();
         self.capture_retired = true;
         Ok(RetiredCapture {
             stdout,
+            stderr,
             exit_status: status,
         })
     }
 
     pub fn exit_process(&mut self, status: u32) -> Result<(), FixtureError> {
-        self.process.exit_process(status)
+        self.console.exit_process(status)
     }
 }
 
