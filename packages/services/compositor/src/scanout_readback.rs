@@ -466,4 +466,67 @@ mod tests {
             previous = Some(prepare().unwrap());
         }
     }
+
+    #[test]
+    fn resized_destination_waits_for_a_complete_black_frame() {
+        extern crate std;
+        use crate::{BootProjection, publish_total_guest_scanout};
+        use core::cell::Cell;
+
+        let format = PixelFormat::RedGreenBlueReserved;
+        let small = FramebufferLayout::new(320 * 200 * 4, 320, 200, 320, format).unwrap();
+        let large = FramebufferLayout::new(640 * 480 * 4, 640, 480, 640, format).unwrap();
+        let first = [3_u8, 5, 7, 0].repeat(320 * 200);
+        let black = std::vec![0_u8; 640 * 480 * 4];
+
+        let mut admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1),
+            ObjectId(2),
+            1,
+            1,
+            1,
+            1,
+            TotalMicrovmClass::MicrovmEligible,
+            IsolationPlacement::Microvm,
+        )
+        .unwrap();
+        let route = prepare_isolation_service_route(&mut admission, spec)
+            .unwrap()
+            .commit(&mut admission, Cell::new(Some(first.as_slice())))
+            .unwrap();
+        let object = ObjectId(3);
+        let mut caps = CapabilitySpace::<1>::new();
+        let grant = caps.insert(object, Rights::CONTROL).unwrap();
+        let old = DisplayOutputIdentity::new(object, 1).unwrap();
+        let current = DisplayOutputIdentity::new(object, 2).unwrap();
+        let publish = |selected, layout, destination: &mut [u8]| {
+            publish_total_guest_scanout(
+                &admission, &route, spec, &caps, grant, selected, selected, layout, layout,
+                BootProjection::ExactTopLeft, Cell::get, destination,
+            )
+        };
+
+        let mut destination = std::vec![0xa5; first.len()];
+        publish(old, small, &mut destination).unwrap();
+        assert!(destination == first);
+        destination.resize(black.len(), 0xa5);
+        route.endpoint().set(None);
+        assert_eq!(
+            publish(current, large, &mut destination),
+            Err(BootScanoutError::CaptureUnavailable)
+        );
+        assert!(destination[..first.len()] == first[..]);
+        assert!(destination[first.len()..].iter().all(|&byte| byte == 0xa5));
+
+        route.endpoint().set(Some(black.as_slice()));
+        publish(current, large, &mut destination).unwrap();
+        assert!(destination.iter().all(|&byte| byte == 0));
+        let readback = prepare_scanout_readback(
+            &admission, &route, spec, &caps, grant, current, current, large, large, Cell::get,
+        )
+        .unwrap();
+        assert_eq!(readback.matches(current, large, &destination), Ok(true));
+    }
 }

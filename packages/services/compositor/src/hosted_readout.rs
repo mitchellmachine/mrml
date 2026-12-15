@@ -439,3 +439,71 @@ fn unchanged_selection_reports_a_capture_gap_between_two_local_matches() {
     assert!(matches!(repaint.current, CurrentReadout::Compared(s, Ok(true)) if s == selected));
     assert_eq!(repaint.last_local_match, Some(selected));
 }
+
+#[test]
+fn fresh_readback_after_repaint_keeps_the_same_selected_layout() {
+    use crate::{BootProjection, prepare_scanout_readback, publish_total_guest_scanout};
+    use core::cell::Cell;
+    use mrml_kernel::{
+        CapabilitySpace, IsolationAdmissionTable, IsolationMode, IsolationPlacement,
+        IsolationServiceSpec, ObjectId, PixelFormat, Rights, TotalMicrovmClass,
+        prepare_isolation_service_route,
+    };
+
+    let first = [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0];
+    let repaint = [20, 19, 18, 0, 17, 16, 15, 0, 14, 13, 12, 0, 11, 10, 9, 0];
+    let mut table =
+        IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+    let spec = IsolationServiceSpec::new(
+        ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+        TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+    ).unwrap();
+    let route = prepare_isolation_service_route(&mut table, spec).unwrap()
+        .commit(&mut table, Cell::new(Some(first.as_slice()))).unwrap();
+    let selected = Selection {
+        output: DisplayOutputIdentity::new(ObjectId(3), 1).unwrap(),
+        mode: FramebufferLayout::new(16, 2, 2, 2, PixelFormat::RedGreenBlueReserved).unwrap(),
+    };
+    let mut caps = CapabilitySpace::<1>::new();
+    let grant = caps.insert(selected.output.object(), Rights::CONTROL).unwrap();
+    let paint = |output: &mut [u8]| {
+        publish_total_guest_scanout(
+            &table, &route, spec, &caps, grant, selected.output, selected.output,
+            selected.mode, selected.mode, BootProjection::ExactTopLeft, Cell::get, output,
+        ).unwrap();
+    };
+    let reads = Cell::new(0);
+    let read = |previous: Option<&HostedReadout>, output: &[u8]| {
+        let sample = prepare_scanout_readback(
+            &table, &route, spec, &caps, grant, selected.output, selected.output,
+            selected.mode, selected.mode, |endpoint| {
+                reads.set(reads.get() + 1);
+                endpoint.get()
+            },
+        );
+        HostedReadout::observe(previous, selected, sample, output)
+    };
+
+    let mut output = [0xa5; 16];
+    paint(&mut output);
+    assert_eq!(output, first);
+    let initial = read(None, &output);
+
+    route.endpoint().set(Some(&repaint));
+    paint(&mut output);
+    assert_eq!(output, repaint);
+    let painted = read(Some(&initial), &output);
+    let unchanged = read(Some(&painted), &output);
+    assert_eq!(reads.get(), 3);
+    assert_eq!(output, repaint);
+
+    for observation in [initial, painted, unchanged] {
+        assert!(matches!(observation.current, CurrentReadout::Compared(s, Ok(true)) if s == selected));
+        assert_eq!(observation.last_local_match, Some(selected));
+        assert_eq!(std::format!("{observation}"), concat!(
+            "selected 3@1 (2x2, stride 2 px, RedGreenBlueReserved, 16 B)",
+            " | last local match 3@1 (2x2, stride 2 px, RedGreenBlueReserved, 16 B)",
+            " | pixels match | installed submission unobserved"
+        ));
+    }
+}

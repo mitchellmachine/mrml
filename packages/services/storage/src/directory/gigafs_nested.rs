@@ -2496,6 +2496,35 @@ mod tests {
     }
 
     #[test]
+    fn inventory_retries_into_exact_capacity_after_short_output() {
+        let mut model = GigaFsNestedModel::<2, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let child = model.create(root, name("child"), StorageObjectKind::Directory).unwrap();
+        model.create(root, name("first"), StorageObjectKind::File).unwrap();
+        model.create(child, name("second"), StorageObjectKind::File).unwrap();
+
+        let sentinel = GigaFsDepthCounts { directories: 91, files: 92 };
+        let mut rows = [sentinel; 3];
+        let Ok(GigaFsInventory::Needed(needed)) = model.inventory(root, &mut rows[..1]) else {
+            panic!("expected the required depth count");
+        };
+        assert_eq!(needed, 2);
+        assert_eq!(rows, [sentinel; 3]);
+        assert_eq!(
+            model.inventory(root, &mut rows[..needed]),
+            Ok(GigaFsInventory::Written(needed))
+        );
+        assert_eq!(
+            rows,
+            [
+                GigaFsDepthCounts { directories: 1, files: 1 },
+                GigaFsDepthCounts { directories: 0, files: 1 },
+                sentinel,
+            ]
+        );
+    }
+
+    #[test]
     fn inventory_visits_full_wide_and_deep_models_and_reused_slots() {
         let mut wide = GigaFsNestedModel::<8, 7>::new(volume()).unwrap();
         let root = wide.root();

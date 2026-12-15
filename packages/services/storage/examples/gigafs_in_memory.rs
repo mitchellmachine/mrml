@@ -624,6 +624,50 @@ mod tests {
     }
 
     #[test]
+    fn inventory_consumer_refinds_moved_subtree_by_stable_id() {
+        let mut model = GigaFsNestedModel::<4, 2>::new(VolumeId::new([99; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let destination = model.create(root, name("destination"), directory).unwrap();
+        let branch = model.create(root, name("branch"), directory).unwrap();
+        let nested = model.create(branch, name("nested"), directory).unwrap();
+        let leaf = model.create(nested, name("leaf"), file).unwrap();
+
+        let sentinel = GigaFsDepthCounts { directories: 99, files: 99 };
+        let mut rows = [sentinel; 3];
+        let read = |model: &GigaFsNestedModel<4, 2>, rows: &mut [GigaFsDepthCounts; 3]| {
+            let GigaFsInventory::Written(written) = model.inventory(branch, rows).unwrap() else {
+                panic!("the whole subtree must fit in the caller buffer");
+            };
+            assert_eq!(written, 2);
+            assert_eq!(rows[written], sentinel);
+            [rows[0], rows[1]]
+        };
+        assert_eq!(
+            model.locate_binding_in_view(root, branch),
+            Ok(Some((root, name("branch"), directory)))
+        );
+        let before = read(&model, &mut rows);
+        assert_eq!(
+            before,
+            [
+                GigaFsDepthCounts { directories: 1, files: 0 },
+                GigaFsDepthCounts { directories: 0, files: 1 },
+            ]
+        );
+
+        model.move_directory(root, name("branch"), branch, destination, name("moved")).unwrap();
+        assert_eq!(
+            model.locate_binding_in_view(root, branch),
+            Ok(Some((destination, name("moved"), directory)))
+        );
+        assert_eq!(model.lookup(nested, name("leaf")), Ok(leaf));
+        rows.fill(sentinel);
+        assert_eq!(read(&model, &mut rows), before);
+    }
+
+    #[test]
     fn typed_pages_continue_after_the_output_buffer_shrinks() {
         let mut model = GigaFsNestedModel::<1, 5>::new(VolumeId::new([91; 16]).unwrap()).unwrap();
         let root = model.root();
