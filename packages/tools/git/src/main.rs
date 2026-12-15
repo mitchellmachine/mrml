@@ -624,6 +624,7 @@ fn help() {
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse --is-inside-work-tree --show-prefix (either order)",
+        "[-C PATH] rev-parse [--path-format=absolute|relative] --show-toplevel",
         "[-C PATH] rev-parse --show-toplevel --show-prefix (either order)",
         "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
         "[-C PATH] rev-parse --is-bare-repository --is-inside-work-tree (either order, worktrees only)",
@@ -3977,12 +3978,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "rev-parse" if tail.len() == 1 && tail[0] == "--absolute-git-dir" => {
+            check_worktree_query_environment()?;
             let path = Repository::absolute_git_dir_at(repository.unwrap_or("."))
                 .map_err(|error| anyhow!("{}", error))?;
-            #[cfg(target_os = "windows")]
-            let path = path.replace("\\", "/");
-            println!("{}", path);
-            Ok(())
+            mrml_runtime::write_stdout(format_args!("{path}\n"))
+                .map_err(|error| anyhow!("{}", error))
         }
         "rev-parse" if matches!(tail, [flag] if flag == "--show-ref-format") => {
             check_worktree_query_environment()?;
@@ -4013,13 +4013,28 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 | "--is-bare-repository" | "--is-inside-git-dir"
                 | "--show-toplevel" | "--show-object-format" | "--show-object-format=storage"
                 | "--show-object-format=input" | "--show-object-format=output"
-        )) || matches!(tail, [format, flag]
-            if format == "--path-format=absolute" && flag == "--git-common-dir") =>
+        )) || matches!(tail, [format, flag] if
+            (format == "--path-format=absolute" && matches!(flag.as_str(), "--git-common-dir" | "--show-toplevel"))
+                || (format == "--path-format=relative" && flag == "--show-toplevel")) =>
         {
             check_worktree_query_environment()?;
             let start = repository.unwrap_or(".");
-            if tail[0] == "--show-toplevel" || tail.len() == 2 {
-                let path = if tail.len() == 2 {
+            if matches!(tail, [format, flag]
+                if format == "--path-format=relative" && flag == "--show-toplevel")
+            {
+                let prefix = Repository::worktree_prefix_at(start)
+                    .map_err(|error| anyhow!("{}", error))?;
+                let mut path = Text::new();
+                for _ in prefix.bytes().filter(|&byte| byte == b'/') {
+                    path.push_str("../");
+                }
+                if path.is_empty() {
+                    path.push_str("./");
+                }
+                mrml_runtime::write_stdout(format_args!("{path}\n"))
+                    .map_err(|error| anyhow!("{}", error))?;
+            } else if tail[0] == "--show-toplevel" || tail.len() == 2 {
+                let path = if tail.last().is_some_and(|flag| flag == "--git-common-dir") {
                     Repository::absolute_git_common_dir_at(start)
                 } else {
                     Repository::worktree_root_at(start)

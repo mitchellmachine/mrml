@@ -757,6 +757,18 @@ private or shared directory on the same volume. Output uses slash
 separators. The existing restrictions on direct bare and admin-directory
 discovery and repository environment overrides apply.
 
+| Read-only query | Primary checkout, including an unborn branch | Registered linked checkout | Bare store |
+| --- | --- | --- | --- |
+| `--git-common-dir` | `.git` at the root, relative path from a nested directory | Absolute shared Git directory | Refused |
+| `--absolute-git-dir` | Absolute path to its own Git directory | Absolute private admin directory | Refused |
+| `--show-prefix` | Empty at the root, slash-terminated path below it | Relative to the linked checkout root | Refused |
+| `--show-toplevel` or `--path-format=absolute --show-toplevel` | Absolute checkout root | Absolute linked checkout root | Refused |
+| `--path-format=relative --show-toplevel` | `./` at the root, one `../` per nested level | Same rule from the linked checkout | Refused |
+
+Relative output uses the effective query directory. The location queries
+do not require an initial commit or index. A bare store inside a checkout
+is a discovery boundary for these queries.
+
 ## Querying the layout of an admitted worktree
 
 The single-option `rev-parse --is-bare-repository` and

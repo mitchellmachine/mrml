@@ -884,13 +884,12 @@ impl Repository {
     }
 
     pub fn absolute_git_dir_at(start: &str) -> Result<Text, RepositoryError> {
-        let repo = Self::discover_layout(start, true)?;
-        Ok(repo.worktree_admin().into())
+        Self::git_directory_at(start, false, Some(false))
     }
 
     /// Reports the root of the selected ordinary checkout.
     pub fn worktree_root_at(start: &str) -> Result<Text, RepositoryError> {
-        Ok(Self::inspect_worktree_at(start, false)?.0.worktree)
+        Self::worktree_root_and_prefix_at(start).map(|(root, _)| root)
     }
 
     /// Reports the shared metadata directory of an admitted ordinary checkout.

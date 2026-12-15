@@ -2043,6 +2043,7 @@ enum WorktreeLocationScope {
     LinkedRootPrefixAt,
     BareWorktreePair,
     DefaultCommonDir,
+    TopLevelFormats,
     Predicates,
     GitDir,
     Formats,
@@ -2091,6 +2092,60 @@ fn worktree_location_fixture(
     let linked_nested = linked.join("nested space/café");
     for path in [&primary_nested, &linked_nested] {
         fs::create_dir_all(path).unwrap();
+    }
+
+    if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::TopLevelFormats) {
+        let unborn = scope.join("unborn checkout");
+        let unborn_nested = unborn.join("nested");
+        fs::create_dir_all(&unborn_nested).unwrap();
+        git(&unborn, &["init", "-q", "-b", "main", &object_format]);
+        assert!(!unborn.join(".git/index").exists());
+        assert!(!unborn.join(".git/refs/heads/main").exists());
+        let before = ref_inventory_snapshot(&scope);
+        for (cwd, relative) in [
+            (&primary, b"./\n".as_slice()),
+            (&primary_nested, b"../../\n".as_slice()),
+            (&linked, b"./\n".as_slice()),
+            (&linked_nested, b"../../\n".as_slice()),
+            (&unborn, b"./\n".as_slice()),
+            (&unborn_nested, b"../\n".as_slice()),
+        ] {
+            let absolute = git(cwd, &["rev-parse", "--show-toplevel"]);
+            let admin = git(cwd, &["rev-parse", "--absolute-git-dir"]);
+            for (query, expected) in [
+                (&["--path-format=absolute", "--show-toplevel"][..], absolute.as_slice()),
+                (&["--path-format=relative", "--show-toplevel"][..], relative),
+                (&["--absolute-git-dir"][..], admin.as_slice()),
+            ] {
+                let mut args = vec!["-C", cwd.to_str().unwrap(), "rev-parse"];
+                args.extend_from_slice(query);
+                for exe in [stock, native] {
+                    let result = run(exe, &primary, &scope, &args);
+                    assert_eq!(result.status.code(), Some(0), "{format} {args:?}: {result:?}");
+                    assert_eq!(result.stdout, expected, "{format} {args:?}");
+                    assert!(result.stderr.is_empty(), "{format} {args:?}: {result:?}");
+                }
+            }
+        }
+        for (cwd, expected) in [(&unborn, b".git\n".as_slice()), (&unborn_nested, b"../.git\n".as_slice())] {
+            for exe in [stock, native] {
+                let args = ["-C", cwd.to_str().unwrap(), "rev-parse", "--git-common-dir"];
+                let result = run(exe, &primary, &scope, &args);
+                assert_eq!(result.status.code(), Some(0), "{format} {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected, "{format} {args:?}");
+                assert!(result.stderr.is_empty(), "{format} {args:?}: {result:?}");
+            }
+        }
+        for flag in ["--absolute-git-dir", "--show-toplevel"] {
+            let result = run(native, &embedded_bare, &scope, &["rev-parse", flag]);
+            assert!(!result.status.success(), "{format} {flag}: {result:?}");
+            assert!(result.stdout.is_empty(), "{format} {flag}: {result:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 20 path-format and unborn common-directory stock comparisons; 2 empty-output bare refusals; metadata unchanged");
+        if matches!(test_scope, WorktreeLocationScope::TopLevelFormats) {
+            return;
+        }
     }
 
     if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::DefaultCommonDir) {
@@ -4137,7 +4192,7 @@ fn main() {
         && (mode == "--rev-parse-location" || mode == "--rev-parse-layout-predicates"
             || mode == "--rev-parse-root-prefix" || mode == "--rev-parse-linked-root-prefix-at"
             || mode == "--rev-parse-bare-worktree-pair"
-            || mode == "--rev-parse-default-common-dir"
+            || mode == "--rev-parse-default-common-dir" || mode == "--rev-parse-toplevel-formats"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
             || mode == "--rev-parse-packed-refs-path"
@@ -4149,6 +4204,8 @@ fn main() {
         for format in ["sha1", "sha256"] {
             let test_scope = if mode == "--rev-parse-default-common-dir" {
                 WorktreeLocationScope::DefaultCommonDir
+            } else if mode == "--rev-parse-toplevel-formats" {
+                WorktreeLocationScope::TopLevelFormats
             } else if mode == "--rev-parse-bare-worktree-pair" {
                 WorktreeLocationScope::BareWorktreePair
             } else if mode == "--rev-parse-linked-root-prefix-at" {
