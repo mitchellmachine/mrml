@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision f2d8f7d94b800bfbe3babd1f419db9a30cedd560 (committed 2026-12-14T22:42:36-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 2171357ef23735ac87c89ea251ea2d9a3cdcf47a (committed 2026-12-14T23:02:34-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 218934 | 7966522 | 7966526 | 1593305–3983261 | 79.665–199.163 | Uncalibrated |
-| High | 653 | 512026 | 19422398 | 19422582 | 3884480–9711199 | 194.224–485.560 | Uncalibrated |
+| High | 654 | 512182 | 19427498 | 19427682 | 3885500–9713749 | 194.275–485.687 | Uncalibrated |
 | Medium | 213 | 109356 | 3901456 | 3901931 | 780292–1950728 | 39.015–97.536 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 197 | 57158 | 2326775 | 2327074 | 465355–1163388 | 23.268–58.169 | Uncalibrated |
+| Very Low | 197 | 57179 | 2327531 | 2327830 | 465507–1163766 | 23.275–58.188 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1302 | 898773 | 33658914 | 33659943 | 6731783–16829457 | 336.589–841.473 | Uncalibrated |
+| **Total** | 1303 | 898950 | 33664770 | 33665799 | 6732954–16832385 | 336.648–841.619 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -49,13 +49,13 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Network and repository inputs | 186 | 118995 | 892311–2230778 | 44.616–111.539 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 121 | 49315 | 344433–861082 | 17.222–43.054 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38429 | 291681–729202 | 14.584–36.460 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
-| High | Storage and devices | 165 | 100398 | 696191–1740477 | 34.810–87.024 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
+| High | Storage and devices | 166 | 100554 | 697211–1743027 | 34.861–87.151 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 15105 | 104334–260835 | 5.217–13.042 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 194 | 56181 | 458264–1145660 | 22.913–57.283 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 194 | 56202 | 458416–1146038 | 22.921–57.302 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -240,6 +240,7 @@ None.
 - <code>packages/services/gitd/tests/mirror_intake_resources.rs</code>
 - <code>packages/services/gitd/tests/mirror_ref_count_inputs.rs</code>
 - <code>packages/services/graphics/src/firmware_image_stream.rs</code>
+- <code>packages/services/storage/examples/description_read_lease_fixture.rs</code>
 - <code>packages/services/storage/examples/gigafs_in_memory.rs</code>
 - <code>packages/services/storage/src/directory/gigafs_lifecycle_tests.rs</code>
 - <code>packages/services/storage/src/directory/gigafs_model.rs</code>
