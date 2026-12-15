@@ -2,6 +2,8 @@
 mod braille;
 #[cfg(all(test, target_os = "linux"))]
 mod brltty_check;
+#[cfg(test)]
+mod keyboard_workflow;
 mod presentation;
 mod reader;
 #[cfg(windows)]
@@ -275,15 +277,9 @@ fn run() -> Result<()> {
         if cmd[0] != 2 {
             return Ok(reply);
         }
-        let mut private = vec![0; raster::FRAME_BYTES];
-        if reply != revision.to_le_bytes() {
-            return Err("invalid frame fence".into());
-        }
-        checked(mrml_kernel::VmBackend::read_guest(
-            &guest,
-            video_address,
-            &mut private,
-        ))?;
+        let private = capture_fenced_frame(&reply, revision, |buffer| {
+            checked(mrml_kernel::VmBackend::read_guest(&guest, video_address, buffer))
+        })?;
         let control = output.ok_or("no virtual display grant")?;
         let mut screen = vec![0; raster::FRAME_BYTES];
         if options.check {
@@ -338,12 +334,27 @@ fn run() -> Result<()> {
     result
 }
 
+/// Read the fixed private raster after the desktop acknowledges this revision.
+fn capture_fenced_frame(
+    reply: &[u8],
+    revision: u32,
+    read: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    if reply != revision.to_le_bytes() {
+        return Err("invalid frame fence".into());
+    }
+    let mut private = vec![0; raster::FRAME_BYTES];
+    read(&mut private)?;
+    Ok(private)
+}
+
 type Exchange<'a> = dyn FnMut([u8; 4], u32, usize) -> Result<Vec<u8>> + 'a;
 struct Console<'a> {
     exchange: &'a mut Exchange<'a>,
     revision: u32,
     view: Snapshot,
     last_announcement: u32,
+    labeled_events: bool,
     braille: Braille,
     window: Option<ui::Screen>,
     reader: Option<reader::Window>,
@@ -351,6 +362,10 @@ struct Console<'a> {
 }
 impl Console<'_> {
     fn refresh(&mut self) -> Result<Vec<Announcement>> {
+        self.refresh_to(std::io::stdout())
+    }
+
+    fn refresh_to(&mut self, mut output: impl Write) -> Result<Vec<Announcement>> {
         let mut events = Vec::new();
         if self.revision != self.last_announcement {
             let bytes = (self.exchange)(
@@ -370,7 +385,16 @@ impl Console<'_> {
             self.last_announcement = self.revision;
         }
         presentation::announce(&events, |text, focus| {
-            println!("{text}");
+            if self.labeled_events {
+                let label = if focus {
+                    "Keyboard focus"
+                } else {
+                    "Input submitted | Result ready"
+                };
+                checked(writeln!(output, "{label}: {text}"))?;
+            } else {
+                checked(writeln!(output, "{text}"))?;
+            }
             if let Some(voice) = &self.voice {
                 voice.say(text, focus)?;
             }
@@ -410,6 +434,8 @@ impl Console<'_> {
         };
         match line {
             "quit" => return Ok(false),
+            "events labeled" => self.labeled_events = true,
+            "events plain" => self.labeled_events = false,
             "status" => {
                 presentation::write_status(std::io::stdout().lock(), &self.braille, self.view)?;
             }
@@ -452,7 +478,7 @@ impl Console<'_> {
                     println!("No public output cursor");
                 }
             }
-            "cells" | "pan next" | "pan prev" => {
+            "cells" | "pan next" | "pan prev" | "review focus" => {
                 let window = &mut self.window;
                 presentation::review_cells(
                     line,
@@ -610,6 +636,7 @@ fn session(
         revision: 1,
         view,
         last_announcement: 0,
+        labeled_events: false,
         braille: Braille::new(options.cells)?,
         window: if options.screen {
             Some(ui::Screen::new(reader.as_ref())?)
@@ -699,7 +726,7 @@ fn session(
         return Ok(options.check_retire.then_some(second));
     }
     println!(
-        "status, tree, focus ID, activate ID, history, cells [N], pan next/prev, route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
+        "status, events plain/labeled, tree, focus ID, activate ID, history, cells [N], pan next/prev, review focus, route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
     );
     if c.window.is_some() || c.reader.is_some() {
         loop {

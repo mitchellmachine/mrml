@@ -1,0 +1,87 @@
+Open terminal button
+-- step 0 --
+display 2 Open terminal button ⠕⠏⠑⠝⠀⠞⠑⠗⠍⠊⠝⠁⠇⠀⠃⠥⠞⠞⠕⠝
+-- step 1 --
+display 3  focused ⠀⠋⠕⠉⠥⠎⠑⠙⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+-- step 2 --
+display 4 Task manager button ⠞⠁⠎⠅⠀⠍⠁⠝⠁⠛⠑⠗⠀⠃⠥⠞⠞⠕⠝⠀
+-- step 3 --
+Virtual cells=20 | Keyboard focus=Open terminal (button)
+-- step 4 --
+1 parent=workspace id=1.0 role=tab name=Workspace one focused=false selected=true value=Current workspace
+2 parent=workspace id=2.0 role=tab name=Workspace two focused=false selected=false value=
+3 parent=workspace id=3.0 role=tab name=Workspace three focused=false selected=false value=
+4 parent=workspace id=4.0 role=button name=Open terminal focused=true selected=false value=
+5 parent=workspace id=5.0 role=button name=Task manager focused=false selected=false value=
+6 parent=workspace id=9.0 role=region name=Diagnostics focused=false selected=false value=Desktop microVM, CPU renderer
+-- step 5 --
+display 5 Open terminal button ⠕⠏⠑⠝⠀⠞⠑⠗⠍⠊⠝⠁⠇⠀⠃⠥⠞⠞⠕⠝
+-- step 6 --
+display 5 Open terminal button ⠕⠏⠑⠝⠀⠞⠑⠗⠍⠊⠝⠁⠇⠀⠃⠥⠞⠞⠕⠝
+-- step 7 --
+-- step 8 --
+Keyboard focus: CLISHELL terminal
+-- step 9 --
+1 parent=workspace id=1.0 role=tab name=Workspace one focused=false selected=true value=Current workspace
+2 parent=workspace id=2.0 role=tab name=Workspace two focused=false selected=false value=
+3 parent=workspace id=3.0 role=tab name=Workspace three focused=false selected=false value=
+4 parent=workspace id=4.0 role=button name=Open terminal focused=false selected=false value=
+5 parent=workspace id=5.0 role=button name=Task manager focused=false selected=false value=
+6 parent=workspace id=7.1 role=terminal name=CLISHELL focused=true selected=false value=Empty
+7 parent=workspace id=8.1 role=button name=Close terminal focused=false selected=false value=
+8 parent=workspace id=9.0 role=region name=Diagnostics focused=false selected=false value=Desktop microVM, CPU renderer
+-- step 10 --
+-- step 11 --
+Input submitted | Result ready: Private output
+-- step 12 --
+1 Private output
+No public output cursor
+-- step 13 --
+-- step 14 --
+Input submitted | Result ready: Shell ready
+-- step 15 --
+1 Private output
+2 Shell ready
+output cursor 2 column 11
+-- step 16 --
+1 parent=workspace id=1.0 role=tab name=Workspace one focused=false selected=true value=Current workspace
+2 parent=workspace id=2.0 role=tab name=Workspace two focused=false selected=false value=
+3 parent=workspace id=3.0 role=tab name=Workspace three focused=false selected=false value=
+4 parent=workspace id=4.0 role=button name=Open terminal focused=false selected=false value=
+5 parent=workspace id=5.0 role=button name=Task manager focused=false selected=false value=
+6 parent=workspace id=7.1 role=terminal name=CLISHELL focused=true selected=false value=Shell ready
+7 parent=workspace id=8.1 role=button name=Close terminal focused=false selected=false value=
+8 parent=workspace id=9.0 role=region name=Diagnostics focused=false selected=false value=Desktop microVM, CPU renderer
+-- step 17 --
+Keyboard focus: Close terminal button
+-- step 18 --
+1 parent=workspace id=1.0 role=tab name=Workspace one focused=false selected=true value=Current workspace
+2 parent=workspace id=2.0 role=tab name=Workspace two focused=false selected=false value=
+3 parent=workspace id=3.0 role=tab name=Workspace three focused=false selected=false value=
+4 parent=workspace id=4.0 role=button name=Open terminal focused=false selected=false value=
+5 parent=workspace id=5.0 role=button name=Task manager focused=false selected=false value=
+6 parent=workspace id=7.1 role=terminal name=CLISHELL focused=false selected=false value=Shell ready
+7 parent=workspace id=8.1 role=button name=Close terminal focused=true selected=false value=
+8 parent=workspace id=9.0 role=region name=Diagnostics focused=false selected=false value=Desktop microVM, CPU renderer
+-- step 19 --
+-- step 20 --
+Open terminal button
+-- step 21 --
+1 parent=workspace id=1.0 role=tab name=Workspace one focused=false selected=true value=Current workspace
+2 parent=workspace id=2.0 role=tab name=Workspace two focused=false selected=false value=
+3 parent=workspace id=3.0 role=tab name=Workspace three focused=false selected=false value=
+4 parent=workspace id=4.0 role=button name=Open terminal focused=true selected=false value=
+5 parent=workspace id=5.0 role=button name=Task manager focused=false selected=false value=
+6 parent=workspace id=9.0 role=region name=Diagnostics focused=false selected=false value=Desktop microVM, CPU renderer
+-- step 22 --
+Task manager button
+-- step 23 --
+1 parent=workspace id=1.0 role=tab name=Workspace one focused=false selected=true value=Current workspace
+2 parent=workspace id=2.0 role=tab name=Workspace two focused=false selected=false value=
+3 parent=workspace id=3.0 role=tab name=Workspace three focused=false selected=false value=
+4 parent=workspace id=4.0 role=button name=Open terminal focused=false selected=false value=
+5 parent=workspace id=5.0 role=button name=Task manager focused=true selected=false value=
+6 parent=workspace id=9.0 role=region name=Diagnostics focused=false selected=false value=Desktop microVM, CPU renderer
+-- step 24 --
+Virtual cells=20 | Keyboard focus=Task manager (button)
+-- step 25 --

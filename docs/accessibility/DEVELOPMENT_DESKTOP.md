@@ -103,7 +103,7 @@ In the console, `tree` prints the parent, explicit reading order, slot and incar
 
 Local seat commands include `next`, `previous`, `enter`, `open`, `workspace 2`, `type status`, `backspace` and `quit`. The window displays the virtual device as a separate strip of six-dot cells below the guest image. Select between 1 and 80 virtual cells with `--cells N`; the default is 40. In the ordinary text console, `cells N` changes the virtual width during the session. The first visible character and keyboard focus stay in place. A changed width issues a fresh cell-routing generation. Repeating the same width keeps that generation. `cells` returns the current display generation, text window and Unicode rendering of the six-dot cell patterns. `pan next` and `pan prev` review labels and terminal history without changing desktop focus. `route CELL` routes a one-based cell in the current display. `route CELL GENERATION` rejects a press captured before a pan or refresh. Padding has no target.
 
-In the ordinary text console, `status` prints the virtual cell count and the control with keyboard focus on one line. It reads the current state without repainting or requesting speech. To check it from the initial **Open terminal** focus, enter `cells 20`, then `pan next` twice. Review now shows **Task manager**. Enter `status` and expect one line, `Virtual cells=20 | Keyboard focus=Open terminal (button)`. Enter `next`, then `status` again. The expected line is `Virtual cells=20 | Keyboard focus=Task manager (button)`.
+For a step-by-step session using focus, review, and public results, see [Walk through the terminal using only the text console](#walk-through-the-terminal-using-only-the-text-console).
 
 ## Device and event contracts
 
@@ -121,6 +121,55 @@ This MRML-specific development transport carries scalar commands on intercepted 
 The monitor derives the fixed video backing from the independently verified VM image's unique, page-aligned, exact-size readable/writable non-executable region tagged `MRMLVD01`. The guest supplies no pointer, stride, dimensions or transfer length. The compositor rechecks the live Total route, current display identity and exact output CONTROL capability before projecting into private host scanout. GDI or SDL presents this copy in a window. The host has no access to another guest through this interface.
 
 Braille uses uncontracted lower-case English letters, space and the punctuation in the public vocabulary. Panning preserves the logical target. Speech uses the same admitted events and public values. Normal playback runs outside the keyboard loop with a bounded local queue. New focus replaces obsolete pending focus speech. If the Linux audio sink stalls for 12 seconds, the adapter stops its own voice process. Interactive text, Braille and keyboard operation continue. The explicit voice verification reports the failure. There is no microphone, cloud voice, raw HID, trusted prompt or global desktop access.
+
+### Walk through the terminal using only the text console
+
+Start a fresh ordinary hosted console. Enter each command on its own line. The console starts in plain event mode. `status` reports the current virtual width and keyboard focus. To run the **shell** command named status, use `type status` and then `enter`.
+
+| Commands in order | What to check |
+| --- | --- |
+| `cells 20`, `pan next`, `pan next`, `status`, `tree` | Review reaches **Task manager button**. Status still reads `Virtual cells=20 \| Keyboard focus=Open terminal (button)`, and the tree marks **Open terminal** focused. |
+| `review focus`, `review focus` | Review returns to the first page of **Open terminal**. Both queries show the same cells and display generation. Recentring emits no keyboard-focus event. |
+| `events labeled`, `open`, `tree` | The console prints `Keyboard focus: CLISHELL terminal` once. **CLISHELL** is focused; **Close terminal** is also visible. |
+| `type echo ambernote`, `enter`, `history` | Typing adds no public event. Enter prints `Input submitted \| Result ready: Private output`. History has row `1 Private output`. The echoed text stays private to the shell. |
+| `type status`, `enter`, `history`, `tree` | The result is `Input submitted \| Result ready: Shell ready`. History adds `2 Shell ready`, and the focused terminal has `value=Shell ready`. CLISHELL commits the submission and its result together. An unrecognized command uses the same public placeholder as private echo. |
+| `next`, `tree` | One `Keyboard focus: Close terminal button` line accompanies the move. CLISHELL remains visible. |
+| `events plain`, `enter`, `tree` | Enter activates **Close terminal**. The console prints `Open terminal button` in the default format. The terminal and its Close button disappear from the tree. |
+| `next`, `tree`, `status`, `quit` | **Task manager** has keyboard focus and role `button`. The virtual width is still 20. |
+
+`history` and `tree` are explicit reads of public state. Reading the same revision again produces no new focus or result event. This walkthrough checks the hosted text interface.
+
+#### Run the keyboard and first-frame checks
+
+From the repository root, the package test command builds the desktop harness and runs its ordinary tests. If the harness is already built from these sources, run just the two exact selector commands below. On Linux, the desktop package also needs its usual SDL2 development library at link time.
+
+**Windows (PowerShell)**
+
+```powershell
+mrml test org.mrml.tool.desktop-vmm --target windows --release
+.\target\mrml-native\windows\release\mrml-desktop-vmm_bin_tests.exe --ignored --exact keyboard_workflow::public_transcript --nocapture
+.\target\mrml-native\windows\release\mrml-desktop-vmm_bin_tests.exe --exact presentation::tests::first_desktop_frame_reports_region_before_first_full_match --nocapture
+```
+
+**Linux**
+
+```sh
+mrml test org.mrml.tool.desktop-vmm --target linux --release
+./target/mrml-native/linux/release/mrml-desktop-vmm_bin_tests --ignored --exact keyboard_workflow::public_transcript --nocapture
+./target/mrml-native/linux/release/mrml-desktop-vmm_bin_tests --exact presentation::tests::first_desktop_frame_reports_region_before_first_full_match --nocapture
+```
+
+To check registration before running the walkthrough, append `--list` to each exact selector command. Each must list one test by its full name. Run each selector without `--list` and check for `1 passed; 0 failed`. The keyboard test starts the same executable to capture the 26 commands through the console parser, using an in-memory terminal and request exchange. It checks the complete UTF-8 public transcript against the [expected output](../../packages/tools/vmm/desktop/tests/keyboard_workflow.stdout), including focus, review, history and unchanged refreshes. The private echo is checked inside CLISHELL and must be absent from stdout. The fixture runs with its window, voice and native reader disabled. It needs no signed guest image or physical accessibility device.
+
+After opening the terminal, the fixture renders the same session into two private output layouts and checks both reports in a separate text sink. The original 26 commands and public transcript stay in order. The keyboard selector prints the validated public transcript with `--nocapture`. The first-frame selector prints two lines for a separate in-memory desktop. Its regional match leaves full-frame history empty until the full comparison records frame 1. Both lines end with `installed submission unobserved`.
+
+To check reverse navigation, use the same desktop test binary with
+`--ignored --exact keyboard_workflow::reverse_navigation --nocapture`.
+The fixture opens the terminal, types part of a private command, and uses
+`next` then `previous` to move to Close terminal and back. It checks the same
+terminal instance regained focus, completes the draft, and verifies that the
+public transcript announces each focus move once and reports only
+`Private output` for the result.
 
 ## Verification and limits
 

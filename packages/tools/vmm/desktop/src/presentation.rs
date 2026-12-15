@@ -149,8 +149,11 @@ pub(super) fn review_cells(
     present: impl FnOnce(&[u8]) -> Result<()>,
     speak: Option<impl FnOnce(&str) -> Result<()>>,
 ) -> Result<()> {
-    if command != "cells" {
+    let panning = matches!(command, "pan next" | "pan prev");
+    if panning {
         display.pan(view, revision, command == "pan next")?;
+    } else if command == "review focus" {
+        display.review_focus();
     }
     let dots: String = display
         .cells()
@@ -163,7 +166,7 @@ pub(super) fn review_cells(
         display.description(view)
     );
     present(display.cells())?;
-    if let Some(speak) = speak.filter(|_| command != "cells") {
+    if let Some(speak) = speak.filter(|_| panning) {
         speak(&display.description(view))?;
     }
     Ok(())
@@ -795,6 +798,122 @@ mod tests {
         assert_eq!(String::from_utf8(log).unwrap(), expected.join("\n") + "\n");
     }
 
+    #[test]
+    fn first_desktop_frame_reports_region_before_first_full_match() {
+        use crate::{capture_fenced_frame, checked, raster};
+        use mrml_compositor::hosted_readout::{HostedReadout, Selection};
+        use mrml_kernel::{
+            CapabilitySpace, DisplayOutputIdentity, FramebufferLayout, IsolationAdmissionTable,
+            IsolationMode, IsolationPlacement, IsolationServiceSpec, ObjectId, PixelFormat, Rights,
+            TotalMicrovmClass, prepare_isolation_service_route,
+        };
+
+        let desktop =
+            Desktop::new((raster::WIDTH * 2) as u16, (raster::HEIGHT * 2) as u16).unwrap();
+        let revision = 1u32;
+        let mut raster_bytes = vec![0; raster::FRAME_BYTES];
+        raster::render(&desktop, None, &mut raster_bytes).unwrap();
+        let private = capture_fenced_frame(&revision.to_le_bytes(), revision, |buffer| {
+            buffer.copy_from_slice(&raster_bytes);
+            Ok(())
+        })
+        .unwrap();
+
+        let mode = FramebufferLayout::new(
+            raster::FRAME_BYTES as u64,
+            raster::WIDTH as u32,
+            raster::HEIGHT as u32,
+            raster::WIDTH as u32,
+            PixelFormat::BlueGreenRedReserved,
+        )
+        .unwrap();
+        let id = DisplayOutputIdentity::new(ObjectId(175), 1).unwrap();
+        let selected = Selection::new(id, mode);
+        let mut state = HostedReadout::new(selected);
+        let first = selected.frame(1);
+        let mut table =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1),
+            ObjectId(2),
+            1,
+            1,
+            1,
+            1,
+            TotalMicrovmClass::MicrovmEligible,
+            IsolationPlacement::Microvm,
+        )
+        .unwrap();
+        let route = prepare_isolation_service_route(&mut table, spec)
+            .unwrap()
+            .commit(&mut table, ())
+            .unwrap();
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(id.object(), Rights::CONTROL).unwrap();
+        let mut screen = vec![0xa7; raster::FRAME_BYTES];
+        let full = state
+            .publish_frame(
+                first,
+                selected,
+                &table,
+                &route,
+                spec,
+                &caps,
+                control,
+                mode,
+                &private,
+                &mut screen,
+            )
+            .unwrap();
+
+        // A known background pixel on the empty workspace, in canonical BGRX.
+        let at = (100 * raster::WIDTH + 12) * 4;
+        assert_eq!(screen[at..at + 4], [34, 24, 17, 0]);
+        let region =
+            CheckRegion::parse(&mut ["12", "100", "13", "101"].into_iter().map(str::to_owned))
+                .unwrap();
+        let mut report = Vec::new();
+        check_projection(
+            &mut report,
+            &mut state,
+            first,
+            full,
+            || {
+                checked(mrml_compositor::prepare_scanout_readback(
+                    &table,
+                    &route,
+                    spec,
+                    &caps,
+                    control,
+                    id,
+                    id,
+                    mode,
+                    mode,
+                    |_| Some(&private),
+                ))
+            },
+            &screen,
+            Some(region),
+        )
+        .unwrap();
+        let report = String::from_utf8(report).unwrap();
+        let layout = "175@1 (400x216, stride 400 px, BlueGreenRedReserved, 345600 B)";
+        let pending = format!(
+            "selected {layout} | last local match none | awaiting comparison | installed submission unobserved"
+        );
+        let matched = format!(
+            "selected {layout} frame 1 | last local match {layout} frame 1 | pixels match | installed submission unobserved"
+        );
+        assert_eq!(
+            report,
+            format!(
+                "Hosted region x=12..13 y=100..101 | requested {layout} frame 1 | capture 175@1 source 400x216, pitch 1600 B, BlueGreenRedReserved, 345600 B | region match | prior full-frame report: {pending}\nHosted frame observed | {matched}\n"
+            )
+        );
+        assert_eq!(state.to_string(), matched);
+        print!("{report}");
+    }
+
     struct Dummy;
     impl TerminalRoute for Dummy {
         fn launch_terminal(&mut self) -> std::result::Result<NonZeroU64, RouteError> {
@@ -806,6 +925,81 @@ mod tests {
         fn retire_terminal(&mut self, _: NonZeroU64) -> std::result::Result<(), RouteError> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn console_labels_submitted_results_and_focus_once() {
+        use crate::Console;
+
+        let mut desktop = Desktop::new(960, 520).unwrap();
+        let mut shell = Default::default();
+        let initial = desktop.public_snapshot(Some(&shell));
+        let mut views = vec![initial];
+        desktop.event(Event::SuperEnter, &mut Dummy).unwrap();
+        views.push(desktop.public_snapshot(Some(&shell)));
+        for (command, local_result) in [("sample", "UNKNOWN COMMAND"), ("status", "Shell ready")] {
+            for ch in command.chars() {
+                shell.key(Key::Text(ch));
+                views.push(desktop.public_snapshot(Some(&shell)));
+            }
+            shell.key(Key::Enter);
+            assert!(shell.output().iter().copied().eq(local_result.chars()));
+            let submitted = desktop.public_snapshot(Some(&shell));
+            views.extend([submitted, submitted]); // An unchanged, independently accepted revision.
+        }
+        let latest = *views.last().unwrap();
+        assert_eq!(latest.sequence(), 2);
+        assert!(
+            latest.history().map(|line| line.text()).eq(["Private output", "Shell ready"])
+        );
+        desktop.event(Event::Tab, &mut Dummy).unwrap();
+        views.push(desktop.public_snapshot(Some(&shell)));
+
+        desktop.event(Event::Previous, &mut Dummy).unwrap();
+        views.push(desktop.public_snapshot(Some(&shell)));
+
+        let mut reader = Reader::default();
+        let mut exchange = |request: [u8; 4], revision: u32, _: usize| -> Result<Vec<u8>> {
+            let view = views[revision as usize - 1];
+            match request {
+                [5, 0, 0, 0] => Ok(event_batch(&mut reader, view, revision).to_vec()),
+                [1, 0, 0, 0] => Ok(view.bytes().to_vec()),
+                _ => panic!("unexpected request"),
+            }
+        };
+        let mut console = Console {
+            exchange: &mut exchange,
+            revision: 1,
+            view: initial,
+            last_announcement: 0,
+            labeled_events: false,
+            braille: Braille::new(20).unwrap(),
+            window: None,
+            reader: None,
+            voice: None,
+        };
+        let mut text = Vec::new();
+        console.refresh_to(&mut text).unwrap(); // Existing plain format.
+        console.command("events labeled").unwrap();
+        for revision in 2..views.len() as u32 {
+            console.revision = revision;
+            console.refresh_to(&mut text).unwrap();
+            assert!(console.refresh_to(&mut text).unwrap().is_empty());
+        }
+        console.command("events plain").unwrap();
+        console.revision = views.len() as u32;
+        console.refresh_to(&mut text).unwrap();
+        assert_eq!(
+            text,
+            concat!(
+                "Open terminal button\n",
+                "Keyboard focus: CLISHELL terminal\n",
+                "Input submitted | Result ready: Private output\n",
+                "Input submitted | Result ready: Shell ready\n",
+                "Keyboard focus: Close terminal button\n",
+                "CLISHELL terminal\n",
+            ).as_bytes()
+        );
     }
 
     #[test]
@@ -914,6 +1108,7 @@ mod tests {
             exchange: &mut exchange,
             revision: 1,
             last_announcement: 1,
+            labeled_events: false,
             view: before,
             braille: Braille::new(14).unwrap(),
             window: None,
@@ -988,6 +1183,56 @@ mod tests {
             }
             assert_eq!(presented.as_slice(), expected_cells);
         }
+    }
+
+    #[test]
+    fn review_focus_returns_to_the_first_page_without_announcing() {
+        let mut desktop = Desktop::new(960, 520).unwrap();
+        let view = desktop.public_snapshot(None);
+        let mut display = Braille::new(20).unwrap();
+        display.update(view, 1);
+        let first_page = display.cells().to_vec();
+        display.pan(view, 1, true).unwrap();
+        display.pan(view, 1, true).unwrap();
+        assert_eq!(display.description(view), "Task manager button");
+        let away = display.epoch();
+
+        let recenter = |display: &mut Braille, view, revision| {
+            let mut shown = Vec::new();
+            review_cells(
+                "review focus",
+                display,
+                view,
+                revision,
+                |cells| {
+                    shown.extend_from_slice(cells);
+                    Ok(())
+                },
+                Some(|_: &str| panic!("review focus requested speech")),
+            )
+            .unwrap();
+            shown
+        };
+        assert_eq!(recenter(&mut display, view, 1), first_page);
+        assert_eq!(display.description(view), "Open terminal button");
+        assert_eq!(display.route(1, display.epoch(), 0).unwrap(), [4, 4, 0, 0]);
+        let centered = display.epoch();
+        assert!(centered > away);
+        assert_eq!(recenter(&mut display, view, 1), first_page);
+        assert_eq!(display.epoch(), centered);
+
+        display.update(desktop.public_snapshot(None), 2);
+        assert_eq!(display.cells(), first_page.as_slice());
+        assert!(display.epoch() > centered);
+        desktop.event(Event::Tab, &mut Dummy).unwrap();
+        let moved = desktop.public_snapshot(None);
+        assert_eq!(moved.focus(), mrml_desktop::Control::TaskManagerButton);
+        display.update(moved, 3);
+        display.pan(moved, 3, true).unwrap();
+        assert_eq!(display.description(moved), "focused");
+        recenter(&mut display, moved, 3);
+        assert_eq!(display.description(moved), "Task manager button ");
+        assert_eq!(display.route(3, display.epoch(), 0).unwrap(), [4, 5, 0, 0]);
     }
 
     #[test]

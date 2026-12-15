@@ -71,6 +71,20 @@ package = "org.mrml.system.vmm-whp"
 scope = "compile"
 targets = ["WINDOWS"]
 
+[[dependency]]
+alias = "mrml_input_usb_keyboard"
+compile_name = "mrml-input-usb-keyboard"
+package = "org.mrml.service.input-usb-keyboard"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_terminal_probe"
+compile_name = "mrml-terminal-probe"
+package = "org.mrml.app.terminal-probe"
+scope = "compile"
+test_only = true
+
 [[binary]]
 crate_name = "mrml_desktop_vmm"
 output = "mrml-desktop-vmm"
@@ -87,6 +101,22 @@ kind = "external-command"
 line = 67
 path = "packages/tools/vmm/desktop/src/brltty_check.rs"
 reason = "Run the optional KVM reader check with a private filesystem, display, device table and D-Bus session."
+
+[[build_input]]
+fingerprint = "fnv1a64:4f5084317f963993"
+id = "included-file.keyboard-workflow.expected-output"
+kind = "included-file"
+line = 240
+path = "packages/tools/vmm/desktop/src/keyboard_workflow.rs"
+reason = "Pin the public UTF-8 transcript used by the opt-in keyboard walkthrough."
+
+[[build_input]]
+fingerprint = "fnv1a64:98639a41e094d74e"
+id = "external-command.keyboard-workflow.transcript"
+kind = "external-command"
+line = 208
+path = "packages/tools/vmm/desktop/src/keyboard_workflow.rs"
+reason = "Capture the current test executable's in-memory keyboard sessions for exact public transcript comparison."
 
 [[build_input]]
 fingerprint = "fnv1a64:3c416acc61fe4ce3"

@@ -1,0 +1,425 @@
+use super::*;
+use core::num::NonZeroU64;
+use mrml_desktop::semantics::{Reader, event_batch};
+use mrml_desktop::{Desktop, Key, RouteError, TerminalRoute, seat};
+use mrml_terminal_probe::CliShell;
+
+#[derive(Default)]
+struct Route {
+    shell: Option<CliShell>,
+    generation: u64,
+}
+impl TerminalRoute for Route {
+    fn launch_terminal(&mut self) -> std::result::Result<NonZeroU64, RouteError> {
+        assert!(self.shell.is_none());
+        self.shell = Some(CliShell::new());
+        self.generation = self.generation.checked_add(1).unwrap();
+        Ok(NonZeroU64::new(self.generation).unwrap())
+    }
+    fn send_key(&mut self, id: NonZeroU64, key: Key) -> std::result::Result<(), RouteError> {
+        assert_eq!(id.get(), self.generation);
+        self.shell.as_mut().unwrap().key(key);
+        Ok(())
+    }
+    fn retire_terminal(&mut self, id: NonZeroU64) -> std::result::Result<(), RouteError> {
+        assert_eq!(id.get(), self.generation);
+        assert!(self.shell.take().is_some());
+        Ok(())
+    }
+}
+fn with_console(run: impl FnOnce(&mut Console<'_>)) -> Route {
+    let mut desktop =
+        Desktop::new((raster::WIDTH * 2) as u16, (raster::HEIGHT * 2) as u16).unwrap();
+    let mut route = Route::default();
+    let mut revision = 1;
+    let initial = desktop.public_snapshot(None);
+    let mut reader = Reader::default();
+    let mut batch = event_batch(&mut reader, initial, revision);
+    let mut exchange = |request: [u8; 4], rev, _: usize| -> Result<Vec<u8>> {
+        assert_eq!(rev, revision);
+        match request {
+            [1, 0, 0, 0] => return Ok(desktop.public_snapshot(route.shell.as_ref()).bytes().to_vec()),
+            [5, 0, 0, 0] => return Ok(batch.to_vec()),
+            [2, 0, 0, 0] => {
+                let mut frame = vec![0; raster::FRAME_BYTES];
+                checked(raster::render(&desktop, route.shell.as_ref(), &mut frame))?;
+                return Ok(frame);
+            }
+            [3, usage, modifiers, 0] => {
+                let event =
+                    seat::usb_keyboard(mrml_input_usb_keyboard::KeyPress { usage, modifiers })
+                        .unwrap();
+                let private_echo = usage == 0x28
+                    && modifiers == 0
+                    && route.shell.as_ref().is_some_and(|shell| {
+                        shell.input().iter().copied().eq("echo ambernote".chars())
+                    });
+                desktop.event(event, &mut route).unwrap();
+                if private_echo {
+                    assert!(
+                        route
+                            .shell
+                            .as_ref()
+                            .unwrap()
+                            .output()
+                            .iter()
+                            .copied()
+                            .eq("ambernote".chars())
+                    );
+                }
+            }
+            [7, slot, 0, 0] if slot == Control::CloseTerminal.slot() => {
+                assert!(desktop.nodes().any(|node| node.control == Control::CloseTerminal));
+                desktop.activate(Control::CloseTerminal, &mut route).unwrap();
+            }
+            _ => panic!("unexpected exchange"),
+        }
+        revision += 1;
+        batch = event_batch(&mut reader, desktop.public_snapshot(route.shell.as_ref()), revision);
+        Ok(revision.to_le_bytes().to_vec())
+    };
+    let mut console = Console {
+        exchange: &mut exchange,
+        revision: 1,
+        last_announcement: 0,
+        view: initial,
+        labeled_events: false,
+        braille: Braille::new(40).unwrap(),
+        reader: None,
+        window: None,
+        voice: None,
+    };
+    run(&mut console);
+    route
+}
+
+#[test]
+#[ignore = "child of keyboard_workflow::public_transcript"]
+fn transcript_session() {
+    println!("BEGIN HOSTED TRANSCRIPT");
+    with_console(walkthrough);
+    println!("END HOSTED TRANSCRIPT");
+}
+
+fn walkthrough(console: &mut Console<'_>) {
+    console.refresh().unwrap();
+    for (step, command) in [
+        "cells 20",
+        "pan next",
+        "pan next",
+        "status",
+        "tree",
+        "review focus",
+        "review focus",
+        "events labeled",
+        "open",
+        "tree",
+        "type echo ambernote",
+        "enter",
+        "history",
+        "type status",
+        "enter",
+        "history",
+        "tree",
+        "next",
+        "tree",
+        "events plain",
+        "enter",
+        "tree",
+        "next",
+        "tree",
+        "status",
+        "quit",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("-- step {step} --");
+        let epoch = console.braille.epoch();
+        let continuing = console.command(command).unwrap();
+        assert_eq!(continuing, command != "quit");
+        let mut repaint = Vec::new();
+        assert!(console.refresh_to(&mut repaint).unwrap().is_empty());
+        assert!(repaint.is_empty(), "duplicate public event at step {step}");
+        if (2..=6).contains(&step) {
+            assert_eq!(console.view.focus(), Control::OpenTerminal);
+        }
+        match step {
+            2..=4 => assert_eq!(
+                console.braille.description(console.view),
+                "Task manager button"
+            ),
+            5 | 6 => {
+                assert_eq!(
+                    console.braille.description(console.view),
+                    "Open terminal button"
+                );
+                if step == 5 {
+                    assert!(console.braille.epoch() > epoch);
+                } else {
+                    assert_eq!(console.braille.epoch(), epoch);
+                }
+            }
+            8 | 9 => {
+                if step == 8 {
+                    check_output_reselection(console);
+                }
+                assert_eq!(console.view.focus(), Control::Terminal);
+                assert!(console.view.nodes().any(|n| n == Control::CloseTerminal));
+            }
+            10 => assert_eq!(console.view.sequence(), 0),
+            11 | 12 => assert!(
+                console
+                    .view
+                    .history()
+                    .map(|l| l.text())
+                    .eq(["Private output"])
+            ),
+            14..=16 => {
+                assert_eq!(console.view.sequence(), 2);
+                assert_eq!(console.view.value(Control::Terminal), "Shell ready");
+                assert!(
+                    console
+                        .view
+                        .history()
+                        .map(|l| l.text())
+                        .eq(["Private output", "Shell ready"])
+                );
+            }
+            17 | 18 => assert_eq!(console.view.focus(), Control::CloseTerminal),
+            20 | 21 => {
+                assert_eq!(console.view.focus(), Control::OpenTerminal);
+                assert_eq!(console.view.instance(), 0);
+                assert!(
+                    console
+                        .view
+                        .nodes()
+                        .all(|n| n != Control::Terminal && n != Control::CloseTerminal)
+                );
+            }
+            22..=25 => assert_eq!(console.view.focus(), Control::TaskManagerButton),
+            _ => {}
+        }
+        assert_eq!(console.braille.cells().len(), 20);
+    }
+}
+
+fn captured_session(selector: &str) -> String {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", selector, "--nocapture"])
+        .output()
+        .expect("run the current test executable");
+    assert!(
+        child.status.success(),
+        "session failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(child.stderr.is_empty());
+    let stdout = String::from_utf8(child.stdout)
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(
+        !stdout.contains("ambernote"),
+        "private echo in public output"
+    );
+    let (_, session) = stdout
+        .split_once("BEGIN HOSTED TRANSCRIPT\n")
+        .expect("session started");
+    let (text, _) = session
+        .split_once("END HOSTED TRANSCRIPT\n")
+        .expect("session completed");
+    text.to_owned()
+}
+
+#[test]
+#[ignore = "opt-in hosted keyboard walkthrough"]
+fn public_transcript() {
+    let text = captured_session("keyboard_workflow::transcript_session");
+    assert_eq!(
+        text,
+        include_str!("../tests/keyboard_workflow.stdout").replace("\r\n", "\n")
+    );
+    print!("{text}");
+}
+
+/// Check the open terminal's real raster in two private output layouts between
+/// keyboard commands. Diagnostic text has its own sink.
+fn check_output_reselection(console: &mut Console<'_>) {
+    use mrml_compositor::hosted_readout::{HostedReadout, Selection};
+    use mrml_kernel::{CapabilitySpace, DisplayOutputIdentity, FramebufferLayout, Rights};
+
+    let w = raster::WIDTH as u32;
+    let h = raster::HEIGHT as u32;
+    let source = FramebufferLayout::new(
+        raster::FRAME_BYTES as u64,
+        w,
+        h,
+        w,
+        PixelFormat::BlueGreenRedReserved,
+    )
+    .unwrap();
+    let padded = FramebufferLayout::new(
+        u64::from(w + 1) * u64::from(h) * 4,
+        w,
+        h,
+        w + 1,
+        PixelFormat::RedGreenBlueReserved,
+    )
+    .unwrap();
+    let id = DisplayOutputIdentity::new(ObjectId(3), 1).unwrap();
+    let first = Selection::new(id, source);
+    let second = Selection::new(DisplayOutputIdentity::new(id.object(), 2).unwrap(), padded);
+    let mut report = HostedReadout::new(first);
+    let mut table = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+    let spec = IsolationServiceSpec::new(
+        ObjectId(1),
+        ObjectId(2),
+        1,
+        1,
+        1,
+        1,
+        TotalMicrovmClass::MicrovmEligible,
+        IsolationPlacement::Microvm,
+    )
+    .unwrap();
+    let route = prepare_isolation_service_route(&mut table, spec)
+        .unwrap()
+        .commit(&mut table, ())
+        .unwrap();
+    let mut caps = CapabilitySpace::<1>::new();
+    let control = caps.insert(id.object(), Rights::CONTROL).unwrap();
+    let snapshot = *console.view.bytes();
+    let epoch = console.braille.epoch();
+    let revision = console.revision;
+    let mut diagnostics = Vec::new();
+    for (selected, layout) in [(first, source), (second, padded)] {
+        report = report.selection_changed(Some(selected));
+        let captured = console.frame().unwrap();
+        let mut output = vec![0; layout.byte_length() as usize];
+        let frame = selected.frame(1);
+        let sample = report
+            .publish_frame(
+                frame,
+                selected,
+                &table,
+                &route,
+                spec,
+                &caps,
+                control,
+                source,
+                &captured,
+                &mut output,
+            )
+            .unwrap();
+        presentation::check_frame(&mut diagnostics, &mut report, frame, sample, &output).unwrap();
+    }
+    let text = std::str::from_utf8(&diagnostics).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("selected 3@1") && lines[1].contains("selected 3@2"));
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.ends_with("pixels match | installed submission unobserved"))
+    );
+    assert_eq!(console.view.bytes(), &snapshot);
+    assert_eq!(
+        (console.revision, console.braille.epoch()),
+        (revision, epoch)
+    );
+}
+
+#[test]
+#[ignore = "child of keyboard_workflow::reverse_navigation"]
+fn reverse_navigation_session() {
+    println!("BEGIN HOSTED TRANSCRIPT");
+    let route = with_console(|console| {
+        console.refresh().unwrap();
+        console.command("events labeled").unwrap();
+        console.command("open").unwrap();
+        let terminal = (console.view.focus(), console.view.instance());
+        assert_eq!(terminal.0, Control::Terminal);
+        console.command("type echo amber").unwrap();
+        console.command("next").unwrap();
+        assert_eq!(console.view.focus(), Control::CloseTerminal);
+        console.command("previous").unwrap();
+        assert_eq!((console.view.focus(), console.view.instance()), terminal);
+        let mut repeated = Vec::new();
+        assert!(console.refresh_to(&mut repeated).unwrap().is_empty());
+        assert!(repeated.is_empty());
+        console.command("type note").unwrap();
+        console.command("enter").unwrap();
+        assert!(console.view.history().map(|line| line.text()).eq(["Private output"]));
+    });
+    assert!(route.shell.unwrap().output().iter().copied().eq("ambernote".chars()));
+    println!("END HOSTED TRANSCRIPT");
+}
+
+#[test]
+#[ignore = "opt-in hosted reverse keyboard navigation"]
+fn reverse_navigation() {
+    let text = captured_session("keyboard_workflow::reverse_navigation_session");
+    assert_eq!(text, concat!(
+        "Open terminal button\n",
+        "Keyboard focus: CLISHELL terminal\n",
+        "Keyboard focus: Close terminal button\n",
+        "Keyboard focus: CLISHELL terminal\n",
+        "Input submitted | Result ready: Private output\n",
+    ));
+    print!("{text}");
+}
+
+#[test]
+#[ignore = "child of keyboard_workflow::terminal_replacement"]
+fn terminal_replacement_session() {
+    println!("BEGIN HOSTED TRANSCRIPT");
+    with_console(|console| {
+        console.refresh().unwrap();
+        console.command("events labeled").unwrap();
+        console.command("open").unwrap();
+        console.command("type echo ambernote").unwrap();
+        console.command("enter").unwrap();
+        console.command("type echo olddraft").unwrap();
+        let first = console.view.instance();
+        assert_eq!(console.view.focus(), Control::Terminal);
+        assert!(console.view.history().map(|line| line.text()).eq(["Private output"]));
+
+        // Activate the visible close button directly, leaving input focused until removal.
+        let close = Control::CloseTerminal;
+        assert!(console.view.nodes().any(|node| node == close));
+        console.command(&format!("activate {}.{first}", close.slot())).unwrap();
+        assert_eq!(console.view.focus(), Control::OpenTerminal);
+        assert!(console.view.nodes().any(|node| node == Control::OpenTerminal));
+        assert!(console.view.nodes().all(|node| !matches!(node, Control::Terminal | Control::CloseTerminal)));
+        assert_eq!(console.view.instance(), 0);
+        let mut repeated = Vec::new();
+        assert!(console.refresh_to(&mut repeated).unwrap().is_empty());
+        assert!(repeated.is_empty());
+
+        // Activate the fallback using Enter, then check its new terminal before typing.
+        console.command("enter").unwrap();
+        assert_eq!(console.view.focus(), Control::Terminal);
+        assert!(console.view.instance() > first);
+        assert_eq!(console.view.sequence(), 0);
+        assert_eq!(console.view.history().count(), 0);
+        console.command("type status").unwrap();
+        console.command("enter").unwrap();
+        assert!(console.view.history().map(|line| line.text()).eq(["Shell ready"]));
+    });
+    println!("END HOSTED TRANSCRIPT");
+}
+
+#[test]
+#[ignore = "opt-in hosted terminal replacement"]
+fn terminal_replacement() {
+    let text = captured_session("keyboard_workflow::terminal_replacement_session");
+    assert_eq!(text, concat!(
+        "Open terminal button\n",
+        "Keyboard focus: CLISHELL terminal\n",
+        "Input submitted | Result ready: Private output\n",
+        "Keyboard focus: Open terminal button\n",
+        "Keyboard focus: CLISHELL terminal\n",
+        "Input submitted | Result ready: Shell ready\n",
+    ));
+    print!("{text}");
+}

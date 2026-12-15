@@ -99,6 +99,16 @@ impl Braille {
         self.drawn_view = Some(view);
         self.epoch = self.epoch.saturating_add(1);
     }
+    pub fn review_focus(&mut self) {
+        if let Some(view) = self.drawn_view {
+            if self.review != view.focus() || self.offset != 0 {
+                self.review = view.focus();
+                self.offset = 0;
+                self.draw(view, self.revision);
+            }
+        }
+    }
+
     pub fn pan(&mut self, view: Snapshot, revision: u32, forward: bool) -> Result<()> {
         if revision != self.revision {
             return Err("stale braille display".into());

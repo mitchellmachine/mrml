@@ -4,7 +4,7 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 387
+compile_edges = 389
 build_tool_edges = 0
 runtime_interface_edges = 6
 package_edges = 319
@@ -1408,7 +1408,7 @@ isolation_default = "native-process"
 isolation_minimum = "native-process"
 isolation_maximum = "native-process"
 isolation_supported = ["native-process"]
-compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.service.compositor", "org.mrml.service.desktop", "org.mrml.system.kernel", "org.mrml.system.vmm-kvm", "org.mrml.system.vmm-whp"]
+compile_dependencies = ["org.mrml.app.terminal-probe", "org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.service.compositor", "org.mrml.service.desktop", "org.mrml.service.input-usb-keyboard", "org.mrml.system.kernel", "org.mrml.system.vmm-kvm", "org.mrml.system.vmm-whp"]
 
 static_runtime = ["org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.service.compositor", "org.mrml.service.desktop", "org.mrml.system.kernel", "org.mrml.system.vmm-kvm", "org.mrml.system.vmm-whp"]
 boot_bound = []
