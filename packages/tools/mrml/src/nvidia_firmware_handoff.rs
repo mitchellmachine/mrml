@@ -140,6 +140,27 @@ mod tests {
     }
 
     #[test]
+    fn acknowledged_counts_follow_the_verified_image_roles() {
+        let companion = Member {
+            size: 4,
+            sha256: "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4",
+            ..MICROCODE
+        };
+        let messages = [
+            Message::Manifest {
+                target: DESKTOP_5070_TI,
+                record: RECORD.to_vec(),
+            },
+            Message::Runtime(b"abc".to_vec()),
+            Message::Microcode(b"1234".to_vec()),
+            Message::Commit,
+        ];
+        let receipt = exchange(messages, RECORD, &RUNTIME, &companion).unwrap();
+        assert_eq!(receipt.runtime_bytes, 3);
+        assert_eq!(receipt.microcode_bytes, 4);
+    }
+
+    #[test]
     fn receiver_rechecks_target_manifest_and_each_image() {
         for replacement in [
             Message::Manifest {

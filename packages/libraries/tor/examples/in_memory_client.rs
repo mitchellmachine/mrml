@@ -182,7 +182,7 @@ impl CircuitTransport for FixtureOwner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mrml_tor::{StreamStatus, wire::MAX_RELAY_DATA};
+    use mrml_tor::{ConsumerSlotStatus, StreamObservation, StreamStatus, wire::MAX_RELAY_DATA};
 
     #[test]
     fn small_echo_finishes_on_its_last_read() {
@@ -217,6 +217,14 @@ mod tests {
         assert_eq!(stream.poll_open(), Ok(Poll::Pending));
         assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
 
+        let open = StreamObservation {
+            status: StreamStatus::Open,
+            awaiting_connected: false,
+            peer_eof: false,
+        };
+        assert_eq!(stream.observation(), open);
+        assert_eq!(slot.status(), ConsumerSlotStatus::Reserved);
+
         let mut echo = EchoExchange::new(&input);
         let mut scratch = [0; 3];
         assert_eq!(echo.poll(&mut stream, &mut []), Err(Error::EmptyBuffer));
@@ -224,7 +232,10 @@ mod tests {
         assert_eq!(echo.poll(&mut stream, &mut []), Err(Error::EmptyBuffer));
         assert_eq!(echo.poll(&mut stream, &mut scratch), Ok(Poll::Pending)); // Owner waits
         assert_eq!(scratch, [0; 3]);
+        assert_eq!(stream.observation(), open);
         echo_ready.set(true);
+        assert_eq!(stream.observation(), open);
+        assert_eq!(scratch, [0; 3]);
 
         for expected in input[..MAX_RELAY_DATA].chunks(scratch.len()) {
             assert_eq!(echo.poll(&mut stream, &mut scratch), Ok(Poll::Pending));
@@ -235,11 +246,19 @@ mod tests {
         assert_eq!(echo.poll(&mut stream, &mut scratch), Ok(Poll::Ready(())));
         assert_eq!(scratch[0], input[MAX_RELAY_DATA]);
         assert_eq!(echo.poll(&mut stream, &mut []), Ok(Poll::Ready(())));
-        assert_eq!(stream.status(), StreamStatus::Open);
+        assert_eq!(stream.observation(), open);
+        assert_eq!(slot.status(), ConsumerSlotStatus::Reserved);
 
         let mut retirement = stream.retire_with(input.len());
+        assert_eq!(retirement.status(), RetirementStatus::Pending);
         assert_eq!(retirement.poll_complete(), Ok(Poll::Pending));
         drained.set(true);
+        // The owner has acknowledged drain. Observation leaves the result
+        // with the wrapper and the slot reserved until the caller polls.
+        assert_eq!(retirement.status(), RetirementStatus::Pending);
+        assert_eq!(slot.status(), ConsumerSlotStatus::Reserved);
         assert_eq!(retirement.poll_complete(), Ok(Poll::Ready(input.len())));
+        assert_eq!(retirement.status(), RetirementStatus::Delivered);
+        assert_eq!(slot.status(), ConsumerSlotStatus::Available);
     }
 }
