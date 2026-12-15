@@ -16,6 +16,7 @@ folder	+	packages/libraries/zstd-core/src
 folder	+	packages/libraries/tor/examples
 folder	+	packages/libraries/tor/src
 folder	+	packages/libraries/tor/src/wire
+folder	+	packages/tests
 folder	+	packages/tests/tor-metadata-joined/src
 folder	+	packages/tests/tor-git-readback/src
 folder	+	packages/services/certificate/src/rsa_provider
