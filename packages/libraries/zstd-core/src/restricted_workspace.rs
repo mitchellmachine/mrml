@@ -45,6 +45,7 @@ fn build<'a>(
     Ok(TableView::new(accuracy, entries))
 }
 
+#[cfg(test)]
 #[test]
 fn borrowed_predefined_workspace_can_be_reused() {
     let mut entries = [Entry::default(); 160];

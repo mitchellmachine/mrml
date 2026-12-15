@@ -1,10 +1,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(all(test, any(windows, unix)))]
+#[cfg(any(windows, unix))]
 mod restricted_workspace;
-#[cfg(all(test, any(windows, unix)))]
+#[cfg(any(windows, unix))]
 mod restricted_preflight;
+#[cfg(any(windows, unix))]
+pub use restricted_preflight::{decode_restricted_into, RestrictedDecodeError, RestrictedWorkspace};
 
 #[cfg(any(windows, unix))]
 mod bits;
