@@ -2,7 +2,7 @@
 //! the loader transition, not a mapping, allocation, or kernel owner handle.
 
 #[cfg(any(feature = "boot-table-custody-v5-prototype", test))]
-use crate::final_firmware_map::FinalFirmwareMap;
+use crate::final_firmware_map::NormalizedFinalMap;
 use crate::{NormalizedMemoryKind, NormalizedRegion, verify_boot_host_table_backing};
 
 pub(super) const MAX_BOOT_TABLE_RECORDS: usize = 256;
@@ -108,20 +108,15 @@ impl BootTableRecords {
         root: u64,
         arena: Option<(u64, u16)>,
         release: u64,
-        final_map: &FinalFirmwareMap,
-        raw_map: &[u8],
-        regions: &[NormalizedRegion],
+        final_map: &NormalizedFinalMap<'_, '_>,
     ) -> Result<AcceptedBootTableRecords, (Self, RecordError)> {
-        if raw_map.len() != final_map.size {
-            return Err((self, RecordError::UnretainedFrame));
-        }
         match self.check_retained_backing(
             root,
             arena,
             release,
-            raw_map,
-            final_map.descriptor_size,
-            regions,
+            final_map.raw(),
+            final_map.descriptor_size(),
+            final_map.regions(),
         ) {
             Ok(()) => Ok(AcceptedBootTableRecords(self)),
             Err(error) => Err((self, error)),
@@ -182,7 +177,19 @@ fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LOAD_ERROR, SUCCESS};
+    use crate::final_firmware_map::FinalFirmwareMap;
+    use crate::{LOAD_ERROR, MAX_NORMALIZED_REGIONS, SUCCESS};
+
+    fn raw_map(pages: u64) -> [u8; 80] {
+        let mut raw = [0u8; 80];
+        raw[..4].copy_from_slice(&2u32.to_le_bytes());
+        raw[8..16].copy_from_slice(&0x20_000u64.to_le_bytes());
+        raw[24..32].copy_from_slice(&pages.to_le_bytes());
+        raw[40..44].copy_from_slice(&11u32.to_le_bytes());
+        raw[48..56].copy_from_slice(&0xa0000u64.to_le_bytes());
+        raw[64..72].copy_from_slice(&1u64.to_le_bytes());
+        raw
+    }
 
     #[test]
     fn original_records_move_once_with_exact_release_root_and_separate_arena() {
@@ -307,23 +314,19 @@ mod tests {
         let mut frames = [0; MAX_BOOT_TABLE_RECORDS];
         frames[..2].copy_from_slice(&[0x20_000, 0x24_000]);
         let records = BootTableRecords::take(0x20_000, &mut frames, 2, None, 17).unwrap();
-        let mut raw = [0u8; 40];
-        raw[..4].copy_from_slice(&2u32.to_le_bytes());
-        raw[8..16].copy_from_slice(&0x20_000u64.to_le_bytes());
-        raw[24..32].copy_from_slice(&5u64.to_le_bytes());
-        let regions = [NormalizedRegion {
-            start: 0x20_000,
-            pages: 5,
-            kind: NormalizedMemoryKind::Reserved,
-        }];
+        let raw = raw_map(5);
+        let mut regions = [NormalizedRegion::EMPTY; MAX_NORMALIZED_REGIONS];
         assert!(matches!(
-            FinalFirmwareMap::from_exit_attempt(LOAD_ERROR, raw.len(), raw.len()),
+            FinalFirmwareMap::from_exit_attempt(LOAD_ERROR, raw.len(), 40),
             Err(LOAD_ERROR)
         ));
         assert!(records.matches(0x20_000, None, 17));
-        let fresh = FinalFirmwareMap::from_exit_attempt(SUCCESS, raw.len(), raw.len()).unwrap();
+        let fresh = FinalFirmwareMap::from_exit_attempt(SUCCESS, raw.len(), 40).unwrap();
+        let bound = fresh
+            .normalize_into(&raw, 0xa0000, 4096, &mut regions)
+            .unwrap();
         let accepted = records
-            .accept_final_map(0x20_000, None, 17, &fresh, &raw, &regions)
+            .accept_final_map(0x20_000, None, 17, &bound)
             .unwrap_or_else(|_| panic!("fresh retained map should accept original records"));
         assert_eq!(accepted.root(), 0x20_000);
         assert_eq!(frames, [0; MAX_BOOT_TABLE_RECORDS]);
@@ -334,21 +337,16 @@ mod tests {
         let mut frames = [0; MAX_BOOT_TABLE_RECORDS];
         frames[..2].copy_from_slice(&[0x20_000, 0x24_000]);
         let records = BootTableRecords::take(0x20_000, &mut frames, 2, None, 17).unwrap();
-        let mut raw = [0u8; 40];
-        raw[..4].copy_from_slice(&2u32.to_le_bytes());
-        raw[8..16].copy_from_slice(&0x20_000u64.to_le_bytes());
-        raw[24..32].copy_from_slice(&5u64.to_le_bytes());
-        let final_map = FinalFirmwareMap::from_exit_attempt(SUCCESS, raw.len(), raw.len()).unwrap();
-        let missing = [NormalizedRegion {
-            start: 0x20_000,
-            pages: 1,
-            kind: NormalizedMemoryKind::Reserved,
-        }];
-        let (records, error) =
-            match records.accept_final_map(0x20_000, None, 17, &final_map, &raw, &missing) {
-                Ok(_) => panic!("incomplete retained map must refuse"),
-                Err(refused) => refused,
-            };
+        let raw = raw_map(1);
+        let mut regions = [NormalizedRegion::EMPTY; MAX_NORMALIZED_REGIONS];
+        let final_map = FinalFirmwareMap::from_exit_attempt(SUCCESS, raw.len(), 40).unwrap();
+        let bound = final_map
+            .normalize_into(&raw, 0xa0000, 4096, &mut regions)
+            .unwrap();
+        let (records, error) = match records.accept_final_map(0x20_000, None, 17, &bound) {
+            Ok(_) => panic!("incomplete retained map must refuse"),
+            Err(refused) => refused,
+        };
         assert_eq!(error, RecordError::UnretainedFrame);
         assert_eq!(records.frames[..records.count], [0x20_000, 0x24_000]);
         assert!(records.matches(0x20_000, None, 17));

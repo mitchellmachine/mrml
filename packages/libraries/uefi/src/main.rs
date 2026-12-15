@@ -1586,19 +1586,18 @@ unsafe fn launch_after_exit(
         }
     }
     let regions = unsafe { &mut *REGIONS.0.get() };
-    let mut region_count = match normalize_memory_map(
+    let mut normalized = match final_map.normalize_into(
         map_bytes,
-        descriptor_size,
         framebuffer.base,
         framebuffer.size as u64,
         regions,
     ) {
-        Ok(count) if count != 0 => count,
-        Ok(_) => map_failure(framebuffer, NormalizeError::Empty),
+        Ok(normalized) => normalized,
         Err(error) => map_failure(framebuffer, error),
     };
+    let mut region_count = normalized.count();
     if let Some(base) = transition.boot_dma {
-        region_count = mark_boot_dma_backing(regions, region_count, base, BOOT_DMA_PROBE_PAGES)
+        region_count = mark_boot_dma_backing(normalized.output(), region_count, base, BOOT_DMA_PROBE_PAGES)
             .unwrap_or_else(|_| {
                 paint_boot_stage(framebuffer, b"MRML BOOT DMA REGION FAIL");
                 halt();
@@ -1609,12 +1608,13 @@ unsafe fn launch_after_exit(
         region_count = verify_boot_host_table_backing(
             map_bytes, descriptor_size, base, BOOT_HOST_TABLE_PAGES,
         )
-        .and_then(|()| mark_boot_host_table_backing(regions, region_count, base, BOOT_HOST_TABLE_PAGES))
+        .and_then(|()| mark_boot_host_table_backing(normalized.output(), region_count, base, BOOT_HOST_TABLE_PAGES))
         .unwrap_or_else(|_| {
             paint_boot_stage(framebuffer, b"MRML HOST TABLE ARENA FAIL");
             halt();
         });
     }
+    normalized.update_count(region_count).unwrap_or_else(|_| halt());
     #[cfg(all(
         feature = "retained-envelope-boot",
         not(feature = "boot-table-custody-v5-prototype")
@@ -1625,9 +1625,9 @@ unsafe fn launch_after_exit(
             transition.root,
             transition.boot_host_tables.map(|base| (base, BOOT_HOST_TABLE_PAGES)),
             service.envelope().version(),
-            map_bytes,
-            descriptor_size,
-            &regions[..region_count],
+            normalized.raw(),
+            normalized.descriptor_size(),
+            normalized.regions(),
         )
         .is_err()
     {
@@ -1643,9 +1643,7 @@ unsafe fn launch_after_exit(
             transition.root,
             transition.boot_host_tables.map(|base| (base, BOOT_HOST_TABLE_PAGES)),
             service.envelope().version(),
-            &final_map,
-            map_bytes,
-            &regions[..region_count],
+            &normalized,
         ) {
             Ok(accepted) => accepted,
             Err((_records, _error)) => halt(),
@@ -1653,6 +1651,7 @@ unsafe fn launch_after_exit(
         debug_assert_eq!(accepted.root(), transition.root);
         halt();
     }
+    let (_, _, regions, region_count) = normalized.into_parts();
     loader_trace(0xb1);
     paint_boot_stage(framebuffer, b"MRML MAP PASS");
     let mut acpi_memory = FirmwareAcpiMemory {
