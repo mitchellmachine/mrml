@@ -66,6 +66,13 @@ pub(super) fn check_projection<'a>(
 }
 
 
+pub(super) fn check_window_sample(expected: [u8; 3], observed: [u8; 3]) -> Result<()> {
+    if observed != expected {
+        return Err("window sample differs from compositor".into());
+    }
+    Ok(())
+}
+
 /// Compare visible pixels in two host-owned buffers for the selected virtual output.
 pub(super) fn check_frame(
     mut report: impl std::io::Write,
@@ -84,6 +91,19 @@ pub(super) fn check_frame(
     } else {
         Err("hosted compositor pixels differ from the captured frame".into())
     }
+}
+
+/// Finish a headless check against the allocation returned by that session.
+pub(super) fn retire_check_output(
+    mut log: impl std::io::Write,
+    state: &mut mrml_compositor::hosted_readout::HostedReadout,
+    requested: mrml_compositor::hosted_readout::Selection,
+    backing: &mut [u8],
+) -> Result<()> {
+    if !super::checked(state.retire_private_output(requested, None, backing))? {
+        return Err(format!("Private output retirement ignored for {requested} | {state}"));
+    }
+    super::checked(writeln!(log, "Retired {} private output bytes | {state}", backing.len()))
 }
 
 pub(super) fn write_status(
@@ -192,10 +212,19 @@ mod tests {
         check_frame(&mut report, &mut state, selection.frame(1), prepare(), &rendered).unwrap();
         // A subsequent local repaint changes the final visible pixel.
         rendered[6] = 17;
-        assert_eq!(
-            check_frame(&mut report, &mut state, selection.frame(2), prepare(), &rendered).unwrap_err(),
-            "hosted compositor pixels differ from the captured frame"
-        );
+        let frame_error =
+            check_frame(&mut report, &mut state, selection.frame(2), prepare(), &rendered).unwrap_err();
+        let expected = captured[4..7].try_into().unwrap();
+        let observed = rendered[4..7].try_into().unwrap();
+        check_window_sample(expected, expected).unwrap();
+        let sample_error = check_window_sample(expected, observed).unwrap_err();
+        let mut errors = Vec::new();
+        crate::write_desktop_error(&mut errors, &frame_error).unwrap();
+        crate::write_desktop_error(&mut errors, &sample_error).unwrap();
+        assert_eq!(errors, concat!(
+            "MRML desktop: hosted compositor pixels differ from the captured frame\n",
+            "MRML desktop: window sample differs from compositor\n",
+        ).as_bytes());
         assert_eq!(report, concat!(
             "Hosted frame observed | selected 175@1 (2x1, stride 2 px, BlueGreenRedReserved, 8 B) frame 1 | last local match 175@1 (2x1, stride 2 px, BlueGreenRedReserved, 8 B) frame 1 | pixels match | installed submission unobserved\n",
             "Hosted frame observed | selected 175@1 (2x1, stride 2 px, BlueGreenRedReserved, 8 B) frame 2 | last local match 175@1 (2x1, stride 2 px, BlueGreenRedReserved, 8 B) frame 1 | pixels differ | installed submission unobserved\n",
@@ -403,6 +432,367 @@ mod tests {
             && lines[3].contains("frame 1 | pixels differ"));
         assert!(lines.iter().all(|line| line.ends_with("installed submission unobserved")));
         print!("{text}");
+    }
+
+    #[test]
+    fn headless_check_retires_only_its_selected_frame_allocation() {
+        use crate::{Options, raster, session};
+        use mrml_compositor::hosted_readout::{HostedReadout, Selection};
+        use mrml_desktop::{Control, seat};
+        use mrml_kernel::{
+            CapabilitySpace, DisplayOutputIdentity, FramebufferLayout, IsolationAdmissionTable,
+            IsolationMode, IsolationPlacement, IsolationServiceSpec, ObjectId, PixelFormat, Rights,
+            TotalMicrovmClass, prepare_isolation_service_route,
+        };
+        use mrml_terminal_probe::CliShell;
+
+        struct Terminal(CliShell);
+        impl TerminalRoute for Terminal {
+            fn launch_terminal(&mut self) -> std::result::Result<NonZeroU64, RouteError> {
+                Ok(NonZeroU64::MIN)
+            }
+            fn send_key(&mut self, _: NonZeroU64, key: Key) -> std::result::Result<(), RouteError> {
+                self.0.key(key);
+                Ok(())
+            }
+            fn retire_terminal(&mut self, _: NonZeroU64) -> std::result::Result<(), RouteError> {
+                unreachable!()
+            }
+        }
+        let mut table = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+            TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm).unwrap();
+        let route = prepare_isolation_service_route(&mut table, spec).unwrap().commit(&mut table, ()).unwrap();
+        let object = ObjectId(175);
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(object, Rights::CONTROL).unwrap();
+        let layout = FramebufferLayout::new(raster::FRAME_BYTES as u64, raster::WIDTH as u32,
+            raster::HEIGHT as u32, raster::WIDTH as u32, PixelFormat::BlueGreenRedReserved).unwrap();
+        let selected = |generation| Selection::new(DisplayOutputIdentity::new(object, generation).unwrap(), layout);
+        let (old, next) = (selected(1), selected(2));
+        let mut report = HostedReadout::new(old);
+        let mut desktop = Desktop::new((raster::WIDTH * 2) as u16, (raster::HEIGHT * 2) as u16).unwrap();
+        let mut terminal = Terminal(CliShell::new());
+        let mut reader = Reader::default();
+        let mut revision = 1;
+        let mut batch = event_batch(&mut reader, desktop.public_snapshot(None), revision);
+        let mut frames = 0;
+        let mut last_allocation = 0;
+        let mut log = Vec::new();
+        let options = Options { check: true, check_retire: true, inspect_only: false, screen: false,
+            agent: false, reader: false, voice: false, cells: 40, check_region: None, images: None };
+        let mut backing = session(&options, |cmd, rev, _| {
+            assert_eq!(rev, revision);
+            match cmd {
+                [1, 0, 0, 0] => return Ok(desktop.public_snapshot(Some(&terminal.0)).bytes().to_vec()),
+                [5, 0, 0, 0] => return Ok(batch.to_vec()),
+                [2, 0, 0, 0] => {
+                    frames += 1;
+                    let selection = selected(frames);
+                    report = report.selection_changed(Some(selection));
+                    let mut pixels = vec![0; raster::FRAME_BYTES];
+                    crate::checked(raster::render(&desktop, Some(&terminal.0), &mut pixels))?;
+                    let mut screen = vec![0; pixels.len()];
+                    let frame = selection.frame(1);
+                    let sample = crate::checked(report.publish_frame(frame, selection, &table, &route,
+                        spec, &caps, control, layout, &pixels, &mut screen))?;
+                    check_projection(&mut log, &mut report, frame, sample,
+                        || unreachable!("no region requested"), &screen, None)?;
+                    last_allocation = screen.as_ptr() as usize;
+                    return Ok(screen);
+                }
+                [3, usage, modifiers, 0] => {
+                    let event = seat::usb_keyboard(mrml_input_usb_keyboard::KeyPress { usage, modifiers }).unwrap();
+                    desktop.event(event, &mut terminal).unwrap();
+                }
+                [4, slot, 0, 0] => {
+                    let instance = desktop.public_snapshot(Some(&terminal.0)).instance();
+                    assert!(desktop.focus_node(Control::from_slot(slot).unwrap(), instance));
+                }
+                _ => unreachable!(),
+            }
+            revision += 1;
+            batch = event_batch(&mut reader, desktop.public_snapshot(Some(&terminal.0)), revision);
+            Ok(revision.to_le_bytes().to_vec())
+        }).unwrap().unwrap();
+
+        assert_eq!(frames, 2);
+        assert_eq!(backing.as_ptr() as usize, last_allocation);
+        let original = backing.clone();
+        assert!(original.iter().any(|&b| b != 0));
+        let matched = report;
+        assert!(retire_check_output(&mut log, &mut report, old, &mut backing).is_err());
+        assert_eq!(backing, original);
+        assert_eq!(report, matched);
+        retire_check_output(&mut log, &mut report, next, &mut backing).unwrap();
+        assert!(backing.iter().all(|&b| b == 0));
+        let text = String::from_utf8(log).unwrap();
+        let expected = format!("Retired {} private output bytes | selected none | last local match {} | no current comparison | installed submission unobserved",
+            raster::FRAME_BYTES, next.frame(1));
+        assert_eq!(text.lines().last(), Some(expected.as_str()));
+        println!("{text}");
+    }
+
+    #[test]
+    fn reattached_surface_waits_for_its_own_frame_and_keeps_retired_pixels_out_of_padding() {
+        use mrml_compositor::hosted_readout::{HostedReadout, Selection};
+        use mrml_kernel::{
+            CapabilitySpace, DisplayOutputIdentity, FramebufferLayout, IsolationAdmissionTable,
+            IsolationMode, IsolationPlacement, IsolationServiceSpec, ObjectId, PixelFormat, Rights,
+            TotalMicrovmClass, prepare_isolation_service_route,
+        };
+
+        let mut table = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+            TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+        ).unwrap();
+        let route = prepare_isolation_service_route(&mut table, spec).unwrap()
+            .commit(&mut table, ()).unwrap();
+        let object = ObjectId(175);
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(object, Rights::CONTROL).unwrap();
+        let bgr = PixelFormat::BlueGreenRedReserved;
+        let rgb = PixelFormat::RedGreenBlueReserved;
+        let old = Selection::new(
+            DisplayOutputIdentity::new(object, 7).unwrap(),
+            FramebufferLayout::new(28, 3, 2, 3, bgr).unwrap(),
+        );
+        let next = Selection::new(
+            DisplayOutputIdentity::new(object, 8).unwrap(),
+            FramebufferLayout::new(28, 2, 2, 3, bgr).unwrap(),
+        );
+        let mut state = HostedReadout::new(old);
+        let mut log = Vec::new();
+        let mut backing = [0xa5; 28];
+        let old_pixels = [
+            1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0,
+            10, 11, 12, 0, 13, 14, 15, 0, 16, 17, 18, 0,
+        ];
+        let sample = state.publish_frame(
+            old.frame(4), old, &table, &route, spec, &caps, control,
+            FramebufferLayout::new(24, 3, 2, 3, bgr).unwrap(), &old_pixels, &mut backing,
+        ).unwrap();
+        check_frame(&mut log, &mut state, old.frame(4), sample, &backing).unwrap();
+        assert_eq!(&backing[..24], &old_pixels);
+        assert_eq!(&backing[24..], &[0xa5; 4]);
+
+        retire_check_output(&mut log, &mut state, old, &mut backing).unwrap();
+        assert_eq!(backing, [0; 28]);
+        state = state.selection_changed(Some(next));
+        let waiting = format!("selected {next} | last local match {} | awaiting comparison | installed submission unobserved", old.frame(4));
+        assert_eq!(state.to_string(), waiting);
+        assert_eq!(backing, [0; 28]);
+
+        // Column three of each outgoing row is now padding. The captured RGB
+        // frame has its own storage and starts at frame one in generation eight.
+        let new_pixels = [
+            20, 21, 22, 0, 23, 24, 25, 0,
+            26, 27, 28, 0, 29, 30, 31, 0,
+        ];
+        let sample = state.publish_frame(
+            next.frame(1), next, &table, &route, spec, &caps, control,
+            FramebufferLayout::new(16, 2, 2, 2, rgb).unwrap(), &new_pixels, &mut backing,
+        ).unwrap();
+        assert_eq!(backing, [
+            22, 21, 20, 0, 25, 24, 23, 0, 0, 0, 0, 0,
+            28, 27, 26, 0, 31, 30, 29, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ]);
+        assert_eq!(state.to_string(), waiting);
+        check_frame(&mut log, &mut state, next.frame(1), sample, &backing).unwrap();
+        let expected = [
+            format!("Hosted frame observed | selected {0} | last local match {0} | pixels match | installed submission unobserved", old.frame(4)),
+            format!("Retired 28 private output bytes | selected none | last local match {} | no current comparison | installed submission unobserved", old.frame(4)),
+            format!("Hosted frame observed | selected {0} | last local match {0} | pixels match | installed submission unobserved", next.frame(1)),
+        ];
+        assert_eq!(String::from_utf8(log).unwrap(), expected.join("\n") + "\n");
+    }
+
+    #[test]
+    fn refused_private_replacement_preserves_current_frame_until_complete_view_is_supplied() {
+        use mrml_compositor::{BootScanoutError, hosted_readout::{HostedReadout, Selection}};
+        use mrml_kernel::{
+            CapabilitySpace, DisplayOutputIdentity, FramebufferError, FramebufferLayout,
+            IsolationAdmissionTable, IsolationMode, IsolationPlacement, IsolationServiceSpec,
+            ObjectId, PixelFormat, Rights, TotalMicrovmClass, prepare_isolation_service_route,
+        };
+
+        let mut table = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+            TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+        ).unwrap();
+        let route = prepare_isolation_service_route(&mut table, spec).unwrap()
+            .commit(&mut table, ()).unwrap();
+        let object = ObjectId(175);
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(object, Rights::CONTROL).unwrap();
+        let bgr = PixelFormat::BlueGreenRedReserved;
+        let old = Selection::new(
+            DisplayOutputIdentity::new(object, 1).unwrap(),
+            FramebufferLayout::new(12, 1, 1, 2, bgr).unwrap(),
+        );
+        let next = Selection::new(
+            DisplayOutputIdentity::new(object, 2).unwrap(),
+            FramebufferLayout::new(12, 2, 1, 2, bgr).unwrap(),
+        );
+        let mut report = HostedReadout::new(old);
+        let mut bytes = [0xa5; 12];
+        let mut log = Vec::new();
+        let sample = report.publish_frame(
+            old.frame(3), old, &table, &route, spec, &caps, control,
+            FramebufferLayout::new(4, 1, 1, 1, bgr).unwrap(), &[2, 3, 5, 0], &mut bytes,
+        ).unwrap();
+        check_frame(&mut log, &mut report, old.frame(3), sample, &bytes).unwrap();
+        let matched = report;
+        let original = bytes;
+        assert_eq!(original, [2, 3, 5, 0, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]);
+
+        // The visible pixel is a valid read view, but retirement needs the full allocation.
+        assert_eq!(
+            report.retire_private_output(old, Some(next), &mut bytes[..4]),
+            Err(BootScanoutError::Framebuffer(FramebufferError::InvalidLength)),
+        );
+        assert_eq!(bytes, original);
+        assert_eq!(report, matched);
+
+        assert_eq!(report.retire_private_output(old, Some(next), &mut bytes), Ok(true));
+        assert_eq!(bytes, [0; 12]);
+        assert_eq!(report.to_string(), format!(
+            "selected {next} | last local match {} | awaiting comparison | installed submission unobserved",
+            old.frame(3),
+        ));
+        let sample = report.publish_frame(
+            next.frame(1), next, &table, &route, spec, &caps, control,
+            FramebufferLayout::new(8, 2, 1, 2, bgr).unwrap(), &[7, 11, 13, 0, 17, 19, 23, 0], &mut bytes,
+        ).unwrap();
+        check_frame(&mut log, &mut report, next.frame(1), sample, &bytes).unwrap();
+
+        let current = report;
+        let mut cleanup = Vec::new();
+        assert_eq!(
+            retire_check_output(&mut cleanup, &mut report, old, &mut bytes),
+            Err(format!("Private output retirement ignored for {old} | {current}")),
+        );
+        assert!(cleanup.is_empty());
+        assert_eq!(report, current);
+        assert_eq!(bytes, [7, 11, 13, 0, 17, 19, 23, 0, 0, 0, 0, 0]);
+        retire_check_output(&mut cleanup, &mut report, next, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 12]);
+        assert_eq!(String::from_utf8(cleanup).unwrap(), format!(
+            "Retired 12 private output bytes | selected none | last local match {} | no current comparison | installed submission unobserved\n",
+            next.frame(1),
+        ));
+    }
+
+    #[test]
+    fn region_repaint_preserves_keyboard_focus_through_output_replacement() {
+        use crate::raster;
+        use mrml_compositor::{hosted_readout::{HostedReadout, Selection}, prepare_scanout_readback};
+        use mrml_desktop::{Control, Rect};
+        use mrml_kernel::{
+            CapabilitySpace, DisplayOutputIdentity, FramebufferLayout, IsolationAdmissionTable,
+            IsolationMode, IsolationPlacement, IsolationServiceSpec, ObjectId, PixelFormat, Rights,
+            TotalMicrovmClass, prepare_isolation_service_route,
+        };
+        use mrml_terminal_probe::CliShell;
+
+        // Two independently supplied shell images. No input is routed to the unfocused shell.
+        let before = CliShell::new();
+        let mut after = CliShell::new();
+        for ch in "amber".chars() {
+            after.key(Key::Text(ch));
+        }
+        let mut desktop = Desktop::new((raster::WIDTH * 2) as u16, (raster::HEIGHT * 2) as u16).unwrap();
+        desktop.event(Event::SuperEnter, &mut Dummy).unwrap();
+        let mut reader = Reader::default();
+        event_batch(&mut reader, desktop.public_snapshot(Some(&before)), 1);
+        desktop.event(Event::Tab, &mut Dummy).unwrap();
+        let close = desktop.public_snapshot(Some(&before));
+        assert_eq!(close.focus(), Control::CloseTerminal);
+        let mut announcements = Vec::new();
+        let mut refresh = |shell: &CliShell, revision| {
+            let view = desktop.public_snapshot(Some(shell));
+            assert_eq!((view.focus(), view.instance()), (close.focus(), close.instance()));
+            let batch = event_batch(&mut reader, view, revision);
+            let mut events = Vec::new();
+            read_events(&batch, revision, |event| events.push(event)).unwrap();
+            announce(&events, |text, focus| {
+                announcements.push((text.to_owned(), focus));
+                Ok(())
+            }).unwrap();
+        };
+        refresh(&before, 2);
+        let render = |shell: &CliShell| {
+            let mut image = vec![0; raster::FRAME_BYTES];
+            raster::render(&desktop, Some(shell), &mut image).unwrap();
+            image
+        };
+        let initial = render(&before);
+        let successor = render(&after);
+        // The first input glyph, below the keyboard-focused Close terminal button.
+        let region = CheckRegion { left: 24, right: 29, top: 181, bottom: 188 };
+        let Rect(_, y, _, height) = desktop.nodes().find(|n| n.control == close.focus()).unwrap().bounds;
+        assert!(u32::from(y + height) / 2 <= region.top);
+        let span = |row: u32| {
+            let base = row as usize * raster::WIDTH;
+            (base + region.left as usize) * 4..(base + region.right as usize) * 4
+        };
+        assert!((region.top..region.bottom).any(|row| initial[span(row)] != successor[span(row)]));
+
+        let mut table = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+            TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm).unwrap();
+        let route = prepare_isolation_service_route(&mut table, spec).unwrap().commit(&mut table, ()).unwrap();
+        let object = ObjectId(175);
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(object, Rights::CONTROL).unwrap();
+        let mode = FramebufferLayout::new(raster::FRAME_BYTES as u64, raster::WIDTH as u32,
+            raster::HEIGHT as u32, raster::WIDTH as u32, PixelFormat::BlueGreenRedReserved).unwrap();
+        let old = Selection::new(DisplayOutputIdentity::new(object, 1).unwrap(), mode);
+        let next_id = DisplayOutputIdentity::new(object, 2).unwrap();
+        let next = Selection::new(next_id, mode);
+        let mut state = HostedReadout::new(old);
+        let mut log = Vec::new();
+        let mut output = vec![0; raster::FRAME_BYTES];
+        let full = state.publish_frame(old.frame(3), old, &table, &route, spec, &caps,
+            control, mode, &initial, &mut output).unwrap();
+        check_frame(&mut log, &mut state, old.frame(3), full, &output).unwrap();
+        retire_check_output(&mut log, &mut state, old, &mut output).unwrap();
+        let log_after_retirement = log.len();
+        assert!(retire_check_output(&mut log, &mut state, old, &mut output).is_err());
+        assert_eq!(log.len(), log_after_retirement);
+        refresh(&before, 3);
+
+        state = state.selection_changed(Some(next));
+        let mut complete = vec![0; raster::FRAME_BYTES];
+        let frame = next.frame(1);
+        let full = state.publish_frame(frame, next, &table, &route, spec, &caps,
+            control, mode, &successor, &mut complete).unwrap();
+        for row in region.top..region.bottom {
+            output[span(row)].copy_from_slice(&complete[span(row)]);
+        }
+        let prepare = || crate::checked(prepare_scanout_readback(
+            &table, &route, spec, &caps, control, next_id, next_id, mode, mode,
+            |_| Some(successor.as_slice()),
+        ));
+        assert_eq!(check_projection(&mut log, &mut state, frame, full, prepare, &output, Some(region)),
+            Err("hosted compositor pixels differ from the captured frame".into()));
+        refresh(&after, 4);
+        check_frame(&mut log, &mut state, frame, prepare().unwrap(), &complete).unwrap();
+        refresh(&after, 5);
+
+        assert_eq!(announcements, [("Close terminal button".to_owned(), true)]);
+        let old_frame = old.frame(3);
+        let expected = [
+            format!("Hosted frame observed | selected {old_frame} | last local match {old_frame} | pixels match | installed submission unobserved"),
+            format!("Retired 345600 private output bytes | selected none | last local match {old_frame} | no current comparison | installed submission unobserved"),
+            format!("Hosted region x=24..29 y=181..188 | requested {frame} | capture 175@2 source 400x216, pitch 1600 B, BlueGreenRedReserved, 345600 B | region match | prior full-frame report: selected {next} | last local match {old_frame} | awaiting comparison | installed submission unobserved"),
+            format!("Hosted frame observed | selected {frame} | last local match {old_frame} | pixels differ | installed submission unobserved"),
+            format!("Hosted frame observed | selected {frame} | last local match {frame} | pixels match | installed submission unobserved"),
+        ];
+        assert_eq!(String::from_utf8(log).unwrap(), expected.join("\n") + "\n");
     }
 
     struct Dummy;

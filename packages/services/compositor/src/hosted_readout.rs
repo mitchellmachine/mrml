@@ -100,6 +100,32 @@ impl HostedReadout {
         }
     }
 
+    /// Retire the caller's private output allocation before reusing it for another
+    /// selection or dropping the selection. Pass the current readout and the same
+    /// destination view used to publish the outgoing image. Historical metadata
+    /// stays available. Repeated notifications and unchanged selections do nothing.
+    pub fn retire_private_output(
+        &mut self,
+        outgoing: Selection,
+        replacement: Option<Selection>,
+        destination: &mut [u8],
+    ) -> Result<bool, BootScanoutError> {
+        let selected = match self.current {
+            CurrentReadout::NoSelection => return Ok(false),
+            CurrentReadout::Awaiting(selection) => selection,
+            CurrentReadout::Compared(frame, _) => frame.selection,
+        };
+        if selected != outgoing || replacement == Some(outgoing) {
+            return Ok(false);
+        }
+        if u64::try_from(destination.len()) != Ok(outgoing.mode.byte_length()) {
+            return Err(BootScanoutError::Framebuffer(mrml_kernel::FramebufferError::InvalidLength));
+        }
+        destination.fill(0);
+        *self = self.selection_changed(replacement);
+        Ok(true)
+    }
+
     // Only an explicit selection change can replace the output. A comparison may arrive after that choice.
     #[cfg(test)]
     fn observe(mut self, readback: FrameReadback<'_>) -> Self {
@@ -928,4 +954,61 @@ fn replacement_match_survives_late_output_and_repaint_comparisons() {
         assert_eq!(report.last_local_match, Some(newest));
         assert_eq!(std::format!("{report}"), expected);
     }
+}
+
+#[test]
+fn retired_private_output_is_cleared_before_the_replacement_first_frame() {
+    use mrml_kernel::{
+        CapabilitySpace, IsolationAdmissionTable, IsolationMode, IsolationPlacement,
+        IsolationServiceSpec, ObjectId, PixelFormat, Rights, TotalMicrovmClass,
+        prepare_isolation_service_route,
+    };
+
+    let mut admission =
+        IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+    let spec = IsolationServiceSpec::new(
+        ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+        TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+    ).unwrap();
+    let route = prepare_isolation_service_route(&mut admission, spec).unwrap()
+        .commit(&mut admission, ()).unwrap();
+    let object = ObjectId(3);
+    let mut caps = CapabilitySpace::<1>::new();
+    let control = caps.insert(object, Rights::CONTROL).unwrap();
+    let rgb = PixelFormat::RedGreenBlueReserved;
+    let source = FramebufferLayout::new(8, 1, 2, 1, rgb).unwrap();
+    let output = FramebufferLayout::new(20, 1, 2, 2, PixelFormat::BlueGreenRedReserved).unwrap();
+    let old = Selection::new(DisplayOutputIdentity::new(object, 1).unwrap(), output);
+    let next = Selection::new(DisplayOutputIdentity::new(object, 2).unwrap(), output);
+    let mut state = HostedReadout::new(old);
+    let mut allocation = [0xa5; 22];
+    let dest = &mut allocation[1..21];
+    let publish = |state: &mut HostedReadout, frame: LocalFrame, pixels: &[u8], dest: &mut [u8]| {
+        let sample = state.publish_frame(frame, frame.selection, &admission, &route, spec, &caps,
+            control, source, pixels, dest).unwrap();
+        assert_eq!(state.compare(frame, sample, dest), Some(Ok(true)));
+    };
+
+    publish(&mut state, old.frame(5), &[1, 2, 3, 0, 4, 5, 6, 0], dest);
+    assert_eq!(&dest[..4], &[3, 2, 1, 0]);
+    assert_eq!(&dest[8..12], &[6, 5, 4, 0]);
+    let old_bytes = dest.to_vec();
+    assert_eq!(state.retire_private_output(old, Some(old), dest), Ok(false));
+    assert_eq!(&*dest, old_bytes.as_slice());
+    assert_eq!(state.retire_private_output(old, Some(next), dest), Ok(true));
+    assert_eq!(&*dest, &[0; 20]);
+    assert_eq!(state.current, CurrentReadout::Awaiting(next));
+    assert_eq!(state.last_local_match, Some(old.frame(5)));
+
+    publish(&mut state, next.frame(1), &[7, 8, 9, 0, 10, 11, 12, 0], dest);
+    assert_eq!(state.retire_private_output(old, None, dest), Ok(false));
+    assert_eq!(state.current, CurrentReadout::Compared(next.frame(1), Ok(true)));
+    assert_eq!(&*dest, &[9, 8, 7, 0, 0, 0, 0, 0, 12, 11, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(state.retire_private_output(next, None, dest), Ok(true));
+    assert_eq!(state.retire_private_output(next, None, dest), Ok(false));
+    assert_eq!(&*dest, &[0; 20]);
+    assert_eq!(state.current, CurrentReadout::NoSelection);
+    assert_eq!(state.last_local_match, Some(next.frame(1)));
+    assert!(std::format!("{state}").ends_with("no current comparison | installed submission unobserved"));
+    assert_eq!((allocation[0], allocation[21]), (0xa5, 0xa5));
 }

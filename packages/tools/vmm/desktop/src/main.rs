@@ -51,19 +51,24 @@ struct Options {
     reader: bool,
     voice: bool,
     check: bool,
+    check_retire: bool,
     check_region: Option<presentation::CheckRegion>,
     images: Option<std::path::PathBuf>,
     cells: usize,
 }
+fn write_desktop_error(mut output: impl Write, error: &str) -> std::io::Result<()> {
+    writeln!(output, "MRML desktop: {error}")
+}
+
 fn main() {
     if let Err(error) = run() {
-        eprintln!("MRML desktop: {error}");
+        write_desktop_error(std::io::stderr().lock(), &error).expect("failed to write desktop error");
         std::process::exit(1);
     }
 }
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "mrml-desktop-vmm SIGNED_VM INDEPENDENT_PUBLIC_KEY [--screen] [--reader] [--voice] [--inspect-only | --agent] [--cells 1..80] [--check [--check-region LEFT TOP RIGHT BOTTOM]]";
+    let usage = "mrml-desktop-vmm SIGNED_VM INDEPENDENT_PUBLIC_KEY [--screen] [--reader] [--voice] [--inspect-only | --agent] [--cells 1..80] [--check [--check-region LEFT TOP RIGHT BOTTOM] [--check-retire]]";
     let path = args.next().ok_or(usage)?;
     #[cfg(windows)]
     if matches!(
@@ -91,6 +96,7 @@ fn run() -> Result<()> {
         reader: false,
         voice: false,
         check: false,
+        check_retire: false,
         check_region: None,
         images: None,
         cells: 40,
@@ -101,6 +107,7 @@ fn run() -> Result<()> {
             "--screen" => options.screen = true,
             "--voice" => options.voice = true,
             "--check" => options.check = true,
+            "--check-retire" => options.check_retire = true,
             "--check-region" if options.check_region.is_none() => {
                 options.check_region = Some(presentation::CheckRegion::parse(&mut args)?);
             }
@@ -110,6 +117,9 @@ fn run() -> Result<()> {
             "--cells" => options.cells = checked(args.next().ok_or(usage)?.parse())?,
             _ => return Err(usage.into()),
         }
+    }
+    if options.check_retire && (!options.check || options.screen || options.reader) {
+        return Err("--check-retire requires a headless desktop --check".into());
     }
     if options.check_region.is_some() && (!options.check || options.reader) {
         return Err("--check-region requires the desktop --check frame path".into());
@@ -315,6 +325,13 @@ fn run() -> Result<()> {
             ))?;
         }
         Ok(screen)
+    }).and_then(|frame| {
+        if let Some(mut backing) = frame {
+            presentation::retire_check_output(
+                std::io::stdout().lock(), &mut report, selection, &mut backing,
+            )?;
+        }
+        Ok(())
     });
     drop(guest);
     checked(admission.retire(route.domain()))?;
@@ -582,7 +599,7 @@ fn linux_reader_check(c: &mut Console<'_>) -> Result<()> {
 fn session(
     options: &Options,
     mut exchange: impl FnMut([u8; 4], u32, usize) -> Result<Vec<u8>>,
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
     let view = snapshot(&mut exchange, 1)?;
     let reader = options
         .reader
@@ -608,7 +625,7 @@ fn session(
     c.refresh()?;
     #[cfg(target_os = "linux")]
     if options.reader && options.check {
-        return linux_reader_check(&mut c);
+        return linux_reader_check(&mut c).map(|()| None);
     }
     if options.check {
         let first = c.frame()?;
@@ -616,12 +633,7 @@ fn session(
             let at = (ui::CHECK_TILE_Y * raster::WIDTH + ui::CHECK_TILE_X) * 4;
             let expected: [u8; 3] = frame[at..at + 3].try_into().unwrap();
             if let Some(window) = window {
-                let presented = window.sample()?;
-                if presented != expected {
-                    return Err(format!(
-                        "window sample {presented:?} differs from compositor {expected:?}"
-                    ));
-                }
+                presentation::check_window_sample(expected, window.sample()?)?;
             }
             Ok(expected)
         };
@@ -645,7 +657,7 @@ fn session(
             return Err("unchanged tile sample".into());
         }
         println!(
-            "Tile sample BGR {initial:?} to {opened:?}, window readback {}",
+            "Tile sample changed, window readback {}",
             c.window.is_some()
         );
         if first == second || c.view.focus() != Control::Terminal || c.braille.cells() == cells {
@@ -684,7 +696,7 @@ fn session(
             raster::WIDTH,
             raster::HEIGHT
         );
-        return Ok(());
+        return Ok(options.check_retire.then_some(second));
     }
     println!(
         "status, tree, focus ID, activate ID, history, cells [N], pan next/prev, route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
@@ -700,7 +712,7 @@ fn session(
                 continue;
             }
             match input {
-                ui::Input::Quit => return Ok(()),
+                ui::Input::Quit => return Ok(None),
                 ui::Input::Key(usage, mods) => {
                     c.action([3, usage, mods, 0])?;
                 }
@@ -755,5 +767,5 @@ fn session(
         }
         checked(std::io::stdout().flush())?;
     }
-    Ok(())
+    Ok(None)
 }
