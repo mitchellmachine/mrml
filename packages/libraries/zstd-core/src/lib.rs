@@ -1182,3 +1182,16 @@ mod bounded_record_fixture {
         assert_eq!(output[written], 0xff);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn decodes_stock_libzstd_1_5_7_raw_frame() {
+    // Debian libzstd 1.5.7, ZSTD_compress level 1, literal b"portable".
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x08, 0x41, 0x00, 0x00, 0x70, 0x6f, 0x72, 0x74, 0x61, 0x62, 0x6c, 0x65];
+    let info = inspect_frame(&frame).unwrap();
+    assert_eq!(info.content_size, Some(8));
+    assert!(!info.checksum);
+    let mut output = [0u8; 8];
+    assert_eq!(decode_into(&frame, &mut output), Ok(output.len()));
+    assert_eq!(&output, b"portable");
+}

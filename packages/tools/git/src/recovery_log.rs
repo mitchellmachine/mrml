@@ -26,6 +26,14 @@ fn decorated_subject(message: &str, output: &mut Text) -> Result<(), RepositoryE
 impl Repository {
     /// Read the local recovery guide's bounded decorated log.
     pub fn recovery_log_at(start: &str) -> Result<Text, RepositoryError> {
+        Self::recovery_log_with_limit_at(start, LOG_LIMIT)
+    }
+
+    /// Read at most the requested number of decorated recovery log records.
+    pub fn recovery_log_with_limit_at(start: &str, limit: usize) -> Result<Text, RepositoryError> {
+        if !(1..=LOG_LIMIT).contains(&limit) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
         let repo = Self::discover_layout(start, true)?;
         let config = repo.recovery_log_config()?;
         let refs = repo.physical_ref_roots(true)?;
@@ -66,7 +74,7 @@ impl Repository {
             }
         }
         let mut output = Text::new();
-        for id in repo.log_commit_order_limited(head, LOG_LIMIT)? {
+        for id in repo.log_commit_order_limited(head, limit)? {
             let commit = repo.read_commit(id)?;
             let hex = id.to_hex();
             let length = Self::unique_object_prefix_len(&ids, id, &hex, minimum)?;

@@ -567,6 +567,7 @@ fn help() {
         "[-C PATH] init [--object-format=sha1|--object-format=sha256] [path]",
         "[-C PATH] clone <url> [path]",
         "[-C PATH] log [count]",
+        "[-C PATH] log --oneline --decorate {-20|--max-count=N}",
         "[-C PATH] diff [--staged] [path]...",
         "[-C PATH] diff --cached --raw --no-abbrev {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
@@ -2721,7 +2722,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
             native_clone(&tail[0], tail.get(1).map(Text::as_str))
         }
         "log" if matches!(tail, [format, decorate, count]
-            if format == "--oneline" && decorate == "--decorate" && count == "-20") =>
+            if format == "--oneline" && decorate == "--decorate"
+                && (count == "-20" || count.starts_with("--max-count="))) =>
         {
             for key in [
                 "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
@@ -2733,8 +2735,18 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     return Err(anyhow!("unsupported recovery log environment override"));
                 }
             }
-            let rows = Repository::recovery_log_at(repository.unwrap_or("."))
-                .map_err(|error| anyhow!("recovery log refused: {}", error))?;
+            let start = repository.unwrap_or(".");
+            let rows = if let Some(count) = tail[2].strip_prefix("--max-count=") {
+                let limit = count
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|_| count.bytes().all(|byte| byte.is_ascii_digit()))
+                    .ok_or_else(|| anyhow!("invalid recovery log --max-count"))?;
+                Repository::recovery_log_with_limit_at(start, limit)
+            } else {
+                Repository::recovery_log_at(start)
+            }
+            .map_err(|error| anyhow!("recovery log refused: {}", error))?;
             if !mrml_runtime::write_stdout_bytes(rows.as_bytes()) {
                 return Err(anyhow!("incomplete recovery log output"));
             }

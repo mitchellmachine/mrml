@@ -404,6 +404,10 @@ The recovery guide's `mrml-git log --oneline --decorate -20` form
 reads the current checkout's HEAD, including a registered linked checkout.
 It shows the last 20 commits in default revision order with unambiguous
 abbreviated IDs and local branch, tag and remote-tracking decorations.
+Use `mrml-git log --oneline --decorate --max-count=N` to request between
+1 and 20 commits with the same presentation and repository checks.
+Larger counts, zero, and additional revision or path arguments are refused
+in this recovery profile.
 It accepts ordinary local loose objects and pack/index pairs and supports the
 usual symbolic remote HEAD within the same remote's tracking namespace.
 It uses default presentation and refuses customized log or abbreviation

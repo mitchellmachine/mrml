@@ -44,13 +44,16 @@ fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let short_branch = args.get(3).is_some_and(|arg| arg == "--short-branch");
     let recovery_log = args.get(3).is_some_and(|arg| arg == "--recovery-log");
+    let recovery_log_limit = args.get(3).is_some_and(|arg| arg == "--recovery-log-limit");
     let worktree_list = args.get(3).is_some_and(|arg| arg == "--worktree-list");
     let rev_parse_head = args.get(3).is_some_and(|arg| arg == "--rev-parse-head");
     let linked_show = args.get(3).is_some_and(|arg| arg == "--linked-show");
     let linked_count = args.get(3).is_some_and(|arg| arg == "--linked-count");
     assert_eq!(
         args.len(),
-        if short_branch || recovery_log || worktree_list || rev_parse_head || linked_show || linked_count {
+        if short_branch || recovery_log || recovery_log_limit || worktree_list
+            || rev_parse_head || linked_show || linked_count
+        {
             4
         } else {
             3
@@ -81,6 +84,10 @@ fn main() {
         }
         if recovery_log {
             recovery_log_fixture(stock, native, root, fmt);
+            continue;
+        }
+        if recovery_log_limit {
+            recovery_log_limit_fixture(stock, native, root, fmt);
             continue;
         }
         if worktree_list {
@@ -468,6 +475,95 @@ fn recovery_log_fixture(stock: &Path, native: &Path, root: &Path, fmt: &str) {
     println!(
         "PASS {fmt}: decorated recovery log, linked and detached HEAD, packed refs/objects, bounded output and config refusal"
     );
+}
+
+fn recovery_log_limit_fixture(stock: &Path, native: &Path, root: &Path, fmt: &str) {
+    let primary = root.join(fmt);
+    let linked = root.join(format!("{fmt}-side"));
+    fs::create_dir(&primary).unwrap();
+    let xdg = root.join("log-xdg");
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        Command::new(exe)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env::vars_os().filter(|(name, _)| {
+                matches!(name.to_str(), Some("SystemRoot" | "WINDIR" | "TEMP" | "TMP"))
+            }))
+            .env("PATH", root.join("no-executables"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("empty-config"))
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let git = |cwd: &Path, args: &[&str]| ok(invoke(stock, cwd, args));
+    let id = |cwd: &Path, args: &[&str]| {
+        String::from_utf8(git(cwd, args)).unwrap().trim_end().to_owned()
+    };
+
+    git(&primary, &["init", "-q", "-b", "main", &format!("--object-format={fmt}")]);
+    git(&primary, &["config", "--local", "user.name", "Disposable Fixture"]);
+    git(&primary, &["config", "--local", "user.email", "fixture@example.invalid"]);
+    git(&primary, &["config", "--local", "core.autocrlf", "false"]);
+    fs::write(primary.join("tracked.txt"), b"base\n").unwrap();
+    git(&primary, &["add", "--", "tracked.txt"]);
+    let tree = id(&primary, &["write-tree"]);
+    let first = id(&primary, &["-c", "commit.gpgSign=false", "commit-tree", &tree, "-m", "First"]);
+    let child = |parent: &str, subject: &str| {
+        id(&primary, &[
+            "-c", "commit.gpgSign=false", "commit-tree", &tree, "-p", parent, "-m", subject,
+        ])
+    };
+    let middle = child(&first, "Middle");
+    let last = child(&middle, "Primary tip");
+    git(&primary, &["update-ref", "refs/heads/main", &last]);
+    git(&primary, &["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap(), &middle]);
+
+    let first_id = id(&primary, &["rev-parse", "--short", &first]);
+    let middle_id = id(&primary, &["rev-parse", "--short", &middle]);
+    let last_id = id(&primary, &["rev-parse", "--short", &last]);
+    let primary_row = format!("{last_id} (HEAD -> main) Primary tip\n");
+    let middle_row = format!("{middle_id} (side) Middle\n");
+    let linked_rows = format!("{middle_id} (HEAD -> side) Middle\n{first_id} First\n");
+    let marker = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(marker.trim_end().strip_prefix("gitdir: ").unwrap());
+    let paths = [
+        primary.join(".git/HEAD"), primary.join(".git/index"), primary.join(".git/config"),
+        primary.join(".git/refs/heads/main"), primary.join(".git/refs/heads/side"),
+        linked.join(".git"), admin.join("HEAD"), admin.join("index"),
+        primary.join("tracked.txt"), linked.join("tracked.txt"),
+    ];
+    let snapshot = || paths.iter().map(|path| fs::read(path).unwrap()).collect::<Vec<_>>();
+    let before = snapshot();
+    for (cwd, option, expected) in [
+        (&primary, "--max-count=1", primary_row.clone()),
+        (&primary, "--max-count=2", format!("{primary_row}{middle_row}")),
+        (&linked, "--max-count=2", linked_rows.clone()),
+        (&linked, "--max-count=20", linked_rows),
+    ] {
+        let args = ["log", "--oneline", "--decorate", option];
+        for exe in [stock, native] {
+            let result = invoke(exe, cwd, &args);
+            assert!(result.status.success() && result.stderr.is_empty(), "{fmt}: {result:?}");
+            assert_eq!(result.stdout, expected.as_bytes(), "{fmt}: {exe:?} {args:?}");
+            assert_eq!(snapshot(), before, "{fmt}: log changed fixture state");
+        }
+    }
+    for option in ["--max-count=0", "--max-count=21"] {
+        let result = invoke(native, &linked, &["log", "--oneline", "--decorate", option]);
+        assert!(!result.status.success() && result.stdout.is_empty(), "{fmt}: {result:?}");
+        assert_eq!(snapshot(), before, "{fmt}: refused log changed fixture state");
+    }
+    println!("PASS {fmt}: four bounded decorated log comparisons and two empty-output refusals");
 }
 
 fn worktree_list_fixture(stock: &Path, native: &Path, root: &Path, fmt: &str) {
