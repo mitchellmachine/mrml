@@ -1137,6 +1137,7 @@ mod network_owning_fixture {
             observe_original_charge(registrations, pool, &mut *self.cpu, self.issuer)
                 == ChargeOnlyObservation::Outstanding
         }
+
     }
 
     impl Drop for NetworkFixtureReservation<'_, '_> {
@@ -1417,25 +1418,6 @@ mod network_owning_fixture {
                         assert_eq!(prior_ids, current_ids);
                         assert!(current.charges_are_live());
                         drop(prior);
-                        let prior_terminal = observe_original_charge(
-                            prior_ids,
-                            &mut prior_capacity.memory,
-                            &mut prior_capacity.cpu,
-                            prior_capacity.cpu_issuer,
-                        );
-                        assert_eq!(
-                            prior_terminal,
-                            ChargeOnlyObservation::AbsentFromIssuerLedgers,
-                        );
-                        for (stage, ram, vcpu) in prior_ids {
-                            assert!(prior_capacity.memory.ledger.object_pool(stage).is_err());
-                            assert!(prior_capacity.memory.ledger.object_pool(ram).is_err());
-                            assert!(prior_capacity.cpu.table.inspect_vcpu_reservation(
-                                vcpu,
-                                prior_capacity.cpu.capability,
-                                prior_capacity.cpu_issuer,
-                            ).is_err());
-                        }
                         assert!(current.charges_are_live());
                         assert_eq!(
                             observe_original_charge(
@@ -1458,6 +1440,27 @@ mod network_owning_fixture {
                         );
                     },
                 );
+                // The newer charge was observed live after the older owner's
+                // withdrawal. Once both callbacks end, check the original
+                // issuer ledger after the staging guard has also retired.
+                assert_eq!(
+                    observe_original_charge(
+                        prior_ids,
+                        &mut prior_capacity.memory,
+                        &mut prior_capacity.cpu,
+                        prior_capacity.cpu_issuer,
+                    ),
+                    ChargeOnlyObservation::AbsentFromIssuerLedgers,
+                );
+                for (stage, ram, vcpu) in prior_ids {
+                    assert!(prior_capacity.memory.ledger.object_pool(stage).is_err());
+                    assert!(prior_capacity.memory.ledger.object_pool(ram).is_err());
+                    assert!(prior_capacity.cpu.table.inspect_vcpu_reservation(
+                        vcpu,
+                        prior_capacity.cpu.capability,
+                        prior_capacity.cpu_issuer,
+                    ).is_err());
+                }
             },
         );
     }
