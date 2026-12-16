@@ -85,7 +85,71 @@ fn check_exit_after_eof_preserves_peer_cursor() {
     assert_eq!(first.exit_status(), Some(0));
 }
 
+fn check_replacement_after_partial_read() {
+    let mut input = *b"ab";
+    let mut stdout = [b'.'; 2];
+    let mut byte = [b'.'];
+    let (old_token, old_stdout, old_exit) = {
+        let mut first = HostedConsole::with_stdin(&input, Some(&mut stdout), None).unwrap();
+        let token = first.stdin_handle().unwrap();
+        let output = first.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+        assert_eq!(first.read_stdin(token, &mut byte), Ok(StdinRead::Bytes(1)));
+        assert_eq!(byte, *b"a");
+        assert_eq!(
+            first.stdin_state(token),
+            Ok(StdinState::BytesRemaining(NonZeroUsize::MIN))
+        );
+        assert_eq!(first.write_prefix(output, &byte), Ok(1));
+        assert_eq!(first.exit_process(37), Ok(()));
+        assert_eq!(first.stdin_state(token), Err(FixtureError::Exited));
+        (token, first.stdout().to_vec(), first.exit_status())
+    };
+
+    input.copy_from_slice(b"xy");
+    byte = [b'.'];
+    let mut replacement = HostedConsole::with_stdin(&input, Some(&mut stdout), None).unwrap();
+    let token = replacement.stdin_handle().unwrap();
+    assert_eq!(
+        replacement.stdin_state(old_token),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(
+        replacement.read_stdin(old_token, &mut byte),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(
+        replacement.close_stdin(old_token),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(byte, *b".");
+    assert_eq!(
+        replacement.stdin_state(token),
+        Ok(StdinState::BytesRemaining(NonZeroUsize::new(2).unwrap()))
+    );
+    assert!(replacement.stdout().is_empty());
+    assert_eq!(replacement.exit_status(), None);
+
+    let output = replacement.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+    for expected in *b"xy" {
+        assert_eq!(
+            replacement.read_stdin(token, &mut byte),
+            Ok(StdinRead::Bytes(1))
+        );
+        assert_eq!(byte, [expected]);
+        assert_eq!(replacement.write_prefix(output, &byte), Ok(1));
+    }
+    assert_eq!(replacement.stdin_state(token), Ok(StdinState::Eof));
+    assert_eq!(replacement.read_stdin(token, &mut byte), Ok(StdinRead::Eof));
+    assert_eq!(byte, *b"y");
+    assert_eq!(replacement.exit_process(0), Ok(()));
+    assert_eq!(replacement.stdout(), b"xy");
+    assert_eq!(replacement.exit_status(), Some(0));
+    assert_eq!(old_stdout, b"a");
+    assert_eq!(old_exit, Some(37));
+}
+
 fn main() {
+    check_replacement_after_partial_read();
     check_empty_grant();
     check_exit_after_eof_preserves_peer_cursor();
     let mut first_stdout = [0; 8];
