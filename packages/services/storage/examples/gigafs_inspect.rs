@@ -281,29 +281,32 @@ fn bounded_read_at_distinguishes_short_transfer_from_source_failure() {
 }
 
 #[cfg(test)]
-fn root_fixture() -> [u8; 5 * 4096] {
+fn root_fixture(rows: &[mrml_storage::DirectoryEntry]) -> [u8; 6 * 4096] {
     use mrml_storage::{DirectoryMetadata, MetadataPointer, StorageObjectId, Superblock, VolumeHeader, VolumeId, SUPERBLOCK_BYTES, VOLUME_HEADER_BYTES};
 
     const BLOCK: usize = 4096;
     let volume = VolumeId::new([42; 16]).unwrap();
-    let header = VolumeHeader::new(volume, BLOCK as u32, 5, 1, 4).unwrap();
+    let header = VolumeHeader::new(volume, BLOCK as u32, 6, 1, 4).unwrap();
     let root = StorageObjectId::new(volume, 1).unwrap();
     let metadata = MetadataPointer::new(2, 1).unwrap();
     let entries = MetadataPointer::new(3, 1).unwrap();
-    let mut image = [0; 5 * BLOCK];
+    let allocation = MetadataPointer::new(5, 1).unwrap();
+    let mut image = [0; 6 * BLOCK];
 
     let mut header_bytes = [0; VOLUME_HEADER_BYTES];
     header.encode(&mut header_bytes);
     image[..VOLUME_HEADER_BYTES].copy_from_slice(&header_bytes);
     for (slot, generation) in [(1, 3), (4, 2)] {
         let mut bytes = [0; SUPERBLOCK_BYTES];
-        Superblock::new(header, generation, generation - 1, root, metadata, entries)
+        Superblock::new(header, generation, generation - 1, root, metadata, allocation)
             .unwrap().encode(&mut bytes);
         image[slot * BLOCK..slot * BLOCK + SUPERBLOCK_BYTES].copy_from_slice(&bytes);
     }
     let mut bytes = [0; mrml_storage::DIRECTORY_METADATA_BYTES];
-    DirectoryMetadata::new(header, root, 2, None, 0, entries).unwrap().encode(&mut bytes);
+    DirectoryMetadata::new(header, root, 2, None, rows.len() as u32, entries).unwrap().encode(&mut bytes);
     image[2 * BLOCK..2 * BLOCK + bytes.len()].copy_from_slice(&bytes);
+    mrml_storage::DirectoryImage::<9>::build(header, root, 2, entries, rows)
+        .unwrap().encode(&mut image[3 * BLOCK..4 * BLOCK]).unwrap();
     image
 }
 
@@ -324,7 +327,7 @@ fn root_prefix_walk_checks_scratch_and_reads_only_explicit_slot_and_root() {
         }
     }
 
-    let image = root_fixture();
+    let image = root_fixture(&[]);
     let mut source = Counted { source: SeekSource(Cursor::new(image.as_slice())), calls: [(0, 0); 3], count: 0 };
     let mut reader = GigaFsImageReader::new(&mut source, image.len() as u64).unwrap();
     let mut short = [0x5a; 1];
@@ -489,4 +492,53 @@ fn owned_offline_provider_keeps_one_generation_through_recovery_and_copy() {
     bytes.fill(0xff);
     assert_eq!(recovered.read_file(FILE_ID, LOGICAL_EOF - 5, &mut bytes), Ok(5));
     assert_eq!(bytes, [0; 5]);
+}
+
+#[test]
+fn root_entries_report_encoded_order_and_enforce_the_eight_row_limit() {
+    use mrml_storage::{DirectoryEntry, StorageName, StorageObjectId, StorageObjectKind, VolumeId};
+
+    let volume = VolumeId::new([42; 16]).unwrap();
+    let rows = [
+        ("zulu", 9, StorageObjectKind::File),
+        ("alpha", 3, StorageObjectKind::Directory),
+        ("mike", 7, StorageObjectKind::File),
+        ("bravo", 2, StorageObjectKind::File),
+        ("hotel", 8, StorageObjectKind::Directory),
+        ("echo", 5, StorageObjectKind::File),
+        ("delta", 4, StorageObjectKind::File),
+        ("foxtrot", 6, StorageObjectKind::File),
+        ("golf", 10, StorageObjectKind::File),
+    ].map(|(name, id, kind)| {
+        DirectoryEntry::new(
+            StorageName::new(name).unwrap(), StorageObjectId::new(volume, id).unwrap(), kind, 2,
+        ).unwrap()
+    });
+
+    let expected = b"root copy=primary entries=8\n\
+entry=0 object=9 kind=File\n\
+entry=1 object=3 kind=Directory\n\
+entry=2 object=7 kind=File\n\
+entry=3 object=2 kind=File\n\
+entry=4 object=8 kind=Directory\n\
+entry=5 object=5 kind=File\n\
+entry=6 object=4 kind=File\n\
+entry=7 object=6 kind=File\n";
+    let dir = Path::new("target").join(format!("gigafs-root-entries-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for (count, wanted) in [
+        (0, Ok(b"root copy=primary entries=0\n".as_slice())),
+        (8, Ok(expected.as_slice())),
+        (9, Err("root directory entry limit exceeded")),
+    ] {
+        let path = dir.join(format!("{count}.img"));
+        fs::write(&path, root_fixture(&rows[..count])).unwrap();
+        for memory in [false, true] {
+            assert_eq!(
+                inspect(&path, memory, Inspection::Entries(false)),
+                wanted.map(<[u8]>::to_vec),
+            );
+        }
+        println!("fixture={}", path.display());
+    }
 }
