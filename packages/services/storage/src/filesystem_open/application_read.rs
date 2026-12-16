@@ -31,6 +31,35 @@ pub struct RetainedFileVersion {
     length: u64,
 }
 
+/// A bounded, owned copy made through the original checked open. The bytes
+/// remain immutable after collection, but this value is not a live READ grant,
+/// a provider snapshot, or proof that the supplied FileState came from a mount.
+pub struct OwnedApplicationFile<const CAP: usize> {
+    version: RetainedFileVersion,
+    owner: StoragePrincipal,
+    opened: StorageHandle,
+    bytes: [u8; CAP],
+    length: usize,
+}
+
+impl<const CAP: usize> OwnedApplicationFile<CAP> {
+    pub const fn version(&self) -> RetainedFileVersion {
+        self.version
+    }
+
+    pub const fn owner(&self) -> StoragePrincipal {
+        self.owner
+    }
+
+    pub const fn opened(&self) -> StorageHandle {
+        self.opened
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
 impl RetainedFileVersion {
     pub const fn object(self) -> StorageObjectId {
         self.object
@@ -84,6 +113,33 @@ impl<const N: usize> FilesystemOpenBroker<N> {
 impl<B: FileReadBackend, const N: usize, const A: usize, const E: usize>
     CheckedOpenedFileSnapshot<'_, B, N, A, E>
 {
+    /// Collects one complete file through the checked original open into
+    /// private owned memory. Failure retains this checked owner and exposes
+    /// no partial copy. The backend must already meet FileReadBackend's
+    /// immutable-generation contract for the duration of the read.
+    pub fn collect_owned<const CAP: usize>(
+        &mut self,
+    ) -> Result<OwnedApplicationFile<CAP>, ApplicationFileReadError<B::Error>> {
+        let before = self.version()?;
+        let length =
+            usize::try_from(before.length()).map_err(|_| ApplicationFileReadError::TooLarge)?;
+        if CAP > MAX_APPLICATION_FILE_READ || length > CAP {
+            return Err(ApplicationFileReadError::TooLarge);
+        }
+        let mut bytes = [0; CAP];
+        self.read_at(0, &mut bytes[..length])?;
+        if self.version()? != before {
+            return Err(ApplicationFileReadError::Denied);
+        }
+        Ok(OwnedApplicationFile {
+            version: before,
+            owner: self.owner,
+            opened: self.opened,
+            bytes,
+            length,
+        })
+    }
+
     /// Rechecks the same open and principal. A returned value is descriptive;
     /// it cannot by itself authorize a read or prove catalog provenance.
     pub fn version(&self) -> Result<RetainedFileVersion, ApplicationFileReadError<B::Error>> {

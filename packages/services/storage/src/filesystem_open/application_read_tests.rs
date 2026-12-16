@@ -106,11 +106,29 @@ fn checked_prelaunch_snapshot_keeps_original_read_owner_and_version() {
     assert_eq!(version.object(), exact);
     assert_eq!(version.generation(), snapshot.generation());
     assert_eq!(version.length(), snapshot.length());
+    let owned = checked.collect_owned::<16384>().unwrap();
+    assert_eq!(owned.version(), version);
+    assert_eq!(owned.owner(), owner);
+    assert_eq!(owned.opened(), opened);
+    assert_eq!(owned.bytes().len() as u64, snapshot.length());
+    assert_eq!(&owned.bytes()[4092..4100], b"AAAA\0\0\0\0");
+    assert!(matches!(
+        checked.collect_owned::<64>(),
+        Err(ApplicationFileReadError::TooLarge)
+    ));
+    assert_eq!(checked.version(), Ok(version));
     let mut bytes = [0xff; 8];
     checked.read_at(4092, &mut bytes).unwrap();
     assert_eq!(&bytes, b"AAAA\0\0\0\0");
     table.borrow_mut().revoke(opened, owner).unwrap();
-    assert!(matches!(checked.version(), Err(ApplicationFileReadError::Denied)));
+    assert!(matches!(
+        checked.collect_owned::<16384>(),
+        Err(ApplicationFileReadError::Denied)
+    ));
+    assert!(matches!(
+        checked.version(),
+        Err(ApplicationFileReadError::Denied)
+    ));
     bytes.fill(0xff);
     assert!(matches!(
         checked.read_at(4092, &mut bytes),
