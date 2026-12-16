@@ -2811,13 +2811,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "log" if tail.first().is_some_and(|arg| matches!(arg.as_str(), "--format=%s" | "--format=%H%x09%s")) => {
             let (cap, options) = match &tail[1..] {
-                [flag, cap, options @ ..] if flag == "-n" => (cap.as_str(), options),
+                [flag, cap, options @ ..] if matches!(flag.as_str(), "-n" | "--max-count") => (cap.as_str(), options),
                 [cap, options @ ..] => (
                     cap.strip_prefix("--max-count=").or_else(|| cap.strip_prefix("-n"))
-                        .ok_or_else(|| anyhow!("expected --max-count=N, -n N, or -nN"))?,
+                        .ok_or_else(|| anyhow!("expected --max-count=N, --max-count N, -n N, or -nN"))?,
                     options,
                 ),
-                [] => return Err(anyhow!("expected --max-count=N, -n N, or -nN")),
+                [] => return Err(anyhow!("expected --max-count=N, --max-count N, -n N, or -nN")),
             };
             let (reference, nul) = match options {
                 [] => ("HEAD", false),

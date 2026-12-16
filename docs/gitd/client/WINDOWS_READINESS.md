@@ -410,8 +410,8 @@ revision expressions, shallow history, and configuration overrides
 before writing stdout.
 
 Use `--format=%H%x09%s` in place of `--format=%s` to put the full commit
-ID and a tab before the subject. Use `-n N` or `-nN` as an alternative to
-`--max-count=N`. Supply exactly one count. Repeated count options are
+ID and a tab before the subject. After the format, supply exactly one count
+as `--max-count=N`, `--max-count N`, `-n N`, or `-nN`. Repeated count options are
 refused before stdout, regardless of spelling. Add `-z` after the count to
 terminate each record with NUL. Either fixed format accepts that option.
 
