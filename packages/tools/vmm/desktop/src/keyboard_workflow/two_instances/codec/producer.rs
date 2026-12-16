@@ -2,7 +2,7 @@
 use super::*;
 
 impl Pair {
-    fn public_frame(&self, revision: u32) -> Option<[u8; WIRE_BYTES]> {
+    pub(super) fn public_frame(&self, revision: u32) -> Option<[u8; WIRE_BYTES]> {
         let [mut combined, other] = self
             .panes
             .each_ref()

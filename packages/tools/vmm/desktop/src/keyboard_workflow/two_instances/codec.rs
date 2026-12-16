@@ -243,4 +243,5 @@ fn single_terminal_compatibility_and_canonical_records() {
 }
 
 mod adapter;
+mod ordering;
 mod producer;
