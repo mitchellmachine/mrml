@@ -478,6 +478,48 @@ mod tests {
     }
 
     #[test]
+    fn saved_status_keeps_declarations_separate_across_identities() {
+        use crate::{
+            MAX_MANAGED_STATUS_BYTES, decode_managed_identity_status,
+            encode_managed_identity_status,
+        };
+
+        let pending = TlsIdentityId([1; 16]);
+        let unscheduled = TlsIdentityId([2; 16]);
+        let due = TlsIdentityId([3; 16]);
+        let mut registry = CertificateManager::new();
+        registry.identities[0] = Some(IdentityManager::new(pending, 4));
+        registry.identities[2] = Some(IdentityManager::new(unscheduled, 4));
+        registry.identities[3] = Some(IdentityManager::new(due, 4));
+        registry.count = 3;
+        registry
+            .install_renewal_schedule(schedule(pending, 200))
+            .unwrap();
+        registry.install_renewal_schedule(schedule(due, 100)).unwrap();
+
+        let observed_at = 150;
+        assert_eq!(registry.statuses().count(), 3);
+        let mut bytes = [0; MAX_MANAGED_STATUS_BYTES];
+        for (identity, expected) in [
+            (due, Some((100, true))),
+            (unscheduled, None),
+            (pending, Some((200, false))),
+        ] {
+            let status = registry.status(identity).unwrap();
+            let written = encode_managed_identity_status(status, &mut bytes).unwrap();
+            let reopened = decode_managed_identity_status(&bytes[..written]).unwrap();
+            assert!(reopened.identity == identity);
+            assert_eq!(
+                reopened.renewal.map(|renewal| (
+                    renewal.renew_at_unix,
+                    renewal.is_due_at(observed_at),
+                )),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn renewal_is_identity_scoped_due_and_single_flight() {
         let mut registry = CertificateManager::new();
         let first = TlsIdentityId([1; 16]);

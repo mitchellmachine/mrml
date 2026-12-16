@@ -449,6 +449,46 @@ fn certificate_status_keeps_renewal_deadline_absent_for_an_active_certificate() 
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn certificate_status_reports_saved_schedule_without_an_active_descriptor() {
+    let mut status = certificate_status_with_staged_replacement();
+    status.active = None;
+    status.renewal_lease = None;
+    status.replacement = None;
+    let mut renewal = status.renewal.unwrap();
+    renewal.source = RenewalSource::LifetimeFallback;
+    status.renewal = Some(renewal);
+
+    let human = render_certificate_status(status, OutputMode::Human);
+    assert!(human.lines().any(|line| line == "  active generation: 0"));
+    assert!(human.lines().any(|line| line == "  renewal health: warning"));
+    assert!(!human.lines().any(|line| line.starts_with("  expires:")));
+    assert_eq!(
+        render_certificate_status(status, OutputMode::Structured),
+        concat!(
+            "cert-status|status=PASS|identity=2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+            "|policy_generation=7|generation=0|identifiers=-|health=warning",
+            "|renewal_source=lifetime-fallback|renew_at=80|ari_requery_at=60",
+            "|expires=100|failures=0|renewal_in_progress=false\n",
+        )
+    );
+
+    status.renewal = None;
+    let human = render_certificate_status(status, OutputMode::Human);
+    assert!(human.lines().any(|line| line == "  renewal health: unconfigured"));
+    assert!(!human.lines().any(|line| line.starts_with("  expires:")));
+    assert_eq!(
+        render_certificate_status(status, OutputMode::Structured),
+        concat!(
+            "cert-status|status=PASS|identity=2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+            "|policy_generation=7|generation=0|identifiers=-|health=unconfigured",
+            "|renewal_source=none|renew_at=0|ari_requery_at=0|expires=0|failures=0",
+            "|renewal_in_progress=false\n",
+        )
+    );
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn certificate_backup_receipt_rendering_is_exact() {
     let receipt = BackupTransferReceipt {
         state: BackupTransferReceiptState::Verified,
