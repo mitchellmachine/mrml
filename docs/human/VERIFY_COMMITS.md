@@ -1,122 +1,90 @@
 # Verify every MRML commit
 
-The published `main` branch of [mitchellmachine/mrml](https://github.com/mitchellmachine/mrml)
-uses SHA-1 Git object IDs and ECDSA P-521 SSH commit signatures. These are separate
-properties: SHA-1 identifies the Git objects; the SSH key authenticates the
-signed commit payload.
+MRML uses ECDSA P-521 SSH signatures for Git commits. The Git object ID
+identifies the object; the signature authenticates its contents. The signing
+key is separate from the key used to log in to GitHub over SSH.
 
-The previous **Ed25519 commit-signing** fingerprint is:
+## Current signer and rotation evidence
 
-```text
-SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc
-```
+The [replacement public key](../keys/mrml-ssh-p521-20261216.pub) has fingerprint
+`SHA256:Q5Wn8VoWyftp1epu6seC94BdV8GjQnXg2rxQaayj+h0`. The
+[detached proof](../keys/mrml-ssh-p521-20261216.pub.sig) is an OpenSSH
+signature over the exact public-key bytes, made by the independently
+established historical Ed25519 signer. It proves continuity for the new
+public key, not that earlier commits were re-signed.
 
-This is not the SSH key used to authenticate pushes to GitHub. Confirm the
-fingerprint through an independent channel you trust before relying on it. A key
-checked into the same repository is convenient, but is not independent proof of
-who controls it.
-
-## Key transition proof
-
-MRML moved Git signing from the previous Ed25519 key to
-ECDSA P-521. The [new public key](../keys/mrml-ssh-p521.pub) has fingerprint
-`SHA256:2spVCTXylVhOadhpWJegVGw3JI3m+kA1dF2BLi0XU8g`. The
-[detached transition proof](../keys/mrml-ssh-p521.pub.sig) is an OpenSSH
-signature from the previous Ed25519 key over the exact bytes of that public
-key. It authenticates the replacement key, not the rewritten history.
-
-From the repository root in Git Bash or another POSIX shell, verify the
-transition with the independently trusted Ed25519 fingerprint above:
-
-```sh
-(
-    set -eu
-    prior=docs/keys/mrml-ssh-allowed-signers
-    next=docs/keys/mrml-ssh-p521.pub
-    test "$(wc -l <"$prior" | tr -d '[:space:]')" = 1
-    test "$(ssh-keygen -E sha256 -lf "$prior" | awk '{print $2}')" = \
-        'SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc'
-    ssh-keygen -Y verify -f "$prior" \
-        -I '361605294+mitchellmachine@users.noreply.github.com' \
-        -n mrml-git-key-transition-v1 -s "$next.sig" <"$next"
-    test "$(ssh-keygen -E sha256 -lf "$next" | awk '{print $2}')" = \
-        'SHA256:2spVCTXylVhOadhpWJegVGw3JI3m+kA1dF2BLi0XU8g'
-)
-```
-
-The transition proof was published before the P-521 re-signing. MRML
-re-signed the published main history to strengthen repository signing
-trust; this changed commit IDs. The audit below verifies the new history.
-MRML plans to re-sign it again when MRML Git can sign and
-verify it end to end with ML-DSA-87. P-521 is not post-quantum.
+The rotation keeps published commit IDs intact. For MRML, the last commit
+under the historical verification policy is
+`ca8f51a994c24d3d0305f83d2739bd5a88292110`. Its ancestry continues to be
+checked against the verifier recorded in that commit. Every additional
+commit reachable from the audited tip, including merged parents, must
+verify with the replacement key. The historical Oracle verifier is unchanged.
 
 ## Verify the published history
 
-Use Git 2.34 or newer and OpenSSH with SSH signature verification support. Run
-these commands in a POSIX shell, such as Git Bash on Windows. Start with a full
-clone so the audit covers the complete parent history:
-
-```sh
-git clone --single-branch --branch main https://github.com/mitchellmachine/mrml.git
-cd mrml
-```
-
-Run the following from that checkout. It checks the latest fetched GitHub
-`main` and every commit reachable from it, including merged history. It does not
-check unrelated local branches, tags, or unpublished references.
+Use a full clone of [mitchellmachine/mrml](https://github.com/mitchellmachine/mrml),
+Git 2.34 or newer, and OpenSSH with SSH signature verification support.
+Run the following from the repository root in Git Bash or another POSIX
+shell. Fetch `origin/main` first. Confirm the boundary commit and trusted
+historical Ed25519 fingerprint through an independent channel before
+relying on this audit.
 
 ```sh
 (
     set -eu
-    previous='SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc'
-    expected='SHA256:2spVCTXylVhOadhpWJegVGw3JI3m+kA1dF2BLi0XU8g'
-    proof_dir="$(mktemp -d)"
-    signers="$proof_dir/signers"
-    results="$proof_dir/results"
-    trap 'rm -f "$proof_dir/prior" "$proof_dir/next.pub" "$proof_dir/next.pub.sig" "$signers" "$results"; rmdir "$proof_dir"' EXIT
-
-    git fetch origin refs/heads/main
-    tip="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+    boundary='ca8f51a994c24d3d0305f83d2739bd5a88292110'
+    ed25519='SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc'
+    expected='SHA256:Q5Wn8VoWyftp1epu6seC94BdV8GjQnXg2rxQaayj+h0'
+    principal='361605294+mitchellmachine@users.noreply.github.com'
+    tip="$(git rev-parse --verify 'origin/main^{commit}')"
     test "$(git rev-parse --is-shallow-repository)" = false
+    git merge-base --is-ancestor "$boundary" "$tip"
     git fsck --full --strict
 
-    prior="$proof_dir/prior"
-    next="$proof_dir/next.pub"
-    git show "$tip:docs/keys/mrml-ssh-allowed-signers" >"$prior"
-    git show "$tip:docs/keys/mrml-ssh-p521.pub" >"$next"
-    git show "$tip:docs/keys/mrml-ssh-p521.pub.sig" >"$next.sig"
-    test "$(wc -l <"$prior" | tr -d '[:space:]')" = 1
-    test "$(wc -l <"$next" | tr -d '[:space:]')" = 1
-    test "$(ssh-keygen -E sha256 -lf "$prior" | awk '{print $2}')" = "$previous"
-    ssh-keygen -Y verify -f "$prior" \
-        -I '361605294+mitchellmachine@users.noreply.github.com' \
-        -n mrml-git-key-transition-v1 -s "$next.sig" <"$next"
-    test "$(ssh-keygen -E sha256 -lf "$next" | awk '{print $2}')" = "$expected"
-    printf '%s ' '361605294+mitchellmachine@users.noreply.github.com' >"$signers"
-    cat "$next" >>"$signers"
+    proof_dir="$(mktemp -d)"
+    trap 'rm -f "$proof_dir/prior" "$proof_dir/history.pub" "$proof_dir/current.pub" "$proof_dir/current.pub.sig" "$proof_dir/signers" "$proof_dir/results"; rmdir "$proof_dir"' EXIT
+    git show "$boundary:docs/keys/mrml-ssh-allowed-signers" >"$proof_dir/prior"
+    git show "$boundary:docs/keys/mrml-ssh-p521.pub" >"$proof_dir/history.pub"
+    git show "$tip:docs/keys/mrml-ssh-p521-20261216.pub" >"$proof_dir/current.pub"
+    git show "$tip:docs/keys/mrml-ssh-p521-20261216.pub.sig" >"$proof_dir/current.pub.sig"
+    fingerprint() { ssh-keygen -E sha256 -lf "$1" | awk 'NR == 1 { print $2 }'; }
+    test "$(wc -l <"$proof_dir/prior" | tr -d '[:space:]')" = 1
+    test "$(fingerprint "$proof_dir/prior")" = "$ed25519"
+    test "$(fingerprint "$proof_dir/current.pub")" = "$expected"
+    ssh-keygen -Y verify -f "$proof_dir/prior" -I "$principal" \
+        -n mrml-git-key-transition-v1 -s "$proof_dir/current.pub.sig" \
+        <"$proof_dir/current.pub"
 
-    git -c gpg.format=ssh -c log.showSignature=false \
-        -c gpg.ssh.allowedSignersFile="$signers" \
-        log --format='%H %G? %GF' "$tip" >"$results"
-
-    count="$(git rev-list --count "$tip")"
-    awk -v expected="$expected" -v count="$count" '
-        $2 != "G" || $3 != expected {
-            print "Missing, invalid, or unexpected signature on " $1 > "/dev/stderr"
-            failed = 1
-        }
-        END {
-            if (NR == 0 || NR != count || failed) exit 1
-            print "Verified all " NR " commits."
-        }
-    ' "$results"
+    audit_range() {
+        range="$1"
+        key="$2"
+        signer="$3"
+        { printf '%s ' "$principal"; cat "$key"; } >"$proof_dir/signers"
+        git -c gpg.format=ssh -c log.showSignature=false \
+            -c gpg.ssh.allowedSignersFile="$proof_dir/signers" \
+            log --format='%H %G? %GF' "$range" >"$proof_dir/results"
+        count="$(git rev-list --count "$range")"
+        awk -v signer="$signer" -v count="$count" '
+            $2 != "G" || $3 != signer {
+                print "Missing, invalid, or unexpected signature on " $1 > "/dev/stderr"
+                failed = 1
+            }
+            END {
+                if (NR != count || failed) exit 1
+                print "Verified " NR " commits."
+            }
+        ' "$proof_dir/results"
+    }
+    historical="$(fingerprint "$proof_dir/history.pub")"
+    test -n "$historical"
+    audit_range "$boundary" "$proof_dir/history.pub" "$historical"
+    audit_range "$boundary..$tip" "$proof_dir/current.pub" "$expected"
 )
 ```
 
-The audit is read-only with respect to commits. It needs no private key,
-passphrase, SSH agent, or GnuPG keyring. Success means each audited commit has
-a valid signature from the pinned key. It does not establish that the code is
-safe, that every change was authorized, or that GitHub exposed all history.
+The audit requires no private key, passphrase, or SSH agent. It checks
+authenticity for the reachable commits, not whether the code is safe,
+changes were authorized, or the remote history is current.
 
 ## Mirror verification and freshness
 
