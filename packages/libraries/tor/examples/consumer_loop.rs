@@ -155,6 +155,84 @@ fn bounded_turns_advance_a_ready_peer_while_the_other_waits() {
 
 #[cfg(test)]
 #[test]
+fn ready_owners_advance_one_step_per_turn_and_deliver_in_drain_order() {
+    let destination = Destination::new("echo.example", NonZeroU16::MIN).unwrap();
+    let requests = [1, 2].map(|label| Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::new(label).unwrap()),
+        deadline: 10 + label,
+    });
+    let slots = requests.map(|request| ConsumerSlot::new(destination, request.isolation));
+    let inputs = [*b"ab", *b"xy"];
+    let ready = Cell::new(true);
+    let drained = [Cell::new(false), Cell::new(false)];
+    let [mut left, mut right] = [0, 1].map(|index| {
+        let mut stream = slots[index]
+            .connect(requests[index], |admitted| {
+                Ok(FixtureOwner {
+                    admitted,
+                    step: Step::Begin,
+                    input: &inputs[index],
+                    echoed: 0,
+                    echo_ready: &ready,
+                    drained: &drained[index],
+                    close_offer: None,
+                })
+            })
+            .unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(stream.poll_write(&inputs[index]), Ok(Poll::Ready(2)));
+        stream
+    });
+
+    let mut left_reply = [0; 2];
+    let mut right_reply = [0; 2];
+    {
+        let mut left_reader = FixedReply::new(&mut left, &mut left_reply);
+        let mut right_reader = FixedReply::new(&mut right, &mut right_reply);
+        let initial = FixedReplyProgress::Reading {
+            filled: 0,
+            remaining: 2,
+        };
+        let halfway = FixedReplyProgress::Reading {
+            filled: 1,
+            remaining: 1,
+        };
+        let complete = FixedReplyProgress::Complete;
+        let budget = NonZeroUsize::MIN;
+        for (before, after) in [(initial, halfway), (halfway, complete)] {
+            assert_eq!(left_reader.progress(), before);
+            assert_eq!(right_reader.progress(), before);
+            assert_eq!(left_reader.poll_step(budget), Ok(Poll::Ready(after)));
+            assert_eq!(right_reader.progress(), before);
+            assert_eq!(right_reader.poll_step(budget), Ok(Poll::Ready(after)));
+            assert_eq!(left_reader.progress(), after);
+        }
+    }
+    assert_eq!([left_reply, right_reply], inputs);
+
+    let mut left_result = left.retire_with(left_reply);
+    let mut right_result = right.retire_with(right_reply);
+    assert_eq!(left_result.poll_complete(), Ok(Poll::Pending));
+    assert_eq!(right_result.poll_complete(), Ok(Poll::Pending));
+    drained[1].set(true);
+    assert_eq!(left_result.poll_complete(), Ok(Poll::Pending));
+    assert_eq!(right_result.poll_complete(), Ok(Poll::Ready(inputs[1])));
+    assert_eq!(right_result.status(), RetirementStatus::Delivered);
+    assert_eq!(right_result.poll_complete(), Err(Error::Cancelled));
+    assert_eq!(slots[0].status(), ConsumerSlotStatus::Reserved);
+    assert_eq!(slots[1].status(), ConsumerSlotStatus::Available);
+
+    drained[0].set(true);
+    assert_eq!(left_result.poll_complete(), Ok(Poll::Ready(inputs[0])));
+    assert_eq!(left_result.status(), RetirementStatus::Delivered);
+    assert_eq!(left_result.poll_complete(), Err(Error::Cancelled));
+    assert_eq!(slots[0].status(), ConsumerSlotStatus::Available);
+}
+
+#[cfg(test)]
+#[test]
 fn cancellation_before_first_progress_leaves_the_other_reply_intact() {
     use mrml_tor::StreamStatus;
 
