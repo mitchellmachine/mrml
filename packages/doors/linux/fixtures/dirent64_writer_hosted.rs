@@ -29,3 +29,22 @@ fn writes_dirent64_fields_and_zeroes_only_the_record_padding() {
     assert_eq!(&output[..32], &expected);
     assert_eq!(&output[32..], &[0xa5; 4]);
 }
+
+#[test]
+fn writes_utf8_dirent64_names_by_byte_length() {
+    let name = "caf\u{e9}";
+    let mut destination = [0xa5; 34];
+    assert_eq!(
+        write_record(&mut destination[1..], 7, 19, 8, name.as_bytes()),
+        Ok(32)
+    );
+
+    let record = &destination[1..33];
+    assert_eq!(u16::from_le_bytes([record[16], record[17]]), 32);
+    assert_eq!(&record[19..24], b"caf\xc3\xa9");
+    assert_eq!(core::str::from_utf8(&record[19..24]), Ok(name));
+    assert_eq!(record[24], 0);
+    assert_eq!(&record[25..], &[0; 7]);
+    assert_eq!(destination[0], 0xa5);
+    assert_eq!(destination[33], 0xa5);
+}
