@@ -432,6 +432,57 @@ fn certificate_status_with_staged_replacement() -> ManagedIdentityStatus {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn offline_certificate_commands_reject_the_other_record_type() {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "mrml-cert-record-type-{}-{suffix}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let request = directory.join("account-only.request");
+    let snapshot = directory.join("identity-status.snapshot");
+    fs::write(&request, synthetic_account_rollover_request()).unwrap();
+    let mut bytes = [0u8; MAX_MANAGED_STATUS_BYTES];
+    let length = mrml_certificate::encode_managed_identity_status(
+        certificate_status_with_staged_replacement(),
+        &mut bytes,
+    )
+    .unwrap();
+    fs::write(&snapshot, &bytes[..length]).unwrap();
+
+    let status = cert_command(&[
+        "status".into(),
+        "--snapshot".into(),
+        request.to_str().unwrap().into(),
+        "--output".into(),
+        "structured".into(),
+    ]);
+    let plan = cert_command(&[
+        "account-rollover-plan".into(),
+        "--request".into(),
+        snapshot.to_str().unwrap().into(),
+        "--output".into(),
+        "structured".into(),
+    ]);
+    fs::remove_file(&request).unwrap();
+    fs::remove_file(&snapshot).unwrap();
+    fs::remove_dir(&directory).unwrap();
+
+    assert_eq!(
+        status,
+        Err("CertificateStatusSnapshotInvalid { detail: Malformed }".into())
+    );
+    assert_eq!(
+        plan,
+        Err("CertificateAccountPlanRejected { detail: InvalidEncoding }".into())
+    );
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn certificate_status_human_separates_staged_replacement_generation() {
     let status = certificate_status_with_staged_replacement();
     let active = status.active.unwrap();
