@@ -5094,6 +5094,55 @@ fn exact_ancestry_fixture(stock: &Path, native: &Path, root: &Path, format: &str
 }
 
 
+fn short_history_dash_n_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let repo = scope.join("p");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        checked(command(stock, &repo, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .stdin(std::process::Stdio::null())
+            .output().unwrap())
+    };
+    let id = |args: &[&str]| String::from_utf8(git(args)).unwrap().trim_end().to_owned();
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    fs::write(repo.join("one.txt"), b"first\n").unwrap();
+    git(&["add", "--", "one.txt"]);
+    let first_tree = id(&["write-tree"]);
+    let first = id(&["commit-tree", &first_tree, "-m", "First path"]);
+    let empty = id(&["commit-tree", &first_tree, "-p", &first, "-m", "Empty commit"]);
+    fs::write(repo.join("two.txt"), b"last\n").unwrap();
+    git(&["add", "--", "two.txt"]);
+    let last_tree = id(&["write-tree"]);
+    let last = id(&["commit-tree", &last_tree, "-p", &empty, "-m", "Second path"]);
+    git(&["update-ref", "refs/heads/main", &last]);
+
+    let before = ref_inventory_snapshot(&scope);
+    let framed = format!("{last}\tSecond path\0{empty}\tEmpty commit\0{first}\tFirst path\0");
+    for (args, expected) in [
+        (&["log", "--format=%s", "-n", "2"][..], b"Second path\nEmpty commit\n".as_slice()),
+        (&["log", "--format=%H%x09%s", "-n", "3", "-z", "refs/heads/main"][..], framed.as_bytes()),
+        (&["log", "--format=%s", "-n", "0", "-z"][..], b"".as_slice()),
+        (&["log", "--format=%s", "--max-count=2"][..], b"Second path\nEmpty commit\n".as_slice()),
+    ] {
+        for exe in [stock, native] {
+            let out = run(exe, &repo, &scope, args);
+            assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?} {out:?}");
+            assert!(out.stderr.is_empty(), "{format}: {exe:?} {args:?} {out:?}");
+            assert_eq!(out.stdout, expected, "{format}: {exe:?} {args:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        }
+    }
+    for args in [&["log", "--format=%s", "-n"][..], &["log", "--format=%s", "-n", "21"][..]] {
+        let out = run(native, &repo, &scope, args);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {args:?} {out:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+    }
+    println!("{format}: four short log comparisons and two empty-output refusals; fixture unchanged");
+}
+
 fn short_history_fixture(stock: &Path, native: &Path, root: &Path, format: &str, framing: bool) {
     let scope = root.join(format);
     let primary = scope.join("p");
@@ -5739,6 +5788,15 @@ fn ordered_directory_pair_fixture(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--short-history-dash-n" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            short_history_dash_n_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice()
         && matches!(mode.to_str(), Some(
             "--status-v2-primary-add" | "--status-v2-primary-empty" | "--status-v2-primary-nested"

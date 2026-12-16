@@ -2810,16 +2810,25 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "log" if tail.first().is_some_and(|arg| matches!(arg.as_str(), "--format=%s" | "--format=%H%x09%s")) => {
-            let (cap, reference, nul) = match &tail[1..] {
-                [cap] => (cap, "HEAD", false),
-                [cap, flag] if flag == "-z" => (cap, "HEAD", true),
-                [cap, reference] => (cap, reference.as_str(), false),
-                [cap, flag, reference] if flag == "-z" => (cap, reference.as_str(), true),
-                _ => return Err(anyhow!("expected short log format, --max-count=N, optional -z and branch")),
+            let (cap, options) = match &tail[1..] {
+                [flag, cap, options @ ..] if flag == "-n" => (cap.as_str(), options),
+                [cap, options @ ..] => (
+                    cap.strip_prefix("--max-count=")
+                        .ok_or_else(|| anyhow!("expected --max-count=N or -n N"))?,
+                    options,
+                ),
+                [] => return Err(anyhow!("expected --max-count=N or -n N")),
             };
-            let cap = cap.strip_prefix("--max-count=")
-                .filter(|cap| !cap.is_empty() && cap.bytes().all(|byte| byte.is_ascii_digit()))
-                .ok_or_else(|| anyhow!("expected a decimal --max-count"))?;
+            let (reference, nul) = match options {
+                [] => ("HEAD", false),
+                [flag] if flag == "-z" => ("HEAD", true),
+                [reference] => (reference.as_str(), false),
+                [flag, reference] if flag == "-z" => (reference.as_str(), true),
+                _ => return Err(anyhow!("expected optional -z and branch after log count")),
+            };
+            if cap.is_empty() || !cap.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(anyhow!("expected a decimal log count"));
+            }
             let limit = cap.parse::<usize>().map_err(|_| anyhow!("invalid log count"))?;
             check_exact_graph_query_environment()?;
             for key in ["GIT_CONFIG_SYSTEM", "GIT_NAMESPACE"] {
