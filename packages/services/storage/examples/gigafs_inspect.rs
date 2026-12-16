@@ -462,6 +462,84 @@ fn root_prefix_walk_checks_scratch_and_reads_only_explicit_slot_and_root() {
 #[path = "gigafs_offline_fixture.rs"]
 mod offline_fixture;
 
+#[cfg(test)]
+struct HostedAdmittedImage<const N: usize> {
+    service: mrml_storage::BlockService<1, 2>,
+    image: mrml_storage::OwnedOfflineImage<N>,
+    device: mrml_storage::BlockDeviceId,
+    owner: mrml_storage::StoragePrincipal,
+    original: mrml_storage::BlockSessionHandle,
+    generation: u64,
+    digest: [u8; 32],
+    image_reads: usize,
+}
+
+#[cfg(test)]
+impl<const N: usize> HostedAdmittedImage<N> {
+    fn new(bytes: [u8; N], digest: [u8; 32]) -> Self {
+        use mrml_storage::{BlockDeviceDescriptor, BlockDeviceId, BlockRights, BlockService, StoragePrincipal};
+
+        assert!(N.is_multiple_of(offline_fixture::BLOCK));
+        let device = BlockDeviceId::new(47).unwrap();
+        let owner = StoragePrincipal::new(83).unwrap();
+        let descriptor = BlockDeviceDescriptor::new(
+            device,
+            offline_fixture::BLOCK as u32,
+            (N / offline_fixture::BLOCK) as u64,
+        ).unwrap();
+        let mut service = BlockService::<1, 2>::new();
+        service.register_device(descriptor).unwrap();
+        let original = service.grant(device, owner, BlockRights::READ).unwrap();
+        let image = mrml_storage::OwnedOfflineImage::new(bytes).unwrap_or_else(|_| panic!("bounded image"));
+        Self { service, image, device, owner, original, generation: 1, digest, image_reads: 0 }
+    }
+
+    fn read(&mut self, offered: mrml_storage::BlockSessionHandle, output: &mut [u8]) -> Result<(), ()> {
+        let descriptor = self.service.session_descriptor(offered, self.owner);
+        if offered != self.original
+            || !descriptor.is_ok_and(|current| current.id() == self.device
+                && current.block_count() == (N / offline_fixture::BLOCK) as u64)
+        {
+            output.fill(0);
+            return Err(());
+        }
+        let guard = self.image.read_guard();
+        if guard.generation() != self.generation {
+            output.fill(0);
+            return Err(());
+        }
+        self.image_reads += 1;
+        let mut scratch = [0; offline_fixture::BLOCK];
+        let recovered = guard.open_recovered::<16, 16, 32, 16>(
+            &self.image, self.generation, self.digest, &mut scratch,
+        ).map_err(|_| ())?;
+        recovered.read_file(offline_fixture::FILE_ID, offline_fixture::LOGICAL_EOF - 5, output)
+            .map_err(|_| ())?;
+        Ok(())
+    }
+}
+
+#[test]
+fn admitted_hosted_session_reads_only_its_original_owned_image() {
+    use mrml_storage::BlockRights;
+    use offline_fixture::{BLOCK, hex, image};
+
+    const BYTES: usize = 11 * BLOCK;
+    let mut bytes = [0; BYTES];
+    bytes.copy_from_slice(&image());
+    let digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let mut fixture = HostedAdmittedImage::new(bytes, digest);
+    let foreign = fixture.service.grant(fixture.device, fixture.owner, BlockRights::READ).unwrap();
+    let mut output = [0xff; 5];
+
+    assert_eq!(fixture.read(foreign, &mut output), Err(()));
+    assert_eq!(fixture.image_reads, 0);
+    assert_eq!(output, [0; 5]);
+    assert_eq!(fixture.read(fixture.original, &mut output), Ok(()));
+    assert_eq!(fixture.image_reads, 1);
+    assert_eq!(output, [b'B'; 5]);
+}
+
 #[test]
 fn offline_sparse_read_checks_empty_and_exact_eof_ranges() {
     use std::time::{SystemTime, UNIX_EPOCH};
