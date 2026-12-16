@@ -507,27 +507,42 @@ impl<const N: usize> HostedAdmittedImage<N> {
     }
 
     fn read(&mut self, offered: mrml_storage::BlockSessionHandle, output: &mut [u8]) -> Result<(), ()> {
-        let descriptor = self.service.session_descriptor(offered, self.owner);
-        if offered != self.original
-            || !descriptor.is_ok_and(|current| current.id() == self.device
-                && current.block_count() == (N / offline_fixture::BLOCK) as u64)
-        {
+        // The original admitted session and immutable image guard must cover
+        // recovery, extent verification and the final bounded copy together.
+        // A failed read never exposes a partially populated destination.
+        let result = (|| {
+            if output.len() != 5 {
+                return Err(());
+            }
+            let descriptor = self.service.session_descriptor(offered, self.owner);
+            if offered != self.original
+                || !descriptor.is_ok_and(|current| current.id() == self.device
+                    && current.block_count() == (N / offline_fixture::BLOCK) as u64)
+            {
+                return Err(());
+            }
+            let guard = self.image.read_guard();
+            if guard.generation() != self.generation {
+                return Err(());
+            }
+            self.image_reads += 1;
+            let mut scratch = [0; offline_fixture::BLOCK];
+            let recovered = guard.open_recovered::<16, 16, 32, 16>(
+                &self.image, self.generation, self.digest, &mut scratch,
+            ).map_err(|_| ())?;
+            let mut staged = [0; 5];
+            recovered.read_file(
+                offline_fixture::FILE_ID,
+                offline_fixture::LOGICAL_EOF - 5,
+                &mut staged,
+            ).map_err(|_| ())?;
+            output.copy_from_slice(&staged);
+            Ok(())
+        })();
+        if result.is_err() {
             output.fill(0);
-            return Err(());
         }
-        let guard = self.image.read_guard();
-        if guard.generation() != self.generation {
-            output.fill(0);
-            return Err(());
-        }
-        self.image_reads += 1;
-        let mut scratch = [0; offline_fixture::BLOCK];
-        let recovered = guard.open_recovered::<16, 16, 32, 16>(
-            &self.image, self.generation, self.digest, &mut scratch,
-        ).map_err(|_| ())?;
-        recovered.read_file(offline_fixture::FILE_ID, offline_fixture::LOGICAL_EOF - 5, output)
-            .map_err(|_| ())?;
-        Ok(())
+        result
     }
 }
 
@@ -550,6 +565,21 @@ fn admitted_hosted_session_reads_only_its_original_owned_image() {
     assert_eq!(fixture.read(fixture.original, &mut output), Ok(()));
     assert_eq!(fixture.image_reads, 1);
     assert_eq!(output, [b'B'; 5]);
+
+    // Replacement with identical bytes is still a new retained generation.
+    let mut replacement = [0; BYTES];
+    replacement.copy_from_slice(&image());
+    fixture.image.replace(replacement).unwrap();
+    output.fill(0xff);
+    assert_eq!(fixture.read(fixture.original, &mut output), Err(()));
+    assert_eq!(output, [0; 5]);
+    assert_eq!(fixture.image_reads, 1);
+
+    // The independently pinned digest is checked before a file copy escapes.
+    let mut original = HostedAdmittedImage::new(bytes, [0; 32]);
+    output.fill(0xff);
+    assert_eq!(original.read(original.original, &mut output), Err(()));
+    assert_eq!(output, [0; 5]);
 }
 
 #[test]
