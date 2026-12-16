@@ -743,3 +743,5 @@ fn review_wrap_keeps_terminal_draft_unsent() {
     let shell = route.shell.unwrap();
     assert!(shell.input().iter().copied().eq("status".chars()));
 }
+
+mod two_instances;
