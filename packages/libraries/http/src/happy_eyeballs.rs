@@ -2269,6 +2269,76 @@ mod tests {
         }
 
         #[test]
+        fn attempt_report_can_match_for_success_and_route_withdrawal_before_dispatch() {
+            struct RouteDuringCleanup<'a> {
+                events: &'a Events,
+                withdraw: bool,
+            }
+
+            impl DirectRoutePolicy for RouteDuringCleanup<'_> {
+                fn network_is_current(&mut self) -> bool {
+                    !self.withdraw || !self.events.aaaa_joined.load(Ordering::Acquire)
+                }
+
+                fn permits_endpoint(
+                    &mut self,
+                    _: &Url,
+                    endpoint: SocketAddr,
+                    transport: DirectTransport,
+                ) -> bool {
+                    endpoint == SocketAddr::from(([192, 0, 2, 42], 9443))
+                        && transport == DirectTransport::Tcp
+                }
+
+                fn prefer_ipv6(&self) -> bool {
+                    false
+                }
+
+                fn ipv4_route_available(&self, _: Ipv4Addr) -> bool {
+                    true
+                }
+
+                fn nat64_prefix(&self) -> Option<Nat64Prefix> {
+                    None
+                }
+            }
+
+            for withdraw in [false, true] {
+                let events = Shared::new(Events::default());
+                let mut report = DirectAttemptReport::default();
+                let outcome = Client::new().get_happy_eyeballs_with_report_io(
+                    "https://origin.example:8443/",
+                    &[],
+                    InMemoryIo { scenario: Scenario::Ready, events: events.clone() },
+                    &mut RouteDuringCleanup { events: &events, withdraw },
+                    Duration::from_secs(10),
+                    SocketRoute::Runtime,
+                    &mut report,
+                );
+
+                assert_eq!(
+                    report,
+                    DirectAttemptReport {
+                        last_started: Some(DirectAttemptReason::Initial),
+                        deadline_exhausted: false,
+                    }
+                );
+                assert_eq!(events.attempts.load(Ordering::Relaxed), 1);
+                assert!(events.aaaa_joined.load(Ordering::Acquire));
+                if withdraw {
+                    assert_eq!(outcome, Err(HappyEyeballsError::NetworkChanged));
+                    assert_eq!(events.dispatches.load(Ordering::Relaxed), 0);
+                } else {
+                    let ((endpoint, authority), source) = outcome.unwrap();
+                    assert_eq!(endpoint, SocketAddr::from(([192, 0, 2, 42], 9443)));
+                    assert_eq!(authority, Text::from("origin.example:8443"));
+                    assert_eq!(source, DirectAddressSource::AddressRecord);
+                    assert_eq!(events.dispatches.load(Ordering::Relaxed), 1);
+                }
+            }
+        }
+
+        #[test]
         fn client_interleaves_and_refreshes_while_the_preferred_service_is_unresolved() {
             use crate::dns::reply_from_answers_with_ttl;
             use mrml_runtime::SpinMutex;

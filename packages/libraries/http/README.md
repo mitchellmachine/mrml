@@ -271,7 +271,7 @@ the existing HTTP/1.1 streaming response or the bounded HTTP/2 or HTTP/3
 response.
 
 Keep the DNS hostname in the HTTPS URL when this opt-in client selects an
-IPv6 peer. The [socket-free hosted fixture](src/happy_eyeballs.rs#L3537)
+IPv6 peer. The [socket-free hosted fixture](src/happy_eyeballs.rs#L3607)
 selects an IPv6 peer on port `9444` for `https://origin.example:8443/` and
 captures the HTTP authority as `origin.example:8443`, preserving the explicit
 origin port. [URL parsing](src/lib.rs#L144) rejects a bracketed IPv6 literal
@@ -310,6 +310,13 @@ reason. An invalid budget does not count as elapsed, and a run that starts no
 attempt has no start reason. This summary describes scheduler decisions and can
 differ from the winning connection. Its fields contain no endpoints or elapsed
 times. This is an opt-in diagnostic for the draft's Section 6 pacing behavior.
+
+Use the returned result to distinguish an HTTP response from a stopped request.
+A successful request and a route withdrawn before dispatch can both report an
+initial attempt with no elapsed deadline. Route withdrawal can return
+`NetworkChanged`. A `Deadline` result with `deadline_exhausted` set means
+the accepted establishment budget elapsed. The client has no separate
+caller-cancellation result.
 
 `Client::get_happy_eyeballs_on_snapshot` also accepts a
 `DirectNetworkSnapshot` captured from one `DirectNetworkOwner`. The owner
