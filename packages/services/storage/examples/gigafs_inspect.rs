@@ -6,16 +6,17 @@ use std::{
     path::Path,
     process::ExitCode,
 };
-use mrml_storage::{DIRECTORY_METADATA_BYTES, GigaFsImageReader, GigaFsReadAt, GigaFsReadAtError, GigaFsRootEntriesError, SUPERBLOCK_BYTES};
+use mrml_storage::{DIRECTORY_METADATA_BYTES, GigaFsImageReader, GigaFsReadAt, GigaFsReadAtError, GigaFsRootEntriesError, MAX_OFFLINE_IMAGE_BYTES, OfflineGigaFsImage, SUPERBLOCK_BYTES};
 
-const MAX_IMAGE_BYTES: u64 = 1024 * 1024;
-const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n";
+const MAX_IMAGE_BYTES: u64 = MAX_OFFLINE_IMAGE_BYTES as u64;
+const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n";
 
 #[derive(Clone, Copy)]
 enum Inspection {
     Superblocks,
     Root(bool),
     Entries(bool),
+    OfflineRead { digest: [u8; 32], object: u64, offset: u64, length: usize },
 }
 
 struct SeekSource<R>(R);
@@ -29,7 +30,7 @@ impl<R: Read + Seek> GigaFsReadAt for SeekSource<R> {
     }
 }
 
-fn inspect(path: &Path, memory: bool, inspection: Inspection) -> Result<String, &'static str> {
+fn inspect(path: &Path, memory: bool, inspection: Inspection) -> Result<Vec<u8>, &'static str> {
     let metadata = fs::symlink_metadata(path).map_err(|_| "cannot inspect input file")?;
     if !metadata.is_file() {
         return Err("input must be a regular file");
@@ -53,9 +54,24 @@ fn inspect(path: &Path, memory: bool, inspection: Inspection) -> Result<String, 
         if bytes.len() as u64 != extent {
             return Err("input extent changed during inspection");
         }
-        report(&mut SeekSource(Cursor::new(bytes)), extent, inspection)?
+        if let Inspection::OfflineRead { digest, object, offset, length } = inspection {
+            let mut scratch = vec![0; bytes.len()];
+            let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(&bytes, digest, &mut scratch)
+                .map_err(|error| match error {
+                    mrml_storage::OfflineImageError::WrongDigest => "image SHA3-256 does not match",
+                    _ => "offline image recovery refused",
+                })?;
+            let mut output = vec![0; length];
+            image.read_file(object, offset, &mut output).map_err(|error| match error {
+                mrml_storage::OfflineFileReadError::FileNotFound => "file is absent from the selected image",
+                _ => "offline file read refused",
+            })?;
+            output
+        } else {
+            report(&mut SeekSource(Cursor::new(bytes)), extent, inspection)?.into_bytes()
+        }
     } else {
-        report(&mut SeekSource(&mut file), extent, inspection)?
+        report(&mut SeekSource(&mut file), extent, inspection)?.into_bytes()
     };
     if file.metadata().map_err(|_| "cannot recheck input extent")?.len() != extent {
         return Err("input extent changed during inspection");
@@ -135,8 +151,33 @@ fn report(source: &mut impl GigaFsReadAt, extent: u64, inspection: Inspection) -
     Ok(output)
 }
 
+fn offline_inspection(args: &[std::ffi::OsString]) -> Option<Inspection> {
+    let [digest, object, offset, length, _] = args else {
+        return None;
+    };
+    let digest = digest.to_str()?.as_bytes();
+    let digest: &[u8; 64] = digest.try_into().ok()?;
+    let mut expected = [0; 32];
+    for (pair, output) in digest.chunks_exact(2).zip(&mut expected) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *output = u8::from_str_radix(pair, 16).ok().filter(|_| pair.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    }
+    let object = object.to_str()?.parse::<u64>().ok().filter(|&id| id != 0)?;
+    let offset = offset.to_str()?.parse().ok()?;
+    let length = length.to_str()?.parse::<usize>().ok().filter(|&size| size <= 65536)?;
+    Some(Inspection::OfflineRead { digest: expected, object, offset, length })
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--offline-read").is_some() {
+        // Collect only the supported operands plus one to detect extras.
+        let operands: Vec<_> = args.take(6).collect();
+        let result = offline_inspection(&operands)
+            .ok_or("expected SHA3_256 OBJECT OFFSET LENGTH IMAGE; length limit is 65536 bytes")
+            .and_then(|mode| inspect(Path::new(&operands[4]), true, mode));
+        return print_result(result);
+    }
     let memory = args.next_if(|arg| arg == "--memory").is_some();
     let inspection = args.next_if(|arg| {
         ["--root-primary", "--root-secondary", "--entries-primary", "--entries-secondary"]
@@ -152,13 +193,17 @@ fn main() -> ExitCode {
         (Some(arg), None)
             if !memory && matches!(inspection, Inspection::Superblocks) && (arg == OsStr::new("--help") || arg == OsStr::new("-h")) =>
         {
-            Ok(HELP.to_owned())
+            Ok(HELP.as_bytes().to_vec())
         }
         (Some(path), None) => inspect(Path::new(&path), memory, inspection),
         _ => Err("expected one image path; see --help"),
     };
+    print_result(result)
+}
+
+fn print_result(result: Result<Vec<u8>, &'static str>) -> ExitCode {
     match result {
-        Ok(output) => match io::stdout().lock().write_all(output.as_bytes()) {
+        Ok(output) => match io::stdout().lock().write_all(&output) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         },

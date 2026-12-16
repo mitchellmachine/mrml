@@ -31,6 +31,7 @@ mod kernel_transport;
 mod microvm_block_read;
 mod object_id_allocator;
 mod read_only_block_image;
+mod offline_image;
 mod recovery;
 mod recovery_journal;
 mod release_journal;
@@ -207,6 +208,7 @@ pub use object_id_allocator::{
     OBJECT_ID_ALLOCATOR_HEADER_BYTES, ObjectIdAllocatorError, ObjectIdAllocatorImage,
     ObjectIdAllocatorUpdateError, ObjectIdAllocatorWriteBackend, PreparedObjectIdReservation,
 };
+pub use offline_image::{MAX_OFFLINE_IMAGE_BYTES, OfflineBackingError, OfflineFileReadError, OfflineGigaFsImage, OfflineImageError};
 pub use recovery::{
     CandidateValidationError, CowRecoveryValidator, ReachableFileSelection,
     ReachableRecoveryValidator, RecoveredReachableState, RecoveredSuperblock, RecoveryError,

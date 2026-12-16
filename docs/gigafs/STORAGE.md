@@ -243,6 +243,31 @@ error in the report with the other copy's result intact. Successful output
 uses three LF-terminated lines in the order shown above. The command opens
 the input for reading and reports metadata without choosing a generation.
 
+### Read file bytes from a digest-pinned offline image
+
+Build the same hosted inspector. Supply the expected SHA3-256 from an
+independently trusted source, then choose the image-local object ID and
+exact byte range.
+
+~~~sh
+gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE
+~~~
+
+Use a regular image file of at most 1 MiB. The inspector captures the full
+image in memory, checks its digest, and recovers the reachable files from
+that same immutable byte array. The selected object must be a file in the
+recovered graph. A request is limited to 64 KiB and must fit through
+logical EOF. The command verifies the complete contents of each
+intersecting data extent and emits raw bytes, with zero bytes for holes.
+Redirect stdout when inspecting binary data. A refusal emits a diagnostic
+on stderr and leaves stdout empty.
+
+The digest identifies the caller-selected offline bytes. This mode
+supplies no mounted file grant and uses no device or provider session.
+Its fixed recovery budget is 32 allocation records, 16 entries per
+directory, 16 extents per file and 16 reachable objects. An image that
+exceeds the recovery budget is refused.
+
 ### Caller-supplied random access
 
 `GigaFsImageReader` accepts a caller-owned `GigaFsReadAt` and an exact byte

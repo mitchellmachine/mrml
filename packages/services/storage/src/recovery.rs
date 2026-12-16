@@ -150,6 +150,28 @@ unsafe impl<T: RecoveryMetadataBackend + ?Sized> RecoveryMetadataBackend for &mu
     }
 }
 
+pub(crate) trait ExactMetadataReader {
+    type Error;
+
+    fn read_exact_metadata(
+        &mut self,
+        pointer: MetadataPointer,
+        output: &mut [u8],
+    ) -> Result<(), Self::Error>;
+}
+
+impl<B: RecoveryMetadataBackend> ExactMetadataReader for B {
+    type Error = B::Error;
+
+    fn read_exact_metadata(
+        &mut self,
+        pointer: MetadataPointer,
+        output: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        self.read_metadata(pointer, output)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RecoveryNode {
     object: StorageObjectId,
@@ -220,6 +242,20 @@ unsafe impl<
         _block: u64,
         candidate: Superblock,
     ) -> Result<(), CandidateValidationError<Self::Error>> {
+        self.validate_graph(candidate)
+    }
+}
+
+impl<B, const A: usize, const D: usize, const E: usize, const O: usize>
+    ReachableRecoveryValidator<'_, B, A, D, E, O>
+{
+    fn validate_graph(
+        &mut self,
+        candidate: Superblock,
+    ) -> Result<(), CandidateValidationError<<B as ExactMetadataReader>::Error>>
+    where
+        B: ExactMetadataReader,
+    {
         self.files = [const { None }; O];
         self.file_count = 0;
         let header = self.header;
@@ -481,13 +517,16 @@ unsafe impl<
     }
 }
 
-impl<B: RecoveryMetadataBackend, const A: usize, const D: usize, const E: usize, const O: usize>
+impl<B, const A: usize, const D: usize, const E: usize, const O: usize>
     ReachableRecoveryValidator<'_, B, A, D, E, O>
 {
     fn read(
         &mut self,
         pointer: MetadataPointer,
-    ) -> Result<&[u8], CandidateValidationError<B::Error>> {
+    ) -> Result<&[u8], CandidateValidationError<<B as ExactMetadataReader>::Error>>
+    where
+        B: ExactMetadataReader,
+    {
         let length = usize::try_from(
             u64::from(self.header.block_size())
                 .checked_mul(u64::from(pointer.blocks()))
@@ -500,7 +539,7 @@ impl<B: RecoveryMetadataBackend, const A: usize, const D: usize, const E: usize,
             .ok_or(CandidateValidationError::Invalid)?;
         output.fill(0);
         self.backend
-            .read_metadata(pointer, output)
+            .read_exact_metadata(pointer, output)
             .map_err(CandidateValidationError::Backend)?;
         Ok(output)
     }
@@ -575,6 +614,24 @@ pub fn recover_reachable_state<
     backend: B,
     scratch: &mut [u8],
 ) -> Result<RecoveredReachableState<E, O>, RecoveryError<B::Error>> {
+    recover_reachable_from_exact_reader::<B, A, D, E, O>(
+        header, primary, secondary, backend, scratch,
+    )
+}
+
+pub(crate) fn recover_reachable_from_exact_reader<
+    B: ExactMetadataReader,
+    const A: usize,
+    const D: usize,
+    const E: usize,
+    const O: usize,
+>(
+    header: VolumeHeader,
+    primary: &[u8],
+    secondary: &[u8],
+    backend: B,
+    scratch: &mut [u8],
+) -> Result<RecoveredReachableState<E, O>, RecoveryError<B::Error>> {
     let mut validator = ReachableRecoveryValidator::<B, A, D, E, O>::new(header, backend, scratch);
     let primary =
         decode_reachable_candidate(header, header.primary_superblock(), primary, &mut validator)?;
@@ -615,7 +672,7 @@ type ReachableCandidate<const E: usize, const O: usize> =
     (u64, Superblock, [Option<FileState<E>>; O], usize);
 
 fn decode_reachable_candidate<
-    B: RecoveryMetadataBackend,
+    B: ExactMetadataReader,
     const A: usize,
     const D: usize,
     const E: usize,
@@ -630,7 +687,7 @@ fn decode_reachable_candidate<
         Ok(candidate) => candidate,
         Err(_) => return Ok(None),
     };
-    match validator.validate_candidate(block, candidate) {
+    match validator.validate_graph(candidate) {
         Ok(()) => {
             let (files, file_count) = validator.take_files();
             Ok(Some((block, candidate, files, file_count)))

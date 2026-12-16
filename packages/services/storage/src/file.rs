@@ -213,6 +213,19 @@ impl<const N: usize> FileState<N> {
         if authorized != self.object {
             return Err(FileReadError::WrongFile);
         }
+        self.read_verified_ranges(offset, output, |record, offset, destination| {
+            backend.read_verified_extent(record, offset, destination)
+        })
+    }
+
+    // The caller supplies either the authorized native backend above or
+    // a verified reader over the exact digest-bound offline image.
+    pub(crate) fn read_verified_ranges<E>(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        mut read_extent: impl FnMut(ExtentRecord, u64, &mut [u8]) -> Result<(), E>,
+    ) -> Result<usize, FileReadError<E>> {
         if output.len() > MAX_FILE_READ_BYTES {
             return Err(FileReadError::TooLarge);
         }
@@ -253,7 +266,7 @@ impl<const N: usize> FileState<N> {
             let destination = &mut output[written..written + count];
             if record.kind() == ExtentKind::Data
                 && let Err(error) =
-                    backend.read_verified_extent(record, position - extent_start, destination)
+                    read_extent(record, position - extent_start, destination)
             {
                 output.fill(0);
                 return Err(FileReadError::Backend(error));
