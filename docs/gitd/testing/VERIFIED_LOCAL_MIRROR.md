@@ -625,6 +625,44 @@ active selection and hold under that lock before creating the candidate.
 A denial, stale binding or insufficient hold requires a fresh owner decision.
 A consistent preview leaves every one of these conditions outstanding.
 
+### Summarize captured reports offline
+
+The [portable summary caller](../../../packages/services/gitd/tests/mirror_readout_summary_example.rs)
+reads up to 4096 bytes of captured text from standard input. It accepts up to
+one line from each of `mirror-status`, the counts-only
+`mirror-ref-counts-v1`, and the preview's declaration-only `--compare-v1`
+option in any order. Keep standard error and help text out of the capture.
+An empty stream represents no captures. A successful capture prints one
+`mirror-readout-summary-v1` line. Exit 64 rejects a capture outside the
+supported formats or size, with a diagnostic on standard error and no summary.
+
+Use the standalone build on pinned Windows or Debian. The hosted producer
+commands remain Debian service entry points.
+
+```sh
+rustc --edition 2024 -D warnings packages/services/gitd/tests/mirror_readout_summary_example.rs -o mirror-readout-summary
+printf '%s\n' 'repository=fixture/project object_format=sha256 generation=none' |
+  ./mirror-readout-summary
+```
+
+| Field | Meaning |
+| --- | --- |
+| `pointer=unknown` | The capture has no usable status record. |
+| `pointer=empty pointer_generation=none` | Status reported an empty selection pointer. |
+| `inventory_input=unavailable inventory_refs=unknown` | A supplied counts record reported a failure or usage. A missing record uses `inventory_input=missing`. |
+| `inventory_refs=unchanged inventory_head=changed` | The captured counts record shows equal ref rows and a different symbolic HEAD. |
+| `preview=unchanged` | The preview comparison reported equal declarations. |
+| `preview=unknown` | The preview comparison was missing or unavailable. |
+
+The counts producer requires each of its inventories to contain a symbolic
+HEAD branch. An empty pointer supplies no successful inventory comparison.
+The summary carries inventory generations, row counts and formats as
+separate fields and omits repository, ref and object names. The counts and
+preview records have insufficient identity fields to associate the captures.
+Treat `association=unchecked` as a separate condition and keep provenance
+alongside the original records. Backing remains unverified and admission
+remains unassessed. The summary reads standard input only.
+
 ### Measure an owned fixture before sizing backing
 
 `mirror-intake-inventory-example` constructs two tiny, in-memory repository

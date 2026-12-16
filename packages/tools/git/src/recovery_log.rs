@@ -115,6 +115,51 @@ impl Repository {
         Ok(output)
     }
 
+    /// Read the bounded short subject log for HEAD or an exact local branch.
+    pub fn short_subject_log_at(
+        start: &str,
+        reference: &str,
+        limit: usize,
+        include_id: bool,
+        nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        if limit > LOG_LIMIT || (reference != "HEAD" && !reference.starts_with("refs/heads/")) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        let config = repo.recovery_log_config()?;
+        if repo.is_shallow()? {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let refs = repo.physical_ref_roots(true)?;
+        if refs.iter().any(|(name, _)| name.starts_with("refs/replace/")) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let tip = refs.iter().find(|(name, _)| name == reference)
+            .map(|(_, id)| *id).ok_or(RepositoryError::InvalidReference)?;
+        let mut output = Text::new();
+        if limit != 0 {
+            for id in repo.log_commit_order_limited(tip, limit)? {
+                let commit = repo.read_commit(id)?;
+                let mut subject = Text::new();
+                decorated_subject(&commit.message, &mut subject)?;
+                if include_id {
+                    output.push_str(&id.to_hex());
+                    output.push('\t');
+                }
+                output.push_str(subject.strip_prefix(' ').unwrap_or(""));
+                output.push(if nul { '\0' } else { '\n' });
+                if output.len() > 1024 * 1024 {
+                    return Err(RepositoryError::FileTooLarge);
+                }
+            }
+        }
+        if repo.physical_ref_roots(true)? != refs || repo.recovery_log_config()? != config {
+            return Err(RepositoryError::CheckpointChanged);
+        }
+        Ok(output)
+    }
+
     pub(super) fn recovery_log_config(&self) -> Result<Text, RepositoryError> {
         if path_exists(&join_path(&self.worktree_admin(), "config.worktree"))
             || path_exists(&join_path(&self.git_dir, "info/grafts"))

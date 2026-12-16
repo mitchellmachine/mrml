@@ -176,6 +176,19 @@ Two opt-in checks use the same Windows or Linux desktop test binary and its in-m
 - `--ignored --exact keyboard_workflow::workspace_return --nocapture` starts a draft in workspace one. `workspace 2` focuses the selected tab and removes the terminal from the visible tree. `open` returns to the existing terminal with its draft intact. After submission the public result reads `Private output`.
 - `--ignored --exact keyboard_workflow::workspace_repaint --nocapture` compares the entire empty workspace before and after hiding an edited terminal. Returning to the terminal restores its edited frame byte for byte. Reading it again emits no focus event. The comparison uses caller-owned pixel buffers.
 
+#### Read and navigate the task panel
+
+With CLISHELL focused, use `previous` then `enter` to open **MicroVM task manager**. The keyboard focus moves to that region. Its public value is `Task list unavailable`. While it covers the terminal, `history` reports `No public output cursor`. Use `open` to return to the same terminal and `history` to read its public rows again. A private echo appears there as `Private output`.
+
+At 40 virtual cells, `pan next` from the focused task panel reviews **Diagnostics**. Use `status` to read the keyboard focus, which stays on the task manager. `next` moves keyboard focus to Diagnostics. Two `previous` commands then reach the task manager button. Press `enter` to dismiss the panel. When the terminal was already open, `next` reaches its input and a second `next` reaches **Close terminal**.
+
+Run the following opt-in selectors with the hosted desktop test binary:
+
+- `--ignored --exact keyboard_workflow::task_panel_projection --nocapture`
+- `--ignored --exact keyboard_workflow::task_panel_review_and_traversal --nocapture`
+
+These checks use the console parser, public semantic model, virtual review cells and an in-memory software frame. Native screen-reader delivery, physical Braille and display scanout require separate evidence.
+
 ## Verification and limits
 
 ```text

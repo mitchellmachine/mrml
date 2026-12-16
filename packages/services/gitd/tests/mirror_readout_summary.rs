@@ -1,0 +1,359 @@
+//! Decode captured Gitd readouts for an offline consumer.
+
+use std::fmt;
+use std::num::NonZeroU64;
+use std::str::Split;
+
+pub const MAX_TRANSCRIPT_BYTES: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseError {
+    TooLarge,
+    UnknownRecord,
+    Duplicate,
+    InvalidStatus,
+    InvalidInventory,
+    InvalidPreview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Sha1,
+    Sha256,
+}
+
+impl Format {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "sha1" => Some(Self::Sha1),
+            "sha256" => Some(Self::Sha256),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Changed,
+    Unchanged,
+}
+
+impl Change {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Changed => "changed",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Capture<T> {
+    Missing,
+    Unavailable,
+    Reported(T),
+}
+
+impl<T: Copy> Capture<T> {
+    fn input_label(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Unavailable => "unavailable",
+            Self::Reported(_) => "reported",
+        }
+    }
+
+    fn reported(self) -> Option<T> {
+        match self {
+            Self::Reported(value) => Some(value),
+            Self::Missing | Self::Unavailable => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Status {
+    format: Format,
+    generation: Option<NonZeroU64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Inventory {
+    format: Format,
+    previous: NonZeroU64,
+    candidate: NonZeroU64,
+    previous_refs: NonZeroU64,
+    candidate_refs: NonZeroU64,
+    refs: Change,
+    head: Change,
+}
+
+/// A bounded summary of independent captures. It carries no observed authority.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SummaryV1 {
+    status: Option<Status>,
+    inventory: Capture<Inventory>,
+    preview: Capture<Change>,
+}
+
+impl SummaryV1 {
+    pub fn parse(input: &str) -> Result<Self, ParseError> {
+        if input.len() > MAX_TRANSCRIPT_BYTES {
+            return Err(ParseError::TooLarge);
+        }
+
+        let mut summary = Self {
+            status: None,
+            inventory: Capture::Missing,
+            preview: Capture::Missing,
+        };
+        for line in input.lines() {
+            let mut fields = line.split(' ');
+            match fields.next().unwrap_or_default() {
+                _ if line.starts_with("repository=") => {
+                    if summary.status.is_some() {
+                        return Err(ParseError::Duplicate);
+                    }
+                    summary.status = Some(parse_status(line).ok_or(ParseError::InvalidStatus)?);
+                }
+                "mirror-ref-counts-v1" => {
+                    if summary.inventory != Capture::Missing {
+                        return Err(ParseError::Duplicate);
+                    }
+                    summary.inventory = parse_inventory(fields).ok_or(ParseError::InvalidInventory)?;
+                }
+                "mirror-intake-preview-compare-v1" => {
+                    if summary.preview != Capture::Missing {
+                        return Err(ParseError::Duplicate);
+                    }
+                    summary.preview = parse_preview(fields).ok_or(ParseError::InvalidPreview)?;
+                }
+                _ => return Err(ParseError::UnknownRecord),
+            }
+        }
+        Ok(summary)
+    }
+}
+
+fn value<'a>(fields: &mut Split<'a, char>, key: &str) -> Option<&'a str> {
+    fields.next()?.strip_prefix(key).filter(|value| !value.is_empty())
+}
+
+fn number(fields: &mut Split<'_, char>, key: &str) -> Option<u64> {
+    decimal(value(fields, key)?)
+}
+
+fn decimal(value: &str) -> Option<u64> {
+    if (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn parse_status(line: &str) -> Option<Status> {
+    let mut fields = line.split(' ');
+    let repository = value(&mut fields, "repository=")?;
+    let (owner, name) = repository.split_once('/')?;
+    let part = |text: &str| {
+        !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    if repository.len() > 257 || !part(owner) || !part(name) {
+        return None;
+    }
+    let format = Format::parse(value(&mut fields, "object_format=")?)?;
+    let generation = match value(&mut fields, "generation=")? {
+        "none" => None,
+        generation => Some(NonZeroU64::new(decimal(generation)?)?),
+    };
+    fields.next().is_none().then_some(Status { format, generation })
+}
+
+fn parse_inventory(mut fields: Split<'_, char>) -> Option<Capture<Inventory>> {
+    match value(&mut fields, "result=")? {
+        "invalid-previous" | "invalid-candidate" | "usage" => {
+            return fields.eq(["input=unverified"]).then_some(Capture::Unavailable);
+        }
+        "ok" => {}
+        _ => return None,
+    }
+
+    let format = Format::parse(value(&mut fields, "format=")?)?;
+    let previous = NonZeroU64::new(number(&mut fields, "previous=")?)?;
+    let candidate = NonZeroU64::new(number(&mut fields, "candidate=")?)?;
+    let previous_refs = NonZeroU64::new(number(&mut fields, "previous_refs=")?)?;
+    let candidate_refs = NonZeroU64::new(number(&mut fields, "candidate_refs=")?)?;
+    let added = number(&mut fields, "added=")?;
+    let moved = number(&mut fields, "moved=")?;
+    let removed = number(&mut fields, "removed=")?;
+    let unchanged = number(&mut fields, "unchanged=")?;
+    let head = match value(&mut fields, "head_changed=")? {
+        "true" => Change::Changed,
+        "false" => Change::Unchanged,
+        _ => return None,
+    };
+
+    let common = moved.checked_add(unchanged)?;
+    if previous >= candidate
+        || common.checked_add(removed)? != previous_refs.get()
+        || common.checked_add(added)? != candidate_refs.get()
+        || !fields.eq(["input=unverified"])
+    {
+        return None;
+    }
+
+    let refs = if added == 0 && moved == 0 && removed == 0 {
+        Change::Unchanged
+    } else {
+        Change::Changed
+    };
+    Some(Capture::Reported(Inventory { format, previous, candidate, previous_refs, candidate_refs, refs, head }))
+}
+
+fn parse_preview(mut fields: Split<'_, char>) -> Option<Capture<Change>> {
+    let result = value(&mut fields, "result=")?;
+    for label in [
+        "input=declared", "selection=unchecked", "object=unchecked", "backing=unverified",
+        "admission=not-assessed",
+    ] {
+        if fields.next()? != label {
+            return None;
+        }
+    }
+    if result == "usage" {
+        return fields.next().is_none().then_some(Capture::Unavailable);
+    }
+    let changed = value(&mut fields, "changed=")?;
+    if fields.next().is_some() {
+        return None;
+    }
+    match result {
+        "equal" if changed == "none" => Some(Capture::Reported(Change::Unchanged)),
+        "different" if valid_preview_changes(changed) => Some(Capture::Reported(Change::Changed)),
+        _ => None,
+    }
+}
+
+fn valid_preview_changes(changed: &str) -> bool {
+    let mut allowed = [
+        "expected_active_generation", "proposed_generation", "inventory_side", "format", "refs",
+        "head", "pack_bytes", "decoded_bytes", "objects", "largest_object", "decoder_work_upper",
+        "static_index_expanded_upper", "scratch_bytes", "scratch_file_slots",
+    ]
+    .into_iter();
+    changed.split(',').all(|key| allowed.any(|known| key == known))
+}
+
+impl fmt::Display for SummaryV1 {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "mirror-readout-summary-v1 ")?;
+        match self.status {
+            None => write!(out, "pointer=unknown pointer_generation=unknown pointer_format=unknown")?,
+            Some(Status { format, generation: None }) => {
+                write!(out, "pointer=empty pointer_generation=none pointer_format={}", format.label())?;
+            }
+            Some(Status { format, generation: Some(generation) }) => {
+                write!(out, "pointer=selected pointer_generation={generation} pointer_format={}", format.label())?;
+            }
+        }
+        write!(out, " inventory_input={}", self.inventory.input_label())?;
+        match self.inventory.reported() {
+            Some(inventory) => write!(
+                out,
+                " inventory_refs={} inventory_head={} inventory_format={} \
+                 previous_generation={} candidate_generation={} previous_refs={} candidate_refs={}",
+                inventory.refs.label(), inventory.head.label(), inventory.format.label(),
+                inventory.previous, inventory.candidate, inventory.previous_refs, inventory.candidate_refs,
+            )?,
+            None => write!(
+                out,
+                " inventory_refs=unknown inventory_head=unknown inventory_format=unknown \
+                 previous_generation=unknown candidate_generation=unknown previous_refs=unknown candidate_refs=unknown",
+            )?,
+        }
+        write!(
+            out,
+            " preview_input={} preview={} association=unchecked object=unchecked \
+             backing=unverified admission=not-assessed",
+            self.preview.input_label(),
+            self.preview.reported().map_or("unknown", Change::label),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY: &str = "repository=fixture/project object_format=sha256 generation=none";
+    const COUNTS: &str = "mirror-ref-counts-v1 result=ok format=sha256 previous=2 candidate=5 previous_refs=2 candidate_refs=2 added=0 moved=0 removed=0 unchanged=2 head_changed=true input=unverified";
+    const PREVIEW: &str = "mirror-intake-preview-compare-v1 result=equal input=declared selection=unchecked object=unchecked backing=unverified admission=not-assessed changed=none";
+
+    #[test]
+    fn preserves_empty_pointer_and_independent_changes() {
+        let summary = SummaryV1::parse(&format!("{PREVIEW}\r\n{EMPTY}\r\n{COUNTS}\r\n")).unwrap();
+        assert_eq!(summary.status.unwrap().generation, None);
+        let inventory = summary.inventory.reported().unwrap();
+        assert_eq!(inventory.refs, Change::Unchanged);
+        assert_eq!(inventory.head, Change::Changed);
+        assert_eq!(summary.preview, Capture::Reported(Change::Unchanged));
+        assert!(summary.to_string().contains("association=unchecked"));
+        assert!(!summary.to_string().contains("fixture/project"));
+    }
+
+    #[test]
+    fn separates_missing_and_unavailable_captures() {
+        let summary = SummaryV1::parse(
+            "mirror-ref-counts-v1 result=invalid-candidate input=unverified\n\
+             mirror-intake-preview-compare-v1 result=usage input=declared selection=unchecked \
+             object=unchecked backing=unverified admission=not-assessed\n",
+        )
+        .unwrap();
+        assert_eq!(summary.status, None);
+        assert_eq!(summary.inventory, Capture::Unavailable);
+        assert_eq!(summary.preview, Capture::Unavailable);
+        assert_eq!(SummaryV1::parse("").unwrap().inventory, Capture::Missing);
+    }
+
+    #[test]
+    fn reads_selected_pointer_and_changed_declarations() {
+        let status = "repository=fixture/project object_format=sha1 generation=9\n";
+        let preview = PREVIEW.replace("result=equal", "result=different")
+            .replace("changed=none", "changed=head,scratch_bytes");
+        let counts = COUNTS.replace(" moved=0 ", " moved=1 ").replace("unchanged=2", "unchanged=1");
+        let summary = SummaryV1::parse(&format!("{status}{counts}\n{preview}")).unwrap();
+        assert_eq!(summary.status.unwrap().generation.unwrap().get(), 9);
+        assert_eq!(summary.inventory.reported().unwrap().refs, Change::Changed);
+        assert_eq!(summary.preview, Capture::Reported(Change::Changed));
+    }
+
+    #[test]
+    fn rejects_ambiguous_captures_and_out_of_bounds_input() {
+        assert_eq!(SummaryV1::parse(&format!("{EMPTY}\n{EMPTY}\n")), Err(ParseError::Duplicate));
+        assert_eq!(SummaryV1::parse(&" ".repeat(MAX_TRANSCRIPT_BYTES + 1)), Err(ParseError::TooLarge));
+        assert_eq!(
+            SummaryV1::parse(&COUNTS.replace("candidate_refs=2", "candidate_refs=0")),
+            Err(ParseError::InvalidInventory),
+        );
+        assert_eq!(
+            SummaryV1::parse(&COUNTS.replace("candidate_refs=2", "candidate_refs=3")),
+            Err(ParseError::InvalidInventory),
+        );
+        assert_eq!(
+            SummaryV1::parse(&PREVIEW.replace("changed=none", "changed=head")),
+            Err(ParseError::InvalidPreview),
+        );
+        assert_eq!(
+            SummaryV1::parse(&COUNTS.replace("mirror-ref-counts-v1", "mirror-ref-counts-v2")),
+            Err(ParseError::UnknownRecord),
+        );
+    }
+}

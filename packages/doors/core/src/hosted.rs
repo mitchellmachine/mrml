@@ -1,5 +1,7 @@
 //! In-memory standard streams for an explicitly granted hosted session.
 
+use core::num::NonZeroUsize;
+
 use super::{
     ConsoleFixture, FixtureError, MAX_CONSOLE_BYTES, STD_OUTPUT_HANDLE, StdoutHandle,
     allocate_fixture_handle,
@@ -54,10 +56,25 @@ pub enum StdinRead {
     Eof,
 }
 
+/// The current extent of a session's immutable hosted stdin grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StdinState {
+    /// The number of bytes still available from the lent slice.
+    BytesRemaining(NonZeroUsize),
+    /// The grant has no bytes remaining.
+    Eof,
+}
+
 struct StdinBuffer<'a> {
     handle: StdinHandle,
     bytes: &'a [u8],
     consumed: usize,
+}
+
+impl StdinBuffer<'_> {
+    fn remaining(&self) -> &[u8] {
+        &self.bytes[self.consumed..]
+    }
 }
 
 struct StderrBuffer<'a> {
@@ -129,6 +146,23 @@ impl<'a> HostedConsole<'a> {
             .ok_or(FixtureError::ConsoleNotGranted)
     }
 
+    /// Observes the finite input extent without reading or moving the cursor.
+    ///
+    /// This uses the same token and exit checks as [Self::read_stdin].
+    /// EOF describes the lent slice, including a grant that was empty at startup.
+    pub fn stdin_state(&self, handle: StdinHandle) -> Result<StdinState, FixtureError> {
+        self.console.require_running()?;
+        let stdin = self
+            .stdin
+            .as_ref()
+            .filter(|grant| grant.handle == handle)
+            .ok_or(FixtureError::InvalidHandle)?;
+        Ok(match NonZeroUsize::new(stdin.remaining().len()) {
+            Some(count) => StdinState::BytesRemaining(count),
+            None => StdinState::Eof,
+        })
+    }
+
     /// Copies from the input grant without affecting either output stream.
     pub fn read_stdin(
         &mut self,
@@ -144,7 +178,7 @@ impl<'a> HostedConsole<'a> {
         if destination.is_empty() {
             return Ok(StdinRead::EmptyRequest);
         }
-        let remaining = &stdin.bytes[stdin.consumed..];
+        let remaining = stdin.remaining();
         let count = remaining.len().min(destination.len());
         if count == 0 {
             return Ok(StdinRead::Eof);
@@ -300,6 +334,43 @@ impl<'a> HostedConsole<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_stdin_state_tracks_short_reads_without_consuming() {
+        let mut console = HostedConsole::with_stdin(b"abc", None, None).unwrap();
+        let token = console.stdin_handle().unwrap();
+        let mut buffer = [b'.'; 4];
+
+        let initial = console.stdin_state(token).unwrap();
+        assert_eq!(
+            initial,
+            StdinState::BytesRemaining(NonZeroUsize::new(3).unwrap())
+        );
+        assert_eq!(
+            console.read_stdin(token, &mut []),
+            Ok(StdinRead::EmptyRequest)
+        );
+        assert_eq!(console.stdin_state(token), Ok(initial));
+
+        assert_eq!(
+            console.read_stdin(token, &mut buffer[..2]),
+            Ok(StdinRead::Bytes(2))
+        );
+        assert_eq!(
+            console.stdin_state(token),
+            Ok(StdinState::BytesRemaining(NonZeroUsize::MIN))
+        );
+        assert_eq!(
+            console.read_stdin(token, &mut buffer[2..]),
+            Ok(StdinRead::Bytes(1))
+        );
+        assert_eq!(buffer, *b"abc.");
+        assert_eq!(console.stdin_state(token), Ok(StdinState::Eof));
+        assert_eq!(console.read_stdin(token, &mut buffer), Ok(StdinRead::Eof));
+        assert_eq!(console.stdin_state(token), Ok(StdinState::Eof));
+        assert_eq!(buffer, *b"abc.");
+        assert_eq!(console.exit_status(), None);
+    }
 
     #[test]
     fn both_output_close_orders_preserve_captures_and_modeled_exit() {

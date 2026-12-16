@@ -2,12 +2,41 @@
 
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroUsize;
 use mrml_windows_compat::{
     FixtureError, STD_OUTPUT_HANDLE,
-    hosted::{HostedConsole, STD_ERROR_HANDLE, StdinRead},
+    hosted::{HostedConsole, STD_ERROR_HANDLE, StdinRead, StdinState},
 };
 
+fn check_empty_grant() {
+    let mut empty = HostedConsole::with_stdin(b"", None, None).expect("empty input grant");
+    let ungranted = HostedConsole::new(None, None).expect("no input grant");
+    let token = empty.stdin_handle().expect("empty input still has a token");
+    let mut destination = [b'.'];
+
+    assert_eq!(
+        ungranted.stdin_handle(),
+        Err(FixtureError::ConsoleNotGranted)
+    );
+    assert_eq!(
+        ungranted.stdin_state(token),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(empty.stdin_state(token), Ok(StdinState::Eof));
+    assert_eq!(
+        empty.read_stdin(token, &mut []),
+        Ok(StdinRead::EmptyRequest)
+    );
+    assert_eq!(
+        empty.read_stdin(token, &mut destination),
+        Ok(StdinRead::Eof)
+    );
+    assert_eq!(empty.stdin_state(token), Ok(StdinState::Eof));
+    assert_eq!(destination, [b'.']);
+}
+
 fn main() {
+    check_empty_grant();
     let mut first_stdout = [0; 8];
     let mut second_stdout = [0; 8];
     let mut first_stderr = [0; 1];
@@ -36,8 +65,21 @@ fn main() {
     let mut first_bytes = [b'.'; 2];
     let mut second_bytes = [b'.'; 2];
     assert_eq!(
+        first.stdin_state(first_input),
+        Ok(StdinState::BytesRemaining(NonZeroUsize::new(2).unwrap()))
+    );
+    assert_eq!(
+        first.stdin_state(second_input),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(
         first.read_stdin(first_input, &mut first_bytes),
         Ok(StdinRead::Bytes(2))
+    );
+    assert_eq!(first.stdin_state(first_input), Ok(StdinState::Eof));
+    assert_eq!(
+        second.stdin_state(second_input),
+        Ok(StdinState::BytesRemaining(NonZeroUsize::new(3).unwrap()))
     );
     assert_eq!(
         first.read_stdin(first_input, &mut first_bytes),
@@ -58,6 +100,14 @@ fn main() {
 
     assert_eq!(first.close_stdin(first_input), Ok(()));
     assert_eq!(
+        first.stdin_state(first_input),
+        Err(FixtureError::InvalidHandle)
+    );
+    assert_eq!(
+        second.stdin_state(second_input),
+        Ok(StdinState::BytesRemaining(NonZeroUsize::new(2).unwrap()))
+    );
+    assert_eq!(
         first.close_stdin(first_input),
         Err(FixtureError::InvalidHandle)
     );
@@ -69,6 +119,7 @@ fn main() {
     assert_eq!(first.write_prefix(first_output, &first_bytes), Ok(2));
     assert_eq!(first.write_prefix(first_error, b"L"), Ok(1));
     first.exit_process(0x8000_0103).expect("first modeled exit");
+    assert_eq!(first.stdin_state(first_input), Err(FixtureError::Exited));
 
     assert_eq!(second.exit_status(), None);
     assert_eq!(
@@ -76,6 +127,10 @@ fn main() {
         Ok(StdinRead::Bytes(1))
     );
     assert_eq!(second_bytes, *b"xy");
+    assert_eq!(
+        second.stdin_state(second_input),
+        Ok(StdinState::BytesRemaining(NonZeroUsize::MIN))
+    );
     assert_eq!(second.close_stdin(second_input), Ok(()));
     assert_eq!(
         second.read_stdin(second_input, &mut second_bytes),

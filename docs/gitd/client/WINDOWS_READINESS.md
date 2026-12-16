@@ -400,6 +400,18 @@ The guide's separate full strict check still requires stock Git.
 
 ## Inspecting recent local history
 
+Use `mrml-git log --format=%s --max-count=N [refs/heads/BRANCH]` to read
+one subject per line in ordinary log order, with a decimal limit of
+0 through 20. The default is the selected checkout's HEAD. An explicit
+branch uses its full local ref name. The profile uses ordinary primary
+and registered linked checkouts and refuses unsupported formats,
+revision expressions, shallow history, and configuration overrides
+before writing stdout.
+
+Use `--format=%H%x09%s` in place of `--format=%s` to put the full commit
+ID and a tab before the subject. Add `-z` after `--max-count=N` to
+terminate each record with NUL. Either fixed format accepts that option.
+
 The recovery guide's `mrml-git log --oneline --decorate -20` form
 reads the current checkout's HEAD, including a registered linked checkout.
 It shows the last 20 commits in default revision order with unambiguous
@@ -1035,6 +1047,21 @@ object expansion limits. A shallow or incomplete walk, alternate storage,
 grafts, replacement refs, or unsupported operands are refused before
 printing a count. This bounded form leaves the existing uncapped count
 interface in place.
+
+Use `mrml-git rev-list --count --first-parent FULL-COMMIT-ID` to count
+only the chain reached by following the first parent of each commit.
+The two flags may be swapped and an optional `--max-count=N` follows
+them. The same full-ID, checkout, and local storage restrictions apply.
+The first-parent chain is checked to its root even when a cap is
+specified. An unreadable commit on that chain causes refusal. The
+command does not require traversing secondary parent chains. The walk
+is limited to 1,000,000 commits and 64 MiB of object expansion.
+
+Use `mrml-git rev-list --first-parent --max-count=N FULL-COMMIT-ID` to
+print up to 1,000 full commit IDs, one per line, in first-parent order
+from the starting commit. The two flags may be swapped. The same
+complete-chain validation applies before any output, including when
+the limit is zero.
 
 ## Read-only checkpoint preparation
 

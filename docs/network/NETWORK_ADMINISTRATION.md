@@ -415,6 +415,16 @@ owner's authorization checks provide that permission for the exact
 destination, isolation, deadline and circuit. The in-memory example
 demonstrates caller decisions without granting installed authority.
 
+A slot can return `Error::Unavailable` while it is reserved. In that case
+`connect` leaves the allocator untouched. When the slot is available and
+the allocator itself returns `Error::Unavailable`, `drain_status()` retains
+the previous record. It stays `Idle` before the first use and `Confirmed`
+after a previous owner completed drain. Availability is local to this slot.
+The embedding still decides whether to try again and must wait for fresh
+owner capacity before doing so. The socket-free `run_slot_exhaustion`
+example checks all three cases with a bounded, caller-owned fixture.
+[Example source](../../packages/libraries/tor/examples/in_memory_client.rs)
+
 #### Retry a read-only fetch after temporary owner loss
 
 In the in-memory HTTPS/Git fixture, use the fake authority

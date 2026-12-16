@@ -221,6 +221,64 @@ translation, policy evaluation, or authorization. A real Storage owner
 would still need to bind a read to the authorized view and security revision
 before disclosing metadata.
 
+### Proposed POSIX ACL inspection
+
+The [current profile API](../../packages/services/storage/src/directory/gigafs_profile.rs)
+has one POSIX UID, GID and mode field plus independent borrowed Windows ACL
+and SELinux byte fields. Use those fields for their original meanings.
+An external caller that requests POSIX ACL detail today can report
+“POSIX ACL inspection unsupported by this interface” once for the request,
+independently of object lookup. Keep existing rows as presence summaries.
+An omitted field or missing record supplies no evidence about the presence
+of a native ACL. A hidden binding gets its ordinary unavailable result.
+
+| Source observation | Lossless inspection | Unsupported inference |
+| --- | --- | --- |
+| POSIX UID, GID and mode | Record the values including special mode bits, scoped to the owner's identity domain. | Mode cannot recover named entries, a distinct mask, default ACLs or their history. |
+| POSIX access ACL, including one derived from a parent default ACL | Preserve its observed entries, including qualifiers and the mask, as the child's access ACL. | The resulting entries alone cannot distinguish inheritance from an explicit setting or recover the source ACL. |
+| POSIX directory default ACL | Preserve its own observed entries separately from the access ACL. | A default ACL alone cannot predict the effective rights of a child. |
+| SELinux label | Preserve the exact supplied bytes and presence within their own field. | The label alone cannot recover an ACL or establish a policy decision. |
+| Windows ACL bytes | Preserve the exact supplied bytes. ACE order or flags remain in those bytes if the source included them. | The field does not establish descriptor completeness, DACL presence versus null or empty, SID provenance, or effective rights. Use a complete native descriptor and its provenance for those questions. |
+
+A future borrowed inspection result could use separate access and default
+ACL slots in a caller-owned record. For a supported POSIX representation,
+a slot holds the ordered entries as supplied. Each entry carries the tag
+(owner user, named user, owner group, named group, mask, or other), its
+native-domain numeric qualifier where applicable, and its recorded
+read/write/execute bits. Preserve the mask as its own entry. Treat
+inheritance provenance as a separate optional owner observation. Only
+include it when the owner independently supplies it for the same stable
+object and security revision. A native encoding or extension that cannot
+be represented exactly should yield an unsupported slot instead of a
+partial list. This is a design for an in-memory interface.
+
+Each requested slot needs distinct states for unsupported, unobserved,
+observed absent, and present. The owner must have observed absence before
+returning that state. Keep these states behind the same disclosure boundary
+as the data. View failure or a hidden binding should yield a single
+unavailable observation before per-field classification and before any
+provider call. A general presentation may advertise that ACL inspection
+is unsupported at interface level. Per-object presentation should retain
+only already-admitted summary states, with no entry count, qualifier,
+source parent, native bytes or effective rights.
+
+Keep slices borrowed from one immutable, owner-supplied observation.
+Require an explicit cap on IDs and on entries per ACL before scanning or
+copying any entries. Use checked arithmetic for the aggregate cap across
+both slots and all IDs. A short caller buffer should return the required
+row count before provider calls and preserve all rows. If a provider
+exceeds the entry cap, reject the whole affected slot without copying a
+prefix, and use a bounded refusal outcome. Select concrete limits and
+state exposure with the owner before implementation.
+
+Future synthetic checks should cover a mode-only record, a named user
+and mask, separate access and default lists with overlapping values, and
+a child access ACL with unknown provenance. Also cover an unsupported
+encoding, an observed-absent versus unobserved slot, one-over-cap
+refusal, stable-ID lookup after rename, and a hidden binding with no
+provider call. Verify that presence-only output exposes no entry details
+and that the existing Windows and SELinux byte fields stay independent.
+
 ### Presence-only inventory
 
 `inventory_profile_presence_in_view` accepts a list of stable IDs and a caller
@@ -252,3 +310,25 @@ Gigakernel and EFI still need an owner-provided admitted view and a defined
 record lifetime. Use only presence outcomes for a presentation summary and
 keep the provider's raw ACL and label bytes out of display. The inventory
 does not create grants or access authority.
+
+
+#### Synthetic inspection profiles
+
+The hosted [profile inventory](../../packages/services/storage/examples/gigafs_profile_inventory.rs)
+accepts the same caller-owned records on Windows and Linux. A provider
+can supply fields from one profile or a mixed record for the same stable
+ID. Lookup preserves the supplied values and inventory projects presence.
+
+| Profile | What the consumer can observe | What the adapter must supply separately |
+| --- | --- | --- |
+| Windows-shaped | The exact borrowed ACL bytes, including zero and high bytes. | Descriptor validation, identity provenance and policy evaluation. |
+| POSIX-shaped | Recorded UID, GID and mode in the provider's identity domain, including special mode bits. | The identity domain, any separate POSIX ACL, and the applicable policy. |
+| SELinux-shaped | Exact opaque label bytes. A present empty slice still sets the presence flag, while a missing field clears it. | Label validation, policy and security revision. |
+
+A visible object with no provider record has its own outcome. The result
+order follows requested stable IDs even when the namespace and provider
+store different orders. Only presence belongs in the display summary.
+For MRML-native right bitsets, use `StorageRights::from_bits` with the
+intended object kind. A set containing an unknown bit or a right for
+another kind returns `InvalidRights`. This check accepts MRML-native
+rights only and does not interpret any of the recorded profile fields.

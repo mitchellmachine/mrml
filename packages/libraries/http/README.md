@@ -282,6 +282,11 @@ supersedes that family's hints for timing, even if the scheduler drains the
 HTTPS result first. Later definitive replies replace unsent hint candidates.
 A hint that was eligible when received can still anchor the original wait.
 
+The opt-in client accepts HTTPS links with fragments. For example,
+`https://example.com:8443?tag=a%23b#details` uses the authority
+`example.com:8443` and the request target `/?tag=a%23b`. The fragment stays
+local. [HTTP target URI](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.1)
+
 Callers of the opt-in GET can use
 `Client::get_happy_eyeballs_with_address_source` to also receive a
 `DirectAddressSource`. It distinguishes an A or AAAA answer from an HTTPS

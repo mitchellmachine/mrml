@@ -297,6 +297,22 @@ modeled exits: 0x80000103, 0xdeadbeef
 
 The developer program exits successfully and reports the modeled DWORDs.
 
+### Observe hosted input without a read
+
+`HostedConsole::stdin_state` takes the existing typed stdin token and
+returns a snapshot of the finite input extent. `BytesRemaining` carries
+the positive number of unread bytes in that session. `Eof` covers an
+exhausted grant, including an explicitly granted empty slice. A short
+read reduces the count by the bytes copied. An empty request leaves it
+intact. Observation preserves the cursor, both output streams, and the
+modeled exit state.
+
+Use `stdin_handle` to distinguish absence of a grant. A state query
+with a foreign or closed token returns `InvalidHandle`. After modeled
+exit a query returns `Exited` before looking up the token. The input
+lifetime developer program checks these results across independently
+owned sessions and keeps its existing stdout transcript.
+
 ## Explicit hosted stdin grant
 
 The hosted owner can lend [HostedConsole](../packages/doors/core/src/hosted.rs)

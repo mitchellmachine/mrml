@@ -329,15 +329,20 @@ excerpt. The span uses the same location rules as text output. A missing
 span, line or column is represented by `null`.
 
 A file-read failure also exits with status 1 and writes a JSON error record.
-It keeps the requested path, reports the file error on standard error, and
-uses `"span":null` because there is no source location.
+The record keeps the requested path and uses `"span":null` because there
+is no source location. Both single-file commands include the quoted path
+and file error on standard error. A file may contain up to 1,048,576 bytes.
+If it exceeds that limit, the diagnostic reports the limit in bytes.
+Files that cannot be opened or contain invalid UTF-8 have distinct
+messages.
 
 ```json
 {"diagnostic":{"message":"failed to open file","span":null},"path":"missing.rs","status":"error"}
 ```
 
-Argument errors continue to use standard error without a JSON record.
-The default `--inspect-source` command keeps its text output.
+An explicitly empty input path or feature name is an argument error and
+produces only a standard-error diagnostic. A bare `--features` selects no
+features.
 
 ### Inspect several files
 
@@ -358,7 +363,9 @@ A read or parse failure records that file's diagnostic and inspection
 continues with later paths. The command exits with status 1 if any file
 failed and reports the batch failure on standard error. An invalid batch
 request, including an empty input list, exits with status 1 without
-writing records. An output write failure stops the batch.
+writing records. An empty or overlong path identifies the first invalid
+path by its one-based position after the separator. An output write
+failure stops the batch.
 
 ### Check free-function parameter names
 

@@ -39,11 +39,12 @@ pub use file::read_directory_complete;
 #[cfg(target_os = "linux")]
 pub use file::{DirectoryCapability, DirectoryMetadata, FileMetadata};
 pub use file::{
-    FileAllocationError,
+    BoundedReadError, FileAllocationError,
     DirectoryEntry, File, FileError, MappedFile, canonical_path, create_dir_all,
     create_new_directory, join_path, parent_path, path_exists, path_is_absolute, path_is_directory,
     path_is_file, read_directory, read_file, read_file_bounded, read_file_text,
-    read_file_text_bounded, remove_dir_all, remove_file, rename_file, write_file, write_new_file,
+    read_file_text_bounded, read_file_text_with_limit, remove_dir_all, remove_file, rename_file,
+    write_file, write_new_file,
     write_secret_file,
 };
 pub use map::OrderedMap;

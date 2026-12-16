@@ -5017,7 +5017,80 @@ fn exact_ancestry_fixture(stock: &Path, native: &Path, root: &Path, format: &str
 }
 
 
-fn limited_history_count_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn short_history_fixture(stock: &Path, native: &Path, root: &Path, format: &str, framing: bool) {
+    let scope = root.join(format);
+    let primary = scope.join("p");
+    let linked = scope.join("l");
+    fs::create_dir_all(&primary).unwrap();
+    let git = |args: &[&str]| {
+        checked(command(stock, &primary, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .stdin(std::process::Stdio::null())
+            .output().unwrap())
+    };
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&["-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "root"]);
+    git(&["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    git(&["-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "subject café\ncontinuation\n\nbody"]);
+    let before = ref_inventory_snapshot(&scope);
+    if framing {
+        let head = |cwd| {
+            String::from_utf8(checked(run(stock, cwd, &scope, &["rev-parse", "HEAD"])))
+                .unwrap().trim_end().to_owned()
+        };
+        let main = head(&primary);
+        let root = head(&linked);
+        let both = format!("{main}\tsubject café continuation\n{root}\troot\n");
+        let branch = format!("{main}\tsubject café continuation\0");
+        for (cwd, args, expected) in [
+            (&primary, &["log", "--format=%H%x09%s", "--max-count=2"][..], both.as_bytes()),
+            (&linked, &["log", "--format=%H%x09%s", "--max-count=1", "-z", "refs/heads/main"][..], branch.as_bytes()),
+            (&primary, &["log", "--format=%s", "--max-count=2", "-z"][..], "subject café continuation\0root\0".as_bytes()),
+            (&linked, &["log", "--format=%H%x09%s", "--max-count=0", "-z"][..], &[][..]),
+        ] {
+            for exe in [stock, native] {
+                let out = run(exe, cwd, &scope, args);
+                assert!(out.status.success() && out.stderr.is_empty(), "{format}: {args:?} {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {args:?}");
+            }
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        }
+        let args = ["log", "--format=%H%x09%s", "--max-count=1", "-z", "refs/tags/unhandled"];
+        let out = run(native, &linked, &scope, &args);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {out:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 4 short log framing comparisons and 1 refusal; fixture unchanged");
+        return;
+    }
+    for (cwd, args, expected) in [
+        (&primary, &["log", "--format=%s", "--max-count=2"][..], "subject café continuation\nroot\n"),
+        (&linked, &["log", "--format=%s", "--max-count=1"][..], "root\n"),
+        (&linked, &["log", "--format=%s", "--max-count=1", "refs/heads/main"][..], "subject café continuation\n"),
+        (&primary, &["log", "--format=%s", "--max-count=0"][..], ""),
+    ] {
+        for exe in [stock, native] {
+            let out = run(exe, cwd, &scope, args);
+            assert!(out.status.success() && out.stderr.is_empty(), "{format}: {args:?} {out:?}");
+            assert_eq!(out.stdout, expected.as_bytes());
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+    }
+    for args in [
+        &["log", "--format=%s", "--max-count=21"][..],
+        &["log", "--format=%s", "--max-count=1", "main"][..],
+        &["log", "--format=%s", "--max-count=1", "refs/heads/missing"][..],
+        &["log", "--format=%B", "--max-count=1"][..],
+    ] {
+        let out = run(native, &linked, &scope, args);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {args:?} {out:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+    }
+    println!("{format}: 4 subject-only log comparisons and 4 refusals; fixture unchanged");
+}
+
+fn limited_history_count_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
     let scope = root.join(format);
     let primary = scope.join("primary");
     let linked = scope.join("linked");
@@ -5055,6 +5128,70 @@ fn limited_history_count_fixture(stock: &Path, native: &Path, root: &Path, forma
     fs::create_dir_all(target.parent().unwrap()).unwrap();
     fs::copy(primary.join(filename), target).unwrap();
 
+    if mode == "--first-parent-history-list" {
+        let before = ref_inventory_snapshot(&scope);
+        let all = format!("{merged}\n{linear}\n{initial}\n");
+        let two = format!("{merged}\n{linear}\n");
+        for (cwd, flags, expected) in [
+            (&primary, ["--first-parent", "--max-count=9"], all.as_bytes()),
+            (&linked, ["--max-count=2", "--first-parent"], two.as_bytes()),
+            (&primary, ["--first-parent", "--max-count=0"], &[][..]),
+        ] {
+            let args = ["rev-list", flags[0], flags[1], &merged];
+            for exe in [stock, native] {
+                let out = run(exe, cwd, &scope, &args);
+                assert!(out.status.success() && out.stderr.is_empty(), "{format}: {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {args:?}");
+            }
+        }
+        for (cwd, cap, rev) in [
+            (&primary, "--max-count=1001", merged.as_str()),
+            (&primary, "--max-count=2", "HEAD"),
+            (&incomplete, "--max-count=0", merged.as_str()),
+        ] {
+            let out = run(native, cwd, &scope, &["rev-list", "--first-parent", cap, rev]);
+            assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {out:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 3 first-parent list comparisons; 3 empty-output refusals; fixture unchanged");
+        return;
+    }
+    if mode == "--first-parent-history-count" {
+        let before = ref_inventory_snapshot(&scope);
+        for (cwd, id, flags, expected) in [
+            (&primary, &initial, &["--count", "--first-parent"][..], "1\n"),
+            (&primary, &linear, &["--first-parent", "--count"][..], "2\n"),
+            (&linked, &merged, &["--count", "--first-parent"][..], "3\n"),
+            (&linked, &merged, &["--count", "--first-parent", "--max-count=2"][..], "2\n"),
+            (&primary, &merged, &["--first-parent", "--count", "--max-count=9"][..], "3\n"),
+            (&primary, &merged, &["--count", "--first-parent", "--max-count=0"][..], "0\n"),
+        ] {
+            let mut args = vec!["rev-list"];
+            args.extend_from_slice(flags);
+            args.push(id);
+            for exe in [stock, native] {
+                let out = run(exe, cwd, &scope, &args);
+                assert!(out.status.success() && out.stderr.is_empty(), "{format}: {out:?}");
+                assert_eq!(out.stdout, expected.as_bytes(), "{format}: {args:?}");
+            }
+        }
+        for (cwd, args) in [
+            (&primary, &["rev-list", "--count", "--first-parent", "HEAD"][..]),
+            (&primary, &["rev-list", "--count", "--first-parent", "--max-count=1000001", &merged][..]),
+            (&incomplete, &["rev-list", "--count", "--first-parent", "--max-count=0", &merged][..]),
+        ] {
+            let out = run(native, cwd, &scope, args);
+            assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {out:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        fs::write(primary.join(".git/shallow"), format!("{linear}\n")).unwrap();
+        let before = ref_inventory_snapshot(&scope);
+        let out = run(native, &linked, &scope, &["rev-list", "--count", "--first-parent", &merged]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {out:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 6 first-parent count comparisons; 4 empty-output refusals; fixture unchanged");
+        return;
+    }
     for (cwd, id, limit, expected) in [
         (&primary, &initial, "0", "0\n"),
         (&primary, &initial, "8", "1\n"),
@@ -5607,12 +5744,21 @@ fn main() {
         }
         return;
     }
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--limited-history-count" {
+    if let [stock, native, root, mode] = args.as_slice() && (mode == "--short-history-subject" || mode == "--short-history-framing") {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            limited_history_count_fixture(stock, native, root, format);
+            short_history_fixture(stock, native, root, format, mode == "--short-history-framing");
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && (mode == "--limited-history-count" || mode == "--first-parent-history-count" || mode == "--first-parent-history-list") {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            limited_history_count_fixture(stock, native, root, format, mode.to_str().unwrap());
         }
         return;
     }

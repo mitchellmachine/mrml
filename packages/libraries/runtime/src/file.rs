@@ -452,13 +452,33 @@ pub fn read_file(path: &str) -> Result<Vector<u8>, FileError> {
     read_file_bounded(path, usize::MAX)
 }
 
+/// The outcome of a bounded read that could not return the file contents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BoundedReadError {
+    File(FileError),
+    LimitExceeded,
+}
+
+impl From<FileError> for BoundedReadError {
+    fn from(error: FileError) -> Self {
+        Self::File(error)
+    }
+}
+
 pub fn read_file_bounded(path: &str, limit: usize) -> Result<Vector<u8>, FileError> {
+    read_file_with_limit(path, limit).map_err(|error| match error {
+        BoundedReadError::File(error) => error,
+        BoundedReadError::LimitExceeded => FileError::ReadFailed,
+    })
+}
+
+fn read_file_with_limit(path: &str, limit: usize) -> Result<Vector<u8>, BoundedReadError> {
     let mut file = File::open(path)?;
     let (mut bytes, expected_length) = match file.len() {
         Ok(length) => {
-            let length = usize::try_from(length).map_err(|_| FileError::ReadFailed)?;
+            let length = usize::try_from(length).map_err(|_| BoundedReadError::LimitExceeded)?;
             if length > limit {
-                return Err(FileError::ReadFailed);
+                return Err(BoundedReadError::LimitExceeded);
             }
             (
                 Vector::with_capacity(length).map_err(|_| FileError::ReadFailed)?,
@@ -482,7 +502,7 @@ pub fn read_file_bounded(path: &str, limit: usize) -> Result<Vector<u8>, FileErr
             .checked_add(read)
             .is_none_or(|length| length > limit)
         {
-            return Err(FileError::ReadFailed);
+            return Err(BoundedReadError::LimitExceeded);
         }
         bytes
             .try_extend_from_slice(&chunk[..read])
@@ -497,6 +517,12 @@ pub fn read_file_text(path: &str) -> Result<Text, FileError> {
 
 pub fn read_file_text_bounded(path: &str, limit: usize) -> Result<Text, FileError> {
     Text::try_from_utf8(read_file_bounded(path, limit)?).map_err(|_| FileError::InvalidUtf8)
+}
+
+/// Reads UTF-8 text up to the inclusive byte limit and reports a size refusal separately.
+pub fn read_file_text_with_limit(path: &str, limit: usize) -> Result<Text, BoundedReadError> {
+    Text::try_from_utf8(read_file_with_limit(path, limit)?)
+        .map_err(|_| BoundedReadError::File(FileError::InvalidUtf8))
 }
 
 pub fn write_file(path: &str, contents: &[u8]) -> Result<(), FileError> {
@@ -1540,6 +1566,9 @@ mod tests {
         write_file(&path, b"12345").unwrap();
         assert_eq!(&read_file_bounded(&path, 5).unwrap()[..], b"12345");
         assert_eq!(read_file_bounded(&path, 4), Err(FileError::ReadFailed));
+        assert_eq!(read_file_text_bounded(&path, 4), Err(FileError::ReadFailed));
+        assert_eq!(read_file_text_with_limit(&path, 5).unwrap().as_str(), "12345");
+        assert_eq!(read_file_text_with_limit(&path, 4), Err(BoundedReadError::LimitExceeded));
         remove_file(&path).unwrap();
     }
 

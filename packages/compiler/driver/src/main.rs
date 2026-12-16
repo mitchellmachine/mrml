@@ -289,11 +289,17 @@ static WINDOWS_STACK_RESERVE: [u8; 16] = *b"/STACK:33554432 ";
 fn application_main() -> Result<()> {
     let arguments = mrml_runtime::command_arguments();
     match arguments.get(1).map(|mode| mode.as_str()) {
-        Some("--inspect-source") => {
-            return inspect_source(&arguments[2..], SourceInspectionOutput::Text);
-        }
-        Some("--inspect-source-json") => {
-            return inspect_source(&arguments[2..], SourceInspectionOutput::Json);
+        Some(mode @ ("--inspect-source" | "--inspect-source-json")) => {
+            let output = if mode == "--inspect-source" {
+                SourceInspectionOutput::Text
+            } else {
+                SourceInspectionOutput::Json
+            };
+            let arguments = mrml_runtime::command_arguments_preserving_empty();
+            if arguments.get(1).map(|argument| argument.as_str()) != Some(mode) {
+                return Err(anyhow!("{}", SOURCE_INSPECTION_USAGE));
+            }
+            return inspect_source(&arguments[2..], output);
         }
         Some("--inspect-sources-json") => {
             let arguments = mrml_runtime::command_arguments_preserving_empty();
@@ -515,6 +521,9 @@ fn parse_source_inspection<'a>(
     if target_flag != "--target-os" || feature_flag != "--features" {
         return Err(anyhow!("{}", SOURCE_INSPECTION_USAGE));
     }
+    if input.is_empty() {
+        return Err(anyhow!("expected a nonempty source inspection input path"));
+    }
     Ok(SourceInspection {
         input: input.as_str(),
         target: source_inspection_target(os)?,
@@ -578,12 +587,13 @@ fn parse_source_inspection_batch<'a>(
             MAX_SOURCE_INSPECTION_BATCH_INPUTS,
         ));
     }
-    if inputs
+    if let Some(index) = inputs
         .iter()
-        .any(|input| input.is_empty() || input.len() > MAX_SOURCE_INSPECTION_BATCH_PATH_BYTES)
+        .position(|input| input.is_empty() || input.len() > MAX_SOURCE_INSPECTION_BATCH_PATH_BYTES)
     {
         return Err(anyhow!(
-            "source inspection batch paths must contain 1 to {} UTF-8 bytes",
+            "source inspection batch path {} must contain 1 to {} UTF-8 bytes",
+            index + 1,
             MAX_SOURCE_INSPECTION_BATCH_PATH_BYTES,
         ));
     }
@@ -656,13 +666,26 @@ fn write_source_inspection_json(record: &mrml_json::Value) -> Result<()> {
         .map_err(|_| anyhow!("could not write source inspection JSON"))
 }
 
+fn source_inspection_read_message(error: mrml_runtime::BoundedReadError) -> mrml_error::Error {
+    match error {
+        mrml_runtime::BoundedReadError::File(error) => error.into(),
+        mrml_runtime::BoundedReadError::LimitExceeded => {
+            anyhow!("source file exceeds the {}-byte limit", MAX_SOURCE_BYTES)
+        }
+    }
+}
+
+fn source_inspection_read_error(input: &str, message: &str) -> mrml_error::Error {
+    anyhow!("could not read source {:?}: {}", input, message)
+}
+
 fn inspect_source_json_file(request: &SourceInspection<'_>) -> (mrml_json::Value, Result<()>) {
-    let source = match mrml_runtime::read_file_text_bounded(request.input, MAX_SOURCE_BYTES) {
+    let source = match mrml_runtime::read_file_text_with_limit(request.input, MAX_SOURCE_BYTES) {
         Ok(source) => source,
         Err(error) => {
-            let error = mrml_error::Error::from(error);
-            let record = source_inspection_error_json(request.input, error.as_str(), None);
-            return (record, Err(error));
+            let message = source_inspection_read_message(error);
+            let record = source_inspection_error_json(request.input, message.as_str(), None);
+            return (record, Err(source_inspection_read_error(request.input, message.as_str())));
         }
     };
     let result = parse_inspected_source::<MAX_ITEMS, MAX_PARAMETERS>(request, &source);
@@ -677,7 +700,11 @@ fn inspect_source(arguments: &[Text], output: SourceInspectionOutput) -> Result<
     let request = parse_source_inspection(arguments, &mut names)?;
     match output {
         SourceInspectionOutput::Text => {
-            let source = mrml_runtime::read_file_text_bounded(request.input, MAX_SOURCE_BYTES)?;
+            let source = mrml_runtime::read_file_text_with_limit(request.input, MAX_SOURCE_BYTES)
+                .map_err(|error| {
+                    let message = source_inspection_read_message(error);
+                    source_inspection_read_error(request.input, message.as_str())
+                })?;
             let count = inspect_source_item_count::<MAX_ITEMS, MAX_PARAMETERS>(request, &source)?;
             println!("parsed {} active source items", count);
             Ok(())
@@ -3815,6 +3842,26 @@ mod tests {
         assert_eq!(
             inspect(literal).unwrap_err().as_str(),
             "example.rs:1:25: returned Boolean literal does not match the declared return type at bytes 24..29",
+        );
+    }
+
+    #[test]
+    fn source_inspection_rejects_an_explicitly_empty_input_path() {
+        let arguments = ["", "--target-os", "linux", "--features"].map(Text::from);
+        let mut names = [""; SourceFeatures::MAX_NAMES];
+        let Err(error) = parse_source_inspection(&arguments, &mut names) else {
+            panic!("expected an empty source path to be rejected");
+        };
+        assert_eq!(error.as_str(), "expected a nonempty source inspection input path");
+    }
+
+    #[test]
+    fn source_inspection_read_error_quotes_the_path() {
+        let message = source_inspection_read_message(mrml_runtime::FileError::InvalidUtf8.into());
+        let error = source_inspection_read_error("caf\u{e9}\nfile.rs", message.as_str());
+        assert_eq!(
+            error.as_str(),
+            "could not read source \"caf\u{e9}\\nfile.rs\": file is not valid UTF-8 text",
         );
     }
 

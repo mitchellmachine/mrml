@@ -74,6 +74,47 @@ mod tests {
     use super::*;
     use mrml_desktop::semantics::SNAPSHOT_BYTES;
     #[test]
+    #[ignore = "opt-in hosted reader and virtual strip parity"]
+    fn terminal_history_matches_rendered_strip_across_cell_widths() {
+        crate::keyboard_workflow::with_console(|console| {
+            console.refresh().unwrap();
+            for command in ["open", "type status", "enter", "type echo ambernote", "enter"] {
+                console.command(command).unwrap();
+            }
+            let view = console.view;
+            let revision = console.revision;
+            let terminal = Node::from_view(view, Control::Terminal);
+            assert_eq!((terminal.id.as_str(), terminal.name), ("7.1", "CLISHELL"));
+            assert!(terminal.focused);
+            assert_eq!(terminal.value, "Shell ready\nPrivate output");
+            assert_eq!(terminal.detail, "No public output cursor");
+
+            // Six-dot cells for the full public label, followed by blank cells.
+            let label = "CLISHELL terminal focused Shell ready Private output";
+            let dots = [
+                9, 7, 10, 14, 19, 17, 7, 7, 0, 30, 17, 23, 13, 10, 29, 1, 7, 0,
+                11, 21, 9, 37, 14, 17, 25, 0, 14, 19, 17, 7, 7, 0, 23, 17, 1,
+                25, 61, 0, 15, 23, 10, 39, 1, 30, 17, 0, 21, 37, 30, 15, 37, 30,
+            ];
+            for width in [20, 80, 20] {
+                console.command(&format!("cells {width}")).unwrap();
+                let visible = width.min(label.len());
+                assert_eq!(console.braille.description(console.view), &label[..visible]);
+                let sampled = crate::ui::sampled_strip_cells(console.braille.cells());
+                assert_eq!(sampled.len(), width);
+                assert_eq!(&sampled[..visible], &dots[..visible]);
+                assert!(sampled[visible..].iter().all(|cell| *cell == 0));
+                let mut events = Vec::new();
+                assert!(console.refresh_to(&mut events).unwrap().is_empty());
+                assert!(events.is_empty());
+                assert_eq!(console.revision, revision);
+                assert_eq!(console.view, view);
+                assert_eq!(Node::from_view(console.view, Control::Terminal), terminal);
+            }
+        });
+    }
+
+    #[test]
     fn terminal_projection_retains_six_public_lines_and_the_full_incarnation() {
         let mut bytes = [0u8; SNAPSHOT_BYTES];
         bytes[..12].copy_from_slice(&[1, 8, 7, 1, 1, 2, 3, 4, 5, 7, 8, 9]);

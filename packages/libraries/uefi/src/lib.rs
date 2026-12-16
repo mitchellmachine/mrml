@@ -4,6 +4,8 @@
 mod boot_table_records;
 #[cfg(test)]
 mod final_firmware_map;
+#[cfg(test)]
+mod post_exit_owner_model;
 
 #[cfg(target_arch = "x86_64")]
 pub mod microcode_census;

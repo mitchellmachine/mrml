@@ -5300,14 +5300,69 @@ impl Repository {
         if limit > MAX_WORKTREE_ENTRIES {
             return Err(RepositoryError::TooManyFiles);
         }
+        let (repo, id) = Self::prepare_exact_history_count(start, revision)?;
+        // A display cap is not permission to stop before proving completeness.
+        let count = repo.reachable_commits_bounded(id, MAX_WORKTREE_ENTRIES)?.len();
+        Ok(count.min(limit))
+    }
+
+    /// Count the complete first-parent chain of a full commit ID.
+    pub fn exact_first_parent_count_at(
+        start: &str,
+        revision: &str,
+        limit: Option<usize>,
+    ) -> Result<usize, RepositoryError> {
+        let limit = limit.unwrap_or(MAX_WORKTREE_ENTRIES);
+        if limit > MAX_WORKTREE_ENTRIES {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        Ok(Self::walk_exact_first_parent_at(start, revision, |_| {})?.min(limit))
+    }
+
+    /// List a bounded prefix of the verified first-parent chain.
+    pub fn exact_first_parent_ids_at(
+        start: &str,
+        revision: &str,
+        limit: usize,
+    ) -> Result<Vector<ObjectId>, RepositoryError> {
+        if limit > 1_000 {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        let mut ids = Vector::new();
+        Self::walk_exact_first_parent_at(start, revision, |id| {
+            if ids.len() < limit {
+                ids.push(id);
+            }
+        })?;
+        Ok(ids)
+    }
+
+    fn walk_exact_first_parent_at(
+        start: &str,
+        revision: &str,
+        mut visit: impl FnMut(ObjectId),
+    ) -> Result<usize, RepositoryError> {
+        let (repo, id) = Self::prepare_exact_history_count(start, revision)?;
+        let mut remaining = 64 * 1024 * 1024;
+        let mut count = 0;
+        Self::walk_reachable_commits(id, MAX_WORKTREE_ENTRIES, 1, |id| {
+            let commit = repo.read_commit_with_budget(id, Some(&mut remaining))?;
+            count += 1;
+            visit(id);
+            Ok(match commit.parents.first() {
+                Some(parent) => Vector::from([*parent]),
+                None => Vector::new(),
+            })
+        })?;
+        Ok(count)
+    }
+
+    fn prepare_exact_history_count(start: &str, revision: &str) -> Result<(Self, ObjectId), RepositoryError> {
         let (repo, _) = Self::inspect_worktree_at(start, true)?;
         let id = ObjectId::parse_for(repo.object_format, revision)
             .ok_or(RepositoryError::InvalidReference)?;
         repo.prepare_exact_graph(64 * 1024 * 1024)?;
-
-        // A display cap is not permission to stop before proving completeness.
-        let count = repo.reachable_commits_bounded(id, MAX_WORKTREE_ENTRIES)?.len();
-        Ok(count.min(limit))
+        Ok((repo, id))
     }
 
     pub fn reachable_commit_count(&self, start: ObjectId) -> Result<usize, RepositoryError> {

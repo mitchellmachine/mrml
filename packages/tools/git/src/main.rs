@@ -568,6 +568,7 @@ fn help() {
         "[-C PATH] clone <url> [path]",
         "[-C PATH] log [count]",
         "[-C PATH] log --oneline --decorate {-20|--max-count=N}",
+        "[-C PATH] log {--format=%s|--format=%H%x09%s} --max-count=N [-z] [refs/heads/BRANCH]",
         "[-C PATH] diff [--staged] [path]...",
         "[-C PATH] diff --cached --raw --no-abbrev {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
@@ -623,6 +624,8 @@ fn help() {
         "[-C PATH] merge-base <full-commit-id> <full-commit-id>",
         "[-C PATH] merge-base --is-ancestor <full-commit-id> <full-commit-id>",
         "[-C PATH] rev-list --count --max-count=N <full-commit-id>",
+        "[-C PATH] rev-list --count --first-parent [--max-count=N] <full-commit-id>",
+        "[-C PATH] rev-list --first-parent --max-count=N <full-commit-id>",
         "[-C PATH] symbolic-ref [--short] [-q] HEAD",
         "[-C PATH] rev-parse [--verify] [--quiet|-q] --abbrev-ref[=strict|loose] HEAD",
         "[-C PATH] rev-parse --verify <full-object-id>^{tree|blob|object}",
@@ -2806,6 +2809,33 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        "log" if tail.first().is_some_and(|arg| matches!(arg.as_str(), "--format=%s" | "--format=%H%x09%s")) => {
+            let (cap, reference, nul) = match &tail[1..] {
+                [cap] => (cap, "HEAD", false),
+                [cap, flag] if flag == "-z" => (cap, "HEAD", true),
+                [cap, reference] => (cap, reference.as_str(), false),
+                [cap, flag, reference] if flag == "-z" => (cap, reference.as_str(), true),
+                _ => return Err(anyhow!("expected short log format, --max-count=N, optional -z and branch")),
+            };
+            let cap = cap.strip_prefix("--max-count=")
+                .filter(|cap| !cap.is_empty() && cap.bytes().all(|byte| byte.is_ascii_digit()))
+                .ok_or_else(|| anyhow!("expected a decimal --max-count"))?;
+            let limit = cap.parse::<usize>().map_err(|_| anyhow!("invalid log count"))?;
+            check_exact_graph_query_environment()?;
+            for key in ["GIT_CONFIG_SYSTEM", "GIT_NAMESPACE"] {
+                if mrml_runtime::environment_variable(key).is_some() {
+                    return Err(anyhow!("unsupported short log environment override"));
+                }
+            }
+            let rows = Repository::short_subject_log_at(
+                repository.unwrap_or("."), reference, limit, tail[0] == "--format=%H%x09%s", nul,
+            )
+                .map_err(|error| anyhow!("short log refused: {}", error))?;
+            if !rows.is_empty() && !mrml_runtime::write_stdout_bytes(rows.as_bytes()) {
+                return Err(anyhow!("incomplete short log output"));
+            }
+            Ok(())
+        }
         "log" => {
             let count = tail.first().map(Text::as_str).unwrap_or("12");
             if tail.len() > 1 || count.parse::<usize>().is_err() {
@@ -3217,8 +3247,35 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
         }
         "rev-list" if matches!(tail, [first, second, _]
+            if (first == "--first-parent" && second.starts_with("--max-count="))
+                || (second == "--first-parent" && first.starts_with("--max-count="))) =>
+        {
+            check_exact_graph_query_environment()?;
+            let limit = tail[..2].iter().find_map(|arg| arg.strip_prefix("--max-count="))
+                .ok_or_else(|| anyhow!("missing list limit"))?;
+            if limit.is_empty() || !limit.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(anyhow!("--max-count requires a nonnegative decimal integer"));
+            }
+            let limit = limit.parse::<usize>().map_err(|_| anyhow!("invalid list limit"))?;
+            let ids = Repository::exact_first_parent_ids_at(repository.unwrap_or("."), &tail[2], limit)
+                .map_err(|error| anyhow!("history listing refused: {}", error))?;
+            let mut output = Text::new();
+            for id in ids {
+                output.push_str(&id.to_hex());
+                output.push('\n');
+            }
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete history listing"));
+            }
+            Ok(())
+        }
+        "rev-list" if matches!(tail, [first, second, _]
             if (first == "--count" && second.starts_with("--max-count="))
-                || (second == "--count" && first.starts_with("--max-count="))) =>
+                || (second == "--count" && first.starts_with("--max-count=")))
+            || matches!(tail, [first, second, rest @ ..]
+                if ((first == "--count" && second == "--first-parent")
+                    || (first == "--first-parent" && second == "--count"))
+                    && (rest.len() == 1 || matches!(rest, [cap, _] if cap.starts_with("--max-count=")))) =>
         {
             check_worktree_query_environment()?;
             for key in ["GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"] {
@@ -3226,15 +3283,23 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     return Err(anyhow!("unsupported Git history environment override"));
                 }
             }
-            let cap = tail[..2].iter().find_map(|arg| arg.strip_prefix("--max-count="))
-                .ok_or_else(|| anyhow!("missing count limit"))?;
-            if cap.is_empty() || !cap.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(anyhow!("--max-count requires a nonnegative decimal integer"));
+            let revision = &tail[tail.len() - 1];
+            let options = &tail[..tail.len() - 1];
+            let mut limit = None;
+            if let Some(cap) = options.iter().find_map(|arg| arg.strip_prefix("--max-count=")) {
+                if cap.is_empty() || !cap.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(anyhow!("--max-count requires a nonnegative decimal integer"));
+                }
+                limit = Some(cap.parse::<usize>().map_err(|_| anyhow!("invalid count limit"))?);
             }
-            let limit = cap.parse::<usize>().map_err(|_| anyhow!("invalid count limit"))?;
-            let count = Repository::limited_exact_commit_count_at(
-                repository.unwrap_or("."), &tail[2], limit,
-            ).map_err(|error| anyhow!("history count refused: {}", error))?;
+            let start = repository.unwrap_or(".");
+            let count = if options.iter().any(|arg| arg == "--first-parent") {
+                Repository::exact_first_parent_count_at(start, revision, limit)
+            } else {
+                Repository::limited_exact_commit_count_at(
+                    start, revision, limit.ok_or_else(|| anyhow!("missing count limit"))?,
+                )
+            }.map_err(|error| anyhow!("history count refused: {}", error))?;
             println!("{count}");
             Ok(())
         }

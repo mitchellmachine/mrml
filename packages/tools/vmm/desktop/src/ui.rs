@@ -373,6 +373,32 @@ fn render_cells(cells: &[u8], strip: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+// Decode strip samples at the dot origins for these two exact hosted widths.
+#[cfg(test)]
+pub(super) fn sampled_strip_cells(cells: &[u8]) -> Vec<u8> {
+    let (pitch, columns) = match cells.len() {
+        20 => (20, [5, 15]),
+        80 => (5, [1, 3]),
+        _ => panic!("unexpected test geometry"),
+    };
+    let mut strip = vec![0; WIDTH * STRIP_HEIGHT * 4];
+    render_cells(cells, &mut strip).unwrap();
+    (0..cells.len()).map(|cell| {
+        let mut bits = 0;
+        for (col, x) in columns.into_iter().enumerate() {
+            for (row, y) in [4, 9, 14].into_iter().enumerate() {
+                let p = 4 * (y * WIDTH + cell * pitch + x);
+                match &strip[p..p + 4] {
+                    [183, 236, 228, 0] => bits |= 1 << (3 * col + row),
+                    [52, 42, 36, 0] => {}
+                    _ => panic!("missing virtual dot at cell {cell}, column {col}, row {row}"),
+                }
+            }
+        }
+        bits
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

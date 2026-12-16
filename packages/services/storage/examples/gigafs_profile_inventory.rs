@@ -112,3 +112,55 @@ fn main() {
 fn profile_inventory_preserves_order_and_skips_hidden_ids_after_move() {
     assert_eq!(synthetic_inventory(), ("POSIX, Windows-style ACL and SELinux metadata recorded", "No visible binding"));
 }
+
+
+#[test]
+fn mixed_profiles_preserve_present_empty_fields_by_stable_id() {
+    let mut model = GigaFsNestedModel::<1, 3>::new(mrml_storage::VolumeId::new([43; 16]).unwrap()).unwrap();
+    let view = model.root();
+    let file = StorageObjectKind::File;
+    let windows = model.create(view, StorageName::new("z-windows").unwrap(), file).unwrap();
+    let linux = model.create(view, StorageName::new("a-linux").unwrap(), file).unwrap();
+    let absent = model.create(view, StorageName::new("m-unrecorded").unwrap(), file).unwrap();
+    let acl = [0, 0xff, 0x80];
+    let windows_profile = GigaFsProfileMetadata {
+        posix: None,
+        windows_acl: Some(&acl),
+        selinux_label: None,
+    };
+    let linux_profile = GigaFsProfileMetadata {
+        posix: Some(GigaFsPosixProfile { uid: u32::MAX, gid: 7, mode: 0o2750 }),
+        windows_acl: None,
+        selinux_label: Some(b""),
+    };
+    let records = [(linux, linux_profile), (windows, windows_profile)];
+    let provider = |id| records.iter().find(|(key, _)| *key == id).map(|(_, data)| *data);
+    assert_eq!(
+        model.lookup_profile_metadata_in_view(view, windows, provider),
+        Ok(GigaFsProfileLookup::Found(windows_profile))
+    );
+    assert_eq!(
+        model.lookup_profile_metadata_in_view(view, linux, provider),
+        Ok(GigaFsProfileLookup::Found(linux_profile))
+    );
+
+    let mut rows = [GigaFsProfilePresence::NoVisibleBinding; 3];
+    model.inventory_profile_presence_in_view(view, &[windows, absent, linux], &mut rows, provider).unwrap();
+    assert_eq!(rows, [
+        GigaFsProfilePresence::Recorded { posix: false, windows_acl: true, selinux_label: false },
+        GigaFsProfilePresence::NoRecord,
+        GigaFsProfilePresence::Recorded { posix: true, windows_acl: false, selinux_label: true },
+    ]);
+}
+
+#[test]
+fn unsupported_native_rights_are_refused_without_a_handle() {
+    use mrml_storage::{StorageAuthorityError, StorageRights};
+
+    let file = StorageObjectKind::File;
+    let read = StorageRights::READ.bits();
+    assert_eq!(StorageRights::from_bits(file, read), Ok(StorageRights::READ));
+    for bits in [read | (1 << 30), read | StorageRights::ENUMERATE.bits()] {
+        assert_eq!(StorageRights::from_bits(file, bits), Err(StorageAuthorityError::InvalidRights));
+    }
+}

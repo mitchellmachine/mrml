@@ -203,6 +203,8 @@ path	packages/services/gitd/tests/mirror_intake_inventory_example.rs	Test fixtur
 path	packages/services/gitd/tests/mirror_intake_preflight.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_intake_preflight_model.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_intake_resources.rs	Test fixtures
+path	packages/services/gitd/tests/mirror_readout_summary.rs	Test fixtures
+path	packages/services/gitd/tests/mirror_readout_summary_example.rs	Test fixtures
 path	deploy/compose/tests	Test fixtures
 path	docs/compiler/probes	Test fixtures
 path	docs/gitd/operations	Test fixtures

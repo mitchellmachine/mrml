@@ -5,7 +5,7 @@ use mrml_desktop::{Desktop, Key, RouteError, TerminalRoute, seat};
 use mrml_terminal_probe::CliShell;
 
 #[derive(Default)]
-struct Route {
+pub(super) struct Route {
     shell: Option<CliShell>,
     generation: u64,
 }
@@ -27,7 +27,7 @@ impl TerminalRoute for Route {
         Ok(())
     }
 }
-fn with_console(run: impl FnOnce(&mut Console<'_>)) -> Route {
+pub(super) fn with_console(run: impl FnOnce(&mut Console<'_>)) -> Route {
     let mut desktop =
         Desktop::new((raster::WIDTH * 2) as u16, (raster::HEIGHT * 2) as u16).unwrap();
     let mut route = Route::default();
@@ -495,5 +495,113 @@ fn workspace_repaint() {
         assert!(console.refresh_to(&mut repeated).unwrap().is_empty());
         assert!(repeated.is_empty());
         assert!(console.frame().unwrap() == edited, "ordinary readback changed the frame");
+    });
+}
+
+#[test]
+#[ignore = "child of keyboard_workflow::task_panel_projection"]
+fn task_panel_projection_session() {
+    println!("BEGIN HOSTED TRANSCRIPT");
+    let route = with_console(|console| {
+        console.refresh().unwrap();
+        console.command("events labeled").unwrap();
+        console.command("next").unwrap();
+        console.command("enter").unwrap();
+        let empty_panel = console.frame().unwrap();
+        let empty_view = console.view;
+        assert_eq!(empty_panel.len(), raster::FRAME_BYTES);
+        assert_eq!(empty_view.focus(), Control::TaskManager);
+        assert_eq!(empty_view.value(Control::TaskManager), "Task list unavailable");
+
+        console.command("open").unwrap();
+        for command in ["type status", "enter", "type echo ambernote", "enter"] {
+            console.command(command).unwrap();
+        }
+        let terminal = console.view;
+        assert_eq!(terminal.focus(), Control::Terminal);
+        assert_ne!(terminal.instance(), 0);
+        assert!(terminal.history().map(|line| line.text()).eq(["Shell ready", "Private output"]));
+        let terminal_frame = console.frame().unwrap();
+        assert!(terminal_frame != empty_panel);
+
+        console.command("previous").unwrap();
+        console.command("enter").unwrap();
+        assert_eq!(console.view, empty_view);
+        assert!(console.frame().unwrap() == empty_panel);
+        console.command("status").unwrap();
+        console.command("history").unwrap();
+
+        console.command("open").unwrap();
+        assert_eq!(console.view, terminal);
+        assert!(console.frame().unwrap() == terminal_frame);
+        console.command("history").unwrap();
+    });
+    assert_eq!(route.generation, 1);
+    println!("END HOSTED TRANSCRIPT");
+}
+
+#[test]
+#[ignore = "opt-in hosted task panel projection"]
+fn task_panel_projection() {
+    let text = captured_session("keyboard_workflow::task_panel_projection_session");
+    assert_eq!(text, concat!(
+        "Open terminal button\n",
+        "Keyboard focus: Task manager button\n",
+        "Keyboard focus: MicroVM task manager region\n",
+        "Keyboard focus: CLISHELL terminal\n",
+        "Input submitted | Result ready: Shell ready\n",
+        "Input submitted | Result ready: Private output\n",
+        "Keyboard focus: Task manager button\n",
+        "Keyboard focus: MicroVM task manager region\n",
+        "Virtual cells=40 | Keyboard focus=MicroVM task manager (region)\n",
+        "No public output cursor\n",
+        "Keyboard focus: CLISHELL terminal\n",
+        "1 Shell ready\n",
+        "2 Private output\n",
+        "No public output cursor\n",
+    ));
+    print!("{text}");
+}
+
+#[test]
+#[ignore = "opt-in hosted task panel review and traversal"]
+fn task_panel_review_and_traversal() {
+    with_console(|console| {
+        console.refresh().unwrap();
+        console.command("open").unwrap();
+        let instance = console.view.instance();
+        console.command("previous").unwrap();
+        console.command("enter").unwrap();
+        assert_eq!(console.view.focus(), Control::TaskManager);
+
+        // Review the next visible region without sending the desktop a key.
+        let revision = console.revision;
+        console.command("pan next").unwrap();
+        assert_eq!(console.revision, revision);
+        assert_eq!(console.view.focus(), Control::TaskManager);
+        assert_eq!(console.braille.description(console.view), "Diagnostics region");
+        console.command("status").unwrap();
+
+        // Tab follows the visible order past the covered terminal and its Close button.
+        console.command("next").unwrap();
+        assert_eq!(console.view.focus(), Control::Diagnostics);
+        assert_eq!(console.braille.description(console.view), "Diagnostics region focused");
+        let mut repeated = Vec::new();
+        assert!(console.refresh_to(&mut repeated).unwrap().is_empty());
+        assert!(repeated.is_empty());
+        console.command("previous").unwrap();
+        assert_eq!(console.view.focus(), Control::TaskManager);
+        console.command("previous").unwrap();
+        assert_eq!(console.view.focus(), Control::TaskManagerButton);
+        console.command("enter").unwrap();
+        assert_eq!(console.view.focus(), Control::TaskManagerButton);
+        assert!(console.view.nodes().all(|node| node != Control::TaskManager));
+
+        console.command("next").unwrap();
+        assert_eq!(console.view.focus(), Control::Terminal);
+        assert_eq!(console.view.instance(), instance);
+        console.command("next").unwrap();
+        assert_eq!(console.view.focus(), Control::CloseTerminal);
+        assert_eq!(console.braille.description(console.view), "Close terminal button focused");
     });
 }

@@ -280,6 +280,69 @@ impl CircuitTransport for FixtureOwner<'_> {
     }
 }
 
+/// Exercise one caller's slot while its allocator runs out of fresh circuits.
+///
+/// A refused allocation preserves the slot's previous drain record. The
+/// caller keeps its own retry policy and drives an existing stream's drain
+/// even when there is no capacity for a successor.
+pub fn run_slot_exhaustion() {
+    use mrml_tor::ConsumerDrainStatus::{Confirmed, Idle, Reserved};
+
+    let destination = Destination::new("echo.example", NonZeroU16::MIN).unwrap();
+    let request = Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::MIN),
+        deadline: 10,
+    };
+    let slot = ConsumerSlot::new(destination, request.isolation);
+    let refusals = Cell::new(0);
+    let refuse = |candidate| -> Result<FixtureOwner<'_>, Error> {
+        assert!(candidate == request);
+        assert_eq!(slot.drain_status(), Reserved);
+        refusals.set(refusals.get() + 1);
+        Err(Error::Unavailable)
+    };
+
+    assert_eq!(slot.drain_status(), Idle);
+    assert!(matches!(slot.connect(request, refuse), Err(Error::Unavailable)));
+    assert_eq!(refusals.get(), 1);
+    assert_eq!(slot.drain_status(), Idle);
+
+    let echo_ready = Cell::new(false);
+    let drained = Cell::new(false);
+    let mut stream = slot
+        .connect(request, |admitted| {
+            Ok(FixtureOwner {
+                admitted,
+                step: Step::Begin,
+                input: PAYLOAD,
+                echoed: 0,
+                echo_ready: &echo_ready,
+                drained: &drained,
+                close_offer: None,
+            })
+        })
+        .unwrap();
+    assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+    assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+    stream.cancel();
+    assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+    // This refusal comes from the slot. The allocator is still untouched.
+    assert!(matches!(slot.connect(request, refuse), Err(Error::Unavailable)));
+    assert_eq!(refusals.get(), 1);
+    assert_eq!(slot.drain_status(), Reserved);
+
+    drained.set(true);
+    assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+    drop(stream);
+    assert_eq!(slot.drain_status(), Confirmed);
+    // This refusal comes from the allocator and preserves the old confirmation.
+    assert!(matches!(slot.connect(request, refuse), Err(Error::Unavailable)));
+    assert_eq!(refusals.get(), 2);
+    assert_eq!(slot.drain_status(), Confirmed);
+    assert_eq!(slot.status(), ConsumerSlotStatus::Available);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +351,11 @@ mod tests {
     #[test]
     fn small_echo_finishes_on_its_last_read() {
         run();
+    }
+
+    #[test]
+    fn slot_exhaustion_preserves_idle_and_confirmed_drain_records() {
+        run_slot_exhaustion();
     }
 
     #[test]
