@@ -359,6 +359,69 @@ mod tests {
     }
 
     #[test]
+    fn retained_retired_stream_leaves_its_successor_reserved() {
+        use mrml_tor::ConsumerDrainStatus::{Confirmed, Reserved};
+
+        let destination = Destination::new("echo.example", NonZeroU16::MIN).unwrap();
+        let first_request = Connect {
+            destination,
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 10,
+        };
+        let second_request = Connect {
+            deadline: 20,
+            ..first_request
+        };
+        let slot = ConsumerSlot::new(destination, first_request.isolation);
+        let echo_ready = Cell::new(false);
+        let drained = [Cell::new(false), Cell::new(false)];
+        let allocate = |index: usize, admitted| {
+            Ok(FixtureOwner {
+                admitted,
+                step: Step::Begin,
+                input: PAYLOAD,
+                echoed: 0,
+                echo_ready: &echo_ready,
+                drained: &drained[index],
+                close_offer: None,
+            })
+        };
+
+        let mut first = slot
+            .connect(first_request, |admitted| allocate(0, admitted))
+            .unwrap();
+        assert_eq!(first.poll_open(), Ok(Poll::Pending));
+        assert_eq!(first.poll_open(), Ok(Poll::Ready(())));
+        first.cancel();
+        assert_eq!(first.poll_retire(), Ok(Poll::Pending));
+        assert_eq!(slot.drain_status(), Reserved);
+        drained[0].set(true);
+        assert_eq!(first.poll_retire(), Ok(Poll::Ready(())));
+        assert_eq!(slot.drain_status(), Confirmed);
+
+        let mut second = slot
+            .connect(second_request, |admitted| allocate(1, admitted))
+            .unwrap();
+        assert_eq!(second.poll_open(), Ok(Poll::Pending));
+        assert_eq!(second.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(slot.drain_status(), Reserved);
+
+        first.cancel();
+        assert_eq!(first.poll_retire(), Ok(Poll::Ready(())));
+        assert_eq!(slot.drain_status(), Reserved);
+        drop(first);
+        assert_eq!(slot.drain_status(), Reserved);
+        assert_eq!(second.status(), StreamStatus::Open);
+
+        second.cancel();
+        assert_eq!(second.poll_retire(), Ok(Poll::Pending));
+        assert_eq!(slot.drain_status(), Reserved);
+        drained[1].set(true);
+        assert_eq!(second.poll_retire(), Ok(Poll::Ready(())));
+        assert_eq!(slot.drain_status(), Confirmed);
+    }
+
+    #[test]
     fn pending_read_leaves_other_stream_free_to_progress() {
         run_independent_reads();
     }
