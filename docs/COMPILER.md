@@ -316,9 +316,13 @@ For a file with one active item, the record is:
 {"active_items":1,"path":"example.rs","status":"ok"}
 ```
 
-For an input containing `struct Entry` with no body or semicolon, the
-driver reports the failed inspection on standard error, exits with
-status 1, and writes this record to standard output:
+Both commands exit with status 1 when parsing or a supported source check
+fails. `--inspect-source` writes the detailed diagnostic to standard error
+and leaves standard output empty. `--inspect-source-json` writes the
+detailed diagnostic in the JSON record on standard output and prints
+`error: source inspection failed` on standard error.
+
+The following record is for `struct Entry` with no body or semicolon.
 
 ```json
 {"diagnostic":{"message":"expected `{`, `(`, or `;` after the struct name","span":{"byte_end":12,"byte_start":12,"column":13,"line":1}},"path":"example.rs","status":"error"}
