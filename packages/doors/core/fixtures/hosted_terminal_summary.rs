@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::Read;
+
 use mrml_windows_compat::{
     hosted_startup::EnvironmentBlockError,
     startup_session::{
@@ -84,6 +86,15 @@ fn main() {
         caller.exit_process(u32::MAX).unwrap();
         assert_eq!(caller.observe_exit(), ExitObservation::Exited(u32::MAX));
         let capture = caller.retire_capture().unwrap();
+        let mut remaining_stdout = capture.stdout();
+        let mut destination = [b'.'; 7];
+        assert_eq!(remaining_stdout.read(&mut destination[..0]).unwrap(), 0);
+        assert_eq!(destination, *b".......");
+        assert_eq!(remaining_stdout.read(&mut destination[..2]).unwrap(), 2);
+        assert_eq!(destination, *b"he.....");
+        assert_eq!(remaining_stdout.read(&mut destination[2..]).unwrap(), 3);
+        assert_eq!(remaining_stdout.read(&mut destination[5..]).unwrap(), 0);
+        assert_eq!(destination, *b"hello..");
         assert_eq!(capture.stdout(), text);
         assert_eq!(capture.stderr(), Some(b"not".as_slice()));
         (capture.into_summary(), peer_summary)
