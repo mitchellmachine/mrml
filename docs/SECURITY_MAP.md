@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision f8a1a8caa8925b6893a5c48c5c52b0eafa9b0170 (committed 2026-12-16T12:24:33-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 18a02456b9a8de4e2bbead665146c58ac786bab8 (committed 2026-12-16T19:09:23-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,34 +28,34 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 239 | 223455 | 8151562 | 8151566 | 1630313–4075781 | 81.516–203.789 | Uncalibrated |
-| High | 709 | 539665 | 20516435 | 20516589 | 4103287–10258218 | 205.164–512.911 | Uncalibrated |
+| Critical | 239 | 223661 | 8160385 | 8160389 | 1632077–4080193 | 81.604–204.010 | Uncalibrated |
+| High | 710 | 540164 | 20537961 | 20538115 | 4107593–10268981 | 205.380–513.449 | Uncalibrated |
 | Medium | 221 | 111671 | 3987127 | 3987602 | 797426–1993564 | 39.871–99.678 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 239 | 66790 | 2709630 | 2710205 | 541926–1354815 | 27.096–67.741 | Uncalibrated |
+| Very Low | 241 | 67690 | 2746862 | 2747437 | 549373–1373431 | 27.469–68.672 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1414 | 942880 | 35406517 | 35407792 | 7081304–17703259 | 354.065–885.163 | Uncalibrated |
+| **Total** | 1417 | 944485 | 35474098 | 35475373 | 7094820–17737049 | 354.741–886.852 | Uncalibrated |
 
 ## Trust boundaries
 
 | Impact | Area | Rust files | Physical LOC | One-read tokens | Purchased credits | Pro 500 weekly pp | Impact rationale |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Critical | Boot trust and recovery | 32 | 33523 | 252701–631751 | 12.635–31.588 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
-| Critical | Hypervisor and platform execution | 38 | 38784 | 294995–737486 | 14.750–36.874 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
+| Critical | Hypervisor and platform execution | 38 | 38924 | 296214–740534 | 14.811–37.027 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 74 | 96093 | 681362–1703403 | 34.068–85.170 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
-| Critical | Signing and release authority | 95 | 55055 | 401257–1003141 | 20.063–50.157 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
-| High | Compiler and build integrity | 33 | 165909 | 1384838–3462093 | 69.242–173.105 | Uncalibrated | Generated code and build inputs shared by trusted software |
+| Critical | Signing and release authority | 95 | 55121 | 401802–1004505 | 20.090–50.225 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
+| High | Compiler and build integrity | 33 | 166023 | 1385821–3464552 | 69.291–173.228 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 40240 | 285516–713789 | 14.276–35.689 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 195 | 126102 | 953162–2382904 | 47.658–119.145 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Network and repository inputs | 195 | 126151 | 953549–2383871 | 47.677–119.194 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 156 | 64963 | 462320–1155798 | 23.116–57.790 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38644 | 293428–733569 | 14.671–36.678 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
-| High | Storage and devices | 177 | 103807 | 724026–1810065 | 36.201–90.503 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
+| High | Storage and devices | 178 | 104143 | 726961–1817402 | 36.348–90.870 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 16094 | 112399–280997 | 5.620–14.050 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 64 | 25987 | 181604–454008 | 9.080–22.700 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 88 | 69590 | 503424–1258559 | 25.171–62.928 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 236 | 65813 | 534835–1337088 | 26.742–66.854 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 238 | 66713 | 542282–1355704 | 27.114–67.785 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -65,7 +65,7 @@ Last verified review · Never verified. Coverage · Unknown.
 
 | Kind | Completion date | Revision | Exact Git scope | Coverage at report revision |
 | --- | --- | --- | --- | --- |
-| scan | 2026-12-07 | 637a7276c0a080ee1888443e13fa037ff7c8c4c1 | <code>.</code> | Stale (scope changed) |
+| scan | 2026-12-07 | 637a7276c0a080ee1888443e13fa037ff7c8c4c1 | <code>.</code> | Unknown (recorded revision unavailable) |
 
 Paths outside recorded scopes have unknown coverage.
 
@@ -300,6 +300,7 @@ None.
 - <code>packages/services/gitd/tests/mirror_intake_inventory_example.rs</code>
 - <code>packages/services/gitd/tests/mirror_intake_pack_plan_example.rs</code>
 - <code>packages/services/gitd/tests/mirror_intake_preflight.rs</code>
+- <code>packages/services/gitd/tests/mirror_intake_preflight_cli.rs</code>
 - <code>packages/services/gitd/tests/mirror_intake_preflight_model.rs</code>
 - <code>packages/services/gitd/tests/mirror_intake_preview.rs</code>
 - <code>packages/services/gitd/tests/mirror_intake_reservation_example.rs</code>
@@ -313,6 +314,7 @@ None.
 - <code>packages/services/storage/examples/gigafs_extent_report.rs</code>
 - <code>packages/services/storage/examples/gigafs_in_memory.rs</code>
 - <code>packages/services/storage/examples/gigafs_inspect.rs</code>
+- <code>packages/services/storage/examples/gigafs_offline_fixture.rs</code>
 - <code>packages/services/storage/examples/gigafs_profile_inventory.rs</code>
 - <code>packages/services/storage/examples/gigafs_range_check.rs</code>
 - <code>packages/services/storage/examples/gigafs_zstd_capacity.rs</code>
@@ -403,6 +405,7 @@ None.
 - <code>packages/tools/mrml/src/workspace_profiles.rs</code>
 - <code>packages/tools/mrml/src/workspace_validation.rs</code>
 - <code>packages/tools/vmm/desktop/src/keyboard_workflow.rs</code>
+- <code>packages/tools/vmm/desktop/src/keyboard_workflow/two_instances.rs</code>
 - <code>packages/tools/vmm/desktop/src/presentation.rs</code>
 - <code>tools/security-map/main.rs</code>
 - <code>tools/security-map/tests.rs</code>
