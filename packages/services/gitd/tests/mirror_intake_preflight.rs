@@ -123,7 +123,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::scratch_margins;
+    use super::{ExitCode, parse, run, scratch_margins};
 
     #[test]
     fn scratch_margin_distinguishes_spare_exact_short_and_unknown() {
@@ -139,5 +139,20 @@ mod tests {
             scratch_margins("|", 42, 2, None),
             "|scratch_bytes_margin=unknown|scratch_slots_margin=unknown",
         );
+    }
+
+    #[test]
+    fn scratch_margin_distinguishes_one_byte_short_from_one_slot_short() {
+        for (bytes, slots, status, margins) in [
+            ("68", "4", ExitCode::SUCCESS, "|scratch_bytes_margin=remaining:0|scratch_slots_margin=remaining:0"),
+            ("67", "4", ExitCode::from(2), "|scratch_bytes_margin=short:1|scratch_slots_margin=remaining:0"),
+            ("68", "3", ExitCode::from(2), "|scratch_bytes_margin=remaining:0|scratch_slots_margin=short:1"),
+        ] {
+            let args = ["--scratch-margin", "sha256", "128", "64", "4", "32", "320", "unused", bytes, slots]
+                .map(String::from);
+            let declared = parse(&args[1..]).unwrap();
+            assert_eq!(scratch_margins("|", 68, 4, declared.scratch_capacity), margins);
+            assert_eq!(run(&args, "|"), Some(status));
+        }
     }
 }
