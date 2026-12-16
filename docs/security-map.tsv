@@ -46,6 +46,7 @@ folder	+	packages/system/vmm/whp/src/native/tests
 folder	+	packages/libraries/gigafs-namespace-order/src
 folder	+	packages/services/storage/examples
 folder	+	packages/services/storage/src/directory
+folder	+	packages/tools/vmm/desktop/src/keyboard_workflow
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
 path	packages/system/bootloader	Boot trust and recovery
@@ -204,6 +205,8 @@ path	packages/services/gitd/src/identity/rsa_fixture.rs	Test fixtures
 path	packages/services/gitd/src/mirror_inventory_tests.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_intake_inventory_example.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_intake_preflight.rs	Test fixtures
+path	packages/tools/vmm/desktop/src/keyboard_workflow	Test fixtures
+path	packages/services/gitd/tests/mirror_intake_preflight_cli.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_intake_preflight_model.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_intake_resources.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_readout_summary.rs	Test fixtures
