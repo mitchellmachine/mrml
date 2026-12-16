@@ -65,8 +65,8 @@ impl Model {
 }
 
 fn api_model_present(text: &str, model: Model) -> Result<bool> {
-    let catalogue = parse(text).map_err(|_| Error::InvalidResponse)?;
-    let data = catalogue.get("data").and_then(Value::as_array).ok_or(Error::InvalidResponse)?;
+    let catalogue = parse(text).map_err(|_| Error::CatalogueFormat)?;
+    let data = catalogue.get("data").and_then(Value::as_array).ok_or(Error::CatalogueFormat)?;
     Ok(data.iter().any(|entry| {
         entry.get("id").and_then(Value::as_str) == Some(model.slug())
     }))
@@ -83,7 +83,7 @@ pub(super) fn send_on(
     request.check_request()?;
     let catalogue = send(Request::Catalog(bearer))?;
     let available = match route {
-        Route::Plan => review::catalog(&catalogue)?.iter().any(|slug| slug == model.slug()),
+        Route::Plan => review::catalog(&catalogue).map_err(|error| if error == Error::ModelUnavailable { error } else { Error::CatalogueFormat })?.iter().any(|slug| slug == model.slug()),
         Route::Api => api_model_present(&catalogue, model)?,
     };
     if !available {

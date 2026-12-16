@@ -119,42 +119,54 @@ pub(super) fn response_request(model: &str, instructions: &str, handoff: &str) -
     .to_string()
 }
 
-fn output_text(response: &Value, text_limit: usize) -> Result<String> {
-    if field(response, "status")? != "completed" {
-        return Err(Error::InvalidResponse);
+fn output_text(response: &Value, text_limit: usize) -> Result<Option<String>> {
+    let terminal = Error::TerminalMessage;
+    if response.get("status").and_then(Value::as_str) != Some("completed") {
+        return Err(terminal);
     }
-    let items = response
-        .get("output")
-        .and_then(Value::as_array)
-        .ok_or(Error::InvalidResponse)?;
-    let mut report = None;
+    let Some(output) = response.get("output") else {
+        return Ok(None);
+    };
+    let items = output.as_array().ok_or(Error::TerminalMessage)?;
+    let mut text = String::new();
     for item in items {
-        match field(item, "type")? {
-            "reasoning" => {}
-            "message" if report.is_none() && field(item, "role")? == "assistant" => {
+        match item.get("type").and_then(Value::as_str) {
+            Some("reasoning") => {}
+            Some("message") if item.get("role").and_then(Value::as_str) == Some("assistant") => {
                 let content = item
                     .get("content")
                     .and_then(Value::as_array)
-                    .ok_or(Error::InvalidResponse)?;
-                let mut text = String::new();
+                    .filter(|parts| !parts.is_empty())
+                    .ok_or(Error::TerminalMessage)?;
                 for part in content {
-                    if field(part, "type")? != "output_text" {
-                        return Err(Error::InvalidResponse);
-                    }
-                    text.push_str(field(part, "text")?);
-                    if text.len() > text_limit {
-                        return Err(Error::ReplyTooLarge);
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("output_text") => append_text(
+                            &mut text,
+                            part.get("text")
+                                .and_then(Value::as_str)
+                                .ok_or(Error::TerminalMessage)?,
+                            text_limit,
+                        )?,
+                        Some("refusal") => return Err(Error::ProviderRefusal),
+                        _ => return Err(Error::TerminalMessage),
                     }
                 }
-                if text.trim().is_empty() || text.chars().any(unsafe_terminal_char) {
-                    return Err(Error::InvalidResponse);
-                }
-                report = Some(text);
             }
-            _ => return Err(Error::InvalidResponse),
+            _ => return Err(Error::TerminalMessage),
         }
     }
-    report.ok_or(Error::InvalidResponse)
+    Ok((!text.is_empty()).then_some(text))
+}
+
+fn append_text(buffer: &mut String, text: &str, limit: usize) -> Result<()> {
+    if text.len() > limit.saturating_sub(buffer.len()) {
+        return Err(Error::ReplyTooLarge);
+    }
+    if text.chars().any(|c| c != '\r' && unsafe_terminal_char(c)) {
+        return Err(Error::DisplayText);
+    }
+    buffer.push_str(text);
+    Ok(())
 }
 
 pub(super) fn unsafe_terminal_char(c: char) -> bool {
@@ -172,29 +184,95 @@ pub(super) fn finish_chat(sse: &str) -> Result<String> {
 
 fn finish_with_limit(sse: &str, text_limit: usize) -> Result<String> {
     let mut data = String::new();
+    let mut event_name = None;
     let mut report = None;
-    for line in sse.lines() {
-        if let Some(value) = line.strip_prefix("data:") {
+    let mut text = String::new();
+    let mut part = None;
+    let mut multipart = false;
+    let mut delta_done = false;
+    for line in sse.strip_prefix('\u{feff}').unwrap_or(sse).lines() {
+        if let Some(value) = line
+            .strip_prefix("data:")
+            .or_else(|| (line == "data").then_some(""))
+        {
             if !data.is_empty() {
                 data.push('\n');
             }
             data.push_str(value.strip_prefix(' ').unwrap_or(value));
-        } else if line.is_empty() && !data.is_empty() {
+        } else if let Some(value) = line.strip_prefix("event:") {
+            event_name = Some(value.strip_prefix(' ').unwrap_or(value));
+        } else if line.is_empty() {
+            let name = event_name.take();
+            if data.is_empty() {
+                continue;
+            }
             if data == "[DONE]" && report.is_some() {
                 data.clear();
                 continue;
             }
             if report.is_some() {
-                return Err(Error::InvalidResponse);
+                return Err(Error::SseFraming);
             }
-            let event = parse(&data).map_err(|_| Error::InvalidResponse)?;
+            let event = parse(&data).map_err(|_| Error::SseJson)?;
             data.clear();
-            match field(&event, "type")? {
-                "response.completed" => {
-                    report = Some(output_text(
-                        event.get("response").ok_or(Error::InvalidResponse)?,
+            let kind = event
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or(Error::SseJson)?;
+            if name.is_some_and(|name| !name.is_empty() && name != "message" && name != kind) {
+                return Err(Error::SseFraming);
+            }
+            match kind {
+                "response.output_text.delta" => {
+                    delta_done = false;
+                    let item = event
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty() && id.len() <= 128)
+                        .ok_or(Error::SseJson)?;
+                    let output = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .ok_or(Error::SseJson)?;
+                    let content = event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .ok_or(Error::SseJson)?;
+                    let key = (item.to_owned(), output, content);
+                    if let Some(saved) = &part {
+                        multipart |= saved != &key;
+                    } else {
+                        part = Some(key);
+                    }
+                    append_text(
+                        &mut text,
+                        event
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .ok_or(Error::SseJson)?,
                         text_limit,
-                    )?);
+                    )?;
+                }
+                "response.output_text.done" => {
+                    let same_part = part.as_ref().is_some_and(|(item, output, content)| {
+                        event.get("item_id").and_then(Value::as_str) == Some(item.as_str())
+                            && event.get("output_index").and_then(Value::as_u64) == Some(*output)
+                            && event.get("content_index").and_then(Value::as_u64) == Some(*content)
+                    });
+                    delta_done = same_part
+                        && event.get("text").and_then(Value::as_str) == Some(text.as_str());
+                }
+                "response.completed" => {
+                    let response = event.get("response").ok_or(Error::TerminalMessage)?;
+                    let completed = output_text(response, text_limit)?
+                        .or_else(|| (delta_done && !multipart).then(|| std::mem::take(&mut text)))
+                        .filter(|reply| !reply.trim().is_empty())
+                        .ok_or(Error::TerminalMessage)?;
+                    let completed = completed.replace("\r\n", "\n");
+                    if completed.chars().any(unsafe_terminal_char) {
+                        return Err(Error::DisplayText);
+                    }
+                    report = Some(completed);
                 }
                 "response.failed" | "error" => {
                     let code = event
@@ -208,20 +286,21 @@ fn finish_with_limit(sse: &str, text_limit: usize) -> Result<String> {
                             Error::PlanLimitReached
                         }
                         Some("subscription_sharing_usage_unavailable") => Error::PlanUnavailable,
-                        _ => Error::InvalidResponse,
+                        _ => Error::ProviderFailure,
                     });
                 }
-                "response.incomplete" | "response.refusal.delta" | "response.refusal.done" => {
-                    return Err(Error::InvalidResponse);
+                "response.incomplete" => return Err(Error::ProviderIncomplete),
+                "response.refusal.delta" | "response.refusal.done" => {
+                    return Err(Error::ProviderRefusal);
                 }
                 _ => {}
             }
         }
     }
-    if !data.is_empty() {
-        return Err(Error::InvalidResponse);
+    if !data.is_empty() || event_name.is_some() {
+        return Err(Error::SseFraming);
     }
-    report.ok_or(Error::InvalidResponse)
+    report.ok_or(Error::MissingCompletion)
 }
 
 pub(super) fn with_deadline<T: Send + 'static>(
@@ -463,7 +542,7 @@ mod tests {
             ),
             Err(Error::ReviewReserved)
         );
-        assert_eq!(finish(DONE.trim_end()), Err(Error::InvalidResponse));
+        assert_eq!(finish(DONE.trim_end()), Err(Error::SseFraming));
         assert!(finish(&DONE.replace("Clarify", r"\u001b")).is_err());
         assert_eq!(
             finish(

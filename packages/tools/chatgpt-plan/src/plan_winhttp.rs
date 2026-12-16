@@ -238,12 +238,19 @@ fn exchange(
                 &mut size,
                 ptr::null_mut(),
             )
+        })
+        .map_err(|error| {
+            if error == Error::InvalidResponse {
+                Error::ResponseMime
+            } else {
+                error
+            }
         })?;
-        let count = usize::try_from(size).map_err(|_| Error::InvalidResponse)? / 2;
-        let field = String::from_utf16(field.get(..count).ok_or(Error::InvalidResponse)?)
-            .map_err(|_| Error::InvalidResponse)?;
+        let count = usize::try_from(size).map_err(|_| Error::ResponseMime)? / 2;
+        let field = String::from_utf16(field.get(..count).ok_or(Error::ResponseMime)?)
+            .map_err(|_| Error::ResponseMime)?;
         if !crate::matches_mime(field.trim_end_matches('\0'), mime) {
-            return Err(Error::InvalidResponse);
+            return Err(Error::ResponseMime);
         }
     }
     let mut buffer = [0u8; 8192];
@@ -270,7 +277,7 @@ fn exchange(
     }
     String::from_utf8(body)
         .map(|body| (status, body))
-        .map_err(|_| Error::InvalidResponse)
+        .map_err(|_| Error::ResponseEncoding)
 }
 
 #[cfg(test)]

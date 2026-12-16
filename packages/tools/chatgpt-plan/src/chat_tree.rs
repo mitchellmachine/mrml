@@ -276,6 +276,18 @@ impl Tree {
                     crate::Error::CatalogueTooLarge => "The model catalogue exceeds the local size limit. The message was not sent.",
                     crate::Error::ResponseStreamTooLarge => "The response stream exceeds the local size limit.",
                     crate::Error::ReplyTooLarge => "The reply text exceeds the chat size limit.",
+                    crate::Error::CatalogueFormat => "The provider returned an invalid model catalogue. The message was not sent.",
+                    crate::Error::HttpResponseFormat => "The provider returned invalid HTTP framing.",
+                    crate::Error::ResponseMime => "The provider returned an unexpected content type.",
+                    crate::Error::ResponseEncoding => "The provider response is not valid UTF-8.",
+                    crate::Error::SseFraming => "The provider event stream has invalid or truncated framing.",
+                    crate::Error::SseJson => "The provider sent a malformed event.",
+                    crate::Error::MissingCompletion => "The stream ended before the provider confirmed completion.",
+                    crate::Error::TerminalMessage => "The completion lacks a usable assistant message.",
+                    crate::Error::ProviderFailure => "The provider reported a failed response.",
+                    crate::Error::ProviderIncomplete => "The provider marked the response incomplete.",
+                    crate::Error::ProviderRefusal => "The provider refused the response.",
+                    crate::Error::DisplayText => "The response contains unsupported terminal text.",
                     _ => {
                         chat.log(format!("Request stopped ({error:?}). No retry."));
                         return;
@@ -366,6 +378,44 @@ mod tests {
     }
 
     #[test]
+    fn chat_receives_verified_utf8_deltas_with_crlf_completion() {
+        use super::super::routes;
+        use crate::plan_http::Request;
+        let mut tree = Tree::new(Model::Sol62);
+        tree.propose("hi".into()).unwrap();
+        let (id, pending, body) = tree.begin().unwrap();
+        let body = routes::request_body(pending.route, pending.model, body, pending.daybreak).unwrap();
+        let events = concat!(
+            "\u{feff}event: response.created\r\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\r\n\r\n",
+            "event: response.output_item.added\r\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0}\r\n\r\n",
+            "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_fixture\",\"output_index\":0,\"content_index\":0,\"delta\":\"Héllo\"}\r\n\r\n",
+            ": heartbeat\r\n\r\n",
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_fixture\",\"output_index\":0,\"content_index\":0,\"text\":\"Héllo\"}\r\n\r\n",
+        );
+        let terminal = "event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\r\n\r\n";
+        let stream = format!("{events}{terminal}");
+        assert_eq!(crate::review::finish_chat(events), Err(crate::Error::MissingCompletion));
+        assert_eq!(crate::review::finish_chat(stream.trim_end()), Err(crate::Error::SseFraming));
+        assert_eq!(crate::review::finish_chat(&stream.replace("Héllo", "\\u001b")), Err(crate::Error::DisplayText));
+        assert_eq!(crate::review::finish_chat(&stream.replace("Héllo", "Héllo\\r\\nworld")), Ok("Héllo\nworld".into()));
+        for (kind, expected) in [
+            ("response.failed", crate::Error::ProviderFailure),
+            ("response.incomplete", crate::Error::ProviderIncomplete),
+            ("response.refusal.done", crate::Error::ProviderRefusal),
+        ] {
+            let terminal = format!("data: {{\"type\":\"{kind}\"}}\r\n\r\n");
+            assert_eq!(crate::review::finish_chat(&format!("{events}{terminal}")), Err(expected));
+        }
+        let answer = routes::send_on(pending.route, "fixture", pending.model, &body, |request| match request {
+            Request::Catalog(_) => Ok(r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}"#.into()),
+            Request::Response { .. } => Ok(stream.clone()),
+        });
+        assert_eq!(answer, Ok("Héllo".into()));
+        tree.received(id, pending, answer);
+        assert!(tree.lines().iter().any(|line| line == "MRML: Héllo"));
+    }
+
+    #[test]
     fn short_chat_survives_stream_overhead_and_large_reply() {
         use super::super::routes;
         use crate::plan_http::{Request, append_chunk};
@@ -377,7 +427,7 @@ mod tests {
         let completed = format!(
             "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}]}}}}\n\n"
         );
-        let stream = "data: {\"type\":\"response.output_text.delta\"}\n\n".repeat(4000) + &completed;
+        let stream = "data: {\"type\":\"response.in_progress\"}\n\n".repeat(4000) + &completed;
         assert!(stream.len() > 128 * 1024);
         assert_eq!(crate::review::finish(&stream), Err(crate::Error::ReplyTooLarge));
         assert_eq!(append_chunk(&mut Vec::new(), stream.as_bytes(), 128 * 1024), Err(crate::Error::Size));

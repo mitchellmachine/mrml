@@ -52,6 +52,18 @@ enum Error {
     NetworkTimeout,
     Http(u16),
     InvalidResponse,
+    CatalogueFormat,
+    HttpResponseFormat,
+    ResponseMime,
+    ResponseEncoding,
+    SseFraming,
+    SseJson,
+    MissingCompletion,
+    TerminalMessage,
+    ProviderFailure,
+    ProviderIncomplete,
+    ProviderRefusal,
+    DisplayText,
     LocalConfirmation,
     NoPlanSession,
     PlanLimitReached,
@@ -101,10 +113,10 @@ fn limited(mut response: Response, limit: usize, kind: &str) -> Result<String> {
         .header("content-type")
         .is_some_and(|mime| matches_mime(mime, kind))
     {
-        return Err(Error::InvalidResponse);
+        return Err(Error::ResponseMime);
     }
     let raw = response.read_to_end(limit).map_err(http_error)?;
-    String::from_utf8(raw.to_vec()).map_err(|_| Error::InvalidResponse)
+    String::from_utf8(raw.to_vec()).map_err(|_| Error::ResponseEncoding)
 }
 
 fn public_keys() -> Result<Value> {

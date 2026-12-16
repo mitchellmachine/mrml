@@ -62,9 +62,16 @@ pub(super) fn append_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Re
 
 pub(super) fn send(request: Request<'_>) -> Result<String> {
     let size_error = request.size_error();
+    let catalogue = matches!(request, Request::Catalog(_));
     send_inner(request).map_err(|error| {
         if error == Error::Size {
             size_error
+        } else if error == Error::InvalidResponse {
+            if catalogue {
+                Error::CatalogueFormat
+            } else {
+                Error::HttpResponseFormat
+            }
         } else {
             error
         }
@@ -183,11 +190,20 @@ mod tests {
     fn chat_limits_distinguish_request_catalogue_and_stream() {
         use super::{Error, Request, append_chunk};
         let oversized = "x".repeat(256 * 1024 + 1);
-        let request = Request::Response { bearer: "fixture", body: &oversized };
+        let request = Request::Response {
+            bearer: "fixture",
+            body: &oversized,
+        };
         assert_eq!(request.check_request(), Err(Error::RequestTooLarge));
         for (request, expected) in [
             (Request::Catalog("fixture"), Error::CatalogueTooLarge),
-            (Request::Response { bearer: "fixture", body: "{}" }, Error::ResponseStreamTooLarge),
+            (
+                Request::Response {
+                    bearer: "fixture",
+                    body: "{}",
+                },
+                Error::ResponseStreamTooLarge,
+            ),
         ] {
             let (_, limit) = request.body_spec(200).unwrap().unwrap();
             let mut buffer = vec![0; limit];
