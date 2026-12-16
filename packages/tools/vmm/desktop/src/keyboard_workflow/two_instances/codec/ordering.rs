@@ -2,12 +2,12 @@
 use super::*;
 
 #[derive(Default)]
-struct Publisher {
+pub(super) struct Publisher {
     revision: u32,
 }
 
 impl Publisher {
-    fn publish(&mut self, pair: &Pair) -> Option<[u8; WIRE_BYTES]> {
+    pub(super) fn publish(&mut self, pair: &Pair) -> Option<[u8; WIRE_BYTES]> {
         let next = self.revision.checked_add(1)?;
         let frame = pair.public_frame(next)?;
         self.revision = next;
@@ -23,11 +23,17 @@ enum Update {
 }
 
 #[derive(Default)]
-struct Subscription {
+pub(super) struct Subscription {
     current: Option<View>,
 }
 
 impl Subscription {
+    pub(super) fn newest(&mut self, wire: &[u8; WIRE_BYTES]) -> Option<&View> {
+        if self.observe(wire)? != Update::Newer {
+            return None;
+        }
+        self.current.as_ref()
+    }
     // Complete snapshots can skip intervening revisions. Equal revisions
     // identify immutable content within this publisher's lifetime.
     fn observe(&mut self, wire: &[u8; WIRE_BYTES]) -> Option<Update> {

@@ -42,7 +42,10 @@ struct Reading {
 
 impl LocalReader {
     fn read(&mut self, wire: &[u8]) -> Option<Reading> {
-        let view = View::decode(wire)?;
+        self.read_view(&View::decode(wire)?)
+    }
+
+    fn read_view(&mut self, view: &View) -> Option<Reading> {
         let focused = view.terminal_slice(view.focus)?;
         let reviewed = view.terminal_slice(self.review)?;
         let mut announcements = Vec::new();
@@ -117,4 +120,137 @@ fn review_reads_only_the_selected_public_history() {
     assert_eq!(refreshed.focused, first.focused);
     assert_eq!(refreshed.reviewed, first.reviewed);
     assert!(refreshed.announcements.is_empty());
+}
+
+mod publisher_lifetime {
+    use super::super::ordering::{Publisher, Subscription};
+    use super::*;
+    use std::rc::Rc;
+
+    // Identity is carried by the host callback, outside the snapshot bytes.
+    // Queued callbacks keep their original allocation alive.
+    struct Delivery {
+        source: Rc<()>,
+        frame: [u8; WIRE_BYTES],
+    }
+
+    struct Source {
+        identity: Rc<()>,
+        revisions: Publisher,
+        desktop: Pair,
+    }
+
+    impl Source {
+        fn capture(&mut self) -> Delivery {
+            Delivery {
+                source: self.identity.clone(),
+                frame: self
+                    .revisions
+                    .publish(&self.desktop)
+                    .expect("valid hosted publication"),
+            }
+        }
+    }
+
+    struct Owner {
+        active: Rc<()>,
+        revisions: Subscription,
+        reader: LocalReader,
+    }
+
+    impl Owner {
+        fn attach(panes: Pair) -> (Self, Source) {
+            let active = Rc::new(());
+            let reader = LocalReader {
+                review: (panes.review.0, panes.review.1.get()),
+                events: Reader::default(),
+            };
+            let source = Source {
+                identity: active.clone(),
+                revisions: Publisher::default(),
+                desktop: panes,
+            };
+            (
+                Self {
+                    active,
+                    revisions: Subscription::default(),
+                    reader,
+                },
+                source,
+            )
+        }
+
+        fn replace(&mut self, panes: Pair) -> Source {
+            let (next, source) = Self::attach(panes);
+            *self = next;
+            source
+        }
+
+        fn receive(&mut self, delivery: &Delivery) -> Option<Reading> {
+            if !Rc::ptr_eq(&self.active, &delivery.source) {
+                return None;
+            }
+            self.reader
+                .read_view(self.revisions.newest(&delivery.frame)?)
+        }
+    }
+
+    fn terminals(first_keys: &[u8], second_keys: &[u8]) -> Pair {
+        let mut first = Pane::open(0);
+        let mut second = Pane::open(first.instance.get());
+        for &key in first_keys {
+            first.press(key);
+        }
+        for &key in second_keys {
+            second.press(key);
+        }
+        Pair {
+            focus: (Control::Terminal, first.instance),
+            review: (Control::Terminal, second.instance),
+            panes: [first, second],
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted reader with publisher replacement"]
+    fn callbacks_stay_with_their_publisher_across_replacement() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let focus = [Announcement::Focus(Control::Terminal, false)];
+        let (mut owner, mut old) = Owner::attach(terminals(&status, &help));
+        let first = owner.receive(&old.capture()).unwrap();
+        assert_eq!(first.announcements, focus);
+        assert_eq!(first.focused.1, "Shell ready");
+        assert_eq!(first.reviewed.1, "Commands: status, help, echo");
+        let delayed = old.capture();
+
+        // The successor deliberately reuses both terminal numbers and starts at revision one.
+        let mut new = owner.replace(terminals(&help, &status));
+        let fresh = new.capture();
+        assert_eq!(View::decode(&fresh.frame).unwrap().revision, 1);
+        assert_eq!(View::decode(&delayed.frame).unwrap().revision, 2);
+        assert!(owner.receive(&delayed).is_none());
+        let presented = owner.receive(&fresh).unwrap();
+        assert_eq!(presented.focused.0, first.focused.0);
+        assert_eq!(presented.reviewed.0, first.reviewed.0);
+        assert_ne!(presented.focused.0, presented.reviewed.0);
+        assert_eq!(presented.focused.1, "Commands: status, help, echo");
+        assert_eq!(presented.reviewed.1, "Shell ready");
+        assert_eq!(presented.announcements, focus);
+        assert!(owner.receive(&delayed).is_none());
+        assert!(owner.receive(&fresh).is_none());
+
+        new.desktop.panes[0].press(0x1b); // unsent x
+        assert_eq!(
+            new.desktop.panes[0].route.shell.as_ref().unwrap().input(),
+            &['x']
+        );
+        let updated = new.capture();
+        assert_eq!(updated.frame[..4], fresh.frame[..4]);
+        assert_eq!(updated.frame[8..], fresh.frame[8..]);
+        let refresh = owner.receive(&updated).unwrap();
+        assert_eq!(refresh.focused, presented.focused);
+        assert_eq!(refresh.reviewed, presented.reviewed);
+        assert!(refresh.announcements.is_empty());
+    }
 }
