@@ -296,11 +296,75 @@ Run `mrml agent cleanup-check SESSION STEP` after integration validation.
 The check requires an idle session and runner, completed dependent work,
 an exact workspace marker and snapshot, no extra workspace entries or
 redirected paths, and a result that survives reloading the session. It
-writes a dry-run receipt outside the worker folder. Retirement remains
-held until the coordinator can verify a publication receipt binding the
-authorized repository's main branch, the validated proposal and the
-retained recovery record. This hosted runner performs no workspace
-deletion.
+writes a dry-run receipt outside the worker folder.
+
+For a completed typed edit from a pinned Git revision, arm retirement
+through the owner terminal. Use the repository URL configured by the
+publication authority.
+
+```text
+mrml agent cleanup-prepare SESSION STEP https://git.example.org/owner/repo.git
+mrml agent cleanup-retire SESSION STEP /owner-trust/approval.tsv PUBLICATION.mrp
+```
+
+The first command writes a worker-specific offer under the session directory.
+Give the offer to the independent publication authority. That authority checks
+the authorized repository's published `refs/heads/main`, verifies ancestry
+from the offer's baseline revision, and reads the scoped file as a Git blob
+at the verified main tip. It must confirm the blob's exact SHA-256 against
+`published-sha256` in the offer. The offer also binds the session, worker,
+attempt, source snapshot, typed proposal and completion journal. Compare raw
+bytes, including line endings.
+
+The authority writes the following UTF-8 statement with literal tabs and
+a final LF. Use the SHA-256 of the exact offer bytes and the exact blob
+digest from its independent readback.
+
+```text
+mrml-agent-publication-v1
+repository	https://git.example.org/owner/repo.git
+ref	refs/heads/main
+tip	FULL_VERIFIED_MAIN_COMMIT_ID
+offer-sha256	OFFER_SHA256
+published-sha256	PUBLISHED_GIT_BLOB_SHA256
+expires-unix	UNIX_SECONDS
+```
+
+The authority can use `mrml-sign keygen PRIVATE PUBLIC` and get the public
+key fingerprint with `mrml-sign key-digest PUBLIC`. Issue a separate one-use
+key for each receipt. From an MRML checkout, package the exact statement:
+
+```text
+mrml package create org.mrml.tool.build agent-publication 1 any publication CLAIM.tsv PUBLICATION.mrp --private-key PRIVATE
+```
+
+The owner obtains the verified tip and publisher fingerprint over a trusted
+channel independent of the worker and the incoming package. Create the UTF-8
+trust file outside the checkout in owner-controlled storage. Use literal tabs
+and a final LF.
+
+```text
+mrml-agent-retirement-trust-v1
+repository	https://git.example.org/owner/repo.git
+ref	refs/heads/main
+tip	FULL_VERIFIED_MAIN_COMMIT_ID
+publisher-sha3-512	TRUSTED_ONE_USE_PUBLIC_KEY_FINGERPRINT
+expires-unix	UNIX_SECONDS
+```
+
+`cleanup-retire` checks the signature against the explicit pin and restores
+the original completion under the coordinator locks. It archives and rereads
+the signed receipt, trust record, offer, original snapshot and proposal before
+unlinking the known generated files and empty directories of this one worker.
+The publication authority attests the verified main observation. The retirement
+command runs offline and uses the owner's tip pin and expiry.
+
+Keep the local agent state under the owner's control. Leave the worker tree
+idle while retiring it. Shared workspaces, Git metadata, and other workers'
+folders stay outside the removal scope. Unknown files or redirected paths
+hold the operation. If an interruption leaves a `started` record without
+`completed`, the retained evidence and any parked projection remain for
+operator inspection. A later invocation refuses to replay that removal.
 
 ## Recover and validate
 

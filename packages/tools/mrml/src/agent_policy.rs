@@ -92,6 +92,10 @@ impl Scope {
         Ok(())
     }
 
+    pub(super) fn pinned_revision(&self) -> Option<&str> {
+        self.revision.as_deref()
+    }
+
     pub(super) fn verify_revision(&self, root: &Path) -> Result<(), String> {
         if let Some(pinned) = &self.revision
             && revision(root).as_deref() != Some(pinned)

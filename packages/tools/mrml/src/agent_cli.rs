@@ -39,6 +39,8 @@ mrml agent abandon-batch SESSION DIGEST
 mrml agent hold|allow SESSION STEP
 mrml agent steer SESSION STEP NEXT_ATTEMPT NOTE
 mrml agent inspect|workspace|cleanup-check SESSION STEP
+mrml agent cleanup-prepare SESSION STEP REPOSITORY
+mrml agent cleanup-retire SESSION STEP TRUST PUBLICATION
 mrml agent inbox SESSION [--ack]
 mrml agent watch SESSION SECONDS
 mrml agent tui SESSION
@@ -120,7 +122,8 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
             | "allow" | "watch" | "workspace" | "cleanup-check",
             [_],
         )
-        | ("record" | "prepare-batch" | "steer", [_, _, _]) => {}
+        | ("cleanup-prepare", [_, _])
+        | ("cleanup-retire" | "record" | "prepare-batch" | "steer", [_, _, _]) => {}
         ("inbox", [flag]) if flag == "--ack" => {}
         ("status", [flag, _]) if flag == "--page" => {}
         _ => return Err(USAGE.into()),
@@ -161,6 +164,19 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
         ("inbox", _) => return central::inbox(&path, !rest.is_empty(), &mut io::stdout()),
         ("inspect", [step]) => return central::inspect(&path, step, &mut io::stdout()),
         ("cleanup-check", [step]) => return workspace::check_retirement(&base, &path, step),
+        ("cleanup-prepare", [step, repository]) => {
+            return workspace::retirement::prepare(&base, &path, step, repository);
+        }
+        ("cleanup-retire", [step, trust, publication]) => {
+            return workspace::retirement::retire(
+                &root,
+                &base,
+                &path,
+                step,
+                Path::new(trust),
+                Path::new(publication),
+            );
+        }
         ("watch", [seconds]) => {
             let seconds = seconds.parse().map_err(|_| "invalid watch duration")?;
             return central::watch(&path, seconds, &mut io::stdout());
@@ -1065,10 +1081,14 @@ fn ephemeral_path(directory: &Path, kind: &str) -> PathBuf {
 }
 
 fn publish(path: &Path, text: &str) -> Result<(), String> {
+    publish_bytes(path, text.as_bytes())
+}
+
+fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let directory = path.parent().ok_or("missing output directory")?;
     let temp = ephemeral_path(directory, "write");
     let mut file = File::create_new(&temp).map_err(io_error)?;
-    file.write_all(text.as_bytes())
+    file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(io_error)?;
     drop(file);

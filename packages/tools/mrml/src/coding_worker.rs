@@ -256,9 +256,13 @@ impl Session {
     }
 
     pub(super) fn restore_edit_result(&self, index: usize) -> Result<String, String> {
+        self.restore_edit(index).map(|(proposal, _)| proposal)
+    }
+
+    pub(super) fn restore_edit(&self, index: usize) -> Result<(String, String), String> {
         let proposal = self.saved_proposal(index)?;
-        self.apply_proposal(index, &proposal, self.baseline(index)?)?;
-        Ok(proposal.encode())
+        let revised = self.apply_proposal(index, &proposal, self.baseline(index)?)?;
+        Ok((proposal.encode(), revised))
     }
 
     fn task_for_attempt(&self, index: usize, attempt: u8) -> Result<Task, String> {

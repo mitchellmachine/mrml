@@ -166,6 +166,12 @@ impl Timeline {
         self.events.push(event);
     }
 
+    pub(super) fn completed_at(&self, index: usize, attempt: u8) -> Option<u64> {
+        self.last(index)
+            .filter(|event| event.phase == Phase::Done && event.attempt == attempt && event.at != 0)
+            .map(|event| event.at)
+    }
+
     fn last(&self, index: usize) -> Option<&Activity> {
         self.latest
             .get(index)

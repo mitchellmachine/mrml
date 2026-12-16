@@ -1,4 +1,6 @@
-//! Reusable local worker projections and a fail-closed retirement preview.
+//! Reusable local worker projections and retirement checks.
+#[path = "agent_retirement.rs"]
+pub(super) mod retirement;
 use super::{
     Phase, Session, coding::digest, ensure_directory, ephemeral_path, io_error, lock, publish,
     read_source, read_text, sync_directory,
@@ -98,19 +100,7 @@ impl Session {
         let removed_scope = &self.steps[index];
         let original = self.snapshot(index)?;
         let dir = self.worker_dir(index, &original, false)?;
-        expect_entries(&dir, &[OWNER, "checkout", "build", "scratch"])?;
-        expect_entries(&dir.join("build"), &[])?;
-        expect_entries(&dir.join("scratch"), &[])?;
-        let checkout = dir.join("checkout");
-        let mut within = checkout.clone();
-        for part in removed_scope.source.split('/') {
-            expect_entries(&within, &[part])?;
-            within = within.join(part);
-        }
-        let projected = read_source(&checkout, &removed_scope.source)?;
-        if projected != original {
-            return Err("cleanup held: scoped checkout has unpublished edits".into());
-        }
+        check_layout(&dir, &removed_scope.source, &original)?;
         let result = if self.coding.is_some() {
             self.restore_edit_result(index)?
         } else {
@@ -126,6 +116,22 @@ impl Session {
             digest(&result),
         ))
     }
+}
+
+fn check_layout(dir: &Path, source: &str, original: &str) -> Result<(), String> {
+    expect_entries(dir, &[OWNER, "checkout", "build", "scratch"])?;
+    expect_entries(&dir.join("build"), &[])?;
+    expect_entries(&dir.join("scratch"), &[])?;
+    let checkout = dir.join("checkout");
+    let mut within = checkout.clone();
+    for part in source.split('/') {
+        expect_entries(&within, &[part])?;
+        within = within.join(part);
+    }
+    if read_source(&checkout, source)? != original {
+        return Err("cleanup held: scoped checkout has unpublished edits".into());
+    }
+    Ok(())
 }
 
 fn check_owner(path: &Path, expected: &str) -> Result<(), String> {
@@ -158,19 +164,24 @@ fn expect_entries(path: &Path, expected: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn check_retirement(base: &Path, session_path: &Path, step: &str) -> Result<(), String> {
-    let _runner = lock(
+fn lock_retirement(base: &Path, session_path: &Path) -> Result<[fs::File; 3], String> {
+    let runner = lock(
         &session_path.join("runner.lock"),
         "cleanup held: foreground runner active",
     )?;
-    let _session = lock(
+    let session = lock(
         &session_path.join("session.lock"),
         "cleanup held: session active",
     )?;
-    let _integration = lock(
+    let integration = lock(
         &base.join("integration.lock"),
         "cleanup held: integration active",
     )?;
+    Ok([runner, session, integration])
+}
+
+pub(super) fn check_retirement(base: &Path, session_path: &Path, step: &str) -> Result<(), String> {
+    let _coordinator = lock_retirement(base, session_path)?;
     let session = Session::load(session_path.to_owned())?;
     let index = session.index(step)?;
     let draft = session.retirement_draft(index)?;
