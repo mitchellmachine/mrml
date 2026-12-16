@@ -46,6 +46,23 @@ fn verify_optional_grants() {
     assert_eq!(capture.stdout(), b"");
     assert_eq!(capture.stderr(), Some(b"".as_slice()));
     assert_eq!(capture.exit_status(), 37);
+
+    let mut stderr = [b'.'; 6];
+    {
+        let mut stderr_only = start(None, &mut stderr[..5]);
+        assert_eq!(stderr_only.write_stderr_prefix(b"w"), Ok(1));
+        assert_eq!(
+            stderr_only.write_stdout_prefix(b"ignored"),
+            Err(FixtureError::ConsoleNotGranted)
+        );
+        assert_eq!(stderr_only.write_stderr_prefix(b"arn"), Ok(3));
+        stderr_only.exit_process(0).unwrap();
+        let capture = stderr_only.retire_capture().unwrap();
+        assert_eq!(capture.stderr(), Some(b"warn".as_slice()));
+        assert_eq!(capture.stdout(), b"");
+        assert_eq!(capture.exit_status(), 0);
+    }
+    assert_eq!(&stderr, b"warn..");
 }
 
 fn main() {
