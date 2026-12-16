@@ -489,6 +489,20 @@ reservation. The fresh-admission flow still needs a matching, authorized
 owner for each new request.
 [Slot drain observation](../../packages/libraries/tor/src/consumer.rs)
 
+While admission stays paused, repeating that snapshot observes the same
+zero-reservation state without polling a provider. A retained stream that
+has already retired also returns `Ok(Poll::Ready(()))` on another
+`poll_retire` call without a second drain callback.
+[Retired stream fixture](../../packages/libraries/tor/examples/in_memory_client.rs)
+
+Result delivery has a separate completion boundary. Once the original
+owner confirms drain, `RetiringStream::poll_complete` returns the outcome
+once. A read-only `status()` query continues to report `Delivered`. A
+second delivery poll returns `Error::Cancelled` without polling the owner
+or yielding the outcome again. The socket-free fixture uses independent
+owner acknowledgments to exercise delivery and slot release for each
+result. [Two-owner completion fixture](../../packages/libraries/tor/examples/consumer_loop.rs)
+
 ## Verification and roadmap
 
 The initial typed CLI milestone covers Ethernet enumerate/enable/DHCP/static/DNS/
