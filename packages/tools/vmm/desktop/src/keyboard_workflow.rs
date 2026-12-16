@@ -605,3 +605,48 @@ fn task_panel_review_and_traversal() {
         assert_eq!(console.braille.description(console.view), "Close terminal button focused");
     });
 }
+
+#[test]
+#[ignore = "opt-in hosted review across a pending terminal edit"]
+fn reviewing_close_survives_a_pending_terminal_edit() {
+    with_console(|console| {
+        console.refresh().unwrap();
+        console.command("open").unwrap();
+        console.command("type statu").unwrap();
+        console.command("pan next").unwrap();
+
+        let terminal = console.view;
+        assert_eq!(terminal.focus(), Control::Terminal);
+        assert_ne!(terminal.instance(), 0);
+        assert_eq!(console.braille.description(terminal), "Close terminal button");
+        let mut expected = [0; 40];
+        expected[..21].copy_from_slice(&[
+            9, 7, 21, 14, 17, 0, 30, 17, 23, 13, 10, 29, 1, 7, 0, 3, 37, 30, 30, 21, 29,
+        ]);
+        assert_eq!(console.braille.cells(), expected);
+        let revision = console.revision;
+        let epoch = console.braille.epoch();
+        let before = console.frame().unwrap();
+
+        console.command("type s").unwrap();
+        assert!(console.frame().unwrap() != before, "the terminal draft must visibly change");
+        assert_eq!(console.revision, revision + 1);
+        assert_eq!(console.view, terminal);
+        assert_eq!(console.braille.cells(), expected);
+        let redrawn = console.braille.epoch();
+        assert!(redrawn > epoch);
+        assert_eq!(
+            console.braille.route(console.revision, redrawn, 0).unwrap(),
+            [4, Control::CloseTerminal.slot(), 0, 0]
+        );
+
+        let mut repeated = Vec::new();
+        assert!(console.refresh_to(&mut repeated).unwrap().is_empty());
+        assert!(repeated.is_empty());
+        assert_eq!(console.braille.epoch(), redrawn);
+        console.command("enter").unwrap();
+        assert_eq!(console.view.focus(), Control::Terminal);
+        assert_eq!(console.view.instance(), terminal.instance());
+        assert!(console.view.history().map(|line| line.text()).eq(["Shell ready"]));
+    });
+}
