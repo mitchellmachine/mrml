@@ -238,11 +238,11 @@ mod tests {
             ),
             (
                 "data: {\"type\":\"response.incomplete\"}\n\n",
-                Error::InvalidResponse,
+                Error::ProviderIncomplete,
             ),
             (
                 "data: {\"type\":\"response.created\"}\n\n",
-                Error::InvalidResponse,
+                Error::MissingCompletion,
             ),
         ] {
             let mut calls = 0;
