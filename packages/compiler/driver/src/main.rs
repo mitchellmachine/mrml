@@ -3952,6 +3952,44 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_batch_stops_after_second_record_write_error() {
+        let arguments =
+            ["--target-os", "linux", "--features", "--", "first.rs", "second.rs", "third.rs"]
+                .map(Text::from);
+        let mut inspected = std::vec::Vec::new();
+        let mut attempted = std::vec::Vec::new();
+        let mut written = std::vec::Vec::new();
+
+        let result = inspect_sources_json(
+            &arguments,
+            |request| {
+                inspected.push(Text::from(request.input));
+                (source_inspection_json(request.input, "", &Ok(1)), Ok(()))
+            },
+            |record| {
+                let path = record.get("path").and_then(mrml_json::Value::as_str).unwrap();
+                attempted.push(Text::from(path));
+                if attempted.len() == 2 {
+                    return Err(anyhow!("fixture writer refused the second record"));
+                }
+                written.push(mrml_json::stringify(record));
+                Ok(())
+            },
+        );
+
+        assert_eq!(result.unwrap_err().as_str(), "fixture writer refused the second record");
+        assert_eq!(
+            inspected.iter().map(Text::as_str).collect::<std::vec::Vec<_>>(),
+            ["first.rs", "second.rs"],
+        );
+        assert_eq!(
+            attempted.iter().map(Text::as_str).collect::<std::vec::Vec<_>>(),
+            ["first.rs", "second.rs"],
+        );
+        assert_eq!(written, [r#"{"active_items":1,"path":"first.rs","status":"ok"}"#]);
+    }
+
+    #[test]
     fn source_inspection_json_read_error_preserves_path_without_span() {
         let path = "fixtures\\caf\u{e9}\\missing.rs";
         let message = "failed to open file";
