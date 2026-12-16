@@ -2,18 +2,16 @@
 use crate::{
     Error, Result,
     account_vault::{Store, Vault},
-    browser, http_error, limited, now,
+    browser, now,
     oauth::{self, Attempt, field},
+    plan_http::{self, AccountRequest},
     public_keys,
 };
 use mrml_crypto::Sha256;
-use mrml_http::Client;
 use mrml_json::{Value, json, parse, stringify};
 use std::io::{self, IsTerminal};
 
-const DISCOVERY: &str = "https://auth.openai.com/.well-known/openid-configuration";
 const REVOKE: &str = "https://auth.openai.com/api/accounts/oauth/revoke";
-const FORM: [(&str, &str); 1] = [("Content-Type", "application/x-www-form-urlencoded")];
 const OUT: &str = "Signed out.";
 const READY: &str = "Signed in. Plan permission granted. Model access has not been checked.";
 const IDENTITY: &str = "Signed in. Plan permission is off.";
@@ -168,20 +166,32 @@ impl Provider for Official {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(Error::LocalConfirmation);
         }
-        let client = Client::new().user_agent("mrml-chatgpt-account/1");
-        let keys = public_keys(&client)?;
-        let listener = browser::bind()?;
-        let attempt = Attempt::new(
-            listener.local_addr().map_err(|_| Error::Listener)?.port(),
-            saved.map(|a| a.client.as_str()),
+        println!("Sign-in: checking public identity keys.");
+        let keys = sign_in_stage("public identity keys", public_keys())?;
+        println!("Sign-in: preparing the loopback callback.");
+        let listener = sign_in_stage("loopback callback", browser::bind())?;
+        let attempt = sign_in_stage(
+            "callback preparation",
+            Attempt::new(
+                listener.local_addr().map_err(|_| Error::Listener)?.port(),
+                saved.map(|a| a.client.as_str()),
+            ),
         )?;
-        browser::open(&attempt.authorization_url(host, self.reconsent))?;
+        println!("Sign-in: opening the browser.");
+        sign_in_stage(
+            "browser launch",
+            browser::open(&attempt.authorization_url(host, self.reconsent)),
+        )?;
         println!("Continue in your host system browser. The callback expires in 15 minutes.");
-        let grant = browser::wait(listener, &attempt)?;
-        let response = client
-            .post(oauth::TOKEN, &FORM, attempt.exchange(&grant).as_bytes())
-            .map_err(http_error)?;
-        let raw = limited(response, 128 * 1024, "application/json")?;
+        let grant = sign_in_stage("browser callback", browser::wait(listener, &attempt))?;
+        let exchange = attempt.exchange(&grant);
+        let (status, raw) = sign_in_stage(
+            "token exchange",
+            plan_http::account(AccountRequest::Token(&exchange)),
+        )?;
+        if status != 200 {
+            return sign_in_stage("token exchange", Err(Error::Http(status)));
+        }
         let tokens = parse(&raw).map_err(|_| Error::Identity)?;
         let time = now()?;
         let sub = oauth::verified_subject(
@@ -206,22 +216,13 @@ impl Provider for Official {
             ("refresh_token", refresh),
             ("resource", oauth::RESOURCE),
         ]);
-        let mut response = Client::new()
-            .post(oauth::TOKEN, &FORM, form.as_bytes())
-            .map_err(http_error)?;
-        if matches!(response.status, 400 | 401) {
-            let status = response.status;
-            let raw = response.read_to_end(8192).map_err(http_error)?;
-            if std::str::from_utf8(&raw)
-                .ok()
-                .and_then(|t| parse(t).ok())
-                .is_some_and(|v| unusable_grant(&v))
-            {
+        let (status, raw) = plan_http::account(AccountRequest::Token(&form))?;
+        if matches!(status, 400 | 401) {
+            if parse(&raw).ok().is_some_and(|v| unusable_grant(&v)) {
                 return Err(Error::UnusableGrant);
             }
             return Err(Error::Http(status));
         }
-        let raw = limited(response, 128 * 1024, "application/json")?;
         Session::from_response(
             &parse(&raw).map_err(|_| Error::Identity)?,
             Some(session),
@@ -229,12 +230,7 @@ impl Provider for Official {
         )
     }
     fn revoke(&mut self, client: &str, refresh: &str) -> Result<()> {
-        let http = Client::new();
-        let metadata = limited(
-            http.get(DISCOVERY, &[]).map_err(http_error)?,
-            65536,
-            "application/json",
-        )?;
+        let metadata = discovery()?;
         let metadata = parse(&metadata).map_err(|_| Error::InvalidResponse)?;
         if field(&metadata, "issuer")? != oauth::ISSUER
             || field(&metadata, "revocation_endpoint")? != REVOKE
@@ -246,18 +242,41 @@ impl Provider for Official {
             ("token_type_hint", "refresh_token"),
             ("token", refresh),
         ]);
-        let mut response = http
-            .post(REVOKE, &FORM, form.as_bytes())
-            .map_err(http_error)?;
-        if response.status != 200 {
-            return Err(Error::Http(response.status));
-        }
-        if !response.read_to_end(1).map_err(http_error)?.is_empty() {
+        let (_, raw) = plan_http::account(AccountRequest::Revoke(&form))?;
+        if !raw.is_empty() {
             return Err(Error::InvalidResponse);
         }
         Ok(())
     }
 }
+fn sign_in_stage<T>(stage: &'static str, result: Result<T>) -> Result<T> {
+    result.map_err(|error| Error::SignInStage(stage, Box::new(error)))
+}
+
+fn discovery() -> Result<String> {
+    let (_, raw) = plan_http::account(AccountRequest::Discovery)?;
+    let metadata = parse(&raw).map_err(|_| Error::InvalidResponse)?;
+    if field(&metadata, "issuer")? != oauth::ISSUER
+        || field(&metadata, "authorization_endpoint")?
+            != format!("{}/api/accounts/authorize", oauth::ISSUER)
+        || field(&metadata, "token_endpoint")? != format!("{}{}", oauth::ISSUER, oauth::TOKEN_PATH)
+        || field(&metadata, "jwks_uri")? != format!("{}{}", oauth::ISSUER, oauth::JWKS_PATH)
+    {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(raw)
+}
+
+pub(super) fn preflight() -> Result<()> {
+    let keys = public_keys().map(|_| ());
+    let metadata = discovery().map(|_| ());
+    let callback = browser::bind().map(|_| ());
+    println!("Identity keys: {keys:?}");
+    println!("Registration metadata: {metadata:?}");
+    println!("Loopback callback: {callback:?}");
+    keys.and(metadata).and(callback)
+}
+
 fn unusable_grant(v: &Value) -> bool {
     let err = v.get("error");
     matches!(

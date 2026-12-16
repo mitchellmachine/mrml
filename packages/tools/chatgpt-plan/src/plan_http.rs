@@ -61,8 +61,90 @@ pub(super) fn send(request: Request<'_>) -> Result<String> {
         }
     }
 }
+pub(super) enum AccountRequest<'a> {
+    Keys,
+    Discovery,
+    Token(&'a str),
+    Revoke(&'a str),
+}
+
+impl AccountRequest<'_> {
+    const fn path(&self) -> &'static str {
+        match self {
+            Self::Keys => crate::oauth::JWKS_PATH,
+            Self::Discovery => "/.well-known/openid-configuration",
+            Self::Token(_) => crate::oauth::TOKEN_PATH,
+            Self::Revoke(_) => "/api/accounts/oauth/revoke",
+        }
+    }
+
+    fn parameters(&self) -> (&'static str, &[u8], &[(&str, &str)]) {
+        match self {
+            Self::Keys | Self::Discovery => ("GET", &[], &[]),
+            Self::Token(body) | Self::Revoke(body) => (
+                "POST",
+                body.as_bytes(),
+                &[("Content-Type", "application/x-www-form-urlencoded")],
+            ),
+        }
+    }
+
+    fn body_spec(&self, status: u16) -> Result<(Option<&'static str>, usize)> {
+        match (self, status) {
+            (Self::Keys | Self::Token(_), 200) => Ok((Some("application/json"), 128 * 1024)),
+            (Self::Discovery, 200) => Ok((Some("application/json"), 64 * 1024)),
+            (Self::Token(_), 400 | 401) => Ok((None, 8192)),
+            (Self::Revoke(_), 200) => Ok((None, 1)),
+            _ => Err(Error::Http(status)),
+        }
+    }
+}
+
+pub(super) fn account(request: AccountRequest<'_>) -> Result<(u16, String)> {
+    if std::env::var_os("MRML_CA_BUNDLE").is_some() {
+        return Err(Error::LocalPolicy);
+    }
+    #[cfg(windows)]
+    {
+        windows::account(request)
+    }
+    #[cfg(not(windows))]
+    {
+        let client = mrml_http::Client::new().user_agent("mrml-chatgpt-account/1");
+        let url = format!("{}{}", crate::oauth::ISSUER, request.path());
+        let (method, body, headers) = request.parameters();
+        let mut response = if method == "GET" {
+            client.get(&url, headers)
+        } else {
+            client.post(&url, headers, body)
+        }
+        .map_err(crate::http_error)?;
+        let status = response.status;
+        let (mime, limit) = request.body_spec(status)?;
+        let body = if let Some(mime) = mime {
+            crate::limited(response, limit, mime)?
+        } else {
+            let bytes = response.read_to_end(limit).map_err(crate::http_error)?;
+            String::from_utf8(bytes.to_vec()).map_err(|_| Error::InvalidResponse)?
+        };
+        Ok((status, body))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn account_requests_have_fixed_paths_and_bounded_bodies() {
+        use super::AccountRequest::*;
+        assert_eq!(Keys.parameters(), ("GET", &[][..], &[][..]));
+        assert_eq!(Discovery.path(), "/.well-known/openid-configuration");
+        assert_eq!(Token("fixture").body_spec(400), Ok((None, 8192)));
+        assert_eq!(
+            Token("fixture").body_spec(307),
+            Err(super::Error::Http(307))
+        );
+        assert_eq!(Revoke("fixture").body_spec(200), Ok((None, 1)));
+    }
     use super::*;
     #[test]
     fn account_routes_share_only_the_supplied_plan_credential() {

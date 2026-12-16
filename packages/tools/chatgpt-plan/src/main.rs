@@ -14,13 +14,15 @@ mod oauth;
 mod plan_http;
 mod review;
 
-use mrml_http::{Client, Response};
+#[cfg(not(windows))]
+use mrml_http::Response;
 use mrml_json::{Value, parse};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Error {
     AccountUsage,
+    SignInStage(&'static str, Box<Error>),
     UnusableGrant,
     Random,
     Storage,
@@ -65,6 +67,7 @@ fn now() -> Result<u64> {
         .as_secs())
 }
 
+#[cfg(not(windows))]
 fn http_error(error: mrml_http::HttpError) -> Error {
     use mrml_http::HttpError as H;
     match error {
@@ -85,6 +88,7 @@ fn matches_mime(field: &str, expected: &str) -> bool {
         .eq_ignore_ascii_case(expected)
 }
 
+#[cfg(not(windows))]
 fn limited(mut response: Response, limit: usize, kind: &str) -> Result<String> {
     if response.status != 200 {
         return Err(Error::Http(response.status));
@@ -99,15 +103,8 @@ fn limited(mut response: Response, limit: usize, kind: &str) -> Result<String> {
     String::from_utf8(raw.to_vec()).map_err(|_| Error::InvalidResponse)
 }
 
-fn public_keys(client: &Client) -> Result<Value> {
-    if std::env::var_os("MRML_CA_BUNDLE").is_some() {
-        return Err(Error::LocalPolicy);
-    }
-    let raw = limited(
-        client.get(oauth::JWKS, &[]).map_err(http_error)?,
-        128 * 1024,
-        "application/json",
-    )?;
+fn public_keys() -> Result<Value> {
+    let (_, raw) = plan_http::account(plan_http::AccountRequest::Keys)?;
     let catalogue = parse(&raw).map_err(|_| Error::Identity)?;
     if !catalogue
         .get("keys")
@@ -141,6 +138,7 @@ fn new_host_id() -> Result<String> {
 }
 
 const USAGE: &str = "mrml-chatgpt-plan login|enable-plan|status|logout|models|resume-plan [--profile LABEL]\n\
+mrml-chatgpt-plan preflight\n\
 mrml-chatgpt-plan chat [--plain] [--model SLUG] [--profile LABEL]\n\
 mrml-chatgpt-plan review HANDOFF REPORT --model SLUG [--profile LABEL]\n\
 mrml-chatgpt-plan batch-view DIRECTORY DIGEST\n\
@@ -152,6 +150,9 @@ fn command(args: &[String]) -> Result<()> {
         [verb] if matches!(verb.as_str(), "help" | "--help" | "-h") => println!("{USAGE}"),
         [verb, ..] if matches!(verb.as_str(), "login" | "enable-plan" | "status" | "logout") => {
             return account::command(args);
+        }
+        [verb] if verb == "preflight" => {
+            return account::preflight();
         }
         [verb, rest @ ..] if verb == "models" => return review::models(rest),
         [verb, rest @ ..] if verb == "chat" => return chat::command(rest),

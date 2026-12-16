@@ -6,6 +6,18 @@ explicit source snapshots, and gives each worker only its file and the
 completed reports its step depends on. Source and reports are text data.
 MRML does not apply proposals, run report instructions, push, or deploy.
 
+## Check sign-in before opening a browser
+
+If ChatGPT setup stops before opening the browser, run
+`mrml-chatgpt-plan preflight`. It checks public identity keys, registration
+metadata, and a temporary loopback listener. The command reports only stage
+and error categories. It does not access account storage, open a browser,
+or send an inference request.
+
+Windows uses the operating system's HTTPS trust for fixed-origin account
+requests. Chat setup reports the failed stage and keeps the draft. Press
+Enter to reopen the setup prompt if the account still needs attention.
+
 ## Start a terminal chat
 
 Put `mrml` and `mrml-chatgpt-plan` side by side. Run `mrml agent` in a

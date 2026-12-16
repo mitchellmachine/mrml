@@ -199,8 +199,13 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
                     drop(screen);
                     let result = crate::account::command(&[verb.into(), "--profile".into(), profile.into()]);
                     screen = Screen::enter().map_err(ui_error)?;
-                    if let Err(error) = result { tree.log(format!("Account setup stopped ({error:?}).")); }
-                    tree.log("Draft kept. Press Enter when ready to send.".into());
+                    match result {
+                        Err(Error::SignInStage(stage, error)) => {
+                            tree.log(format!("Sign-in stopped at {stage} ({error:?}). Draft kept. Enter offers setup again."));
+                        }
+                        Err(error) => tree.log(format!("Account setup stopped ({error:?}). Draft kept.")),
+                        Ok(()) => tree.log("Draft kept. Press Enter when ready to send.".into()),
+                    }
                 }
                 _ => {}
             }

@@ -6,8 +6,8 @@ use mrml_percent_encoding::{decode, encode};
 use std::collections::BTreeMap;
 
 pub const ISSUER: &str = "https://auth.openai.com";
-pub const JWKS: &str = "https://auth.openai.com/.well-known/jwks.json";
-pub const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
+pub const JWKS_PATH: &str = "/.well-known/jwks.json";
+pub const TOKEN_PATH: &str = "/api/accounts/oauth/token";
 pub const RESOURCE: &str = "https://api.openai.com/v1";
 pub const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";

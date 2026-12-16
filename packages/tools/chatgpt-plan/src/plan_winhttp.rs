@@ -1,4 +1,4 @@
-//! Windows' hosted HTTPS client. Only the two fixed plan routes can reach this module.
+//! Fixed-origin Windows HTTPS transport for plan and account requests.
 use super::{HOST, Request};
 use crate::{Error, Result};
 use std::{
@@ -103,6 +103,45 @@ impl Drop for Handle {
 }
 
 pub(super) fn send(operation: Request<'_>) -> Result<String> {
+    let (method, body) = match &operation {
+        Request::Catalog(_) => ("GET", &[][..]),
+        Request::Response { body, .. } => ("POST", body.as_bytes()),
+    };
+    exchange(
+        HOST,
+        method,
+        operation.path(),
+        &operation.headers(),
+        body,
+        |status| {
+            operation
+                .body_spec(status)
+                .map(|spec| spec.map(|(mime, limit)| (Some(mime), limit)))
+        },
+    )
+    .map(|(_, body)| body)
+}
+
+pub(super) fn account(request: super::AccountRequest<'_>) -> Result<(u16, String)> {
+    let (method, body, headers) = request.parameters();
+    exchange(
+        "auth.openai.com",
+        method,
+        request.path(),
+        headers,
+        body,
+        |status| request.body_spec(status).map(Some),
+    )
+}
+
+fn exchange(
+    host: &str,
+    method: &str,
+    path: &str,
+    fields: &[(&str, &str)],
+    body: &[u8],
+    response_spec: impl FnOnce(u16) -> Result<Option<(Option<&'static str>, usize)>>,
+) -> Result<(u16, String)> {
     const NO_PROXY: u32 = 1;
     const SECURE: u32 = 0x00800000;
     const SECURE_PROTOCOLS: u32 = 84;
@@ -127,19 +166,15 @@ pub(super) fn send(operation: Request<'_>) -> Result<String> {
     checked(unsafe { WinHttpSetTimeouts(session.0, 10000, 10000, 15000, 15000) })?;
     session.option(SECURE_PROTOCOLS, &[TLS12_AND_TLS13])?;
     session.option(FAILED_CONNECTION_RETRIES, &[0, 0])?;
-    let host = wide(HOST);
+    let host = wide(host);
     // SAFETY: the session and NUL-terminated fixed DNS name are live for the call.
     let connection = Handle::new(unsafe { WinHttpConnect(session.0, host.as_ptr(), 443, 0) })?;
-    let (method, body) = match &operation {
-        Request::Catalog(_) => ("GET", &[][..]),
-        Request::Response { body, .. } => ("POST", body.as_bytes()),
-    };
     // SAFETY: the live connection and both NUL-terminated strings remain valid for the call.
     let request = Handle::new(unsafe {
         WinHttpOpenRequest(
             connection.0,
             wide(method).as_ptr(),
-            wide(operation.path()).as_ptr(),
+            wide(path).as_ptr(),
             ptr::null(),
             ptr::null(),
             ptr::null(),
@@ -149,7 +184,7 @@ pub(super) fn send(operation: Request<'_>) -> Result<String> {
     request.option(DISABLE_FEATURE, &[NO_COOKIES_REDIRECTS_AUTH_OR_KEEPALIVE])?;
     request.option(ENABLE_FEATURE, &[SSL_REVOCATION])?;
     let mut headers = String::new();
-    for (name, value) in operation.headers() {
+    for (name, value) in fields {
         if value.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
             return Err(Error::LocalPolicy);
         }
@@ -186,29 +221,30 @@ pub(super) fn send(operation: Request<'_>) -> Result<String> {
             ptr::null_mut(),
         )
     })?;
-    let Some((mime, limit)) =
-        operation.body_spec(u16::try_from(status).map_err(|_| Error::InvalidResponse)?)?
-    else {
-        return Ok(String::new());
+    let status = u16::try_from(status).map_err(|_| Error::InvalidResponse)?;
+    let Some((mime, limit)) = response_spec(status)? else {
+        return Ok((status, String::new()));
     };
-    let mut field = [0u16; 256];
-    size = std::mem::size_of_val(&field) as u32;
-    // SAFETY: the header query uses a writable UTF-16 buffer and reports its actual byte extent.
-    checked(unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            CONTENT_TYPE,
-            ptr::null(),
-            field.as_mut_ptr().cast(),
-            &mut size,
-            ptr::null_mut(),
-        )
-    })?;
-    let count = usize::try_from(size).map_err(|_| Error::InvalidResponse)? / 2;
-    let field = String::from_utf16(field.get(..count).ok_or(Error::InvalidResponse)?)
-        .map_err(|_| Error::InvalidResponse)?;
-    if !crate::matches_mime(field.trim_end_matches('\0'), mime) {
-        return Err(Error::InvalidResponse);
+    if let Some(mime) = mime {
+        let mut field = [0u16; 256];
+        size = std::mem::size_of_val(&field) as u32;
+        // SAFETY: the header query uses a writable UTF-16 buffer and reports its actual byte extent.
+        checked(unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                CONTENT_TYPE,
+                ptr::null(),
+                field.as_mut_ptr().cast(),
+                &mut size,
+                ptr::null_mut(),
+            )
+        })?;
+        let count = usize::try_from(size).map_err(|_| Error::InvalidResponse)? / 2;
+        let field = String::from_utf16(field.get(..count).ok_or(Error::InvalidResponse)?)
+            .map_err(|_| Error::InvalidResponse)?;
+        if !crate::matches_mime(field.trim_end_matches('\0'), mime) {
+            return Err(Error::InvalidResponse);
+        }
     }
     let mut buffer = [0u8; 8192];
     let mut body = Vec::new();
@@ -235,7 +271,9 @@ pub(super) fn send(operation: Request<'_>) -> Result<String> {
         }
         body.extend_from_slice(chunk);
     }
-    String::from_utf8(body).map_err(|_| Error::InvalidResponse)
+    String::from_utf8(body)
+        .map(|body| (status, body))
+        .map_err(|_| Error::InvalidResponse)
 }
 
 #[cfg(test)]
