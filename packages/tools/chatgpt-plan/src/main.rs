@@ -2,6 +2,7 @@
 mod account;
 mod account_vault;
 mod browser;
+mod chat;
 #[path = "../../../libraries/agent/src/worker_policy.rs"]
 mod coding_policy;
 #[path = "../../../libraries/agent/src/edit_batch.rs"]
@@ -140,6 +141,7 @@ fn new_host_id() -> Result<String> {
 }
 
 const USAGE: &str = "mrml-chatgpt-plan login|enable-plan|status|logout|models|resume-plan [--profile LABEL]\n\
+mrml-chatgpt-plan chat [--model SLUG] [--profile LABEL]\n\
 mrml-chatgpt-plan review HANDOFF REPORT --model SLUG [--profile LABEL]\n\
 mrml-chatgpt-plan batch-view DIRECTORY DIGEST\n\
 mrml-chatgpt-plan batch-fixture DIRECTORY DIGEST REPORT";
@@ -152,6 +154,7 @@ fn command(args: &[String]) -> Result<()> {
             return account::command(args);
         }
         [verb, rest @ ..] if verb == "models" => return review::models(rest),
+        [verb, rest @ ..] if verb == "chat" => return chat::command(rest),
         [verb, rest @ ..] if verb == "review" => return review::command(rest),
         [verb, rest @ ..] if verb == "batch-view" => return edit_batch_fixture::view(rest),
         [verb, rest @ ..] if verb == "batch-fixture" => return edit_batch_fixture::fixture(rest),

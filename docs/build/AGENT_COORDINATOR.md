@@ -6,6 +6,24 @@ explicit source snapshots, and gives each worker only its file and the
 completed reports its step depends on. Source and reports are text data.
 MRML does not apply proposals, run report instructions, push, or deploy.
 
+## Start a terminal chat
+
+Put `mrml` and `mrml-chatgpt-plan` side by side, then run `mrml agent` to
+open a prompt. There is no plan file to create first. Use `/models` and
+`/model SLUG` to choose an eligible exact model after signing in through
+the helper. You can also start with `mrml agent chat --model SLUG`.
+Enable plan access separately before sending a message.
+
+Chat is text-only. It confirms each plan request and sends the typed message
+with up to four recent exchanges. It does not automatically read the checkout,
+run commands, edit files, or switch to API billing. Typed `/status SESSION`,
+`/inbox SESSION` and `/steer SESSION STEP ATTEMPT NOTE` operate existing local
+worker sessions. `/queue SESSION PATH REQUEST` creates a single-file local
+review without a plan file. `/dispatch SESSION review` prepares its handoff,
+without sending data to any provider. Model replies cannot invoke those commands. Use `/new`
+to clear the conversation or `/quit` to exit. The conversation is held in
+memory and is not restored on exit. The separate task dashboard remains
+available through `mrml agent tui SESSION`.
 ## First run
 
 Run these commands from the MRML checkout root. Build the `mrml` frontend as

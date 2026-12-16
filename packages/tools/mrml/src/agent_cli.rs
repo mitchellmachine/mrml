@@ -27,7 +27,9 @@ const MAX_SNAPSHOTS: usize = 64 * 1024 * 1024;
 static TEMP_NUMBER: AtomicU32 = AtomicU32::new(0);
 
 pub const USAGE: &str = "\
+mrml agent [chat [--model SLUG] [--profile LABEL]]
 mrml agent run|init SESSION PLAN [--backend BACKEND] [--policy mrml|generic] [--workers N]
+mrml agent queue SESSION PATH REQUEST
 mrml agent backends
 mrml agent status SESSION [--page N]
 mrml agent resume|integrate|preview SESSION
@@ -88,8 +90,57 @@ struct Reservation {
     steps: Vec<usize>,
 }
 
+fn queue_plan(source: &str, note: &str) -> Result<String, String> {
+    if [source, note].iter().any(|field| {
+        field.trim().is_empty() || field.chars().any(char::is_control)
+    }) {
+        return Err("source and request must be nonempty single-line fields".into());
+    }
+    let plan = format!("mrml-agent-plan-v1\nreview\t-\t{source}\t{note}\n");
+    if plan.len() > schedule::MAX_PLAN {
+        return Err("review plan is too large".into());
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+#[test]
+fn queue_plan_does_not_allow_injected_rows_or_columns() {
+    assert!(queue_plan("README.md", "review\tbad").is_err());
+    assert!(queue_plan("README.md\nother", "review").is_err());
+    assert!(queue_plan("README.md", "").is_err());
+    assert_eq!(
+        queue_plan("README.md", "review this").unwrap(),
+        "mrml-agent-plan-v1\nreview\t-\tREADME.md\treview this\n"
+    );
+}
+fn queue_review(id: &str, source: &str, note: &str) -> Result<(), String> {
+    if !schedule::valid_id(id) {
+        return Err("invalid session ID".into());
+    }
+    let plan = queue_plan(source, note)?;
+    let root = crate::find_root()?.canonicalize().map_err(io_error)?;
+    let base = root.join("target").join("mrml-agent");
+    ensure_directory(&root.join("target"), true)?;
+    ensure_directory(&base, true)?;
+    let (backend, selected_policy, workers) = creation_options(&["--backend".into(), "manual".into()])?;
+    create_session(&root, &base, id, &plan, backend, selected_policy, workers)?;
+    println!("Queued local review {id}/review. No provider request was sent.");
+    Session::load(base.join(id))?.status(1)
+}
+
 pub(super) fn command(args: &[String]) -> Result<(), String> {
-    if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
+    if args.is_empty() || args[0] == "chat" {
+        let executable = std::env::current_exe().map_err(io_error)?;
+        let helper = executable.with_file_name(format!("mrml-chatgpt-plan{}", std::env::consts::EXE_SUFFIX));
+        let status = std::process::Command::new(&helper)
+            .arg("chat")
+            .args(args.iter().skip(1))
+            .status()
+            .map_err(|error| format!("could not start the chat helper next to mrml: {error}"))?;
+        return if status.success() { Ok(()) } else { Err(format!("chat stopped ({status})")) };
+    }
+    if matches!(args[0].as_str(), "help" | "--help" | "-h") {
         println!("{USAGE}");
         println!(
             "Runs locally with an offline fake by default. See docs/build/AGENT_COORDINATOR.md."
@@ -105,6 +156,11 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
             "plan-edits: prepare and import scoped Responses batches (offline fixture available)"
         );
         return Ok(());
+    }
+    if let [operation, id, source, note] = args
+        && operation == "queue"
+    {
+        return queue_review(id, source, note);
     }
     let [operation, id, rest @ ..] = args else {
         return Err(USAGE.into());

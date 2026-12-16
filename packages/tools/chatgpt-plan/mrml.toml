@@ -125,3 +125,11 @@ kind = "native-link"
 line = 11
 path = "packages/tools/chatgpt-plan/src/plan_winhttp.rs"
 reason = "Use Windows system TLS for the fixed catalog and Responses endpoints with bounded reads and redirects disabled."
+
+[[build_input]]
+fingerprint = "fnv1a64:5da14425d324a084"
+id = "external-command.chat.local-worker"
+kind = "external-command"
+line = 74
+path = "packages/tools/chatgpt-plan/src/chat.rs"
+reason = "Dispatch explicitly typed local worker subcommands to the sibling MRML executable as structured arguments."

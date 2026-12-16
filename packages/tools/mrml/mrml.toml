@@ -303,3 +303,11 @@ kind = "included-file"
 line = 272
 path = "packages/tools/mrml/src/schema.rs"
 reason = "Embed the repository-owned generation-1 block-provider SDK template for the exact-fingerprint generator."
+
+[[build_input]]
+fingerprint = "fnv1a64:65013487fa9dea8a"
+id = "external-command.chat.sibling-helper"
+kind = "external-command"
+line = 136
+path = "packages/tools/mrml/src/agent_cli.rs"
+reason = "Launch the sibling first-party chat helper with inherited terminal handles and structured arguments."
