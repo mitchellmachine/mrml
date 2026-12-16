@@ -4054,6 +4054,36 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_counts_unicode_scalars_before_parse_error() {
+        let request = SourceInspection {
+            input: "example.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let message = "expected `{`, `(`, or `;` after the struct name";
+        for (newline, start) in [("\n", 52), ("\r\n", 53)] {
+            let source = std::format!("// heading{newline}\tconst MARK: char = '\u{1f980}'; struct Entry ={newline}");
+            let result = parse_inspected_source::<2, 1>(&request, &source);
+            let record = source_inspection_json(request.input, &source, &result);
+            let diagnostic = record.get("diagnostic").unwrap();
+            assert_eq!(diagnostic.get("message").and_then(mrml_json::Value::as_str), Some(message));
+            let span = diagnostic.get("span").unwrap();
+            let end = start + 1;
+            for (field, expected) in
+                [("line", 2), ("column", 39), ("byte_start", start), ("byte_end", end)]
+            {
+                assert_eq!(span.get(field).and_then(mrml_json::Value::as_u64), Some(expected));
+            }
+
+            let rendered = format_compile_error(request.input, &source, result.unwrap_err());
+            assert_eq!(
+                rendered.as_str(),
+                std::format!("example.rs:2:39: {message} at bytes {start}..{end}"),
+            );
+        }
+    }
+
+    #[test]
     fn source_inspection_checks_active_function_parameter_bindings() {
         let inspect = |source: &str, enabled: &[&str]| {
             inspect_source_item_count::<2, 4>(
