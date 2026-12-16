@@ -141,3 +141,9 @@ mod tests {
         assert_eq!(Node::from_view(view, Control::Workspace(1)).id, "1.0");
     }
 }
+
+#[cfg(test)]
+pub(super) fn public_terminal_fields(view: Snapshot) -> (String, String, String) {
+    let node = Node::from_view(view, Control::Terminal);
+    (node.id, node.value, node.detail)
+}

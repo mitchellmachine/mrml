@@ -241,3 +241,5 @@ fn single_terminal_compatibility_and_canonical_records() {
     }
     assert!(View::decode(&encoded[..WIRE_BYTES - 1]).is_none());
 }
+
+mod adapter;
