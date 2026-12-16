@@ -5,12 +5,12 @@ use std::io;
 use std::process::Command;
 use std::sync::mpsc;
 
-const HELP: &str = "Up/Down then Enter: open chat. Tab: switch focus. Type a message, then /send or /cancel. \
+const HELP: &str = "Up/Down then Enter: open chat. Tab: switch focus. Enter sends your message. \
 /spawn ID TASK, /focus ID, /done [RESULT], /results, /model, /api, /plan, /daybreak, /usage. \
 Local workers: /queue SESSION PATH REQUEST, /dispatch SESSION STEP, /status [SESSION], \
 /inbox [SESSION], /hold SESSION STEP, /allow SESSION STEP, /steer SESSION STEP ATTEMPT NOTE. /quit exits.";
 
-enum UiAction { None, Send, Quit, ChooseModel }
+enum UiAction { None, Quit, ChooseModel }
 
 type Finished = (usize, Pending, Result<String>);
 
@@ -56,9 +56,6 @@ fn command(tree: &mut Tree, text: String) -> UiAction {
         ("/quit", []) if !tree.running() => return UiAction::Quit,
         ("/quit", []) => Err("Requests are still running. Wait for them to finish or interrupt with Ctrl+C."),
         ("/help", []) => { tree.log(HELP.into()); Ok(()) }
-        ("/send", []) => return UiAction::Send,
-        ("/cancel", []) if tree.cancel() => Ok(()),
-        ("/cancel", []) => Err("There is no pending approval to cancel."),
         ("/plan", []) => tree.set_billing(Some(Route::Plan), None),
         ("/api", []) => tree.set_billing(Some(Route::Api), None),
         ("/model", []) => return UiAction::ChooseModel,
@@ -109,17 +106,21 @@ fn command(tree: &mut Tree, text: String) -> UiAction {
     UiAction::None
 }
 
-fn submit(tree: &mut Tree, profile: &str, ready: &mpsc::Sender<Finished>) {
+fn submit(tree: &mut Tree, profile: &str, ready: &mpsc::Sender<Finished>, api: Option<std::sync::Arc<str>>) {
     let result = tree.begin();
     let (id, pending, body) = match result {
         Ok(work) => work,
         Err(reason) => { tree.log(reason.into()); return; }
     };
+    let body = match routes::request_body(pending.route, pending.model, body, pending.daybreak) {
+        Ok(body) => body,
+        Err(error) => { tree.received(id, pending, Err(error)); return; }
+    };
     let ready = ready.clone();
     let profile = profile.to_owned();
     let fallback = pending.clone();
     if std::thread::Builder::new().spawn(move || {
-        let response = routes::request_blocking(pending.route, profile, pending.model, body, pending.daybreak);
+        let response = routes::send_prepared(pending.route, &profile, pending.model, &body, api.as_deref());
         let _ = ready.send((id, pending, response));
     }).is_err() {
         tree.received(id, fallback, Err(Error::Transport));
@@ -135,6 +136,9 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
     let mut tree_focus = false;
     let mut model_choice: Option<usize> = None;
     let mut input = String::new();
+    let mut secret: Option<String> = None;
+    let mut api: Option<std::sync::Arc<str>> = None;
+    let mut setup: Option<&'static str> = None;
     // Keep drafts separate. Moving the selector does not move a pending approval.
     let mut drafts = std::collections::BTreeMap::new();
     let mut redraw = true;
@@ -160,12 +164,17 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
                 "Up/Down: model | Enter: choose | Esc: cancel"
             } else if tree_focus {
                 "Up/Down: select chat | Enter: open | Tab: message"
-            } else if tree.status() == State::Approval {
-                "Approval: /send or /cancel | Up/Down: chats"
+            } else if secret.is_some() {
+                "API key (masked)   Enter: save for this session   Esc: cancel"
+            } else if let Some(verb) = setup {
+                if verb == "login" { "ChatGPT sign-in required   Enter: open account setup   Esc: cancel" }
+                else { "Plan permission required   Enter: enable Plan   Esc: cancel" }
             } else {
-                "Up/Down: chats | Tab: focus | /help | /quit"
+                "Enter: send   Up/Down: chats   Tab: focus   /help"
             };
-            screen.draw(&header, &rows, selected, &transcript, &input, footer).map_err(ui_error)?;
+            let masked = secret.as_ref().map(|key| "*".repeat(key.len()));
+            let composer = if setup.is_some() { "" } else { masked.as_deref().unwrap_or(&input) };
+            screen.draw(&header, &rows, selected, &transcript, composer, footer).map_err(ui_error)?;
         }
         let key = screen.read_key().map_err(ui_error)?;
         if key == Key::Tick {
@@ -181,6 +190,38 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
                 eprintln!("Chat interrupted. An in-flight request may already have reached the provider.");
             }
             return Ok(());
+        }
+        if let Some(verb) = setup {
+            match key {
+                Key::Escape => setup = None,
+                Key::Enter => {
+                    setup = None;
+                    drop(screen);
+                    let result = crate::account::command(&[verb.into(), "--profile".into(), profile.into()]);
+                    screen = Screen::enter().map_err(ui_error)?;
+                    if let Err(error) = result { tree.log(format!("Account setup stopped ({error:?}).")); }
+                    tree.log("Draft kept. Press Enter when ready to send.".into());
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let Some(key_buffer) = &mut secret {
+            match key {
+                Key::Escape => secret = None,
+                Key::Backspace => { key_buffer.pop(); }
+                Key::Char(c) if key_buffer.len() < 1024 && (c.is_ascii_alphanumeric() || "-_".contains(c)) => key_buffer.push(c),
+                Key::Enter => match routes::api_bearer(std::mem::take(key_buffer)) {
+                    Ok(bearer) => {
+                        api = Some(bearer.into());
+                        secret = None;
+                        tree.log("API key ready. Draft kept. Press Enter to send.".into());
+                    }
+                    Err(_) => tree.log("Enter a valid API key or press Esc.".into()),
+                },
+                _ => {}
+            }
+            continue;
         }
         if let Some(cursor) = &mut model_choice {
             match key {
@@ -211,6 +252,35 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
                 tree_focus = false;
             }
             Key::Enter => {
+                if !input.trim().is_empty() && !input.trim_start().starts_with('/') {
+                    let (route, _) = tree.billing();
+                    if tree.status() != State::Ready {
+                        tree.log("This chat is busy or complete. Draft kept.".into());
+                        continue;
+                    }
+                    if route == Route::Plan {
+                        if tree.plan_paused {
+                            tree.log("Plan paused. Check Settings > Usage. Draft kept.".into());
+                            continue;
+                        }
+                        match crate::account::chat_readiness(profile) {
+                            Ok(()) => {}
+                            Err(Error::Expired | Error::NoPlanSession) => { setup = Some("login"); continue; }
+                            Err(Error::Scope) => { setup = Some("enable-plan"); continue; }
+                            Err(error) => { tree.log(format!("Plan unavailable ({error:?}). Draft kept.")); continue; }
+                        }
+                    } else if api.is_none() {
+                        api = std::env::var("OPENAI_API_KEY").ok().and_then(|key| routes::api_bearer(key).ok()).map(Into::into);
+                        if api.is_none() { secret = Some(String::new()); continue; }
+                    }
+                    if let Err(reason) = tree.propose(input.clone()) {
+                        tree.log(reason.into());
+                        continue;
+                    }
+                    submit(&mut tree, profile, &ready, if route == Route::Api { api.clone() } else { None });
+                    if tree.status() == State::Running { input.clear(); } else { tree.cancel(); }
+                    continue;
+                }
                 let old = tree.active;
                 let action = command(&mut tree, std::mem::take(&mut input));
                 if tree.active != old {
@@ -218,7 +288,6 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
                 }
                 match action {
                     UiAction::None => {}
-                    UiAction::Send => submit(&mut tree, profile, &ready),
                     UiAction::Quit => return Ok(()),
                     UiAction::ChooseModel => {
                         let (_, model) = tree.billing();

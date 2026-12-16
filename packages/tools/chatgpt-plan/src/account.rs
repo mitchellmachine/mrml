@@ -457,6 +457,10 @@ fn saved_plan(vault: &impl Store, profile: &str, time: u64) -> Result<Session> {
     Ok(session)
 }
 
+pub(super) fn chat_readiness(profile: &str) -> Result<()> {
+    with_plan(profile, |_, _| Ok(()))
+}
+
 pub(super) fn with_plan<T>(
     profile: &str,
     operation: impl FnOnce(&str, u64) -> Result<T>,

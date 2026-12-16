@@ -16,17 +16,15 @@ mode if you prefer ordinary scrollback.
 
 - `/spawn ID TASK` creates a child of the open chat. The same command in a
   child creates a nested chat. `/focus ID` opens a chat by name.
-- Type a message, then `/send` to approve exactly one request or `/cancel`
-  to discard it. Pending approvals are separate per chat. Up to four
-  explicitly sent requests can be active while the TUI remains usable.
+- Press Enter to send one message on the selected route. If setup is needed, the draft stays in the composer. Confirm ChatGPT setup or enter a masked API key, then press Enter again when ready.
+  Up to four requests can be active while the TUI remains usable.
 - `/done [RESULT]` posts a completion note to the parent (and to main for
   nested chats). `/results` shows recent child results.
 - `/model` opens a three-choice picker: Sol 6.2 (default), Astra 6.3, and
   Sol 6. Provider eligibility is checked before inference; unavailable models
   are not substituted.
 - `/plan` uses the signed-in ChatGPT profile; `/api` uses the OpenAI project
-  key supplied through the `OPENAI_API_KEY` environment variable. Set the key
-  outside chat. These are explicit per-chat changes. Hitting a plan limit
+  key supplied via `OPENAI_API_KEY` or the masked session prompt. These are explicit per-chat changes. Hitting a plan limit
   pauses Plan requests without interrupting local work or switching billing.
 - `/daybreak` requests Daybreak Blue with Sol 6 on the API route only.
   The API project must have access; the provider makes that decision.

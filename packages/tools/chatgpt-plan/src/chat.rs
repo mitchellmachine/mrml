@@ -207,14 +207,6 @@ fn run_chat(
             println!("Choose a model with /model SLUG before sending a message.");
             continue;
         };
-        println!("Send one ChatGPT plan request to {slug} using {profile}? Credits may apply if enabled. [y/N]");
-        io::stdout().flush().map_err(|_| Error::LocalConfirmation)?;
-        match read_line(input) {
-            Ok(Some(answer)) if answer.eq_ignore_ascii_case("y") => {}
-            Ok(Some(_)) => { println!("Not sent."); continue; }
-            Ok(None) => return Ok(()),
-            Err(_) => return Err(Error::LocalConfirmation),
-        }
         let body = history.body(slug, &line);
         match send(profile.to_owned(), slug.clone(), body) {
             Ok(answer) => {
@@ -239,7 +231,7 @@ mod tests {
 
     #[test]
     fn explicit_limit_preserves_context_and_local_commands_without_a_retry() {
-        let mut input = b"first\ny\nsecond\ny\nthird\n/status demo\n/inbox demo\n/quit\n".as_slice();
+        let mut input = b"first\nsecond\nthird\n/status demo\n/inbox demo\n/quit\n".as_slice();
         let mut history = History::default();
         let mut requests = Vec::new();
         let mut local_calls = Vec::new();
@@ -275,7 +267,7 @@ mod tests {
 
     #[test]
     fn ambiguous_timeout_exits_without_attempting_more_work() {
-        let mut input = b"first\ny\n/status demo\n/quit\n".as_slice();
+        let mut input = b"first\n/status demo\n/quit\n".as_slice();
         let mut count = 0;
         let result = run_chat(
             &mut input,

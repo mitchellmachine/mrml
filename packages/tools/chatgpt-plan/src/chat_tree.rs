@@ -200,20 +200,11 @@ impl Tree {
             || message.chars().any(super::review::unsafe_terminal_char) {
             return Err("Use a nonempty message of at most 8,192 bytes.");
         }
-        chat.log(format!("Pending: {message}"));
         chat.pending = Some(Pending {
             message, route: chat.route, model: chat.model, daybreak: chat.daybreak,
         });
         chat.state = State::Approval;
-        let billing_note = if chat.route == Route::Plan {
-            " ChatGPT credits may apply if enabled."
-        } else {
-            " This uses API billing."
-        };
-        chat.log(format!(
-            "Send one {} request? Type /send or /cancel. Recent context is included.{billing_note}",
-            chat.route.label()
-        ));
+
         Ok(())
     }
 
@@ -360,6 +351,22 @@ mod tests {
         tree.focus("worker");
         assert!(tree.lines().iter().any(|line| line.contains("ready")));
         assert!(tree.propose("second API request".into()).is_ok());
+    }
+
+    #[test]
+    fn child_report_after_enter_is_only_in_the_next_request() {
+        let mut tree = Tree::new(Model::Sol62);
+        tree.spawn("worker", "Review docs").unwrap();
+        tree.focus("main");
+        tree.propose("first".into()).unwrap();
+        let (id, pending, frozen) = tree.begin().unwrap();
+        tree.focus("worker");
+        tree.done("late report").unwrap();
+        assert!(!frozen.contains("late report"));
+        tree.received(id, pending, Ok("answer".into()));
+        tree.focus("main");
+        tree.propose("second".into()).unwrap();
+        assert!(tree.begin().unwrap().2.contains("late report"));
     }
 
     #[test]

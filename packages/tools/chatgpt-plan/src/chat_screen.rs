@@ -70,7 +70,9 @@ impl Screen {
         let tail = lines.len().saturating_sub(rows);
         let mut frame = String::from("\x1b[?25l\x1b[H");
         let mut row = |text: &str| { let _ = write!(frame, "\x1b[2K{text}\r\n"); };
-        row(&visible(header, width - 1, false));
+        let color = std::env::var_os("NO_COLOR").is_none();
+        let title = visible(header, width - 1, false);
+        if color { row(&format!("\x1b[1;96m{title}\x1b[0m")); } else { row(&title); }
         for i in 0..rows {
             let index = start + i;
             let left = tree.get(index).map_or("", String::as_str);
@@ -78,9 +80,15 @@ impl Screen {
             let mut left = visible(left, sidebar - 1, false);
             left.extend(std::iter::repeat_n(' ', (sidebar - 1).saturating_sub(cells(&left))));
             let right = lines.get(tail + i).map_or("", String::as_str);
-            row(&format!("{prefix}{left} | {right}"));
+            if color {
+                let style = if index == selected { "\x1b[1;96m" } else { "\x1b[2m" };
+                row(&format!("{style}{prefix}{left}\x1b[0m \x1b[2m│\x1b[0m {right}"));
+            } else {
+                row(&format!("{prefix}{left} | {right}"));
+            }
         }
-        row(&visible(footer, width - 1, false));
+        let controls = visible(footer, width - 1, false);
+        if color { row(&format!("\x1b[2m{controls}\x1b[0m")); } else { row(&controls); }
         row("");
         let _ = write!(frame, "\x1b[2K> {}\x1b[?25h", visible(input, width - 3, true));
         let mut output = io::stdout().lock();

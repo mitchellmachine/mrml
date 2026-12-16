@@ -91,7 +91,7 @@ fn send_on(
     review::finish(&response)
 }
 
-fn api_bearer(mut key: String) -> Result<String> {
+pub(super) fn api_bearer(mut key: String) -> Result<String> {
     if key.is_empty()
         || key.len() > 1024
         || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
@@ -102,7 +102,7 @@ fn api_bearer(mut key: String) -> Result<String> {
     Ok(key)
 }
 
-fn request_body(route: Route, model: Model, body: String, daybreak: bool) -> Result<String> {
+pub(super) fn request_body(route: Route, model: Model, body: String, daybreak: bool) -> Result<String> {
     let mut payload = parse(&body).map_err(|_| Error::ReviewInput)?;
     let Some(object) = payload.as_object() else { return Err(Error::ReviewInput); };
     if object.iter().any(|(key, _)| {
@@ -127,14 +127,19 @@ fn request_body(route: Route, model: Model, body: String, daybreak: bool) -> Res
     Ok(body)
 }
 
-pub(super) fn request_blocking(route: Route, profile: String, model: Model, body: String, daybreak: bool) -> Result<String> {
+#[cfg(test)]
+fn request_blocking(route: Route, profile: String, model: Model, body: String, daybreak: bool) -> Result<String> {
     let body = request_body(route, model, body, daybreak)?;
+    send_prepared(route, &profile, model, &body, None)
+}
+
+pub(super) fn send_prepared(route: Route, profile: &str, model: Model, body: &str, api: Option<&str>) -> Result<String> {
     match route {
-        Route::Plan => account::with_plan(&profile, |bearer, expires| {
+        Route::Plan => account::with_plan(profile, |bearer, expires| {
             if expires <= now()? {
                 return Err(Error::Expired);
             }
-            send_on(route, bearer, model, &body, |query| {
+            send_on(route, bearer, model, body, |query| {
                 if expires <= now()? {
                     return Err(Error::Expired);
                 }
@@ -142,8 +147,7 @@ pub(super) fn request_blocking(route: Route, profile: String, model: Model, body
             })
         }),
         Route::Api => {
-            let bearer = api_bearer(std::env::var("OPENAI_API_KEY").map_err(|_| Error::LocalPolicy)?)?;
-            send_on(route, &bearer, model, &body, plan_http::send)
+            send_on(route, api.ok_or(Error::LocalPolicy)?, model, body, plan_http::send)
         }
     }
 }
