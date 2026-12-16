@@ -628,3 +628,29 @@ entry=7 object=6 kind=File\n";
         println!("fixture={}", path.display());
     }
 }
+
+#[test]
+fn root_report_uses_the_explicit_copy_with_its_own_root() {
+    use mrml_storage::{DirectoryMetadata, MetadataPointer, StorageObjectId, Superblock, VolumeHeader, VolumeId, VOLUME_HEADER_BYTES};
+
+    const BLOCK: usize = 4096;
+    let volume = VolumeId::new([42; 16]).unwrap();
+    let header = VolumeHeader::new(volume, BLOCK as u32, 8, 1, 4).unwrap();
+    let pointer = |block| MetadataPointer::new(block, 1).unwrap();
+    let mut image = [0; 8 * BLOCK];
+    header.encode((&mut image[..VOLUME_HEADER_BYTES]).try_into().unwrap());
+    for (slot, generation, id, metadata, entries) in [(1, 5, 1, 2, 3), (4, 3, 8, 5, 6)] {
+        let root = StorageObjectId::new(volume, id).unwrap();
+        Superblock::new(header, generation, generation - 1, root, pointer(metadata), pointer(7))
+            .unwrap()
+            .encode((&mut image[slot * BLOCK..][..SUPERBLOCK_BYTES]).try_into().unwrap());
+        DirectoryMetadata::new(header, root, generation, None, 0, pointer(entries))
+            .unwrap()
+            .encode((&mut image[metadata as usize * BLOCK..][..DIRECTORY_METADATA_BYTES]).try_into().unwrap());
+    }
+    let path = Path::new("target").join(format!("gigafs-root-copies-{}.img", std::process::id()));
+    fs::write(&path, image).unwrap();
+    assert_eq!(inspect(&path, false, Inspection::Root(false)), Ok(b"root copy=primary object=1 generation=5 entries=0\n".to_vec()));
+    assert_eq!(inspect(&path, false, Inspection::Root(true)), Ok(b"root copy=secondary object=8 generation=3 entries=0\n".to_vec()));
+    println!("fixture={}", path.display());
+}
