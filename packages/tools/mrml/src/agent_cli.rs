@@ -1,7 +1,17 @@
+#[path = "agent_central.rs"]
+mod central;
 #[path = "coding_worker.rs"]
 mod coding;
+#[path = "agent_policy.rs"]
+mod policy;
+#[path = "agent_runner.rs"]
+mod runner;
+#[path = "agent_workspace.rs"]
+mod workspace;
 
+use crate::coding_policy::WorkerPolicy;
 use crate::coordination::{self as schedule, Job, Phase, Step};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write as _};
@@ -9,24 +19,39 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_SOURCE: usize = 128 * 1024;
+const MAX_SOURCE: usize = crate::edit_batch::MAX_SOURCE;
 const MAX_REPORT: usize = 4096;
-const MAX_STATE: usize = 4096;
+const MAX_STATE: usize = 16 * 1024 * 1024;
+const STATUS_PAGE: usize = 16;
+const MAX_SNAPSHOTS: usize = 64 * 1024 * 1024;
 static TEMP_NUMBER: AtomicU32 = AtomicU32::new(0);
 
 pub const USAGE: &str = "\
-mrml agent run SESSION PLAN [--backend offline|manual|chatgpt-plan|local-edits]
+mrml agent run|init SESSION PLAN [--backend BACKEND] [--policy mrml|generic] [--workers N]
 mrml agent backends
-mrml agent status|resume|integrate|preview SESSION
+mrml agent status SESSION [--page N]
+mrml agent resume|integrate|preview SESSION
 mrml agent dispatch|retry|show SESSION STEP
-mrml agent record SESSION STEP ATTEMPT REPORT";
+mrml agent record SESSION STEP ATTEMPT REPORT
+mrml agent prepare-batch SESSION PROFILE MODEL COUNT
+mrml agent record-batch SESSION REPORT
+mrml agent abandon-batch SESSION DIGEST
+mrml agent hold|allow SESSION STEP
+mrml agent steer SESSION STEP NEXT_ATTEMPT NOTE
+mrml agent inspect|workspace|cleanup-check SESSION STEP
+mrml agent inbox SESSION [--ack]
+mrml agent watch SESSION SECONDS
+mrml agent tui SESSION
+mrml agent serve SESSION [--max-seconds SECONDS] [--attempt-cap CAP] [--preview] [--stage PROFILE MODEL]
+mrml agent runner-status|stop SESSION";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     Fake,
     Manual,
     ChatGptPlan,
     LocalEdits,
+    PlanEdits,
 }
 
 impl Backend {
@@ -36,6 +61,7 @@ impl Backend {
             Self::Manual => "manual report import",
             Self::ChatGptPlan => "ChatGPT plan handoff (owner runs mrml-chatgpt-plan)",
             Self::LocalEdits => "offline typed literal edits",
+            Self::PlanEdits => "ChatGPT plan edit batch preparation and import",
         }
     }
 }
@@ -47,6 +73,17 @@ struct Session {
     backend: Backend,
     integrated: bool,
     coding: Option<coding::Authority>,
+    reservations: Vec<Reservation>,
+    approval_holds: BTreeSet<usize>,
+    requested_workers: usize,
+    timeline: central::Timeline,
+    scope: policy::Scope,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Reservation {
+    digest: String,
+    steps: Vec<usize>,
 }
 
 pub(super) fn command(args: &[String]) -> Result<(), String> {
@@ -62,39 +99,45 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
         println!("manual: locally prepared handoff and explicit report import");
         println!("chatgpt-plan: operator-confirmed first-party Responses handoff");
         println!("local-edits: offline scoped literal replacement proposals");
+        println!(
+            "plan-edits: prepare and import scoped Responses batches (offline fixture available)"
+        );
         return Ok(());
     }
     let [operation, id, rest @ ..] = args else {
         return Err(USAGE.into());
     };
     match (operation.as_str(), rest) {
-        ("run", [_])
-        | ("status" | "resume" | "integrate" | "preview", [])
-        | ("dispatch" | "retry" | "show", [_])
-        | ("record", [_, _, _]) => {}
-        ("run", [_, flag, _]) if flag == "--backend" => {}
+        ("run" | "init", [_, ..])
+        | ("serve", _)
+        | (
+            "status" | "resume" | "integrate" | "preview" | "tui" | "inbox" | "runner-status"
+            | "stop",
+            [],
+        )
+        | (
+            "dispatch" | "retry" | "show" | "inspect" | "record-batch" | "abandon-batch" | "hold"
+            | "allow" | "watch" | "workspace" | "cleanup-check",
+            [_],
+        )
+        | ("record" | "prepare-batch" | "steer", [_, _, _]) => {}
+        ("inbox", [flag]) if flag == "--ack" => {}
+        ("status", [flag, _]) if flag == "--page" => {}
         _ => return Err(USAGE.into()),
     }
     if !schedule::valid_id(id) {
         return Err("invalid session ID".into());
     }
 
-    let backend = match (operation.as_str(), rest) {
-        ("run", [_, _, name]) if name == "offline" => Backend::Fake,
-        ("run", [_, _, name]) if name == "manual" => Backend::Manual,
-        ("run", [_, _, name]) if name == "chatgpt-plan" => Backend::ChatGptPlan,
-        ("run", [_, _, name]) if name == "local-edits" => Backend::LocalEdits,
-        ("run", [_, _, _]) => return Err("unknown backend; see mrml agent backends".into()),
-        _ => Backend::Fake,
-    };
     let root = crate::find_root()?.canonicalize().map_err(io_error)?;
     let base = root.join("target").join("mrml-agent");
-    if operation == "run" {
+    if matches!(operation.as_str(), "run" | "init") {
+        let (backend, selected_policy, workers) = creation_options(&rest[1..])?;
         let plan = read_text(Path::new(&rest[0]), schedule::MAX_PLAN)?;
         for dir in [root.join("target"), base.clone()] {
             ensure_directory(&dir, true)?;
         }
-        create(&root, &base, id, &plan, backend)?;
+        create_session(&root, &base, id, &plan, backend, selected_policy, workers)?;
     } else {
         ensure_directory(&root.join("target"), false)?;
         ensure_directory(&base, false)?;
@@ -102,33 +145,96 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
 
     let path = base.join(id);
     ensure_directory(&path, false)?;
-    if operation == "status" {
-        Session::load(path)?.status();
-        return Ok(());
+    match (operation.as_str(), rest) {
+        ("status" | "init", []) | ("init", [_, ..]) => {
+            Session::load(path)?.status(1)?;
+            return Ok(());
+        }
+        ("status", [_, page]) => {
+            let page = page.parse().map_err(|_| "invalid status page")?;
+            return Session::load(path)?.status(page);
+        }
+        ("tui", []) => return central::tui(&path),
+        ("serve", options) => return runner::serve(&root, &base, &path, options),
+        ("runner-status", []) => return runner::status(&path),
+        ("stop", []) => return runner::stop(&path),
+        ("inbox", _) => return central::inbox(&path, !rest.is_empty(), &mut io::stdout()),
+        ("inspect", [step]) => return central::inspect(&path, step, &mut io::stdout()),
+        ("cleanup-check", [step]) => return workspace::check_retirement(&base, &path, step),
+        ("watch", [seconds]) => {
+            let seconds = seconds.parse().map_err(|_| "invalid watch duration")?;
+            return central::watch(&path, seconds, &mut io::stdout());
+        }
+        ("steer", [step, attempt, note]) => {
+            let attempt = attempt.parse().map_err(|_| "invalid steering attempt")?;
+            return central::steer(&path, step, attempt, note, &mut io::stdout());
+        }
+        _ => {}
     }
     let _session_lock = lock(&path.join("session.lock"), "session already active")?;
     let mut session = Session::load(path)?;
     match (operation.as_str(), rest) {
         ("run" | "resume", _) => {
-            if session.coding.is_some() {
+            session.scope.verify_revision(&root)?;
+            if session.backend == Backend::PlanEdits {
+                println!(
+                    "Use prepare-batch to reserve ready edits and record-batch to import the reviewed results."
+                );
+            } else if session.coding.is_some() {
                 session.resume_edits(coding::propose)?;
             } else {
                 session.resume(fake_review)?;
             }
-            session.status();
-            Ok(())
+            session.status(1)
         }
         ("integrate", []) if session.coding.is_some() => session.validate_edits(&root, &base),
         ("integrate", []) => session.integrate(&root, &base),
         ("preview", []) => session.preview_edits(&root, &base),
-        ("dispatch", [step]) => session.dispatch(step),
+        ("dispatch", [step]) => {
+            session.scope.verify_revision(&root)?;
+            session.dispatch(step)
+        }
+        ("prepare-batch", [profile, model, count]) => {
+            let count = count.parse().map_err(|_| "invalid batch request count")?;
+            session.prepare_plan_batch(&root, profile, model, count)
+        }
+        ("record-batch", [report]) => session.record_plan_batch(&root, Path::new(report)),
+        ("abandon-batch", [digest]) => session.abandon_plan_batch(digest),
+        ("hold" | "allow", [step]) => {
+            let index = session.index(step)?;
+            if session.jobs[index].phase != Phase::Queued {
+                return Err("approval gates apply to queued steps".into());
+            }
+            if operation == "hold" {
+                session.approval_holds.insert(index);
+                println!("{step}: awaiting owner approval.");
+            } else {
+                session.approval_holds.remove(&index);
+                println!("{step}: owner approval recorded.");
+            }
+            session.save()
+        }
         ("retry", [step]) => {
             let index = session.index(step)?;
+            if session
+                .reservations
+                .iter()
+                .any(|batch| batch.steps.contains(&index))
+            {
+                return Err("resolve this step's own active batch before rearming it".into());
+            }
+            if session.backend == Backend::LocalEdits && session.jobs[index].phase == Phase::Failed
+            {
+                return Err(
+                    "a deterministic edit with unchanged inputs requires a new scoped plan".into(),
+                );
+            }
             session.jobs[index].retry()?;
             session.save()?;
             println!("{step}: queued for explicit dispatch or resume.");
             Ok(())
         }
+        ("workspace", [step]) => session.show_workspace(session.index(step)?),
         ("show", [step]) => {
             let index = session.index(step)?;
             if session.coding.is_some() {
@@ -146,8 +252,75 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn parse_worker_limit(value: &str) -> Result<usize, String> {
+    let count = value
+        .parse::<usize>()
+        .map_err(|_| "invalid active worker limit")?;
+    if !(1..=32).contains(&count) {
+        return Err(
+            "active worker limit must be from 1 to 32; available CPU resources may lower it".into(),
+        );
+    }
+    Ok(count)
+}
+
+fn creation_options(args: &[String]) -> Result<(Backend, Option<WorkerPolicy>, usize), String> {
+    let mut backend = None;
+    let mut policy = None;
+    let mut workers = None;
+    for pair in args.chunks(2) {
+        match pair {
+            [flag, name] if flag == "--backend" && backend.is_none() => {
+                backend = Some(match name.as_str() {
+                    "offline" => Backend::Fake,
+                    "manual" => Backend::Manual,
+                    "chatgpt-plan" => Backend::ChatGptPlan,
+                    "local-edits" => Backend::LocalEdits,
+                    "plan-edits" => Backend::PlanEdits,
+                    _ => return Err("unknown backend; see mrml agent backends".into()),
+                });
+            }
+            [flag, name] if flag == "--policy" && policy.is_none() => {
+                policy = Some(
+                    WorkerPolicy::parse(name).ok_or("expected an mrml or generic worker policy")?,
+                );
+            }
+            [flag, requested] if flag == "--workers" && workers.is_none() => {
+                workers = Some(parse_worker_limit(requested)?);
+            }
+            _ => return Err("expected distinct --backend, --policy and --workers options".into()),
+        }
+    }
+    Ok((
+        backend.unwrap_or(Backend::Fake),
+        policy,
+        workers.unwrap_or(schedule::DEFAULT_WORKERS),
+    ))
+}
+
+#[cfg(test)]
 fn create(root: &Path, base: &Path, id: &str, plan: &str, backend: Backend) -> Result<(), String> {
-    let (steps, edits) = if backend == Backend::LocalEdits {
+    create_session(
+        root,
+        base,
+        id,
+        plan,
+        backend,
+        None,
+        schedule::DEFAULT_WORKERS,
+    )
+}
+
+fn create_session(
+    root: &Path,
+    base: &Path,
+    id: &str,
+    plan: &str,
+    backend: Backend,
+    selected_policy: Option<WorkerPolicy>,
+    requested_workers: usize,
+) -> Result<(), String> {
+    let (steps, edits) = if matches!(backend, Backend::LocalEdits | Backend::PlanEdits) {
         let plan = schedule::parse_edit_plan(plan)?;
         (plan.steps, Some(plan.edits))
     } else {
@@ -157,20 +330,35 @@ fn create(root: &Path, base: &Path, id: &str, plan: &str, backend: Backend) -> R
     if final_path.symlink_metadata().is_ok() {
         return Err("session already exists; use status or resume".into());
     }
-    let path = ephemeral_path(base, "prepare");
-    fs::create_dir(&path).map_err(io_error)?;
+    // Bound the complete journal before accepting the plan, including all allowable attempts.
+    let worst_state = 1024
+        + steps
+            .iter()
+            .map(|step| 136 + (step.id.len() + 64) * 10)
+            .sum::<usize>();
+    if worst_state > MAX_STATE {
+        return Err("plan exceeds the durable queue byte budget".into());
+    }
     let mut sources = std::collections::BTreeMap::new();
-    let mut digests = Vec::new();
+    let mut bytes = 0;
     for step in &steps {
         if !sources.contains_key(&step.source) {
             sources.insert(step.source.clone(), read_source(root, &step.source)?);
         }
-        let source = &sources[&step.source];
-        publish(&path.join(format!("{}.source", step.id)), source)?;
-        if edits.is_some() {
-            digests.push(coding::digest(source));
+        bytes += sources[&step.source].len();
+        if bytes > MAX_SNAPSHOTS {
+            return Err("plan exceeds the 64 MiB checkout snapshot budget".into());
         }
     }
+    let path = ephemeral_path(base, "prepare");
+    fs::create_dir(&path).map_err(io_error)?;
+    let mut digests = Vec::new();
+    for step in &steps {
+        let source = &sources[&step.source];
+        publish(&path.join(format!("{}.source", step.id)), source)?;
+        digests.push(coding::digest(source));
+    }
+    let scope = policy::Scope::create(root, &path, selected_policy, plan, &digests)?;
     let coding = edits
         .map(|edits| coding::Authority::create(&path, plan, edits, digests))
         .transpose()?;
@@ -182,6 +370,11 @@ fn create(root: &Path, base: &Path, id: &str, plan: &str, backend: Backend) -> R
         backend,
         integrated: false,
         coding,
+        reservations: Vec::new(),
+        approval_holds: BTreeSet::new(),
+        requested_workers,
+        timeline: central::Timeline::default(),
+        scope,
     }
     .save()?;
     fs::rename(path, final_path).map_err(io_error)?;
@@ -191,17 +384,18 @@ fn create(root: &Path, base: &Path, id: &str, plan: &str, backend: Backend) -> R
 impl Session {
     fn load(path: PathBuf) -> Result<Self, String> {
         let plan = read_text(&path.join("plan.tsv"), schedule::MAX_PLAN)?;
-        let text = read_text(&path.join("state"), MAX_STATE)?;
-        let mut lines = text.lines();
+        let text = read_state(&path.join("state"))?;
+        let mut lines = text.lines().peekable();
 
         let backend = match lines.next() {
             Some("mrml-agent-state-v1\tfake") => Backend::Fake,
             Some("mrml-agent-state-v1\tmanual") => Backend::Manual,
             Some("mrml-agent-state-v1\tchatgpt-plan") => Backend::ChatGptPlan,
             Some("mrml-agent-state-v1\tlocal-edits") => Backend::LocalEdits,
+            Some("mrml-agent-state-v1\tplan-edits") => Backend::PlanEdits,
             _ => return Err("invalid session state version or backend".into()),
         };
-        let (steps, coding) = if backend == Backend::LocalEdits {
+        let (steps, coding) = if matches!(backend, Backend::LocalEdits | Backend::PlanEdits) {
             let edited = schedule::parse_edit_plan(&plan)?;
             let authority = coding::Authority::load(&path, &plan, edited.edits)?;
             (edited.steps, Some(authority))
@@ -214,6 +408,65 @@ impl Session {
             Some("open") => false,
             _ => return Err("invalid integration state".into()),
         };
+        let requested_workers = match lines
+            .peek()
+            .and_then(|line| line.strip_prefix("@workers\t"))
+        {
+            Some(value) => {
+                let requests = parse_worker_limit(value)?;
+                lines.next();
+                requests
+            }
+            None => schedule::DEFAULT_WORKERS,
+        };
+        let mut reservations = Vec::new();
+        while let Some(rest) = lines.peek().and_then(|line| {
+            line.strip_prefix("@batch\t").or_else(|| {
+                line.strip_prefix("batch\t")
+                    .filter(|legacy| *legacy == "-" || crate::edit_batch::is_digest(legacy))
+            })
+        }) {
+            if backend != Backend::PlanEdits {
+                return Err("unexpected batch reservation".into());
+            }
+            if rest != "-" {
+                let (digest, indices) = rest.split_once('\t').unwrap_or((rest, ""));
+                if !crate::edit_batch::is_digest(digest)
+                    || reservations
+                        .iter()
+                        .any(|entry: &Reservation| entry.digest == digest)
+                {
+                    return Err("invalid or duplicate batch reservation".into());
+                }
+                let steps = if indices.is_empty() {
+                    Vec::new()
+                } else {
+                    indices
+                        .split(',')
+                        .map(|index| {
+                            index
+                                .parse::<usize>()
+                                .map_err(|_| "invalid reserved worker index")
+                        })
+                        .collect::<Result<_, _>>()?
+                };
+                reservations.push(Reservation {
+                    digest: digest.into(),
+                    steps,
+                });
+            }
+            lines.next();
+        }
+        let mut approval_holds = BTreeSet::new();
+        while let Some(index) = lines.peek().and_then(|line| line.strip_prefix("@hold\t")) {
+            let index = index
+                .parse::<usize>()
+                .map_err(|_| "invalid approval hold")?;
+            if index >= steps.len() || !approval_holds.insert(index) {
+                return Err("invalid or duplicate approval hold".into());
+            }
+            lines.next();
+        }
         let mut jobs = Vec::with_capacity(steps.len());
         for step in &steps {
             let line = lines.next().ok_or("missing step state")?;
@@ -239,7 +492,33 @@ impl Session {
                 _ => return Err("invalid step state".into()),
             }
         }
-        if lines.next().is_some()
+        let timeline = central::Timeline::read(lines, &steps, &jobs)?;
+        let scope = policy::Scope::load(&path, &plan, steps.len())?;
+        if backend == Backend::PlanEdits {
+            let waiting: BTreeSet<_> = jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| job.phase == Phase::AwaitingReport)
+                .map(|(index, _)| index)
+                .collect();
+            if let [legacy] = reservations.as_mut_slice()
+                && legacy.steps.is_empty()
+            {
+                legacy.steps.extend(waiting.iter().copied());
+            }
+            let mut covered = BTreeSet::new();
+            if reservations.iter().any(|batch| {
+                batch.steps.is_empty()
+                    || batch.steps.len() > crate::edit_batch::MAX_REQUESTS
+                    || batch.steps.iter().any(|&index| !covered.insert(index))
+            }) || covered != waiting
+            {
+                return Err("inconsistent plan batch reservations".into());
+            }
+        }
+        if approval_holds
+            .iter()
+            .any(|&index| jobs[index].phase != Phase::Queued)
             || (integrated && jobs.iter().any(|job| job.phase != Phase::Done))
             || steps
                 .iter()
@@ -255,15 +534,21 @@ impl Session {
             backend,
             integrated,
             coding,
+            reservations,
+            approval_holds,
+            requested_workers,
+            timeline,
+            scope,
         })
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), String> {
         let backend = match self.backend {
             Backend::Fake => "fake",
             Backend::Manual => "manual",
             Backend::ChatGptPlan => "chatgpt-plan",
             Backend::LocalEdits => "local-edits",
+            Backend::PlanEdits => "plan-edits",
         };
         let gate = if self.integrated {
             "integrated"
@@ -271,13 +556,29 @@ impl Session {
             "open"
         };
         let mut text = format!("mrml-agent-state-v1\t{backend}\n{gate}\n");
+        writeln!(text, "@workers\t{}", self.requested_workers).unwrap();
+        for batch in &self.reservations {
+            let indices: Vec<_> = batch.steps.iter().map(usize::to_string).collect();
+            writeln!(text, "@batch\t{}\t{}", batch.digest, indices.join(",")).unwrap();
+        }
+        for index in &self.approval_holds {
+            writeln!(text, "@hold\t{index}").unwrap();
+        }
         for (step, job) in self.steps.iter().zip(&self.jobs) {
             writeln!(text, "{}\t{}\t{}", step.id, job.phase.as_str(), job.attempt).unwrap();
+        }
+        self.timeline.write(&mut text, &self.steps, &self.jobs)?;
+        if text.len() > MAX_STATE {
+            return Err("durable queue exceeds the journal budget".into());
         }
         publish(&self.path.join("state"), &text)
     }
 
-    fn status(&self) {
+    fn status(&self, page: usize) -> Result<(), String> {
+        let pages = self.steps.len().div_ceil(STATUS_PAGE);
+        if !(1..=pages).contains(&page) {
+            return Err(format!("status page must be from 1 to {pages}"));
+        }
         println!("Backend: {}", self.backend.label());
         println!(
             "Integration: {}",
@@ -287,7 +588,36 @@ impl Session {
                 "pending"
             }
         );
-        for (step, job) in self.steps.iter().zip(&self.jobs) {
+        println!(
+            "{} logical workers, up to {} local workers active",
+            self.steps.len(),
+            self.parallelism()
+        );
+        println!("Workers, page {page} of {pages}");
+        for (index, (step, job)) in self
+            .steps
+            .iter()
+            .zip(&self.jobs)
+            .enumerate()
+            .skip((page - 1) * STATUS_PAGE)
+            .take(STATUS_PAGE)
+        {
+            if job.phase == Phase::AwaitingReport
+                && let Some(batch) = self
+                    .reservations
+                    .iter()
+                    .find(|batch| batch.steps.contains(&index))
+            {
+                println!(
+                    "{}: awaiting owner approval or import (attempt {}, batch {}) [{}]",
+                    step.id, job.attempt, batch.digest, step.source
+                );
+                continue;
+            }
+            if self.approval_holds.contains(&index) {
+                println!("{}: awaiting owner approval [{}]", step.id, step.source);
+                continue;
+            }
             if job.phase == Phase::Queued && !schedule::ready(step, &self.jobs) {
                 let outstanding: Vec<&str> = step
                     .needs
@@ -306,6 +636,21 @@ impl Session {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn parallelism(&self) -> usize {
+        self.requested_workers
+            .min(std::thread::available_parallelism().map_or(1, usize::from))
+    }
+
+    fn ready_jobs(&self, slots: usize) -> Vec<usize> {
+        schedule::runnable_with(
+            &self.steps,
+            &self.jobs,
+            &self.approval_holds,
+            slots.min(self.parallelism()),
+        )
     }
 
     fn index(&self, id: &str) -> Result<usize, String> {
@@ -316,10 +661,12 @@ impl Session {
     }
 
     fn snapshot(&self, index: usize) -> Result<String, String> {
-        read_text(
+        let source = read_text(
             &self.path.join(format!("{}.source", self.steps[index].id)),
             MAX_SOURCE,
-        )
+        )?;
+        self.scope.verify_source(index, &source)?;
+        Ok(source)
     }
 
     fn report_path(&self, index: usize) -> PathBuf {
@@ -344,8 +691,10 @@ impl Session {
         Ok(Review {
             source: step.source.clone(),
             request: step.request.clone(),
-            snapshot: self.snapshot(index)?,
+            snapshot: self.worker_snapshot(index)?,
             dependencies,
+            steering: self.note_for_next(index)?,
+            policy: self.scope.policy,
         })
     }
 
@@ -356,32 +705,59 @@ impl Session {
         }
         self.mark_interrupted()?;
 
-        loop {
-            let batch = schedule::runnable(&self.steps, &self.jobs);
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let tasks = batch
-                .iter()
-                .map(|&index| self.task(index))
-                .collect::<Result<Vec<_>, _>>()?;
-            for &index in &batch {
-                self.jobs[index].start(Phase::Running)?;
-                println!("{}: starting offline review", self.steps[index].id);
-            }
-            self.save()?;
-            let results = run_batch(tasks, worker);
-            for (index, result) in batch.into_iter().zip(results) {
-                self.jobs[index].phase = match result.and_then(|text| normalize_report(&text)) {
-                    Ok(text) => {
-                        publish(&self.report_path(index), &text)?;
-                        Phase::Done
-                    }
-                    Err(_) => Phase::Failed,
-                };
-                self.save()?;
+        while self.review_wave(worker, self.parallelism())? != 0 {}
+        Ok(())
+    }
+
+    fn review_wave(
+        &mut self,
+        worker: fn(Review) -> Result<String, String>,
+        slots: usize,
+    ) -> Result<usize, String> {
+        let batch = self.ready_jobs(slots);
+        let count = batch.len();
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let steering_lock = lock(&self.path.join("steering.lock"), "steering mailbox is busy")?;
+        let mut tasks = Vec::new();
+        let mut active = Vec::new();
+        for index in batch {
+            let task = self.task(index);
+            self.begin_review(
+                index,
+                Phase::Running,
+                task.as_ref().is_ok_and(|task| task.steering.is_some()),
+            )?;
+            match task {
+                Ok(task) => {
+                    println!("{}: starting offline review", self.steps[index].id);
+                    active.push(index);
+                    tasks.push(task);
+                }
+                Err(error) => {
+                    self.record_blocker(index, &error)?;
+                    self.jobs[index].phase = Phase::Failed;
+                }
             }
         }
+        self.save()?;
+        drop(steering_lock);
+        let results = run_batch(tasks, worker);
+        for (index, result) in active.into_iter().zip(results) {
+            self.jobs[index].phase = match result.and_then(|text| normalize_report(&text)) {
+                Ok(text) => {
+                    publish(&self.report_path(index), &text)?;
+                    Phase::Done
+                }
+                Err(error) => {
+                    self.record_blocker(index, &error)?;
+                    Phase::Failed
+                }
+            };
+            self.save()?;
+        }
+        Ok(count)
     }
 
     fn mark_interrupted(&mut self) -> Result<(), String> {
@@ -400,22 +776,20 @@ impl Session {
 
     fn dispatch(&mut self, id: &str) -> Result<(), String> {
         let index = self.index(id)?;
-        if matches!(self.backend, Backend::Fake | Backend::LocalEdits)
-            || !schedule::ready(&self.steps[index], &self.jobs)
-            || self
-                .jobs
-                .iter()
-                .filter(|job| job.phase == Phase::AwaitingReport)
-                .count()
-                == schedule::MAX_WORKERS
+        if matches!(
+            self.backend,
+            Backend::Fake | Backend::LocalEdits | Backend::PlanEdits
+        ) || !schedule::ready(&self.steps[index], &self.jobs)
+            || self.approval_holds.contains(&index)
         {
             return Err(
-                "dispatch requires a handoff backend, completed prerequisites and a free slot"
+                "dispatch requires a handoff backend, owner approval and completed prerequisites"
                     .into(),
             );
         }
+        let _steering = lock(&self.path.join("steering.lock"), "steering mailbox is busy")?;
         let review = self.task(index)?;
-        self.jobs[index].start(Phase::AwaitingReport)?;
+        self.begin_review(index, Phase::AwaitingReport, review.steering.is_some())?;
         let path = self
             .path
             .join(format!("{id}-{}.handoff.txt", self.jobs[index].attempt));
@@ -436,8 +810,10 @@ impl Session {
 
     fn record(&mut self, id: &str, attempt: u8, path: &Path) -> Result<(), String> {
         let index = self.index(id)?;
-        if matches!(self.backend, Backend::Fake | Backend::LocalEdits)
-            || !self.jobs[index].accepts_report(attempt)
+        if matches!(
+            self.backend,
+            Backend::Fake | Backend::LocalEdits | Backend::PlanEdits
+        ) || !self.jobs[index].accepts_report(attempt)
         {
             return Err("report does not match the active attempt".into());
         }
@@ -459,12 +835,13 @@ impl Session {
         }
         for (index, step) in self.steps.iter().enumerate() {
             if read_source(root, &step.source)? != self.snapshot(index)? {
-                self.integrated = false;
-                self.save()?;
-                return Err(format!(
+                let error = format!(
                     "integration blocked: {} differs from its reviewed snapshot",
                     step.source
-                ));
+                );
+                self.integrated = false;
+                self.save()?;
+                return Err(error);
             }
             self.report(index)?;
         }
@@ -503,6 +880,8 @@ struct Review {
     request: String,
     snapshot: String,
     dependencies: Vec<(String, String)>,
+    steering: Option<String>,
+    policy: WorkerPolicy,
 }
 
 impl Review {
@@ -514,6 +893,16 @@ Return at most 300 words of observations or a test proposal. Do not run commands
 use tools, edit files, or include credentials.\n\nOwner request: {}\nSource: {}\n",
             self.request, self.source
         );
+        writeln!(
+            prompt,
+            "\nCoordinator policy ({}): {}",
+            self.policy.id(),
+            self.policy.instructions()
+        )
+        .unwrap();
+        if let Some(note) = &self.steering {
+            writeln!(prompt, "\nOwner steering within the existing scope: {note}").unwrap();
+        }
         for (id, report) in &self.dependencies {
             writeln!(
                 prompt,
@@ -534,7 +923,7 @@ use tools, edit files, or include credentials.\n\nOwner request: {}\nSource: {}\
 }
 
 fn fake_review(review: Review) -> Result<String, String> {
-    Ok(format!(
+    let mut summary = format!(
         "Offline fixture review of {}.\nRequest: {}\nSnapshot: {} bytes, {} lines.\n\
          Check the documented inputs against the examples. Prior reports available: {}.",
         review.source,
@@ -542,7 +931,11 @@ fn fake_review(review: Review) -> Result<String, String> {
         review.snapshot.len(),
         review.snapshot.lines().count(),
         review.dependencies.len()
-    ))
+    );
+    if let Some(note) = review.steering {
+        writeln!(summary, "\nSteering received within the task scope: {note}").unwrap();
+    }
+    Ok(summary)
 }
 
 fn normalize_report(text: &str) -> Result<String, String> {
@@ -573,19 +966,41 @@ fn read_source(root: &Path, relative: &str) -> Result<String, String> {
 }
 
 fn read_text(path: &Path, limit: usize) -> Result<String, String> {
-    if !plain_file(&fs::symlink_metadata(path).map_err(io_error)?) {
-        return Err("expected a regular file without a symbolic link or reparse point".into());
+    read_plain_text(path, limit).map_err(io_error)
+}
+
+fn read_state(path: &Path) -> Result<String, String> {
+    // Some hosted filesystems briefly report a missing name during atomic replacement.
+    for _ in 0..4 {
+        match read_plain_text(path, MAX_STATE) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result.map_err(io_error),
+        }
+    }
+    read_text(path, MAX_STATE)
+}
+
+fn read_plain_text(path: &Path, limit: usize) -> io::Result<String> {
+    if !plain_file(&fs::symlink_metadata(path)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file without a symbolic link or reparse point",
+        ));
     }
     let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(io_error)?
+    File::open(path)?
         .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io_error)?;
+        .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        return Err(format!("input exceeds {limit} bytes"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("input exceeds {limit} bytes"),
+        ));
     }
-    String::from_utf8(bytes).map_err(|_| "input must be UTF-8".into())
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "input must be UTF-8"))
 }
 
 fn plain_file(metadata: &Metadata) -> bool {

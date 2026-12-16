@@ -26,12 +26,18 @@ mrml agent show docs-review summary
 mrml agent integrate docs-review
 ```
 
-The offline fake reports what it received and runs up to four independent steps
-at once. A plan may have 16 steps, each with up to four dependencies and one
-explicit UTF-8 file from the README, `docs/` Markdown, or `packages/` Rust.
-Review files for sensitive content before supplying a plan. Each source snapshot
-is limited to 128 KiB. Each report is limited to 4 KiB. Provide ordinary review
-or test-design requests. Steps sharing a file require a dependency ordering.
+The offline fake reports what it received. Give each logical worker one step
+with up to four explicit dependencies and one UTF-8 file from the README,
+`docs/` Markdown, or `packages/` Rust. Queue admission uses a 1 MiB plan,
+16 MiB journal and 64 MiB source snapshot budget. Each source is limited to
+128 KiB and each review report to 4 KiB. Review files for sensitive content
+before submitting a plan. Steps sharing a file require a dependency ordering.
+
+Set the active local pool at initialization with `--workers N` (1 to 32,
+default 4). The host's available parallelism can lower it. The pool governs
+execution, so a plan can list many more logical workers than run concurrently.
+The plan edit backend stages at most four independent requests per batch and
+sends zero. The owner controls submission and account usage.
 
 ## Queue scoped local edits
 
@@ -59,7 +65,7 @@ dependency list is optional. Use a single path spelling everywhere in the
 plan. An expected literal must occur once in the worker's effective source.
 Both literals are single-line UTF-8 with a 1 KiB limit per side. Use an empty
 replacement to remove the expected text. File size, worker and attempt limits
-match the review queue. Up to four steps on independent paths run concurrently.
+match the review queue. Independent paths use the configured active pool.
 Steps sharing a path run in dependency order, with input order breaking ties.
 Each later step on that file sees the earlier validated proposals.
 
@@ -84,6 +90,45 @@ has no server-side output token cap, and the owner's account and workspace
 settings determine eligible allowance and credits. The local edit backend
 performs zero provider requests. The ChatGPT plan client continues to ask for
 owner confirmation before each review request.
+
+## Prepare and import scoped plan edit batches
+
+The `plan-edits` backend stages typed proposals for the declared edits using
+the same five-field plan format. Prepare up to four ready, independent
+requests with an explicit profile and model slug. The printed SHA-256 binds
+the session, profile, model, fixed destination, request count, attempts,
+source bytes and authorized literal replacements.
+
+```text
+mrml agent run docs-batch target/edits.tsv --backend plan-edits
+mrml agent prepare-batch docs-batch personal example-model 4
+mrml-chatgpt-plan batch-view BATCH_DIRECTORY BATCH_SHA256
+mrml-chatgpt-plan batch-fixture BATCH_DIRECTORY BATCH_SHA256 target/batch-report.tsv
+mrml agent record-batch docs-batch target/batch-report.tsv
+mrml agent status docs-batch
+```
+
+Use the directory and full digest printed by preparation. `batch-view` prints
+the exact JSON request drafts. `batch-fixture` exercises the plan client's
+Responses builder and completion parser entirely offline and writes a receipt
+marked by the command as simulated. These commands need no signed-in account,
+and the model slug in the example is a local fixture label.
+
+The coordinator accepts a complete receipt in manifest order after comparing
+every result with its active attempt, source digest, exact byte range and
+authorized replacement. A failed or incomplete result yields no accepted
+receipt. To resolve a failed batch, use `mrml agent abandon-batch docs-batch
+BATCH_SHA256`. Then explicitly `retry` the intended steps before preparing
+another batch. A receipt from an abandoned or completed batch cannot be
+imported again. A batch awaiting approval or import reserves only its own
+attempts. Other ready steps may be prepared and imported independently while
+that batch is held. Once all dependencies finish, run `preview` and
+`integrate` as for local edits.
+
+Live batch sending is unavailable. MRML can bind the exact draft set but has
+no verified way to read the account's app credit controls, and the OSS
+preview omits a server-side output token cap. The existing owner-confirmed
+single-review command remains available.
 
 ## Bring your own review
 
@@ -165,6 +210,97 @@ A limit response pauses the profile. Use `mrml-chatgpt-plan resume-plan
 --profile personal` only after checking those settings. The older explicit
 project-key Responses route remains separate and can use metered API project
 credits. The coordinator and plan tool implement no billing fallback.
+
+## Central session and terminal console
+
+Use `mrml agent init SESSION PLAN` to prepare a queue without starting it.
+`status` remains available in a plain terminal. `inspect SESSION STEP` shows
+one worker's attempt history, and `inbox SESSION` shows structured completion
+and failure receipts. `status SESSION --page N` displays another page of
+workers. `inbox SESSION --ack` acknowledges the displayed page; receipts
+remain in the local session. `watch SESSION 30` emits new local attempt events
+for 30 seconds. It uses the journal, with zero provider requests.
+
+Use `hold SESSION STEP` on a queued step to wait for owner approval and
+`allow SESSION STEP` to release it. Other ready branches keep working.
+Dependents stay blocked until the held step finishes.
+
+```text
+mrml agent init docs-review target/review.tsv --backend offline
+mrml agent steer docs-review build 1 "Check the target names in the supplied example."
+mrml agent tui docs-review
+mrml agent resume docs-review
+mrml agent inbox docs-review --ack
+```
+
+The optional console uses Enter-delimited keys. Use `j` or `k` to select a
+worker, `s NOTE` to steer, `a` to acknowledge the inbox, `r` to refresh and
+`q` to quit. Redirected output is a plain status and inbox snapshot. The
+console picks up durable worker updates on refresh. It does not start work.
+
+Steering specifies the exact next attempt. The mailbox accepts a short
+owner note, even when a worker holds the session execution lock. A note is
+queued until the next review attempt receives its input. The history records
+delivery to the attempt input. Typed literal-edit scopes have no steering
+channel because a note cannot change an authorized edit or batch.
+
+## Foreground service runner
+
+```text
+mrml agent init local-docs target/edits.tsv --backend local-edits
+mrml agent serve local-docs --attempt-cap 12 --preview
+mrml agent runner-status local-docs
+mrml agent stop local-docs
+```
+
+`serve` is opt-in and foreground. Start it under an operator-managed local
+supervisor for continuous operation while the host is running. One runner
+owns a session, with separate short-lived locks for worker state and
+steering. `--max-seconds` limits when new waves can start. `--attempt-cap`
+counts prior attempts in this session, including across restarts. An
+in-progress bounded local wave finishes before a graceful stop. Idle queues
+wait with bounded backoff. For a plan-edits session, opt in to
+`serve SESSION --stage PROFILE MODEL --attempt-cap CAP` to stage independent
+batches locally. The cap includes prior staged attempts. This mode creates
+reviewable drafts and waits for operator import. It never submits a request.
+
+`--preview` automatically creates a missing isolated preview after all local
+edits validate and reuses the exact verified preview on restart. Existing
+preview contents that differ require operator attention. The runner classifies
+drift, failure and external approval as held, and it leaves interrupted
+attempts for explicit retry. It executes only the existing offline review and
+literal-edit operations. Production builds, live tests and Git actions are
+outside the runner's typed capabilities.
+
+The selected worker policy and source digests are recorded with the session.
+An MRML checkout selects the versioned MRML policy by default. Use
+`--policy generic` for a generic policy or `--policy mrml` to select MRML
+explicitly. The selected instructions are used by the plan batch request
+builder separately from the source payload. A recorded Git revision gates
+runner work and scoped plan batches. For layouts whose Git revision cannot
+be verified locally, the session reports its exact source scope digest.
+
+## Reuse worker folders and preview retirement
+
+Each logical worker gets one directory on first activation under
+`target/mrml-agent/SESSION/workers/STEP/`. Retries reopen it and verify the
+owner marker and checkout snapshot. Use `mrml agent workspace SESSION STEP`
+to locate it. The typed hosted workers use a one-file checkout projection
+instead of a repository clone. Their `build/` and `scratch/` locations are
+per worker. They have no authority to run a general build command. The
+retained source snapshots are bounded at 64 MiB per session, as are their
+worker checkout projections. Receipts and proposals stay in the session
+directory, outside the disposable worker workspace.
+
+Run `mrml agent cleanup-check SESSION STEP` after integration validation.
+The check requires an idle session and runner, completed dependent work,
+an exact workspace marker and snapshot, no extra workspace entries or
+redirected paths, and a result that survives reloading the session. It
+writes a dry-run receipt outside the worker folder. Retirement remains
+held until the coordinator can verify a publication receipt binding the
+authorized repository's main branch, the validated proposal and the
+retained recovery record. This hosted runner performs no workspace
+deletion.
 
 ## Recover and validate
 

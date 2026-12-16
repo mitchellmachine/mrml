@@ -5,6 +5,10 @@ mod agent_cli;
 mod arch_guest;
 #[path = "../../../libraries/agent/src/coordination.rs"]
 mod coordination;
+#[path = "../../../libraries/agent/src/worker_policy.rs"]
+mod coding_policy;
+#[path = "../../../libraries/agent/src/edit_batch.rs"]
+mod edit_batch;
 mod application_isolation_report;
 mod launcher_observation;
 pub use arch_guest::provisioning as arch_provisioning;

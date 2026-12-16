@@ -1,11 +1,16 @@
 //! Bounded, provider-independent scheduling for owner-authored review plans.
 extern crate alloc;
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec,
+    vec::Vec,
+};
 
-pub const MAX_PLAN: usize = 32768;
-pub const MAX_STEPS: usize = 16;
-pub const MAX_WORKERS: usize = 4;
+pub const MAX_PLAN: usize = 1024 * 1024;
+pub const DEFAULT_WORKERS: usize = 4;
+const MAX_DEPENDENCIES: usize = 4;
 pub const MAX_ATTEMPTS: u8 = 3;
 
 pub struct Step {
@@ -105,19 +110,13 @@ fn plain_literal(text: &str) -> bool {
 fn parse(text: &str, version: &str, edit_plan: bool) -> Result<EditPlan, &'static str> {
     let mut lines = text.lines();
     if text.len() > MAX_PLAN || lines.next() != Some(version) {
-        return Err("unexpected plan version or plan exceeds 32768 bytes");
-    }
-    let rows: Vec<_> = lines
-        .filter(|line| !line.is_empty())
-        .take(MAX_STEPS + 1)
-        .collect();
-    if rows.is_empty() || rows.len() > MAX_STEPS {
-        return Err("plan must contain 1 to 16 steps");
+        return Err("unexpected plan version or plan exceeds the 1 MiB admission budget");
     }
     let mut steps: Vec<Step> = Vec::new();
+    let mut indices = BTreeMap::new();
     let mut dependencies = Vec::new();
     let mut edits = Vec::new();
-    for row in rows {
+    for row in lines.filter(|line| !line.is_empty()) {
         let fields: Vec<_> = row.split('\t').take(6).collect();
         let (id, deps, source, request) = match fields.as_slice() {
             &[id, deps, source, request] if !edit_plan => {
@@ -149,7 +148,7 @@ fn parse(text: &str, version: &str, edit_plan: bool) -> Result<EditPlan, &'stati
             _ if edit_plan => return Err("each edit step requires five tab-separated fields"),
             _ => return Err("each step requires four tab-separated fields"),
         };
-        if !valid_id(id) || steps.iter().any(|step| step.id == id) {
+        if !valid_id(id) || indices.insert(id, steps.len()).is_some() {
             return Err("invalid or duplicate step ID");
         }
         if !valid_source(source) {
@@ -163,17 +162,20 @@ fn parse(text: &str, version: &str, edit_plan: bool) -> Result<EditPlan, &'stati
         });
         dependencies.push(deps);
     }
+    if steps.is_empty() {
+        return Err("plan must contain at least one step");
+    }
     for (index, deps) in dependencies.into_iter().enumerate() {
         if deps == "-" {
             continue;
         }
         for dep in deps.split(',') {
-            let Some(other) = steps.iter().position(|step| step.id == dep) else {
+            let Some(&other) = indices.get(dep) else {
                 return Err("unknown dependency");
             };
             if other == index
                 || steps[index].needs.contains(&other)
-                || steps[index].needs.len() == MAX_WORKERS
+                || steps[index].needs.len() == MAX_DEPENDENCIES
             {
                 return Err("a step accepts up to four distinct other steps as dependencies");
             }
@@ -181,54 +183,16 @@ fn parse(text: &str, version: &str, edit_plan: bool) -> Result<EditPlan, &'stati
         }
     }
 
-    let mut ancestors = vec![0u32; steps.len()];
-    for _ in 0..steps.len() {
-        for (index, step) in steps.iter().enumerate() {
-            for &parent in &step.needs {
-                ancestors[index] |= (1 << parent) | ancestors[parent];
-            }
-        }
-    }
-    for (index, step) in steps.iter().enumerate() {
-        if ancestors[index] & (1 << index) != 0 {
-            return Err("dependency cycle");
-        }
-        if !edit_plan {
-            for previous in 0..index {
-                if step.source.eq_ignore_ascii_case(&steps[previous].source)
-                    && ancestors[index] & (1 << previous) == 0
-                    && ancestors[previous] & (1 << index) == 0
-                {
-                    return Err("steps sharing a source must be ordered by dependencies");
-                }
-            }
-        }
-    }
-    if edit_plan {
-        serialize_paths(&mut steps, &mut edits)?;
-    }
-    Ok(EditPlan { steps, edits })
-}
-
-fn serialize_paths(steps: &mut [Step], edits: &mut [LiteralEdit]) -> Result<(), &'static str> {
-    let mut visited = 0u32;
-    let mut order: Vec<usize> = Vec::with_capacity(steps.len());
-    while order.len() < steps.len() {
-        let index = steps
-            .iter()
-            .enumerate()
-            .position(|(index, step)| {
-                visited & (1 << index) == 0
-                    && step.needs.iter().all(|&need| visited & (1 << need) != 0)
-            })
-            .ok_or("dependency cycle")?;
+    let order = ordered_steps(&steps)?;
+    let mut paths = BTreeMap::new();
+    let mut visited = vec![0usize; steps.len()];
+    let mut remaining_edges = MAX_PLAN * 8;
+    for (sequence, index) in order.into_iter().enumerate() {
         let source = &steps[index].source;
-        if let Some(previous) = order
-            .iter()
-            .rev()
-            .copied()
-            .find(|&previous| source.eq_ignore_ascii_case(&steps[previous].source))
-        {
+        let Some(previous) = paths.insert(source.to_ascii_lowercase(), index) else {
+            continue;
+        };
+        if edit_plan {
             if *source != steps[previous].source {
                 return Err("use one exact spelling for each edit path");
             }
@@ -236,11 +200,71 @@ fn serialize_paths(steps: &mut [Step], edits: &mut [LiteralEdit]) -> Result<(), 
             if !steps[index].needs.contains(&previous) {
                 steps[index].needs.push(previous);
             }
+        } else if !depends_on(
+            &steps,
+            index,
+            previous,
+            sequence + 1,
+            &mut visited,
+            &mut remaining_edges,
+        )? {
+            return Err("steps sharing a source must be ordered by dependencies");
         }
-        visited |= 1 << index;
-        order.push(index);
     }
-    Ok(())
+    Ok(EditPlan { steps, edits })
+}
+
+fn ordered_steps(steps: &[Step]) -> Result<Vec<usize>, &'static str> {
+    let mut outstanding: Vec<_> = steps.iter().map(|step| step.needs.len()).collect();
+    let mut dependents = vec![Vec::new(); steps.len()];
+    let mut ready = BTreeSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        if step.needs.is_empty() {
+            ready.insert(index);
+        }
+        for &parent in &step.needs {
+            dependents[parent].push(index);
+        }
+    }
+    let mut order = Vec::with_capacity(steps.len());
+    while let Some(index) = ready.pop_first() {
+        order.push(index);
+        for &dependent in &dependents[index] {
+            outstanding[dependent] -= 1;
+            if outstanding[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    if order.len() != steps.len() {
+        return Err("dependency cycle");
+    }
+    Ok(order)
+}
+
+fn depends_on(
+    steps: &[Step],
+    index: usize,
+    required: usize,
+    generation: usize,
+    visited: &mut [usize],
+    budget: &mut usize,
+) -> Result<bool, &'static str> {
+    let mut queue = vec![index];
+    while let Some(next) = queue.pop() {
+        if next == required {
+            return Ok(true);
+        }
+        if visited[next] == generation {
+            continue;
+        }
+        visited[next] = generation;
+        *budget = budget
+            .checked_sub(steps[next].needs.len())
+            .ok_or("dependency validation exceeds the work budget")?;
+        queue.extend(&steps[next].needs);
+    }
+    Ok(false)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -330,14 +354,26 @@ pub fn ready(step: &Step, jobs: &[Job]) -> bool {
         .all(|&index| jobs.get(index).is_some_and(|job| job.phase == Phase::Done))
 }
 
-pub fn runnable(steps: &[Step], jobs: &[Job]) -> Vec<usize> {
+pub fn runnable_with(
+    steps: &[Step],
+    jobs: &[Job],
+    held: &BTreeSet<usize>,
+    limit: usize,
+) -> Vec<usize> {
     jobs.iter()
         .zip(steps)
         .enumerate()
-        .filter(|(_, (job, step))| job.phase == Phase::Queued && ready(step, jobs))
+        .filter(|(index, (job, step))| {
+            job.phase == Phase::Queued && !held.contains(index) && ready(step, jobs)
+        })
         .map(|(index, _)| index)
-        .take(MAX_WORKERS)
+        .take(limit)
         .collect()
+}
+
+#[cfg(test)]
+fn runnable(steps: &[Step], jobs: &[Job]) -> Vec<usize> {
+    runnable_with(steps, jobs, &BTreeSet::new(), DEFAULT_WORKERS)
 }
 
 #[cfg(test)]

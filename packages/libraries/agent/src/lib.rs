@@ -1,6 +1,9 @@
 #![no_std]
 
 pub mod coordination;
+pub mod edit_batch;
+#[path = "worker_policy.rs"]
+pub mod coding_policy;
 pub mod modes;
 
 #[cfg(feature = "runtime")]

@@ -1,9 +1,13 @@
-//! Hosted, offline coding workers and isolated edit previews.
+//! Hosted coding workers and isolated edit previews.
+#[path = "plan_edit_batches.rs"]
+mod plan_batches;
 use super::{
     MAX_SOURCE, Session, ephemeral_path, io_error, lock, publish, read_source, read_text,
     run_batch, sync_directory,
 };
 use crate::coordination::{self as schedule, LiteralEdit, Phase};
+pub(super) use crate::edit_batch::Proposal;
+use crate::edit_batch::{MAX_PROPOSAL, is_digest};
 use crate::sha256::Sha256;
 use std::fmt::Write as _;
 use std::fs;
@@ -11,17 +15,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const MAX_CONTEXT: usize = 192;
-const MAX_PROPOSAL: usize = schedule::MAX_LITERAL * 2 + 512;
 
 pub(super) fn digest(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-fn is_digest(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|byte| b"0123456789abcdef".contains(&byte))
 }
 
 pub(super) struct Authority {
@@ -49,7 +48,7 @@ impl Authority {
     }
 
     pub(super) fn load(path: &Path, plan: &str, edits: Vec<LiteralEdit>) -> Result<Self, String> {
-        let scope = read_text(&path.join("edit-scope"), 128 + schedule::MAX_STEPS * 65)?;
+        let scope = read_text(&path.join("edit-scope"), 128 + edits.len() * 65)?;
         let mut lines = scope.lines();
         let header = format!("mrml-agent-edit-scope-v1\t{}", digest(plan));
         if lines.next() != Some(header.as_str()) {
@@ -114,65 +113,6 @@ pub(super) struct Prepared {
     task: Task,
     context: Context,
     resumed: bool,
-}
-
-pub(super) struct Proposal {
-    id: String,
-    path: String,
-    attempt: u8,
-    baseline: String,
-    offset: usize,
-    expected: String,
-    replacement: String,
-}
-
-impl Proposal {
-    fn encode(&self) -> String {
-        format!(
-            "mrml-agent-edit-result-v1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            self.id,
-            self.path,
-            self.attempt,
-            self.baseline,
-            self.offset,
-            self.expected,
-            self.replacement,
-        )
-    }
-
-    fn parse(text: &str) -> Result<Self, String> {
-        let fields: Vec<_> = text
-            .strip_suffix('\n')
-            .unwrap_or(text)
-            .split('\t')
-            .take(9)
-            .collect();
-        let &[
-            "mrml-agent-edit-result-v1",
-            id,
-            path,
-            attempt,
-            baseline,
-            offset,
-            expected,
-            replacement,
-        ] = fields.as_slice()
-        else {
-            return Err("invalid typed edit proposal".into());
-        };
-        if !is_digest(baseline) {
-            return Err("invalid proposal baseline digest".into());
-        }
-        Ok(Self {
-            id: id.into(),
-            path: path.into(),
-            attempt: attempt.parse().map_err(|_| "invalid proposal attempt")?,
-            baseline: baseline.into(),
-            offset: offset.parse().map_err(|_| "invalid proposal byte offset")?,
-            expected: expected.into(),
-            replacement: replacement.into(),
-        })
-    }
 }
 
 fn unique_offset(text: &str, expected: &str) -> Result<usize, String> {
@@ -248,6 +188,7 @@ impl Session {
             &self.attempt_path(index, job.attempt, "edit"),
             MAX_PROPOSAL,
         )?)
+        .map_err(str::to_owned)
     }
 
     fn apply_proposal(
@@ -280,8 +221,11 @@ impl Session {
     }
 
     fn baseline(&self, index: usize) -> Result<String, String> {
+        self.effective_baseline(index, self.original(index)?)
+    }
+
+    fn effective_baseline(&self, index: usize, mut source: String) -> Result<String, String> {
         let authority = self.authority()?;
-        let mut source = self.original(index)?;
         let mut previous = authority.edits[index].previous;
         let mut chain = Vec::new();
         while let Some(parent) = previous {
@@ -308,15 +252,28 @@ impl Session {
     }
 
     fn edit_task(&self, index: usize) -> Result<Task, String> {
+        self.task_for_attempt(index, self.jobs[index].attempt)
+    }
+
+    pub(super) fn restore_edit_result(&self, index: usize) -> Result<String, String> {
+        let proposal = self.saved_proposal(index)?;
+        self.apply_proposal(index, &proposal, self.baseline(index)?)?;
+        Ok(proposal.encode())
+    }
+
+    fn task_for_attempt(&self, index: usize, attempt: u8) -> Result<Task, String> {
+        let initial = self.worker_snapshot(index)?;
+        if digest(&initial) != self.authority()?.source_digests[index] {
+            return Err("worker checkout differs from the recorded edit scope".into());
+        }
         let step = &self.steps[index];
-        let attempt = self.jobs[index].attempt;
         let context = self.previous_context(index, attempt)?;
         let edit = &self.authority()?.edits[index];
         Ok(Task {
             id: step.id.clone(),
             path: step.source.clone(),
             attempt,
-            baseline: self.baseline(index)?,
+            baseline: self.effective_baseline(index, initial)?,
             expected: edit.expected.clone(),
             replacement: edit.replacement.clone(),
             context,
@@ -328,57 +285,67 @@ impl Session {
         worker: impl Fn(&Prepared) -> Result<Proposal, String> + Sync,
     ) -> Result<(), String> {
         self.mark_interrupted()?;
-        loop {
-            let batch = schedule::runnable(&self.steps, &self.jobs);
-            if batch.is_empty() {
-                return Ok(());
-            }
-            for &index in &batch {
-                self.jobs[index].start(Phase::Running)?;
-            }
-            self.save()?;
-            let tasks = batch.iter().map(|&index| self.edit_task(index)).collect();
-            let prepared = run_batch(tasks, |task| prepare(task?));
-            let mut work = Vec::new();
-            let mut indices = Vec::new();
-            for (index, result) in batch.into_iter().zip(prepared) {
-                let prepared = match result {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        self.fail_edit(index, &error)?;
-                        continue;
-                    }
-                };
-                let checkpoint = self.attempt_path(index, prepared.task.attempt, "context");
-                publish(&checkpoint, &prepared.context.encode())?;
-                if prepared.resumed {
-                    println!("{}: restored the recorded worker context", prepared.task.id);
+        while self.edit_wave(&worker, self.parallelism())? != 0 {}
+        Ok(())
+    }
+
+    pub(super) fn edit_wave(
+        &mut self,
+        worker: impl Fn(&Prepared) -> Result<Proposal, String> + Sync,
+        slots: usize,
+    ) -> Result<usize, String> {
+        let batch = self.ready_jobs(slots);
+        let count = batch.len();
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        for &index in &batch {
+            self.jobs[index].start(Phase::Running)?;
+        }
+        self.save()?;
+        let tasks = batch.iter().map(|&index| self.edit_task(index)).collect();
+        let prepared = run_batch(tasks, |task| prepare(task?));
+        let mut work = Vec::new();
+        let mut indices = Vec::new();
+        for (index, result) in batch.into_iter().zip(prepared) {
+            let prepared = match result {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.fail_edit(index, &error)?;
+                    continue;
                 }
-                indices.push(index);
-                work.push(prepared);
+            };
+            let checkpoint = self.attempt_path(index, prepared.task.attempt, "context");
+            publish(&checkpoint, &prepared.context.encode())?;
+            if prepared.resumed {
+                println!("{}: restored the recorded worker context", prepared.task.id);
             }
-            let results = run_batch(work, |prepared| {
-                let proposal = worker(&prepared)?;
-                Ok((proposal, prepared.task.baseline))
-            });
-            for (index, result) in indices.into_iter().zip(results) {
-                match result.and_then(|(proposal, baseline)| {
-                    self.apply_proposal(index, &proposal, baseline)?;
-                    Ok(proposal)
-                }) {
-                    Ok(proposal) => {
-                        let path = self.attempt_path(index, proposal.attempt, "edit");
-                        publish(&path, &proposal.encode())?;
-                        self.jobs[index].phase = Phase::Done;
-                        self.save()?;
-                    }
-                    Err(error) => self.fail_edit(index, &error)?,
+            indices.push(index);
+            work.push(prepared);
+        }
+        let results = run_batch(work, |prepared| {
+            let proposal = worker(&prepared)?;
+            Ok((proposal, prepared.task.baseline))
+        });
+        for (index, result) in indices.into_iter().zip(results) {
+            match result.and_then(|(proposal, baseline)| {
+                self.apply_proposal(index, &proposal, baseline)?;
+                Ok(proposal)
+            }) {
+                Ok(proposal) => {
+                    let path = self.attempt_path(index, proposal.attempt, "edit");
+                    publish(&path, &proposal.encode())?;
+                    self.jobs[index].phase = Phase::Done;
+                    self.save()?;
                 }
+                Err(error) => self.fail_edit(index, &error)?,
             }
         }
+        Ok(count)
     }
 
     fn fail_edit(&mut self, index: usize, error: &str) -> Result<(), String> {
+        self.record_blocker(index, error)?;
         self.jobs[index].phase = Phase::Failed;
         self.save()?;
         // Worker failures are data. Do not render uncontrolled diagnostic text.
@@ -464,29 +431,7 @@ impl Session {
             "another integration validation is active",
         )?;
         let files = self.edit_gate(root)?;
-        let draft = ephemeral_path(&self.path, "prepare-preview");
-        let output = ephemeral_path(&self.path, "preview");
-        fs::create_dir(&draft).map_err(io_error)?;
-        let mut receipt = String::from("mrml-agent-edit-preview-v1\n");
-        for file in files {
-            writeln!(
-                receipt,
-                "{}\t{}\t{}",
-                file.path,
-                digest(&file.original),
-                digest(&file.revised),
-            )
-            .unwrap();
-            for (directory, content) in [("baseline", file.original), ("proposed", file.revised)] {
-                let path = draft.join(directory).join(&file.path);
-                fs::create_dir_all(path.parent().ok_or("missing preview directory")?)
-                    .map_err(io_error)?;
-                publish(&path, &content)?;
-            }
-        }
-        publish(&draft.join("review.tsv"), &receipt)?;
-        fs::rename(draft, &output).map_err(io_error)?;
-        sync_directory(&self.path)?;
+        let (output, digest) = self.publish_preview(&files, false)?;
         let location = output
             .strip_prefix(root)
             .map_err(|_| "preview is outside the workspace")?;
@@ -494,9 +439,87 @@ impl Session {
             "Preview directory (checkout-relative): {}",
             location.display()
         );
-        println!("Batch SHA-256: {}", digest(&receipt));
+        println!("Batch SHA-256: {digest}");
         println!("Compare the copies under baseline/ and proposed/.");
         Ok(())
+    }
+
+    pub(super) fn repair_preview(&mut self, root: &Path, base: &Path) -> Result<(), String> {
+        let _gate = lock(
+            &base.join("integration.lock"),
+            "another integration validation is active",
+        )?;
+        let files = self.edit_gate(root)?;
+        let (output, digest) = self.publish_preview(&files, true)?;
+        println!(
+            "Isolated runner preview {} verified ({digest}).",
+            output.display()
+        );
+        Ok(())
+    }
+
+    fn publish_preview(
+        &self,
+        files: &[Candidate],
+        stable: bool,
+    ) -> Result<(PathBuf, String), String> {
+        let mut receipt = String::from("mrml-agent-edit-preview-v1\n");
+        for file in files {
+            writeln!(
+                receipt,
+                "{}\t{}\t{}",
+                file.path,
+                digest(&file.original),
+                digest(&file.revised)
+            )
+            .unwrap();
+        }
+        let hash = digest(&receipt);
+        let output = if stable {
+            self.path.join(format!("runner-preview-{hash}"))
+        } else {
+            ephemeral_path(&self.path, "preview")
+        };
+        match fs::symlink_metadata(&output) {
+            Ok(_) if stable => {
+                super::ensure_directory(&output, false)?;
+                if read_text(&output.join("review.tsv"), super::MAX_STATE)? != receipt {
+                    return Err(
+                        "existing runner preview receipt differs; inspect it before retry".into(),
+                    );
+                }
+                for file in files {
+                    for (directory, contents) in
+                        [("baseline", &file.original), ("proposed", &file.revised)]
+                    {
+                        let root = output.join(directory);
+                        super::ensure_directory(&root, false)?;
+                        if read_source(&root, &file.path)? != *contents {
+                            return Err("existing runner preview contents differ; inspect them before retry".into());
+                        }
+                    }
+                }
+                return Ok((output, hash));
+            }
+            Ok(_) => return Err("preview directory already exists".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(error)),
+        }
+        let draft = ephemeral_path(&self.path, "prepare-preview");
+        fs::create_dir(&draft).map_err(io_error)?;
+        for file in files {
+            for (directory, content) in [("baseline", &file.original), ("proposed", &file.revised)]
+            {
+                let path = draft.join(directory).join(&file.path);
+                fs::create_dir_all(path.parent().ok_or("missing preview directory")?)
+                    .map_err(io_error)?;
+                publish(&path, content)?;
+            }
+        }
+        publish(&draft.join("review.tsv"), &receipt)?;
+        fs::rename(draft, &output).map_err(io_error)?;
+        sync_directory(&self.path)?;
+        Ok((output, hash))
     }
 }
 

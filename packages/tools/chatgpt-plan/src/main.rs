@@ -2,6 +2,11 @@
 mod account;
 mod account_vault;
 mod browser;
+#[path = "../../../libraries/agent/src/worker_policy.rs"]
+mod coding_policy;
+#[path = "../../../libraries/agent/src/edit_batch.rs"]
+mod edit_batch;
+mod edit_batch_fixture;
 #[cfg(test)]
 mod identity_test;
 mod oauth;
@@ -135,7 +140,9 @@ fn new_host_id() -> Result<String> {
 }
 
 const USAGE: &str = "mrml-chatgpt-plan login|enable-plan|status|logout|models|resume-plan [--profile LABEL]\n\
-mrml-chatgpt-plan review HANDOFF REPORT --model SLUG [--profile LABEL]";
+mrml-chatgpt-plan review HANDOFF REPORT --model SLUG [--profile LABEL]\n\
+mrml-chatgpt-plan batch-view DIRECTORY DIGEST\n\
+mrml-chatgpt-plan batch-fixture DIRECTORY DIGEST REPORT";
 
 fn command(args: &[String]) -> Result<()> {
     match args {
@@ -146,6 +153,8 @@ fn command(args: &[String]) -> Result<()> {
         }
         [verb, rest @ ..] if verb == "models" => return review::models(rest),
         [verb, rest @ ..] if verb == "review" => return review::command(rest),
+        [verb, rest @ ..] if verb == "batch-view" => return edit_batch_fixture::view(rest),
+        [verb, rest @ ..] if verb == "batch-fixture" => return edit_batch_fixture::fixture(rest),
         [verb, rest @ ..] if verb == "resume-plan" => return review::resume_plan(rest),
         _ => return Err(Error::AccountUsage),
     }
@@ -156,7 +165,9 @@ fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if let Err(error) = command(&args) {
         eprintln!("ChatGPT plan operation stopped ({error:?}).");
-        if error == Error::PlanLimitReached {
+        if matches!(args.first().map(String::as_str), Some("batch-fixture")) {
+            eprintln!("Offline fixture did not produce a complete receipt.");
+        } else if error == Error::PlanLimitReached {
             eprintln!(
                 "This profile is paused. Check https://chatgpt.com/settings/usage, then use resume-plan when eligible."
             );

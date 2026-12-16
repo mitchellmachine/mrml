@@ -105,9 +105,13 @@ pub(super) fn resume_plan(args: &[String]) -> Result<()> {
     Ok(())
 }
 fn request_body(model: &str, handoff: &str) -> String {
+    response_request(model, INSTRUCTIONS, handoff)
+}
+
+pub(super) fn response_request(model: &str, instructions: &str, handoff: &str) -> String {
     stringify(&json!({
         "model":model,
-        "instructions":INSTRUCTIONS,
+        "instructions":instructions,
         "input":[{"role":"user","content":handoff}],
         "store":false,
         "stream":true
@@ -158,7 +162,7 @@ fn unsafe_terminal_char(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn finish(sse: &str) -> Result<String> {
+pub(super) fn finish(sse: &str) -> Result<String> {
     let mut data = String::new();
     let mut report = None;
     for line in sse.lines() {
@@ -226,7 +230,11 @@ fn with_deadline<T: Send + 'static>(
         .map_err(|_| Error::NetworkTimeout)?
 }
 
-fn read_handoff(path: &Path) -> Result<String> {
+pub(super) fn read_handoff(path: &Path) -> Result<String> {
+    read_plain_text(path, MAX_HANDOFF)
+}
+
+pub(super) fn read_plain_text(path: &Path, limit: usize) -> Result<String> {
     let info = fs::symlink_metadata(path).map_err(|_| Error::ReviewInput)?;
     if !info.is_file() {
         return Err(Error::ReviewInput);
@@ -240,9 +248,9 @@ fn read_handoff(path: &Path) -> Result<String> {
     }
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(MAX_HANDOFF as u64 + 1).read_to_end(&mut bytes))
+        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
         .map_err(|_| Error::ReviewInput)?;
-    if bytes.len() > MAX_HANDOFF {
+    if bytes.len() > limit {
         return Err(Error::Size);
     }
     let text = String::from_utf8(bytes).map_err(|_| Error::ReviewInput)?;
