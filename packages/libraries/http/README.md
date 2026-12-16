@@ -270,6 +270,13 @@ their prior resolver and behavior. The returned `DirectResponse` wraps
 the existing HTTP/1.1 streaming response or the bounded HTTP/2 or HTTP/3
 response.
 
+Keep the DNS hostname in the HTTPS URL when this opt-in client selects an
+IPv6 peer. The [socket-free hosted fixture](src/happy_eyeballs.rs#L3526)
+selects an IPv6 peer on port `9444` for `https://origin.example:8443/` and
+captures the HTTP authority as `origin.example:8443`, preserving the explicit
+origin port. [URL parsing](src/lib.rs#L144) rejects a bracketed IPv6 literal
+as the origin before route selection.
+
 The opt-in client requires lowercase caller header names and rejects ASCII
 space or tab at either end of a field value before it starts discovery.
 This also applies to the configured User-Agent. Empty values and interior
