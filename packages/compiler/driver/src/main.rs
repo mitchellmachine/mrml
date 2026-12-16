@@ -4114,6 +4114,107 @@ mod tests {
         );
     }
 
+    fn assert_source_inspection_span(
+        request: &SourceInspection<'_>,
+        source: &str,
+        token: &str,
+        (line, column): (usize, usize),
+        bytes: core::ops::Range<usize>,
+        message: &str,
+    ) {
+        let result = parse_inspected_source::<4, 1>(request, source);
+        let error = *result.as_ref().unwrap_err();
+        assert_eq!(error.span.map(|span| span.start..span.end), Some(bytes.clone()));
+        assert_eq!(source.get(bytes.clone()), Some(token));
+        assert_eq!(error.message(), message);
+
+        let expected_span = mrml_json::object([
+            ("byte_start", bytes.start.into()),
+            ("byte_end", bytes.end.into()),
+            ("line", line.into()),
+            ("column", column.into()),
+        ]);
+        let expected_record = mrml_json::object([
+            (
+                "diagnostic",
+                mrml_json::object([("message", message.into()), ("span", expected_span)]),
+            ),
+            ("path", request.input.into()),
+            ("status", "error".into()),
+        ]);
+        assert_eq!(source_inspection_json(request.input, source, &result), expected_record);
+
+        let rendered = format_compile_error(request.input, source, error);
+        assert_eq!(
+            rendered.as_str(),
+            std::format!(
+                "{}:{line}:{column}: {message} at bytes {}..{}",
+                request.input,
+                bytes.start,
+                bytes.end,
+            ),
+        );
+    }
+
+    #[test]
+    fn source_inspection_checks_struct_field_spans_across_line_endings() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (endings, missing_colon_start, duplicate_start) in [
+            (["\n"; 7], 78, 101),
+            (["\r\n"; 7], 81, 105),
+            (["\r\n", "\n", "\r\n", "\n", "\r\n", "\n", "\r\n"], 80, 103),
+        ] {
+            let module = |first_field: &str, second_field: &str| {
+                let mut source = std::string::String::new();
+                for (line, ending) in [
+                    "struct Marker;",
+                    "struct Pair(u8, bool);",
+                    "struct Sample {",
+                    first_field,
+                    second_field,
+                    "}",
+                    "fn ready() {}",
+                ]
+                .into_iter()
+                .zip(endings)
+                {
+                    source.push_str(line);
+                    source.push_str(ending);
+                }
+                source
+            };
+
+            let valid = module("\t/* caf\u{e9} \u{1f980} */ value: u8,", "\tready: bool,");
+            let inspected = parse_inspected_source::<4, 1>(&request, &valid);
+            assert_eq!(inspected, Ok(4));
+
+            let missing_colon = module("\t/* caf\u{e9} \u{1f980} */ value u8,", "\tready: bool,");
+            assert_source_inspection_span(
+                &request,
+                &missing_colon,
+                "u8",
+                (4, 21),
+                missing_colon_start..missing_colon_start + 2,
+                "expected `:` after the struct field name",
+            );
+
+            let duplicate =
+                module("\t/* caf\u{e9} \u{1f980} */ value: u8,", "\t/* caf\u{e9} \u{1f980} */ r#value: u16,");
+            assert_source_inspection_span(
+                &request,
+                &duplicate,
+                "r#value",
+                (5, 15),
+                duplicate_start..duplicate_start + 7,
+                "struct field name already declared",
+            );
+        }
+    }
+
     #[test]
     fn source_inspection_counts_unicode_scalars_before_parse_error() {
         let request = SourceInspection {

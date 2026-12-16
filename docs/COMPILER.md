@@ -264,6 +264,11 @@ A diagnostic anchored at EOF includes terminal whitespace in its location.
 A missing struct body can instead point immediately after the struct name,
 before any trailing whitespace.
 
+For a named struct field written as `value u8`, the missing-colon
+diagnostic highlights `u8`. A duplicate field diagnostic highlights the
+second spelling, including the `r#` prefix if present. These spans use
+the original bytes even in a source file that mixes LF and CRLF.
+
 ### Check direct scalar returns
 
 Source inspection checks an active, safe, non-const, non-generic Rust
