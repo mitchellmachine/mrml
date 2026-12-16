@@ -152,6 +152,20 @@ mod publisher_lifetime {
         }
     }
 
+    enum Observation {
+        NoTerminals { revision: u32 },
+        Terminals(Reading),
+    }
+
+    impl Observation {
+        fn expect_terminals(self) -> Reading {
+            match self {
+                Self::Terminals(reading) => reading,
+                Self::NoTerminals { .. } => panic!("expected a terminal observation"),
+            }
+        }
+    }
+
     enum Owner {
         Withdrawn,
         Subscribed {
@@ -200,7 +214,7 @@ mod publisher_lifetime {
             }
         }
 
-        fn receive(&mut self, delivery: &Delivery) -> Option<Reading> {
+        fn receive(&mut self, delivery: &Delivery) -> Option<Observation> {
             let Self::Subscribed {
                 active,
                 revisions,
@@ -212,7 +226,14 @@ mod publisher_lifetime {
             if !Rc::ptr_eq(active, &delivery.source) {
                 return None;
             }
-            reader.read_view(revisions.newest(&delivery.frame)?)
+            let view = revisions.newest(&delivery.frame)?;
+            if view.histories.is_empty() {
+                reader.events = Reader::default();
+                return Some(Observation::NoTerminals {
+                    revision: view.revision,
+                });
+            }
+            reader.read_view(view).map(Observation::Terminals)
         }
     }
 
@@ -239,7 +260,7 @@ mod publisher_lifetime {
         let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
         let focus = [Announcement::Focus(Control::Terminal, false)];
         let (mut owner, mut old) = Owner::attach(terminals(&status, &help));
-        let first = owner.receive(&old.capture()).unwrap();
+        let first = owner.receive(&old.capture()).unwrap().expect_terminals();
         assert_eq!(first.announcements, focus);
         assert_eq!(first.focused.1, "Shell ready");
         assert_eq!(first.reviewed.1, "Commands: status, help, echo");
@@ -251,7 +272,7 @@ mod publisher_lifetime {
         assert_eq!(View::decode(&fresh.frame).unwrap().revision, 1);
         assert_eq!(View::decode(&delayed.frame).unwrap().revision, 2);
         assert!(owner.receive(&delayed).is_none());
-        let presented = owner.receive(&fresh).unwrap();
+        let presented = owner.receive(&fresh).unwrap().expect_terminals();
         assert_eq!(presented.focused.0, first.focused.0);
         assert_eq!(presented.reviewed.0, first.reviewed.0);
         assert_ne!(presented.focused.0, presented.reviewed.0);
@@ -269,7 +290,7 @@ mod publisher_lifetime {
         let updated = new.capture();
         assert_eq!(updated.frame[..4], fresh.frame[..4]);
         assert_eq!(updated.frame[8..], fresh.frame[8..]);
-        let refresh = owner.receive(&updated).unwrap();
+        let refresh = owner.receive(&updated).unwrap().expect_terminals();
         assert_eq!(refresh.focused, presented.focused);
         assert_eq!(refresh.reviewed, presented.reviewed);
         assert!(refresh.announcements.is_empty());
@@ -281,7 +302,7 @@ mod publisher_lifetime {
         let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
         let (mut owner, mut old) = Owner::attach(terminals(&status, &[]));
         let published = old.capture();
-        let initial = owner.receive(&published).unwrap();
+        let initial = owner.receive(&published).unwrap().expect_terminals();
         assert_eq!(initial.focused.1, "Shell ready");
         assert_eq!(owner.current_view().unwrap().revision, 1);
 
@@ -304,7 +325,7 @@ mod publisher_lifetime {
         assert!(!Rc::ptr_eq(&pending.source, &fresh.identity));
         assert!(owner.current_view().is_none());
         let first = fresh.capture();
-        let reading = owner.receive(&first).unwrap();
+        let reading = owner.receive(&first).unwrap().expect_terminals();
         assert_eq!(owner.current_view().unwrap().revision, 1);
         assert_eq!(
             reading.focused,
@@ -317,5 +338,29 @@ mod publisher_lifetime {
             [Announcement::Focus(Control::Terminal, false)]
         );
         assert!(owner.receive(&first).is_none());
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted observation with no visible terminals"]
+    fn live_empty_terminal_view_is_distinct_from_withdrawal() {
+        let (mut owner, source) = Owner::attach(terminals(&[], &[]));
+        let desktop = Desktop::new(960, 520).unwrap();
+        let empty = View::from_v1(desktop.public_snapshot(None), 1);
+        let delivery = Delivery {
+            source: source.identity.clone(),
+            frame: empty.encode().unwrap(),
+        };
+
+        assert!(matches!(
+            owner.receive(&delivery),
+            Some(Observation::NoTerminals { revision: 1 })
+        ));
+        assert_eq!(owner.current_view(), Some(&empty));
+        assert!(owner.receive(&delivery).is_none());
+        assert_eq!(owner.current_view(), Some(&empty));
+
+        owner.withdraw();
+        assert!(owner.receive(&delivery).is_none());
+        assert!(owner.current_view().is_none());
     }
 }
