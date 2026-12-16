@@ -425,9 +425,12 @@ fn render_account_rollover_plan(
     match output {
         OutputMode::Human => plan.to_string(),
         OutputMode::Structured => format!(
-            "cert-account-rollover-plan|version=1|operation=account-rollover|scope=account-only|certificate_renewal=out-of-scope|request_generation={}|policy_generation={}",
+            "cert-account-rollover-plan|version=1|operation={}|scope={}|certificate_renewal={}|request_generation={}|policy_generation={}",
+            mrml_certificate::AccountRolloverPlan::OPERATION,
+            mrml_certificate::AccountRolloverPlan::SCOPE,
+            mrml_certificate::AccountRolloverPlan::CERTIFICATE_RENEWAL,
             plan.request_generation(),
-            plan.policy_generation()
+            plan.policy_generation(),
         ),
     }
 }

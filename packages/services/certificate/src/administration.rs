@@ -178,6 +178,13 @@ pub struct AccountRolloverPlan {
 }
 
 impl AccountRolloverPlan {
+    /// Operation label used in offline plan reports.
+    pub const OPERATION: &'static str = "account-rollover";
+    /// Account-only scope label used in offline plan reports.
+    pub const SCOPE: &'static str = "account-only";
+    /// Certificate renewal scope label used in offline plan reports.
+    pub const CERTIFICATE_RENEWAL: &'static str = "out-of-scope";
+
     pub fn request_generation(&self) -> u64 {
         self.request_generation
     }
@@ -196,8 +203,12 @@ impl core::fmt::Display for AccountRolloverPlan {
     fn fmt(&self, output: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             output,
-            "operation=account-rollover scope=account-only certificate_renewal=out-of-scope request_generation={} policy_generation={} request_sha256=",
-            self.request_generation, self.policy_generation
+            "operation={} scope={} certificate_renewal={} request_generation={} policy_generation={} request_sha256=",
+            Self::OPERATION,
+            Self::SCOPE,
+            Self::CERTIFICATE_RENEWAL,
+            self.request_generation,
+            self.policy_generation,
         )?;
         for byte in self.request_sha256 {
             write!(output, "{byte:02x}")?;
