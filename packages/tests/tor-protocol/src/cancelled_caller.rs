@@ -444,6 +444,96 @@ fn late_queued_request_completes_while_the_busy_session_waits() {
 
 #[cfg(test)]
 #[test]
+fn withdrawn_queue_head_never_allocates_and_the_next_request_completes() {
+    use deferred_delivery::{DeferredDelivery, NextAdmission, try_admit_next};
+    use mrml_tor::ConsumerDrainStatus::{Confirmed, Idle, Reserved};
+
+    let destination = Destination::new("cancel.example", NonZeroU16::new(443).unwrap()).unwrap();
+    let [first, withdrawn, later] = [1, 2, 3].map(|label| Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::new(label).unwrap()),
+        deadline: 10 + label,
+    });
+    let busy_slot = ConsumerSlot::new(destination, first.isolation);
+    let queued_slots = [withdrawn, later].map(|request| {
+        ConsumerSlot::new(destination, request.isolation)
+    });
+    let busy_signals = Signals::default();
+    let queued_signals = [(); 2].map(|_| Signals::default());
+    let [mut busy_owner, mut withdrawn_owner, mut later_owner] =
+        [first, withdrawn, later].map(|request| MemoryOwner {
+            requests: [request; 2],
+            now: 1,
+            issued: 0,
+            retired: 0,
+        });
+
+    let mut busy = busy_slot
+        .connect(first, |request| busy_owner.allocate(request, &busy_signals))
+        .unwrap();
+    assert_eq!(busy.poll_open(), Ok(Poll::Pending));
+    assert_eq!(busy.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(busy.poll_write(b"busy"), Ok(Poll::Ready(4)));
+    let mut busy_reply = [0xa5; 4];
+    assert_eq!(busy.poll_read(&mut busy_reply), Ok(Poll::Pending));
+
+    let mut queue = [Some((withdrawn, *b"skip")), Some((later, *b"next"))];
+    let (removed, _) = queue[0].take().unwrap();
+    assert!(removed == withdrawn);
+    assert_eq!(queued_slots.each_ref().map(ConsumerSlot::drain_status), [Idle; 2]);
+
+    let mut queued_owners = [&mut withdrawn_owner, &mut later_owner];
+    let allocation_calls = [Cell::new(0), Cell::new(0)];
+    let mut delivered = [None; 2];
+    for (index, item) in queue.into_iter().enumerate() {
+        let Some((request, payload)) = item else {
+            continue;
+        };
+        let slot = &queued_slots[index];
+        let signals = &queued_signals[index];
+        let Ok(NextAdmission::Admitted(mut stream)) = try_admit_next(slot, request, |request| {
+            let calls = &allocation_calls[index];
+            calls.set(calls.get() + 1);
+            queued_owners[index].allocate(request, signals)
+        }) else {
+            panic!("the remaining queue entry should claim its own slot");
+        };
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(stream.poll_write(&payload), Ok(Poll::Ready(4)));
+        signals.reply.set(Some(11));
+        let mut reply = [0; 4];
+        assert_eq!(stream.poll_read(&mut reply), Ok(Poll::Ready(4)));
+        let mut delivery = DeferredDelivery::new(stream, reply);
+        assert_eq!(delivery.poll_complete(), Ok(Poll::Pending));
+        signals.drained.set(Some(11));
+        let Poll::Ready(result) = delivery.poll_complete().unwrap() else {
+            panic!("the remaining owner confirmed drain");
+        };
+        delivered[index] = result;
+    }
+    assert_eq!(allocation_calls.each_ref().map(Cell::get), [0, 1]);
+    assert_eq!(delivered, [None, Some(*b"next")]);
+    assert_eq!(queued_slots.each_ref().map(ConsumerSlot::drain_status), [Idle, Confirmed]);
+    assert_eq!((withdrawn_owner.issued, withdrawn_owner.retired), (0, 0));
+    assert_eq!((later_owner.issued, later_owner.retired), (1, 1));
+    assert_eq!(queued_signals[0].fenced.get(), None);
+    assert_eq!(queued_signals[0].drained.get(), None);
+    assert_eq!(busy_slot.drain_status(), Reserved);
+    assert_eq!(busy.poll_read(&mut busy_reply), Ok(Poll::Pending));
+    assert_eq!(busy_reply, [0xa5; 4]);
+
+    busy_signals.reply.set(Some(11));
+    assert_eq!(busy.poll_read(&mut busy_reply), Ok(Poll::Ready(4)));
+    let mut busy_delivery = DeferredDelivery::new(busy, busy_reply);
+    assert_eq!(busy_delivery.poll_complete(), Ok(Poll::Pending));
+    busy_signals.drained.set(Some(11));
+    assert_eq!(busy_delivery.poll_complete(), Ok(Poll::Ready(Some(*b"busy"))));
+    assert_eq!(busy_slot.drain_status(), Confirmed);
+}
+
+#[cfg(test)]
+#[test]
 fn wrapper_distinguishes_drain_quarantine_and_fresh_provider_unavailability() {
     use deferred_delivery::{NextAdmission, try_admit_next};
 
