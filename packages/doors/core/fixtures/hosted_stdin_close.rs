@@ -35,8 +35,59 @@ fn check_empty_grant() {
     assert_eq!(destination, [b'.']);
 }
 
+fn check_exit_after_eof_preserves_peer_cursor() {
+    let mut first = HostedConsole::with_stdin(b"a", None, None).expect("first input grant");
+    let mut peer = HostedConsole::with_stdin(b"xy", None, None).expect("peer input grant");
+    let first_input = first.stdin_handle().expect("first input token");
+    let peer_input = peer.stdin_handle().expect("peer input token");
+    let mut first_byte = [b'.'];
+    let mut peer_byte = [b'.'];
+
+    assert_eq!(
+        peer.read_stdin(peer_input, &mut peer_byte),
+        Ok(StdinRead::Bytes(1))
+    );
+    assert_eq!(peer_byte, *b"x");
+    assert_eq!(
+        first.read_stdin(first_input, &mut first_byte),
+        Ok(StdinRead::Bytes(1))
+    );
+    assert_eq!(first_byte, *b"a");
+    assert_eq!(first.stdin_state(first_input), Ok(StdinState::Eof));
+    assert_eq!(
+        first.read_stdin(first_input, &mut first_byte),
+        Ok(StdinRead::Eof)
+    );
+
+    assert_eq!(first.exit_process(0), Ok(()));
+    assert_eq!(first.stdin_state(first_input), Err(FixtureError::Exited));
+    assert_eq!(
+        first.read_stdin(first_input, &mut first_byte),
+        Err(FixtureError::Exited)
+    );
+    assert_eq!(first_byte, *b"a");
+    assert_eq!(
+        peer.stdin_state(peer_input),
+        Ok(StdinState::BytesRemaining(NonZeroUsize::MIN))
+    );
+    assert_eq!(
+        peer.read_stdin(peer_input, &mut peer_byte),
+        Ok(StdinRead::Bytes(1))
+    );
+    assert_eq!(peer_byte, *b"y");
+    assert_eq!(
+        peer.read_stdin(peer_input, &mut peer_byte),
+        Ok(StdinRead::Eof)
+    );
+    assert_eq!(peer.stdin_state(peer_input), Ok(StdinState::Eof));
+    assert_eq!(peer_byte, *b"y");
+    assert_eq!(peer.exit_status(), None);
+    assert_eq!(first.exit_status(), Some(0));
+}
+
 fn main() {
     check_empty_grant();
+    check_exit_after_eof_preserves_peer_cursor();
     let mut first_stdout = [0; 8];
     let mut second_stdout = [0; 8];
     let mut first_stderr = [0; 1];
