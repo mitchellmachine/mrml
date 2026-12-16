@@ -373,6 +373,18 @@ typed records only after decoding succeeds. The header plus the selected
 superblock, root prefix and one entries block are the only reads. It does not
 follow children, select a generation, or supply mount or recovery authority.
 
+### Report a digest-pinned root prefix
+
+Use the whole-image SHA3-256 from an independent source and select the slot
+explicitly.
+
+    gigafs_inspect --offline-root SHA3_256 primary IMAGE
+    gigafs_inspect --offline-root SHA3_256 secondary IMAGE
+
+The command verifies the bounded image copy before reporting the selected
+slot, root object ID, generation, and entry count. A digest mismatch exits
+with status 1 and empty stdout.
+
 ### Page through a digest-pinned offline root
 
 Run the following against a synthetic regular image of at most 1 MiB. Obtain

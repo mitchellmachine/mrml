@@ -12,7 +12,7 @@ use mrml_storage::{DIRECTORY_METADATA_BYTES, GigaFsImageReader, GigaFsReadAt, Gi
 const MAX_IMAGE_BYTES: u64 = MAX_OFFLINE_IMAGE_BYTES as u64;
 const ROOT_ENTRY_LIMIT: usize = 8;
 const PAGE_SIZE: usize = 4;
-const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
+const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-root SHA3_256 SLOT IMAGE\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-root: report the selected root prefix of a digest-pinned image. SLOT is primary or secondary.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
 
 #[derive(Clone, Copy)]
 enum Inspection {
@@ -42,6 +42,19 @@ impl<R: Read + Seek> GigaFsReadAt for SeekSource<R> {
 }
 
 fn inspect(path: &Path, memory: bool, inspection: Inspection) -> Result<Vec<u8>, &'static str> {
+    inspect_with_digest(path, memory, inspection, None)
+}
+
+fn inspect_with_digest(
+    path: &Path,
+    memory: bool,
+    inspection: Inspection,
+    expected_digest: Option<[u8; 32]>,
+) -> Result<Vec<u8>, &'static str> {
+    let expected_digest = match inspection {
+        Inspection::EntriesPage(page) => Some(page.digest),
+        _ => expected_digest,
+    };
     let metadata = fs::symlink_metadata(path).map_err(|_| "cannot inspect input file")?;
     if !metadata.is_file() {
         return Err("input must be a regular file");
@@ -58,7 +71,7 @@ fn inspect(path: &Path, memory: bool, inspection: Inspection) -> Result<Vec<u8>,
     if extent > MAX_IMAGE_BYTES {
         return Err("input exceeds 1 MiB");
     }
-    let output = if memory {
+    let output = if memory || expected_digest.is_some() {
         let mut bytes = Vec::new();
         (&mut file).take(extent + 1).read_to_end(&mut bytes)
             .map_err(|_| "cannot read input into memory")?;
@@ -79,10 +92,10 @@ fn inspect(path: &Path, memory: bool, inspection: Inspection) -> Result<Vec<u8>,
             })?;
             output
         } else {
-            if let Inspection::EntriesPage(page) = inspection {
+            if let Some(digest) = expected_digest {
                 let mut sha3 = Sha3_256::new();
                 sha3.update(&bytes);
-                if sha3.finalize() != page.digest {
+                if sha3.finalize() != digest {
                     return Err("image SHA3-256 does not match");
                 }
             }
@@ -247,8 +260,25 @@ fn offline_entries_page(args: &[std::ffi::OsString]) -> Result<Inspection, &'sta
     Ok(Inspection::EntriesPage(EntryPage { digest, secondary, start }))
 }
 
+fn offline_root(args: &[std::ffi::OsString]) -> Result<Vec<u8>, &'static str> {
+    const USAGE: &str = "expected SHA3_256 primary|secondary IMAGE; see --help";
+    let [digest, slot, path] = args else {
+        return Err(USAGE);
+    };
+    let digest = parse_digest(digest.to_str().ok_or(USAGE)?).ok_or(USAGE)?;
+    let secondary = match slot.to_str() {
+        Some("primary") => false,
+        Some("secondary") => true,
+        _ => return Err(USAGE),
+    };
+    inspect_with_digest(Path::new(path), true, Inspection::Root(secondary), Some(digest))
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--offline-root").is_some() {
+        return print_result(offline_root(&args.take(4).collect::<Vec<_>>()));
+    }
     if args.next_if(|arg| arg == "--offline-entries-page").is_some() {
         let operands: Vec<_> = args.take(5).collect();
         let result = offline_entries_page(&operands)
