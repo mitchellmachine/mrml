@@ -303,7 +303,11 @@ fn application_main() -> Result<()> {
         }
         Some("--inspect-sources-json") => {
             let arguments = mrml_runtime::command_arguments_preserving_empty();
-            return inspect_sources_json(&arguments[2..]);
+            return inspect_sources_json(
+                &arguments[2..],
+                inspect_source_json_file,
+                write_source_inspection_json,
+            );
         }
         _ => {}
     }
@@ -717,18 +721,21 @@ fn inspect_source(arguments: &[Text], output: SourceInspectionOutput) -> Result<
     }
 }
 
-#[cfg_attr(test, allow(dead_code))]
-fn inspect_sources_json(arguments: &[Text]) -> Result<()> {
+fn inspect_sources_json(
+    arguments: &[Text],
+    mut inspect_file: impl FnMut(&SourceInspection<'_>) -> (mrml_json::Value, Result<()>),
+    mut write_record: impl FnMut(&mrml_json::Value) -> Result<()>,
+) -> Result<()> {
     let mut names = [""; SourceFeatures::MAX_NAMES];
     let request = parse_source_inspection_batch(arguments, &mut names)?;
     let mut failed = false;
     for input in request.inputs {
-        let (record, outcome) = inspect_source_json_file(&SourceInspection {
+        let (record, outcome) = inspect_file(&SourceInspection {
             input: input.as_str(),
             target: request.target,
             features: request.features,
         });
-        write_source_inspection_json(&record)?;
+        write_record(&record)?;
         failed |= outcome.is_err();
     }
     if failed {
@@ -3903,6 +3910,45 @@ mod tests {
         let arguments = args(&tail);
         let mut names = [""; SourceFeatures::MAX_NAMES];
         assert!(parse_source_inspection_batch(&arguments, &mut names).is_err());
+    }
+
+    #[test]
+    fn source_inspection_batch_repeats_an_error_around_a_success() {
+        let bad = "bad caf\u{e9}.rs";
+        let good = "good.rs";
+        let arguments = ["--target-os", "linux", "--features", "--", bad, good, bad].map(Text::from);
+        let mut output = std::vec::Vec::new();
+
+        let result = inspect_sources_json(
+            &arguments,
+            |request| {
+                let source = if request.input == bad {
+                    "// caf\u{e9}\r\nstruct Entry\r\n"
+                } else {
+                    assert_eq!(request.input, good);
+                    "struct Entry;"
+                };
+                let result = parse_inspected_source::<1, 1>(request, source);
+                let record = source_inspection_json(request.input, source, &result);
+                (record, result.map(|_| ()).map_err(|_| anyhow!("source inspection failed")))
+            },
+            |record| {
+                output.push(mrml_json::stringify(record));
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().as_str(),
+            "source inspection failed for one or more files",
+        );
+        let failure = concat!(
+            r#"{"diagnostic":{"message":"expected `{`, `(`, or `;` after the struct name","span":{"byte_end":22,"byte_start":22,"column":13,"line":2}},"path":"bad "#,
+            "caf\u{e9}",
+            r#".rs","status":"error"}"#,
+        );
+        let success = r#"{"active_items":1,"path":"good.rs","status":"ok"}"#;
+        let records = output.iter().map(|record| record.as_str()).collect::<std::vec::Vec<_>>();
+        assert_eq!(records, [failure, success, failure]);
     }
 
     #[test]
