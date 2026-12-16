@@ -425,6 +425,25 @@ owner capacity before doing so. The socket-free `run_slot_exhaustion`
 example checks all three cases with a bounded, caller-owned fixture.
 [Example source](../../packages/libraries/tor/examples/in_memory_client.rs)
 
+#### Handle a queued request beside a busy slot
+
+Keep each queued request in bounded caller-owned storage until its slot
+admits it. The slot reports only its own reservation. The embedding
+chooses whose request to dispatch and whose ready stream to poll.
+
+| Local event | Caller-visible outcome |
+| --- | --- |
+| An independent request joins the queue | Its unused slot remains `Idle`. A queue entry has no stream or result. |
+| Its allocator reports `Unavailable` | Keep the queue entry if its budget and deadline permit. Wait for another provider opportunity while the busy slot retains its current owner. |
+| The queued request is withdrawn before admission | Remove the queue entry. Any already admitted stream keeps its own retirement handle. |
+| The independent request is admitted | Poll its stream on its own readiness. It can complete while the earlier session still waits for a reply. |
+| An original owner confirms drain | Poll that stream's retirement to release its slot and take its result once. Other slots keep their own reservations. |
+
+The in-memory fixture starts one session, encounters a capacity refusal
+for the later request, then admits it on its own slot. The later result
+arrives while the original reply is still pending.
+[Queued caller fixture](../../packages/tests/tor-protocol/src/cancelled_caller.rs)
+
 #### Retry a read-only fetch after temporary owner loss
 
 In the in-memory HTTPS/Git fixture, use the fake authority

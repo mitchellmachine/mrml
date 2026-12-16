@@ -359,6 +359,91 @@ fn check_completed_reply_withdrawal(drain_already_signaled: bool) {
 
 #[cfg(test)]
 #[test]
+fn late_queued_request_completes_while_the_busy_session_waits() {
+    use deferred_delivery::{DeferredDelivery, NextAdmission, try_admit_next};
+    use mrml_tor::ConsumerDrainStatus::{Confirmed, Idle, Reserved};
+
+    let destination = Destination::new("cancel.example", NonZeroU16::new(443).unwrap()).unwrap();
+    let [first, second] = [1, 2].map(|label| Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::new(label).unwrap()),
+        deadline: 10 + label,
+    });
+    let busy_slot = ConsumerSlot::new(destination, first.isolation);
+    let queued_slot = ConsumerSlot::new(destination, second.isolation);
+    let busy_signals = Signals::default();
+    let queued_signals = Signals::default();
+    let [mut busy_owner, mut queued_owner] = [first, second].map(|request| MemoryOwner {
+        requests: [request; 2],
+        now: 1,
+        issued: 0,
+        retired: 0,
+    });
+
+    let mut busy = busy_slot
+        .connect(first, |request| busy_owner.allocate(request, &busy_signals))
+        .unwrap();
+    assert_eq!(busy.poll_open(), Ok(Poll::Pending));
+    assert_eq!(busy.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(busy.poll_write(b"busy"), Ok(Poll::Ready(4)));
+    let mut busy_reply = [0xa5; 4];
+    assert_eq!(busy.poll_read(&mut busy_reply), Ok(Poll::Pending));
+
+    // The caller has one queue entry for the second slot.
+    let mut queued = Some((second, *b"next"));
+    assert_eq!(queued_slot.drain_status(), Idle);
+    assert_eq!(queued_owner.issued, 0);
+    let (request, _) = *queued.as_ref().unwrap();
+    assert!(matches!(
+        try_admit_next(&queued_slot, request, |request| -> Result<Circuit<'_>, Error> {
+            assert!(request == second);
+            Err(Error::Unavailable)
+        }),
+        Err(Error::Unavailable)
+    ));
+    assert!(queued.is_some());
+    assert_eq!(queued_slot.drain_status(), Idle);
+    assert_eq!(busy_slot.drain_status(), Reserved);
+    assert_eq!(busy.poll_read(&mut busy_reply), Ok(Poll::Pending));
+    assert_eq!(busy_reply, [0xa5; 4]);
+
+    // A later provider opportunity starts only the queued session.
+    let Ok(NextAdmission::Admitted(mut next)) =
+        try_admit_next(&queued_slot, request, |request| {
+            queued_owner.allocate(request, &queued_signals)
+        })
+    else {
+        panic!("the queued request should claim its independent slot");
+    };
+    let (_, payload) = queued.take().unwrap();
+    assert_eq!(next.poll_open(), Ok(Poll::Pending));
+    assert_eq!(next.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(next.poll_write(&payload), Ok(Poll::Ready(4)));
+    queued_signals.reply.set(Some(11));
+    let mut next_reply = [0; 4];
+    assert_eq!(next.poll_read(&mut next_reply), Ok(Poll::Ready(4)));
+    assert_eq!(next_reply, payload);
+    let mut next_delivery = DeferredDelivery::new(next, next_reply);
+    assert_eq!(next_delivery.poll_complete(), Ok(Poll::Pending));
+    queued_signals.drained.set(Some(11));
+    assert_eq!(next_delivery.poll_complete(), Ok(Poll::Ready(Some(*b"next"))));
+    assert_eq!(queued_slot.drain_status(), Confirmed);
+    assert_eq!(busy_slot.drain_status(), Reserved);
+    assert_eq!(busy.poll_read(&mut busy_reply), Ok(Poll::Pending));
+    assert_eq!(busy_reply, [0xa5; 4]);
+    assert!(busy_signals.fenced.get().is_none());
+
+    busy_signals.reply.set(Some(11));
+    assert_eq!(busy.poll_read(&mut busy_reply), Ok(Poll::Ready(4)));
+    let mut busy_delivery = DeferredDelivery::new(busy, busy_reply);
+    assert_eq!(busy_delivery.poll_complete(), Ok(Poll::Pending));
+    busy_signals.drained.set(Some(11));
+    assert_eq!(busy_delivery.poll_complete(), Ok(Poll::Ready(Some(*b"busy"))));
+    assert_eq!(busy_slot.drain_status(), Confirmed);
+}
+
+#[cfg(test)]
+#[test]
 fn wrapper_distinguishes_drain_quarantine_and_fresh_provider_unavailability() {
     use deferred_delivery::{NextAdmission, try_admit_next};
 
