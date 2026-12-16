@@ -70,6 +70,30 @@ mod tests {
     }
 
     #[test]
+    fn reports_same_size_ref_replacement_with_stable_head() {
+        let before = b"mirror-ref-counts-v1 result=ok format=sha256 previous=2 candidate=5 \
+                       previous_refs=2 candidate_refs=2 added=0 moved=0 removed=0 unchanged=2 \
+                       head_changed=false input=unverified\n";
+        let after = b"mirror-ref-counts-v1 result=ok format=sha256 previous=2 candidate=5 \
+                      previous_refs=2 candidate_refs=2 added=1 moved=0 removed=1 unchanged=1 \
+                      head_changed=false input=unverified\n";
+
+        for (capture, expected_refs) in [(before, "unchanged"), (after, "changed")] {
+            assert_eq!(
+                read_summary(capture.as_slice()).unwrap().to_string(),
+                format!(
+                    "mirror-readout-summary-v1 pointer=unknown pointer_generation=unknown \
+                     pointer_format=unknown inventory_input=reported inventory_refs={expected_refs} \
+                     inventory_head=unchanged inventory_format=sha256 previous_generation=2 \
+                     candidate_generation=5 previous_refs=2 candidate_refs=2 preview_input=missing \
+                     preview=unknown association=unchecked object=unchecked backing=unverified \
+                     admission=not-assessed"
+                ),
+            );
+        }
+    }
+
+    #[test]
     fn reads_at_most_one_byte_beyond_the_transcript_limit() {
         let mut stream = io::repeat(b' ');
         let mut input = (&mut stream).take((MAX_TRANSCRIPT_BYTES + 2) as u64);
