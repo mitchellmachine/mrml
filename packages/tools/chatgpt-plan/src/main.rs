@@ -102,7 +102,11 @@ enum MimeKind {
     Json,
     Html,
     Other,
-    MissingOrInvalid,
+    Missing,
+    Malformed,
+    Combined,
+    Oversize,
+    QueryFailed,
 }
 
 impl MimeKind {
@@ -112,43 +116,108 @@ impl MimeKind {
             Self::Json => "JSON",
             Self::Html => "HTML",
             Self::Other => "other",
-            Self::MissingOrInvalid => "missing or invalid",
+            Self::Missing => "missing",
+            Self::Malformed => "malformed",
+            Self::Combined => "combined values",
+            Self::Oversize => "too large",
+            Self::QueryFailed => "header query failed",
         }
     }
 }
 
-fn check_mime(field: Option<&str>, expected: &str) -> Result<()> {
-    let Some(field) = field.filter(|value| {
-        !value.contains(',')
-            && value
-                .bytes()
-                .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
-    }) else {
-        return Err(Error::ResponseMime(MimeKind::MissingOrInvalid));
+fn mime_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn mime_parameter(value: &str) -> bool {
+    let Some((name, value)) = value.trim().split_once('=') else {
+        return false;
     };
-    let media = field.split(';').next().unwrap_or("").trim();
+    if !mime_token(name) {
+        return false;
+    }
+    let Some(quoted) = value
+        .strip_prefix('"')
+        .and_then(|tail| tail.strip_suffix('"'))
+    else {
+        return mime_token(value);
+    };
+    let mut escaped = false;
+    for ch in quoted.chars() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return false,
+            _ => {}
+        }
+    }
+    !escaped
+}
+
+fn media_type(field: &str) -> std::result::Result<&str, MimeKind> {
+    if !field
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+    {
+        return Err(MimeKind::Malformed);
+    }
+    let mut media = None;
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, byte) in field.bytes().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b',' if !quoted => return Err(MimeKind::Combined),
+            b';' if !quoted => {
+                let part = &field[start..index];
+                if media.is_none() {
+                    media = Some(part.trim());
+                } else if !part.trim().is_empty() && !mime_parameter(part) {
+                    return Err(MimeKind::Malformed);
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted || escaped {
+        return Err(MimeKind::Malformed);
+    }
+    let tail = field[start..].trim();
+    let media = match media {
+        Some(media) if tail.is_empty() || mime_parameter(tail) => media,
+        Some(_) => return Err(MimeKind::Malformed),
+        None => tail,
+    };
+    if !media
+        .split_once('/')
+        .is_some_and(|(kind, subtype)| mime_token(kind) && mime_token(subtype))
+    {
+        return Err(MimeKind::Malformed);
+    }
+    Ok(media)
+}
+
+fn check_mime(field: Option<&str>, expected: &str) -> Result<()> {
+    let media = media_type(field.ok_or(Error::ResponseMime(MimeKind::Missing))?)
+        .map_err(Error::ResponseMime)?;
     if media.eq_ignore_ascii_case(expected) {
         return Ok(());
     }
-    let token = |value: &str| {
-        !value.is_empty()
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-    };
     let actual = if media.eq_ignore_ascii_case("text/event-stream") {
         MimeKind::EventStream
     } else if media.eq_ignore_ascii_case("application/json") {
         MimeKind::Json
     } else if media.eq_ignore_ascii_case("text/html") {
         MimeKind::Html
-    } else if media
-        .split_once('/')
-        .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
-    {
-        MimeKind::Other
     } else {
-        MimeKind::MissingOrInvalid
+        MimeKind::Other
     };
     Err(Error::ResponseMime(actual))
 }

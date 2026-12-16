@@ -1,6 +1,6 @@
 //! Fixed-origin Windows HTTPS transport for plan and account requests.
 use super::{HOST, Request};
-use crate::{Error, Result};
+use crate::{Error, MimeKind, Result};
 use std::{
     ffi::c_void,
     io, ptr,
@@ -87,7 +87,76 @@ fn response_mime(field: &[u16], bytes: u32, expected: &str) -> Result<()> {
     let decoded = (bytes.is_multiple_of(2) && field.get(units) == Some(&0))
         .then(|| String::from_utf16(&field[..units]).ok())
         .flatten();
-    crate::check_mime(decoded.as_deref(), expected)
+    crate::check_mime(
+        Some(
+            decoded
+                .as_deref()
+                .ok_or(Error::ResponseMime(MimeKind::Malformed))?,
+        ),
+        expected,
+    )
+}
+
+fn query_content_type(request: &Handle, expected: &str) -> Result<()> {
+    const CONTENT_TYPE: u32 = 1;
+    const HEADER_NOT_FOUND: i32 = 12150;
+    const INSUFFICIENT_BUFFER: i32 = 122;
+
+    let mut field = [0u16; 256];
+    let mut bytes = 0;
+    let mut index = 0;
+    let found = query_string_header(request, CONTENT_TYPE, &mut field, &mut bytes, &mut index);
+    if found == 0 {
+        return Err(Error::ResponseMime(
+            match io::Error::last_os_error().raw_os_error() {
+                Some(HEADER_NOT_FOUND) => MimeKind::Missing,
+                Some(INSUFFICIENT_BUFFER) => MimeKind::Oversize,
+                _ => MimeKind::QueryFailed,
+            },
+        ));
+    }
+    response_mime(&field, bytes, expected)?;
+
+    // Check for a second field without copying or accepting its value.
+    let next = query_string_header(request, CONTENT_TYPE, &mut [], &mut bytes, &mut index);
+    if next != 0 {
+        return Err(Error::ResponseMime(MimeKind::Combined));
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(HEADER_NOT_FOUND) => Ok(()),
+        Some(INSUFFICIENT_BUFFER) => Err(Error::ResponseMime(MimeKind::Combined)),
+        _ => Err(Error::ResponseMime(MimeKind::QueryFailed)),
+    }
+}
+fn query_string_header(
+    request: &Handle,
+    kind: u32,
+    buffer: &mut [u16],
+    bytes: &mut u32,
+    index: &mut u32,
+) -> i32 {
+    let output = if buffer.is_empty() {
+        ptr::null_mut()
+    } else {
+        buffer.as_mut_ptr().cast()
+    };
+    *bytes = std::mem::size_of_val(buffer) as u32;
+    // SAFETY: the buffer size is derived from its slice; an empty slice queries the required size.
+    unsafe { WinHttpQueryHeaders(request.0, kind, ptr::null(), output, bytes, index) }
+}
+
+fn open_session() -> Result<Handle> {
+    const NO_PROXY: u32 = 1;
+    // SAFETY: the NUL-terminated agent string lives through WinHttpOpen.
+    Handle::new(unsafe {
+        WinHttpOpen(
+            wide("mrml-chatgpt-plan/1").as_ptr(),
+            NO_PROXY,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    })
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -130,7 +199,7 @@ pub(super) fn send(operation: Request<'_>) -> Result<String> {
         Request::Response { body, .. } => ("POST", body.as_bytes()),
     };
     exchange(
-        HOST,
+        Origin::Https(HOST),
         method,
         operation.path(),
         &operation.headers(),
@@ -147,7 +216,7 @@ pub(super) fn send(operation: Request<'_>) -> Result<String> {
 pub(super) fn account(request: super::AccountRequest<'_>) -> Result<(u16, String)> {
     let (method, body, headers) = request.parameters();
     exchange(
-        "auth.openai.com",
+        Origin::Https("auth.openai.com"),
         method,
         request.path(),
         headers,
@@ -156,15 +225,20 @@ pub(super) fn account(request: super::AccountRequest<'_>) -> Result<(u16, String
     )
 }
 
+enum Origin {
+    Https(&'static str),
+    #[cfg(test)]
+    Loopback(u16),
+}
+
 fn exchange(
-    host: &str,
+    origin: Origin,
     method: &str,
     path: &str,
     fields: &[(&str, &str)],
     body: &[u8],
     response_spec: impl FnOnce(u16) -> Result<Option<(Option<&'static str>, usize)>>,
 ) -> Result<(u16, String)> {
-    const NO_PROXY: u32 = 1;
     const SECURE: u32 = 0x00800000;
     const SECURE_PROTOCOLS: u32 = 84;
     const TLS12_AND_TLS13: u32 = 0x0800 | 0x2000;
@@ -174,23 +248,19 @@ fn exchange(
     const ENABLE_FEATURE: u32 = 79;
     const SSL_REVOCATION: u32 = 1;
     let deadline = Instant::now() + Duration::from_secs(60);
-    // SAFETY: the NUL-terminated agent string lives through WinHttpOpen. No proxy or callback is supplied.
-    let session = Handle::new(unsafe {
-        WinHttpOpen(
-            wide("mrml-chatgpt-plan/1").as_ptr(),
-            NO_PROXY,
-            ptr::null(),
-            ptr::null(),
-            0,
-        )
-    })?;
+    let session = open_session()?;
     // SAFETY: the synchronous session is live and timeout arguments are integers in milliseconds.
     checked(unsafe { WinHttpSetTimeouts(session.0, 10000, 10000, 15000, 15000) })?;
     session.option(SECURE_PROTOCOLS, &[TLS12_AND_TLS13])?;
     session.option(FAILED_CONNECTION_RETRIES, &[0, 0])?;
+    let (host, port, flags) = match origin {
+        Origin::Https(host) => (host, 443, SECURE),
+        #[cfg(test)]
+        Origin::Loopback(port) => ("127.0.0.1", port, 0),
+    };
     let host = wide(host);
     // SAFETY: the session and NUL-terminated fixed DNS name are live for the call.
-    let connection = Handle::new(unsafe { WinHttpConnect(session.0, host.as_ptr(), 443, 0) })?;
+    let connection = Handle::new(unsafe { WinHttpConnect(session.0, host.as_ptr(), port, 0) })?;
     // SAFETY: the live connection and both NUL-terminated strings remain valid for the call.
     let request = Handle::new(unsafe {
         WinHttpOpenRequest(
@@ -200,11 +270,13 @@ fn exchange(
             ptr::null(),
             ptr::null(),
             ptr::null(),
-            SECURE,
+            flags,
         )
     })?;
     request.option(DISABLE_FEATURE, &[NO_COOKIES_REDIRECTS_AUTH_OR_KEEPALIVE])?;
-    request.option(ENABLE_FEATURE, &[SSL_REVOCATION])?;
+    if flags == SECURE {
+        request.option(ENABLE_FEATURE, &[SSL_REVOCATION])?;
+    }
     let (headers, header_characters) = request_headers(fields)?;
     let body_len = u32::try_from(body.len()).map_err(|_| Error::LocalPolicy)?;
     // SAFETY: the synchronous request borrows bounded live header and body buffers of the given sizes.
@@ -222,7 +294,6 @@ fn exchange(
     // SAFETY: the request is still owned and no reserved callback argument is used.
     checked(unsafe { WinHttpReceiveResponse(request.0, ptr::null_mut()) })?;
     const STATUS_NUMBER: u32 = 19 | 0x20000000;
-    const CONTENT_TYPE: u32 = 1;
     let mut status = 0u32;
     let mut size = 4;
     // SAFETY: the numeric query receives a writable DWORD and its exact buffer extent.
@@ -241,27 +312,7 @@ fn exchange(
         return Ok((status, String::new()));
     };
     if let Some(mime) = mime {
-        let mut field = [0u16; 256];
-        size = std::mem::size_of_val(&field) as u32;
-        // SAFETY: the header query uses a writable UTF-16 buffer and reports its actual byte extent.
-        let found = unsafe {
-            WinHttpQueryHeaders(
-                request.0,
-                CONTENT_TYPE,
-                ptr::null(),
-                field.as_mut_ptr().cast(),
-                &mut size,
-                ptr::null_mut(),
-            )
-        };
-        if found == 0 {
-            return Err(match io::Error::last_os_error().raw_os_error() {
-                Some(12150 | 122) => Error::ResponseMime(crate::MimeKind::MissingOrInvalid),
-                Some(code) => classify(code),
-                None => Error::Transport,
-            });
-        }
-        response_mime(&field, size, mime)?;
+        query_content_type(&request, mime)?;
     }
     let mut buffer = [0u8; 8192];
     let mut body = Vec::new();
@@ -328,7 +379,7 @@ mod tests {
         for invalid in [bytes - 1, bytes + 2, u32::MAX] {
             assert_eq!(
                 response_mime(&expected, invalid, "text/event-stream"),
-                Err(Error::ResponseMime(MimeKind::MissingOrInvalid))
+                Err(Error::ResponseMime(MimeKind::Malformed))
             );
         }
         let actual = wide("application/json");
@@ -339,6 +390,112 @@ mod tests {
                 "text/event-stream"
             ),
             Err(Error::ResponseMime(MimeKind::Json))
+        );
+    }
+
+    fn loopback_response(headers: &str) -> Result<(u16, String)> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reply =
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n{headers}\r\nOK");
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((conn, _)) => break conn,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("loopback listener stopped: {:?}", error.kind()),
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&mut conn);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                request.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            assert!(request.starts_with("POST /v1/responses HTTP/1.1\r\n"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("\r\naccept: text/event-stream\r\n")
+            );
+            let mut body = [0; 2];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"{}");
+            conn.write_all(reply.as_bytes()).unwrap();
+        });
+        let result = exchange(
+            Origin::Loopback(port),
+            "POST",
+            "/v1/responses",
+            &[("Accept", "text/event-stream")],
+            b"{}",
+            |_| Ok(Some((Some("text/event-stream"), 32))),
+        );
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn queries_real_loopback_content_type() {
+        for mime in [
+            "text/event-stream",
+            "TEXT/EVENT-STREAM; charset=UTF-8",
+            "text/event-stream; charset=\"utf-8\"",
+            "text/event-stream; note=\"one,two\"",
+        ] {
+            assert_eq!(
+                loopback_response(&format!("Content-Type: {mime}\r\n")),
+                Ok((200, "OK".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn real_query_distinguishes_non_stream_headers() {
+        let large = format!(
+            "Content-Type: text/event-stream; label={}\r\n",
+            "x".repeat(550)
+        );
+        for (headers, kind) in [
+            ("", MimeKind::Missing),
+            ("Content-Type: broken\r\n", MimeKind::Malformed),
+            (
+                "Content-Type: text/event-stream, text/html\r\n",
+                MimeKind::Combined,
+            ),
+            (
+                "Content-Type: text/event-stream\r\nContent-Type: text/html\r\n",
+                MimeKind::Combined,
+            ),
+            ("Content-Type: application/json\r\n", MimeKind::Json),
+            (&large, MimeKind::Oversize),
+        ] {
+            assert_eq!(loopback_response(headers), Err(Error::ResponseMime(kind)));
+        }
+    }
+
+    #[test]
+    fn real_query_failure_is_sanitized() {
+        let session = open_session().unwrap();
+        // A session handle has no response headers.
+        assert_eq!(
+            query_content_type(&session, "text/event-stream"),
+            Err(Error::ResponseMime(MimeKind::QueryFailed))
         );
     }
 

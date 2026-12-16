@@ -221,12 +221,9 @@ mod tests {
             (Some("text/html; charset=utf-8"), MimeKind::Html),
             (Some("application/json"), MimeKind::Json),
             (Some("application/private-fixture"), MimeKind::Other),
-            (
-                Some("text/event-stream, text/html"),
-                MimeKind::MissingOrInvalid,
-            ),
-            (Some(""), MimeKind::MissingOrInvalid),
-            (None, MimeKind::MissingOrInvalid),
+            (Some("text/event-stream, text/html"), MimeKind::Combined),
+            (Some(""), MimeKind::Malformed),
+            (None, MimeKind::Missing),
         ] {
             let err = crate::check_mime(header, "text/event-stream").unwrap_err();
             assert_eq!(
