@@ -650,3 +650,58 @@ fn reviewing_close_survives_a_pending_terminal_edit() {
         assert!(console.view.history().map(|line| line.text()).eq(["Shell ready"]));
     });
 }
+
+#[test]
+#[ignore = "child of keyboard_workflow::resize_review_with_a_pending_edit"]
+fn pending_edit_resize_session() {
+    println!("BEGIN HOSTED TRANSCRIPT");
+    with_console(|console| {
+        console.refresh().unwrap();
+        console.command("events labeled").unwrap();
+        console.command("open").unwrap();
+        console.command("type statu").unwrap();
+        let terminal = console.view;
+        assert_eq!(terminal.focus(), Control::Terminal);
+        assert_ne!(terminal.instance(), 0);
+        let revision = console.revision;
+
+        console.command("pan next").unwrap();
+        console.command("cells 8").unwrap();
+        console.command("pan next").unwrap();
+        assert_eq!(console.braille.description(terminal), "rminal b");
+        let narrow = console.braille.epoch();
+
+        console.command("cells 13").unwrap();
+        assert_eq!(console.view, terminal);
+        assert_eq!(console.revision, revision);
+        assert_eq!(console.braille.description(terminal), "rminal button");
+        assert_eq!(console.braille.cells(), &[23, 13, 10, 29, 1, 7, 0, 3, 37, 30, 30, 21, 29]);
+        let wide = console.braille.epoch();
+        assert!(wide > narrow);
+        assert_eq!(console.braille.route(revision, wide, 0).unwrap(), [4, Control::CloseTerminal.slot(), 0, 0]);
+        assert!(console.refresh().unwrap().is_empty());
+        assert_eq!(console.braille.epoch(), wide);
+
+        console.command("type s").unwrap();
+        console.command("enter").unwrap();
+        assert_eq!(console.view.instance(), terminal.instance());
+        assert_eq!(console.view.focus(), Control::Terminal);
+        assert!(console.view.history().map(|line| line.text()).eq(["Shell ready"]));
+    });
+    println!("END HOSTED TRANSCRIPT");
+}
+
+#[test]
+#[ignore = "opt-in hosted resize during terminal editing"]
+fn resize_review_with_a_pending_edit() {
+    let text = captured_session("keyboard_workflow::pending_edit_resize_session");
+    // The four requested virtual display reports are separate from semantic announcements.
+    assert_eq!(text.lines().filter(|line| line.starts_with("display ")).count(), 4);
+    let announcements: Vec<_> = text.lines().filter(|line| !line.starts_with("display ")).collect();
+    assert_eq!(announcements, [
+        "Open terminal button",
+        "Keyboard focus: CLISHELL terminal",
+        "Input submitted | Result ready: Shell ready",
+    ]);
+    print!("{text}");
+}
