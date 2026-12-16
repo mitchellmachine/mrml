@@ -193,7 +193,7 @@ impl Drop for Handle {
     }
 }
 
-pub(super) fn send(operation: Request<'_>) -> Result<String> {
+pub(super) fn send(operation: Request<'_>, allow_missing_stream_mime: bool) -> Result<String> {
     let (method, body) = match &operation {
         Request::Catalog(_) => ("GET", &[][..]),
         Request::Response { body, .. } => ("POST", body.as_bytes()),
@@ -204,6 +204,7 @@ pub(super) fn send(operation: Request<'_>) -> Result<String> {
         operation.path(),
         &operation.headers(),
         body,
+        allow_missing_stream_mime && matches!(operation, Request::Response { .. }),
         |status| {
             operation
                 .body_spec(status)
@@ -221,6 +222,7 @@ pub(super) fn account(request: super::AccountRequest<'_>) -> Result<(u16, String
         request.path(),
         headers,
         body,
+        false,
         |status| request.body_spec(status).map(Some),
     )
 }
@@ -237,6 +239,7 @@ fn exchange(
     path: &str,
     fields: &[(&str, &str)],
     body: &[u8],
+    allow_missing_stream_mime: bool,
     response_spec: impl FnOnce(u16) -> Result<Option<(Option<&'static str>, usize)>>,
 ) -> Result<(u16, String)> {
     const SECURE: u32 = 0x00800000;
@@ -311,8 +314,16 @@ fn exchange(
     let Some((mime, limit)) = response_spec(status)? else {
         return Ok((status, String::new()));
     };
+    let mut missing_stream_mime = false;
     if let Some(mime) = mime {
-        query_content_type(&request, mime)?;
+        match query_content_type(&request, mime) {
+            Err(Error::ResponseMime(crate::MimeKind::Missing))
+                if allow_missing_stream_mime && status == 200 && mime == "text/event-stream" =>
+            {
+                missing_stream_mime = true;
+            }
+            result => result?,
+        }
     }
     let mut buffer = [0u8; 8192];
     let mut body = Vec::new();
@@ -336,9 +347,22 @@ fn exchange(
         let chunk = buffer.get(..used as usize).ok_or(Error::InvalidResponse)?;
         super::append_chunk(&mut body, chunk, limit)?;
     }
-    String::from_utf8(body)
-        .map(|body| (status, body))
-        .map_err(|_| Error::ResponseEncoding)
+    let body = String::from_utf8(body).map_err(|_| Error::ResponseEncoding)?;
+    if missing_stream_mime {
+        check_headerless_stream(&body)?;
+    }
+    Ok((status, body))
+}
+
+// A missing declaration must not let the SSE parser skip arbitrary leading text.
+fn check_headerless_stream(body: &str) -> Result<()> {
+    for line in body.strip_prefix('\u{feff}').unwrap_or(body).lines() {
+        let field = line.split_once(':').map_or(line, |(field, _)| field);
+        if line.contains('\r') || !matches!(field, "" | "data" | "event" | "id" | "retry") {
+            return Err(Error::SseFraming);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -394,13 +418,17 @@ mod tests {
     }
 
     fn loopback_response(headers: &str) -> Result<(u16, String)> {
+        loopback_exchange(headers, "OK", false)
+    }
+
+    fn loopback_exchange(headers: &str, body: &str, allow_missing_stream_mime: bool) -> Result<(u16, String)> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let reply =
-            format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n{headers}\r\nOK");
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len());
         let server = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut conn = loop {
@@ -444,7 +472,8 @@ mod tests {
             "/v1/responses",
             &[("Accept", "text/event-stream")],
             b"{}",
-            |_| Ok(Some((Some("text/event-stream"), 32))),
+            allow_missing_stream_mime,
+            |_| Ok(Some((Some("text/event-stream"), 2048))),
         );
         server.join().unwrap();
         result
@@ -487,6 +516,37 @@ mod tests {
         ] {
             assert_eq!(loopback_response(headers), Err(Error::ResponseMime(kind)));
         }
+    }
+
+    #[test]
+    fn only_plan_chat_accepts_headerless_completed_sse() {
+        const DELTA: &str = "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_fixture\",\"output_index\":0,\"content_index\":0,\"delta\":\"OK\"}\r\n\r\n";
+        const COMPLETED: &str = "event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}}\r\n\r\n";
+        let stream = format!("{DELTA}{COMPLETED}");
+        let reply = |headers: &str, body: &str, allow_missing| {
+            loopback_exchange(headers, body, allow_missing)
+                .and_then(|(_, body)| crate::review::finish_chat(&body))
+        };
+        assert_eq!(reply("", &stream, true), Ok("OK".into()));
+        assert_eq!(reply("", &stream, false), Err(Error::ResponseMime(MimeKind::Missing)));
+        assert_eq!(
+            reply("Content-Type: application/json\r\n", &stream, true),
+            Err(Error::ResponseMime(MimeKind::Json))
+        );
+        assert_eq!(
+            reply("Content-Type: broken\r\n", &stream, true),
+            Err(Error::ResponseMime(MimeKind::Malformed))
+        );
+        assert_eq!(
+            reply("Content-Type: text/event-stream\r\nContent-Type: text/event-stream\r\n", &stream, true),
+            Err(Error::ResponseMime(MimeKind::Combined))
+        );
+        for prefix in ["<!DOCTYPE html>\r\n", "{\"text\":\"OK\"}\r\n", "some plain text\r\n"] {
+            assert_eq!(reply("", &format!("{prefix}{stream}"), true), Err(Error::SseFraming));
+        }
+        assert_eq!(reply("", "", true), Err(Error::MissingCompletion));
+        assert_eq!(reply("", DELTA, true), Err(Error::MissingCompletion));
+        assert_eq!(reply("", stream.trim_end(), true), Err(Error::SseFraming));
     }
 
     #[test]

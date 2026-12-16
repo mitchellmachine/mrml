@@ -64,9 +64,18 @@ pub(super) fn append_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Re
 }
 
 pub(super) fn send(request: Request<'_>) -> Result<String> {
+    send_with_policy(request, false)
+}
+
+// Only the Plan chat route calls this after authorization and model admission.
+pub(super) fn send_plan_chat(request: Request<'_>) -> Result<String> {
+    send_with_policy(request, true)
+}
+
+fn send_with_policy(request: Request<'_>, allow_missing_stream_mime: bool) -> Result<String> {
     let size_error = request.size_error();
     let catalogue = matches!(request, Request::Catalog(_));
-    send_inner(request).map_err(|error| response_error(catalogue, size_error, error))
+    send_inner(request, allow_missing_stream_mime).map_err(|error| response_error(catalogue, size_error, error))
 }
 
 fn response_error(catalogue: bool, size_error: Error, error: Error) -> Error {
@@ -78,16 +87,17 @@ fn response_error(catalogue: bool, size_error: Error, error: Error) -> Error {
         (_, error) => error,
     }
 }
-fn send_inner(request: Request<'_>) -> Result<String> {
+fn send_inner(request: Request<'_>, allow_missing_stream_mime: bool) -> Result<String> {
     if std::env::var_os("MRML_CA_BUNDLE").is_some() {
         return Err(Error::LocalPolicy);
     }
     #[cfg(windows)]
     {
-        windows::send(request)
+        windows::send(request, allow_missing_stream_mime)
     }
     #[cfg(not(windows))]
     {
+        let _ = allow_missing_stream_mime; // Compatibility is limited to the WinHTTP path.
         let client = mrml_http::Client::new().user_agent("mrml-chatgpt-plan/1");
         let url = format!("https://{HOST}{}", request.path());
         let headers = request.headers();

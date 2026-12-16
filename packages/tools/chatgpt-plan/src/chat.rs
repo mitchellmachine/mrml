@@ -98,7 +98,7 @@ fn request(profile: String, model: String, body: String) -> Result<String> {
         }
         let request = Request::Response { bearer, body: &body };
         request.check_request()?;
-        review::finish_chat(&plan_http::send(request)?)
+        review::finish_chat(&plan_http::send_plan_chat(request)?)
     }))
 }
 

@@ -145,7 +145,7 @@ pub(super) fn send_prepared(route: Route, profile: &str, model: Model, body: &st
                 if expires <= now()? {
                     return Err(Error::Expired);
                 }
-                plan_http::send(query)
+                plan_http::send_plan_chat(query)
             })
         }),
         Route::Api => {
