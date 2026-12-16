@@ -528,23 +528,40 @@ impl Client {
                 return Err(HappyEyeballsError::NetworkChanged);
             }
             let (winner, connection) = result?;
-            if !route.network_is_current()
-                || !route.permits_endpoint(&origin, winner.endpoint, winner.transport)
-                || !route.network_is_current()
-                || !sockets.is_current()
-            {
-                return Err(HappyEyeballsError::NetworkChanged);
-            }
-            // Cleanup cancels the workers' shared signal. Elapsed time still
-            // measures the original deadline, including the final route check.
-            finish_establishment(budget.elapsed(), budget.duration(), Ok(()))?;
-            io.dispatch_get(self, &origin, headers, connection)
-                .map(|response| (response, winner.address_source))
-                .map_err(Into::into)
+            dispatch_after_route_check(
+                || {
+                    route.network_is_current()
+                        && route.permits_endpoint(&origin, winner.endpoint, winner.transport)
+                        && route.network_is_current()
+                        && sockets.is_current()
+                },
+                || budget.elapsed(),
+                budget.duration(),
+                || {
+                    io.dispatch_get(self, &origin, headers, connection)
+                        .map(|response| (response, winner.address_source))
+                        .map_err(Into::into)
+                },
+            )
         })();
         report.deadline_exhausted = matches!(outcome, Err(HappyEyeballsError::Deadline));
         outcome
     }
+}
+
+fn dispatch_after_route_check<T>(
+    route_accepts_winner: impl FnOnce() -> bool,
+    elapsed: impl FnOnce() -> Duration,
+    timeout: Duration,
+    dispatch: impl FnOnce() -> Result<T, HappyEyeballsError>,
+) -> Result<T, HappyEyeballsError> {
+    if !route_accepts_winner() {
+        return Err(HappyEyeballsError::NetworkChanged);
+    }
+    // Cleanup cancels the workers' shared signal. Elapsed time still
+    // measures the original deadline, including the final route check.
+    finish_establishment(elapsed(), timeout, Ok(()))?;
+    dispatch()
 }
 
 // The operation budget still applies when the final observation is made,
@@ -5367,6 +5384,47 @@ mod tests {
                 finish_establishment::<()>(clock.get(), timeout, Err(error)),
                 Err(HappyEyeballsError::Deadline)
             );
+        }
+    }
+
+    #[test]
+    fn approved_winner_dispatches_only_before_the_original_deadline() {
+        use core::cell::Cell;
+
+        let origin = Url::parse("https://origin.example:8443/").unwrap();
+        let endpoint = SocketAddr::from(([192, 0, 2, 42], 9443));
+        let timeout = Duration::from_millis(100);
+        let before_deadline = timeout - Duration::from_millis(1);
+
+        for (route_checked_at, dispatch_expected) in [
+            (before_deadline, true),
+            (timeout, false),
+            (timeout + Duration::from_millis(1), false),
+        ] {
+            let clock = Cell::new(before_deadline);
+            let dispatched = Cell::new(None);
+            let result = dispatch_after_route_check(
+                || {
+                    // Revalidation still approves the already-selected endpoint,
+                    // but its completion may use up the original budget.
+                    clock.set(route_checked_at);
+                    true
+                },
+                || clock.get(),
+                timeout,
+                || {
+                    assert!(dispatched.replace(Some(endpoint)).is_none());
+                    Ok(origin.authority())
+                },
+            );
+
+            if dispatch_expected {
+                assert_eq!(result, Ok(Text::from("origin.example:8443")));
+                assert_eq!(dispatched.get(), Some(endpoint));
+            } else {
+                assert_eq!(result, Err(HappyEyeballsError::Deadline));
+                assert_eq!(dispatched.get(), None);
+            }
         }
     }
 
