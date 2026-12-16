@@ -242,6 +242,128 @@ fn parse_preview(mut fields: Split<'_, char>) -> Option<Capture<Change>> {
     }
 }
 
+/// Compare the shared declarations of exactly one counts record and candidate preview.
+/// Repository identity and storage authority cannot be inferred from these records.
+pub fn verify_intake_pair(input: &str) -> Result<String, &'static str> {
+    if input.len() > MAX_TRANSCRIPT_BYTES {
+        return Err("input-too-large");
+    }
+    let lines = input.lines().collect::<Vec<_>>();
+    let [counts, preview] = lines.as_slice() else {
+        return Err("expected-counts-and-preview");
+    };
+    let counts = counts.strip_prefix("mirror-ref-counts-v1 ").ok_or("invalid-inventory")?;
+    let inventory = parse_inventory(counts.split(' ')).ok_or("invalid-inventory")?
+        .reported().ok_or("unavailable-inventory")?;
+    let transition = parse_candidate_preview(preview).ok_or("invalid-candidate-preview")?;
+    if inventory.format != transition.format
+        || inventory.previous.get() != transition.previous
+        || inventory.candidate.get() != transition.candidate
+    {
+        return Err("conflicting-transition");
+    }
+    Ok(format!(
+        "inventory_refs={} inventory_head={} inventory_format={} previous_generation={} \
+         candidate_generation={} capacity_result={} scratch_bytes_margin={} scratch_slots_margin={} \
+         association=unchecked object=unchecked \
+         backing=unverified admission=not-assessed",
+        inventory.refs.label(), inventory.head.label(), inventory.format.label(),
+        inventory.previous, inventory.candidate, transition.capacity,
+        transition.bytes_margin, transition.slots_margin,
+    ))
+}
+
+struct CandidatePreview<'a> {
+    format: Format,
+    previous: u64,
+    candidate: u64,
+    capacity: &'static str,
+    bytes_margin: &'a str,
+    slots_margin: &'a str,
+}
+
+fn parse_candidate_preview(line: &str) -> Option<CandidatePreview<'_>> {
+    let mut fields = line.split(' ');
+    if !fields.by_ref().take(7).eq([
+        "mirror-intake-preview-v1", "result=preview", "input=declared", "selection=unchecked",
+        "object=unchecked", "backing=unverified", "admission=not-assessed",
+    ]) {
+        return None;
+    }
+    let format = Format::parse(value(&mut fields, "format=")?)?;
+    let previous = number(&mut fields, "expected_active_generation=")?;
+    let candidate = number(&mut fields, "proposed_generation=")?;
+    if previous == 0 || previous >= candidate
+        || fields.next()? != "inventory_side=candidate"
+        || number(&mut fields, "inventory_generation=")? != candidate
+        || fields.next()? != "head_state=symbolic-declared"
+    {
+        return None;
+    }
+    let branch = value(&mut fields, "head=")?.strip_prefix("refs/heads/")?;
+    let tip = value(&mut fields, "tip=")?;
+    let width = match format {
+        Format::Sha1 => 40,
+        Format::Sha256 => 64,
+    };
+    if branch.is_empty() || tip.len() != width || tip.bytes().all(|byte| byte == b'0')
+        || !tip.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+
+    let capacity = match value(&mut fields, "capacity_result=")? {
+        "within-logical-limits" => "within-logical-limits",
+        "over-limit" => "over-limit",
+        "indeterminate" => "indeterminate",
+        _ => return None,
+    };
+    let bytes = number(&mut fields, "scratch_bytes=")?;
+    let slots = number(&mut fields, "scratch_file_slots=")?;
+    let bytes_limit = preview_limit(value(&mut fields, "declared_scratch_bytes=")?)?;
+    let slots_limit = preview_limit(value(&mut fields, "declared_scratch_slots=")?)?;
+    if bytes_limit.is_some() != slots_limit.is_some() || slots == 0 || bytes < slots {
+        return None;
+    }
+    let short = bytes_limit.is_some_and(|limit| limit < bytes)
+        || slots_limit.is_some_and(|limit| limit < slots);
+    if short && capacity != "over-limit" {
+        return None;
+    }
+    if capacity == "over-limit" {
+        value(&mut fields, "exceeded=")?;
+        if number(&mut fields, "required=")? <= number(&mut fields, "limit=")? {
+            return None;
+        }
+    }
+    let bytes_margin = value(&mut fields, "scratch_bytes_margin=")?;
+    let slots_margin = value(&mut fields, "scratch_slots_margin=")?;
+    if !matches_margin(bytes_margin, bytes, bytes_limit)
+        || !matches_margin(slots_margin, slots, slots_limit)
+        || fields.next().is_some()
+    {
+        return None;
+    }
+    Some(CandidatePreview { format, previous, candidate, capacity, bytes_margin, slots_margin })
+}
+
+fn preview_limit(text: &str) -> Option<Option<u64>> {
+    if text == "unknown" { Some(None) } else { decimal(text).map(Some) }
+}
+
+fn matches_margin(text: &str, required: u64, limit: Option<u64>) -> bool {
+    match limit {
+        None => text == "unknown",
+        Some(limit) => {
+            let (label, distance) = match limit.checked_sub(required) {
+                Some(spare) => ("remaining:", spare),
+                None => ("short:", required - limit),
+            };
+            text.strip_prefix(label).and_then(decimal) == Some(distance)
+        }
+    }
+}
+
 fn valid_preview_changes(changed: &str) -> bool {
     let mut allowed = [
         "expected_active_generation", "proposed_generation", "inventory_side", "format", "refs",

@@ -685,6 +685,31 @@ Treat `association=unchecked` as a separate condition and keep provenance
 alongside the original records. Backing remains unverified and admission
 remains unassessed. The summary reads standard input only.
 
+### Cross-check one candidate preview with ref counts
+
+The standalone developer caller accepts `--check-intake-pair`. Supply exactly
+two captured stdout records on stdin, in order: a successful counts-only
+`mirror-ref-counts-v1` record and the default `mirror-intake-preview-v1` record
+for a candidate with a declared symbolic HEAD. Capture the two results
+separately, confirm they came from the same local operator workflow, and
+concatenate only those records. Keep the producer exit codes and original
+captures. A scratch explanation is useful alongside the preview for review.
+It omits generation and format, so the pair check uses the preview's own
+required values, declared limits and margins.
+
+A successful pair agrees on object format and the explicit previous and
+candidate generations. Its single line shows the ref and HEAD changes,
+declared capacity result and each margin. A positive margin describes the
+declared limit. An omitted limit leaves its margin `unknown`. A detected
+conflict, unsupported scope or invalid record exits 64 with a diagnostic on
+stderr and no combined output. The default summary mode is unchanged.
+
+These independent records lack a shared repository identifier or digest.
+Even when their numeric declarations agree the result keeps
+`association=unchecked object=unchecked backing=unverified admission=not-assessed`.
+The check opens no files or repository. This is a developer-only output
+without a versioned service contract.
+
 ### Measure an owned fixture before sizing backing
 
 `mirror-intake-inventory-example` constructs two tiny, in-memory repository

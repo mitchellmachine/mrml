@@ -5,21 +5,26 @@ mod mirror_readout_summary;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use mirror_readout_summary::{MAX_TRANSCRIPT_BYTES, ParseError, SummaryV1};
+use mirror_readout_summary::{MAX_TRANSCRIPT_BYTES, ParseError, SummaryV1, verify_intake_pair};
 
 const HELP: &str = concat!(
-    "usage: mirror-readout-summary [--help]\n",
+    "usage: mirror-readout-summary [--help|--check-intake-pair]\n",
     "Read up to 4096 bytes of captured mirror-status, mirror-ref-counts-v1, and ",
     "mirror-intake-preview-compare-v1 records from stdin.\n",
     "Supply at most one record of each kind. Use counts-only inventory records.\n",
-    "The summary reports supplied data with unchecked association and unverified backing.",
+    "The summary reports supplied data with unchecked association and unverified backing.\n",
+    "--check-intake-pair verifies counts and a candidate preview with matching declarations.",
 );
 
-fn read_summary(input: impl Read) -> Result<SummaryV1, &'static str> {
+fn read_transcript(input: impl Read) -> Result<String, &'static str> {
     let mut transcript = String::new();
     input.take((MAX_TRANSCRIPT_BYTES + 1) as u64).read_to_string(&mut transcript)
         .map_err(|_| "unreadable-input")?;
-    SummaryV1::parse(&transcript).map_err(|error| match error {
+    Ok(transcript)
+}
+
+fn read_summary(input: impl Read) -> Result<SummaryV1, &'static str> {
+    SummaryV1::parse(&read_transcript(input)?).map_err(|error| match error {
         ParseError::TooLarge => "input-too-large",
         ParseError::UnknownRecord => "unknown-record",
         ParseError::Duplicate => "duplicate-record",
@@ -31,15 +36,21 @@ fn read_summary(input: impl Read) -> Result<SummaryV1, &'static str> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if let Some(option) = args.next() {
-        if option == "--help" && args.next().is_none() {
+    let result = match args.next() {
+        None => read_summary(io::stdin().lock()).map(|summary| summary.to_string()),
+        Some(option) if option == "--help" && args.next().is_none() => {
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
-        eprintln!("usage: mirror-readout-summary [--help]");
-        return ExitCode::from(64);
-    }
-    match read_summary(io::stdin().lock()) {
+        Some(option) if option == "--check-intake-pair" && args.next().is_none() => {
+            read_transcript(io::stdin().lock()).and_then(|input| verify_intake_pair(&input))
+        }
+        _ => {
+            eprintln!("usage: mirror-readout-summary [--help|--check-intake-pair]");
+            return ExitCode::from(64);
+        }
+    };
+    match result {
         Ok(summary) => {
             println!("{summary}");
             ExitCode::SUCCESS
@@ -91,6 +102,54 @@ mod tests {
                 ),
             );
         }
+    }
+
+    #[test]
+    fn verifies_only_consistent_candidate_declarations() {
+        let counts = "mirror-ref-counts-v1 result=ok format=sha256 previous=2 candidate=5 \
+                      previous_refs=1 candidate_refs=1 added=0 moved=1 removed=0 unchanged=0 \
+                      head_changed=false input=unverified";
+        let preview = format!(
+            "mirror-intake-preview-v1 result=preview input=declared selection=unchecked object=unchecked \
+             backing=unverified admission=not-assessed format=sha256 expected_active_generation=2 \
+             proposed_generation=5 inventory_side=candidate inventory_generation=5 \
+             head_state=symbolic-declared head=refs/heads/main tip={} capacity_result=within-logical-limits \
+             scratch_bytes=42 scratch_file_slots=2 declared_scratch_bytes=48 declared_scratch_slots=4 \
+             scratch_bytes_margin=remaining:6 scratch_slots_margin=remaining:2",
+            "11".repeat(32)
+        );
+        let run = |preview: &str| verify_intake_pair(&format!("{counts}\n{preview}\n"));
+        assert_eq!(
+            run(&preview).unwrap(),
+            "inventory_refs=changed inventory_head=unchanged inventory_format=sha256 \
+             previous_generation=2 candidate_generation=5 capacity_result=within-logical-limits \
+             scratch_bytes_margin=remaining:6 scratch_slots_margin=remaining:2 \
+             association=unchecked object=unchecked backing=unverified admission=not-assessed",
+        );
+        assert_eq!(
+            run(&preview.replace("expected_active_generation=2", "expected_active_generation=3")),
+            Err("conflicting-transition"),
+        );
+        let other_format = preview.replace("format=sha256", "format=sha1")
+            .replace(&"11".repeat(32), &"11".repeat(20));
+        assert_eq!(run(&other_format), Err("conflicting-transition"));
+        for invalid in [
+            preview.replace("inventory_side=candidate", "inventory_side=active"),
+            preview.replace("inventory_generation=5", "inventory_generation=4"),
+            preview.replace("remaining:6", "remaining:7"),
+            preview.replace("backing=unverified", "backing=verified"),
+        ] {
+            assert_eq!(run(&invalid), Err("invalid-candidate-preview"));
+        }
+        let unknown = preview.replace("declared_scratch_bytes=48", "declared_scratch_bytes=unknown")
+            .replace("declared_scratch_slots=4", "declared_scratch_slots=unknown")
+            .replace("remaining:6", "unknown").replace("remaining:2", "unknown");
+        assert!(run(&unknown).unwrap().contains("scratch_bytes_margin=unknown scratch_slots_margin=unknown"));
+        let short = preview.replace("within-logical-limits", "over-limit")
+            .replace("declared_scratch_bytes=48", "declared_scratch_bytes=41")
+            .replace("scratch_bytes_margin=remaining:6", "exceeded=scratch-bytes required=42 limit=41 scratch_bytes_margin=short:1");
+        assert!(run(&short).unwrap().contains("capacity_result=over-limit scratch_bytes_margin=short:1"));
+        assert_eq!(verify_intake_pair(counts), Err("expected-counts-and-preview"));
     }
 
     #[test]
