@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod coordination;
 pub mod modes;
 
 #[cfg(feature = "runtime")]

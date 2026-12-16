@@ -1,0 +1,127 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.tool.chatgpt-plan"
+kind = "tool"
+name = "mrml-chatgpt-plan"
+profile = "host-tool"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "bin"
+name = "mrml-chatgpt-plan"
+
+[rust]
+crate_name = "mrml_chatgpt_plan_action"
+crate_type = "none"
+source = "-"
+
+[[dependency]]
+alias = "mrml_json"
+compile_name = "mrml-json"
+package = "org.mrml.library.json"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_acme"
+compile_name = "mrml-acme"
+package = "org.mrml.library.acme"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_http"
+compile_name = "mrml-http"
+package = "org.mrml.library.http"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_percent_encoding"
+compile_name = "mrml-percent-encoding"
+package = "org.mrml.library.percent-encoding"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_linux"
+compile_name = "mrml-linux"
+package = "org.mrml.library.linux"
+scope = "compile"
+targets = ["LINUX"]
+
+[[binary]]
+crate_name = "mrml_chatgpt_plan"
+output = "mrml-chatgpt-plan"
+self_extern = false
+source = "packages/tools/chatgpt-plan/src/main.rs"
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]
+
+[[build_input]]
+fingerprint = "fnv1a64:56a6ceaa340a6f34"
+id = "native-link.vault.dpapi"
+kind = "native-link"
+line = 258
+path = "packages/tools/chatgpt-plan/src/account_vault.rs"
+reason = "Use current-user Windows DPAPI to protect the hosted account record."
+
+[[build_input]]
+fingerprint = "fnv1a64:7da6ecf7805148e3"
+id = "native-link.vault.dpapi-buffer"
+kind = "native-link"
+line = 279
+path = "packages/tools/chatgpt-plan/src/account_vault.rs"
+reason = "Release Windows DPAPI result memory after copying and clearing its contents."
+
+[[build_input]]
+fingerprint = "fnv1a64:677c25e6b5187e56"
+id = "native-link.vault.known-folder"
+kind = "native-link"
+line = 283
+path = "packages/tools/chatgpt-plan/src/account_vault.rs"
+reason = "Resolve the current user's Local AppData location independent of the build or installation directory."
+
+[[build_input]]
+fingerprint = "fnv1a64:304ba4c31e3665f8"
+id = "native-link.browser.shell"
+kind = "native-link"
+line = 18
+path = "packages/tools/chatgpt-plan/src/browser.rs"
+reason = "Open the fixed official OpenAI authorization origin using the host default browser."
+
+[[build_input]]
+fingerprint = "fnv1a64:40e330c75bdd041a"
+id = "external-command.browser.xdg-open"
+kind = "external-command"
+line = 48
+path = "packages/tools/chatgpt-plan/src/browser.rs"
+reason = "Open the fixed official OpenAI authorization origin with the installed desktop browser handler."
+
+[[build_input]]
+fingerprint = "fnv1a64:ec07980962a27a13"
+id = "native-link.plan.winhttp"
+kind = "native-link"
+line = 11
+path = "packages/tools/chatgpt-plan/src/plan_winhttp.rs"
+reason = "Use Windows system TLS for the fixed catalog and Responses endpoints with bounded reads and redirects disabled."

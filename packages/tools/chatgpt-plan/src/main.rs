@@ -1,0 +1,169 @@
+//! Host-only first-party OpenAI OAuth and direct plan Responses client.
+mod account;
+mod account_vault;
+mod browser;
+#[cfg(test)]
+mod identity_test;
+mod oauth;
+mod plan_http;
+mod review;
+
+use mrml_http::{Client, Response};
+use mrml_json::{Value, parse};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Error {
+    AccountUsage,
+    UnusableGrant,
+    Random,
+    Storage,
+    RegistrationMismatch,
+    LocalPolicy,
+    Active,
+    Listener,
+    Browser,
+    Expired,
+    Callback,
+    State,
+    Consent,
+    Identity,
+    Scope,
+    Transport,
+    #[cfg(windows)]
+    Dns,
+    Connect,
+    #[cfg(windows)]
+    Proxy,
+    Tls,
+    Size,
+    NetworkTimeout,
+    Http(u16),
+    InvalidResponse,
+    LocalConfirmation,
+    NoPlanSession,
+    PlanLimitReached,
+    PlanUnavailable,
+    ModelUnavailable,
+    ReviewInput,
+    ReviewReserved,
+    ReviewOutput,
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Expired)?
+        .as_secs())
+}
+
+fn http_error(error: mrml_http::HttpError) -> Error {
+    use mrml_http::HttpError as H;
+    match error {
+        H::TlsRecord | H::TlsAuthentication | H::TlsHandshake | H::TlsCertificate => Error::Tls,
+        H::TlsTransport | H::Io => Error::Connect,
+        H::HeaderTooLarge | H::BodyTooLarge => Error::Size,
+        H::InvalidResponse | H::RedirectLimit => Error::InvalidResponse,
+        _ => Error::Transport,
+    }
+}
+
+fn matches_mime(field: &str, expected: &str) -> bool {
+    field
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case(expected)
+}
+
+fn limited(mut response: Response, limit: usize, kind: &str) -> Result<String> {
+    if response.status != 200 {
+        return Err(Error::Http(response.status));
+    }
+    if !response
+        .header("content-type")
+        .is_some_and(|mime| matches_mime(mime, kind))
+    {
+        return Err(Error::InvalidResponse);
+    }
+    let raw = response.read_to_end(limit).map_err(http_error)?;
+    String::from_utf8(raw.to_vec()).map_err(|_| Error::InvalidResponse)
+}
+
+fn public_keys(client: &Client) -> Result<Value> {
+    if std::env::var_os("MRML_CA_BUNDLE").is_some() {
+        return Err(Error::LocalPolicy);
+    }
+    let raw = limited(
+        client.get(oauth::JWKS, &[]).map_err(http_error)?,
+        128 * 1024,
+        "application/json",
+    )?;
+    let catalogue = parse(&raw).map_err(|_| Error::Identity)?;
+    if !catalogue
+        .get("keys")
+        .and_then(Value::as_array)
+        .is_some_and(|keys| {
+            keys.iter()
+                .any(|key| key.get("kty").and_then(Value::as_str) == Some("RSA"))
+        })
+    {
+        return Err(Error::Identity);
+    }
+    Ok(catalogue)
+}
+
+fn new_host_id() -> Result<String> {
+    let mut raw = oauth::random::<16>()?;
+    raw[6] = (raw[6] & 15) | 64;
+    raw[8] = (raw[8] & 63) | 128;
+    let hex = raw
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+const USAGE: &str = "mrml-chatgpt-plan login|enable-plan|status|logout|models|resume-plan [--profile LABEL]\n\
+mrml-chatgpt-plan review HANDOFF REPORT --model SLUG [--profile LABEL]";
+
+fn command(args: &[String]) -> Result<()> {
+    match args {
+        [] => println!("{USAGE}"),
+        [verb] if matches!(verb.as_str(), "help" | "--help" | "-h") => println!("{USAGE}"),
+        [verb, ..] if matches!(verb.as_str(), "login" | "enable-plan" | "status" | "logout") => {
+            return account::command(args);
+        }
+        [verb, rest @ ..] if verb == "models" => return review::models(rest),
+        [verb, rest @ ..] if verb == "review" => return review::command(rest),
+        [verb, rest @ ..] if verb == "resume-plan" => return review::resume_plan(rest),
+        _ => return Err(Error::AccountUsage),
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let Err(error) = command(&args) {
+        eprintln!("ChatGPT plan operation stopped ({error:?}).");
+        if error == Error::PlanLimitReached {
+            eprintln!(
+                "This profile is paused. Check https://chatgpt.com/settings/usage, then use resume-plan when eligible."
+            );
+        }
+        if error == Error::AccountUsage {
+            eprintln!("{USAGE}");
+        }
+        std::process::exit(1);
+    }
+}

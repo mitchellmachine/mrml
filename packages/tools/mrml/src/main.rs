@@ -1,7 +1,10 @@
 pub mod abi;
 #[path = "../../../libraries/package-format/src/activation.rs"]
 pub mod activation;
+mod agent_cli;
 mod arch_guest;
+#[path = "../../../libraries/agent/src/coordination.rs"]
+mod coordination;
 mod application_isolation_report;
 mod launcher_observation;
 pub use arch_guest::provisioning as arch_provisioning;
@@ -281,6 +284,9 @@ fn run() -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
         print_help();
         return Ok(());
+    }
+    if args[0] == "agent" {
+        return agent_cli::command(&args[1..]);
     }
     if args[0] == "arch-guest" {
         return arch_guest::command(&args[1..]);

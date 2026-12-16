@@ -2,6 +2,7 @@
 basis	2db41a5e8c44deac97654d8b810fc4168431b824
 folder	+	tools/security-map
 folder	+	packages/tools/keygen/src
+folder	+	packages/tools/chatgpt-plan/src
 folder	+	packages/libraries/crypto/src/hqc256_round4
 folder	+	packages/libraries/git-core/src
 folder	+	packages/libraries/git-core/src/deflate
@@ -103,6 +104,7 @@ path	packages/doors/result/src	Runtime and host adapters
 path	packages/libraries/task-ipc	Runtime and host adapters
 path	packages/tools/host	Runtime and host adapters
 path	packages/tools/mrml	Runtime and host adapters
+path	packages/tools/chatgpt-plan	Runtime and host adapters
 area	Compiler and build integrity	High	Generated code and build inputs shared by trusted software
 path	packages/compiler/core	Compiler and build integrity
 path	packages/compiler/driver	Compiler and build integrity
@@ -146,6 +148,7 @@ path	packages/apps/isolation-probe	Session and user input
 area	Package and data parsing	Medium	Structured untrusted data parsed within the caller's authority
 path	packages/libraries/package-format	Package and data parsing
 path	packages/libraries/json	Package and data parsing
+path	packages/libraries/agent/src/coordination.rs	Package and data parsing
 path	packages/libraries/zstd	Package and data parsing
 path	packages/libraries/zstd-core	Package and data parsing
 path	packages/libraries/zim	Package and data parsing

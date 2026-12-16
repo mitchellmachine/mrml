@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 390
+compile_edges = 397
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 320
+package_edges = 327
 system_release_edges = 3
 
 [[package]]
@@ -1398,6 +1398,19 @@ isolation_supported = ["platform"]
 compile_dependencies = ["org.mrml.library.http", "org.mrml.library.linux", "org.mrml.service.certificate"]
 
 static_runtime = ["org.mrml.library.http", "org.mrml.library.linux", "org.mrml.service.certificate"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.tool.chatgpt-plan"
+path = "packages/tools/chatgpt-plan"
+isolation_default = "native-process"
+isolation_minimum = "native-process"
+isolation_maximum = "native-process"
+isolation_supported = ["native-process"]
+compile_dependencies = ["org.mrml.library.acme", "org.mrml.library.crypto", "org.mrml.library.http", "org.mrml.library.json", "org.mrml.library.linux", "org.mrml.library.percent-encoding", "org.mrml.library.runtime"]
+
+static_runtime = ["org.mrml.library.acme", "org.mrml.library.crypto", "org.mrml.library.http", "org.mrml.library.json", "org.mrml.library.linux", "org.mrml.library.percent-encoding", "org.mrml.library.runtime"]
 boot_bound = []
 system_release_bound = []
 

@@ -11,7 +11,7 @@ pub(super) enum OutputMode {
 pub(super) fn print_help() {
     println!("mrml - canonical MRML repository build frontend (native migration stage)");
     println!(
-        "usage: mrml <list|doctor|audit|assurance|build|test|compiler|manifest|interface|package|release|cert> [component] [options]"
+        "usage: mrml <list|doctor|audit|assurance|build|test|compiler|manifest|interface|package|release|cert|agent> [component] [options]"
     );
     #[cfg(windows)]
     println!("       {}", nvidia_firmware::USAGE);
