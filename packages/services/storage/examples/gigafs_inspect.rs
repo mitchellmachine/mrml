@@ -72,12 +72,7 @@ fn inspect_with_digest(
         return Err("input exceeds 1 MiB");
     }
     let output = if memory || expected_digest.is_some() {
-        let mut bytes = Vec::new();
-        (&mut file).take(extent + 1).read_to_end(&mut bytes)
-            .map_err(|_| "cannot read input into memory")?;
-        if bytes.len() as u64 != extent {
-            return Err("input extent changed during inspection");
-        }
+        let bytes = read_bounded_image(&mut file, extent, expected_digest)?;
         if let Inspection::OfflineRead { digest, object, offset, length } = inspection {
             let mut scratch = vec![0; bytes.len()];
             let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(&bytes, digest, &mut scratch)
@@ -92,13 +87,6 @@ fn inspect_with_digest(
             })?;
             output
         } else {
-            if let Some(digest) = expected_digest {
-                let mut sha3 = Sha3_256::new();
-                sha3.update(&bytes);
-                if sha3.finalize() != digest {
-                    return Err("image SHA3-256 does not match");
-                }
-            }
             report(&mut SeekSource(Cursor::new(bytes)), extent, inspection)?.into_bytes()
         }
     } else {
@@ -108,6 +96,30 @@ fn inspect_with_digest(
         return Err("input extent changed during inspection");
     }
     Ok(output)
+}
+
+/// Read the exact extent checked by the caller, probing at most one extra byte.
+/// Reports verify their pin here. Offline file reads leave pin verification
+/// to the recovery opener, which checks these same bytes before decoding.
+fn read_bounded_image(
+    file: &mut fs::File,
+    extent: u64,
+    expected_digest: Option<[u8; 32]>,
+) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::new();
+    file.take(extent + 1).read_to_end(&mut bytes)
+        .map_err(|_| "cannot read input into memory")?;
+    if bytes.len() as u64 != extent {
+        return Err("input extent changed during inspection");
+    }
+    if let Some(digest) = expected_digest {
+        let mut sha3 = Sha3_256::new();
+        sha3.update(&bytes);
+        if sha3.finalize() != digest {
+            return Err("image SHA3-256 does not match");
+        }
+    }
+    Ok(bytes)
 }
 
 fn report(source: &mut impl GigaFsReadAt, extent: u64, inspection: Inspection) -> Result<String, &'static str> {
