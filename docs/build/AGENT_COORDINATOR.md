@@ -33,6 +33,58 @@ Review files for sensitive content before supplying a plan. Each source snapshot
 is limited to 128 KiB. Each report is limited to 4 KiB. Provide ordinary review
 or test-design requests. Steps sharing a file require a dependency ordering.
 
+## Queue scoped local edits
+
+The `local-edits` backend runs a deterministic literal-edit worker. Put the
+following plan in `target/edits.tsv` with literal tabs. This example assumes
+you are using a fixture with these exact Markdown sentences.
+
+```text
+mrml-agent-edit-plan-v1
+first	-	docs/BUILD.md	Run the tool.	Run the MRML tool.
+overview	-	README.md	The guide is below.	See the build guide.
+follow	-	docs/BUILD.md	Run the MRML tool.	Run the MRML build tool.
+```
+
+```text
+mrml agent run docs-edits target/edits.tsv --backend local-edits
+mrml agent status docs-edits
+mrml agent show docs-edits follow
+mrml agent preview docs-edits
+mrml agent integrate docs-edits
+```
+
+Each row authorizes one exact path and one literal replacement. An explicit
+dependency list is optional. Use a single path spelling everywhere in the
+plan. An expected literal must occur once in the worker's effective source.
+Both literals are single-line UTF-8 with a 1 KiB limit per side. Use an empty
+replacement to remove the expected text. File size, worker and attempt limits
+match the review queue. Up to four steps on independent paths run concurrently.
+Steps sharing a path run in dependency order, with input order breaking ties.
+Each later step on that file sees the earlier validated proposals.
+
+If a process stops mid-attempt, `resume` records the interruption. Use `retry`
+and `resume` to start another attempt. A worker can reuse a validated checkpoint
+containing the effective source digest and byte offset. The plan and initial
+source snapshots have recorded digests, and the queue holds one typed result
+per completed attempt.
+
+`preview` checks the current workspace against the original snapshots and
+replays the proposals to an isolated batch under the session directory.
+Compare its `baseline/` and `proposed/` copies. `review.tsv` lists the exact
+paths and SHA-256 digests for both versions, and the terminal prints the
+digest of that batch receipt. `integrate` repeats the checks and records
+validation. Adopt any changes through your ordinary review process.
+
+A future hosted batch approval screen can use the same receipt pattern to
+bind one owner decision to the exact input snapshots, ordered worker scopes,
+model, destination and maximum request count. Display any available output
+and usage bounds separately from an estimated cost. The documented preview
+has no server-side output token cap, and the owner's account and workspace
+settings determine eligible allowance and credits. The local edit backend
+performs zero provider requests. The ChatGPT plan client continues to ask for
+owner confirmation before each review request.
+
 ## Bring your own review
 
 Use the manual backend to coordinate reviews done outside the worker process.

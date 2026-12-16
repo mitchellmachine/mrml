@@ -73,10 +73,39 @@ fn valid_source(source: &str) -> bool {
         })
 }
 
+pub const MAX_LITERAL: usize = 1024;
+
+pub struct EditPlan {
+    pub steps: Vec<Step>,
+    pub edits: Vec<LiteralEdit>,
+}
+
+pub struct LiteralEdit {
+    pub expected: String,
+    pub replacement: String,
+    pub previous: Option<usize>,
+}
+
 pub fn parse_plan(text: &str) -> Result<Vec<Step>, &'static str> {
+    parse(text, "mrml-agent-plan-v1", false).map(|plan| plan.steps)
+}
+
+pub fn parse_edit_plan(text: &str) -> Result<EditPlan, &'static str> {
+    parse(text, "mrml-agent-edit-plan-v1", true)
+}
+
+fn plain_literal(text: &str) -> bool {
+    text.len() <= MAX_LITERAL
+        && !text.chars().any(|character| {
+            character.is_control()
+                || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+fn parse(text: &str, version: &str, edit_plan: bool) -> Result<EditPlan, &'static str> {
     let mut lines = text.lines();
-    if text.len() > MAX_PLAN || lines.next() != Some("mrml-agent-plan-v1") {
-        return Err("expected bounded mrml-agent-plan-v1 input");
+    if text.len() > MAX_PLAN || lines.next() != Some(version) {
+        return Err("unexpected plan version or plan exceeds 32768 bytes");
     }
     let rows: Vec<_> = lines
         .filter(|line| !line.is_empty())
@@ -87,22 +116,44 @@ pub fn parse_plan(text: &str) -> Result<Vec<Step>, &'static str> {
     }
     let mut steps: Vec<Step> = Vec::new();
     let mut dependencies = Vec::new();
+    let mut edits = Vec::new();
     for row in rows {
-        let fields: Vec<_> = row.split('\t').take(5).collect();
-        let &[id, deps, source, request] = fields.as_slice() else {
-            return Err("each step requires four tab-separated fields");
+        let fields: Vec<_> = row.split('\t').take(6).collect();
+        let (id, deps, source, request) = match fields.as_slice() {
+            &[id, deps, source, request] if !edit_plan => {
+                if request.trim().is_empty()
+                    || request.len() > 2048
+                    || request.chars().any(char::is_control)
+                {
+                    return Err("expected a nonempty plain-text request up to 2048 bytes");
+                }
+                (id, deps, source, request)
+            }
+            &[id, deps, source, expected, replacement] if edit_plan => {
+                if expected.is_empty()
+                    || expected == replacement
+                    || !plain_literal(expected)
+                    || !plain_literal(replacement)
+                {
+                    return Err(
+                        "expected one distinct plain-text literal replacement up to 1024 bytes per side",
+                    );
+                }
+                edits.push(LiteralEdit {
+                    expected: expected.into(),
+                    replacement: replacement.into(),
+                    previous: None,
+                });
+                (id, deps, source, "")
+            }
+            _ if edit_plan => return Err("each edit step requires five tab-separated fields"),
+            _ => return Err("each step requires four tab-separated fields"),
         };
         if !valid_id(id) || steps.iter().any(|step| step.id == id) {
             return Err("invalid or duplicate step ID");
         }
         if !valid_source(source) {
             return Err("expected a repository README, docs Markdown or packages Rust path");
-        }
-        if request.trim().is_empty()
-            || request.len() > 2048
-            || request.chars().any(char::is_control)
-        {
-            return Err("expected a nonempty plain-text request up to 2048 bytes");
         }
         steps.push(Step {
             id: id.into(),
@@ -142,16 +193,54 @@ pub fn parse_plan(text: &str) -> Result<Vec<Step>, &'static str> {
         if ancestors[index] & (1 << index) != 0 {
             return Err("dependency cycle");
         }
-        for previous in 0..index {
-            if step.source.eq_ignore_ascii_case(&steps[previous].source)
-                && ancestors[index] & (1 << previous) == 0
-                && ancestors[previous] & (1 << index) == 0
-            {
-                return Err("steps sharing a source must be ordered by dependencies");
+        if !edit_plan {
+            for previous in 0..index {
+                if step.source.eq_ignore_ascii_case(&steps[previous].source)
+                    && ancestors[index] & (1 << previous) == 0
+                    && ancestors[previous] & (1 << index) == 0
+                {
+                    return Err("steps sharing a source must be ordered by dependencies");
+                }
             }
         }
     }
-    Ok(steps)
+    if edit_plan {
+        serialize_paths(&mut steps, &mut edits)?;
+    }
+    Ok(EditPlan { steps, edits })
+}
+
+fn serialize_paths(steps: &mut [Step], edits: &mut [LiteralEdit]) -> Result<(), &'static str> {
+    let mut visited = 0u32;
+    let mut order: Vec<usize> = Vec::with_capacity(steps.len());
+    while order.len() < steps.len() {
+        let index = steps
+            .iter()
+            .enumerate()
+            .position(|(index, step)| {
+                visited & (1 << index) == 0
+                    && step.needs.iter().all(|&need| visited & (1 << need) != 0)
+            })
+            .ok_or("dependency cycle")?;
+        let source = &steps[index].source;
+        if let Some(previous) = order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&previous| source.eq_ignore_ascii_case(&steps[previous].source))
+        {
+            if *source != steps[previous].source {
+                return Err("use one exact spelling for each edit path");
+            }
+            edits[index].previous = Some(previous);
+            if !steps[index].needs.contains(&previous) {
+                steps[index].needs.push(previous);
+            }
+        }
+        visited |= 1 << index;
+        order.push(index);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -302,5 +391,50 @@ mod tests {
         assert!(job.accepts_report(2));
         job.phase = Phase::Done;
         assert!(job.retry().is_err());
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn edit_path_order_respects_dependencies_and_retains_parallel_other_paths() {
+        let plan = parse_edit_plan(concat!(
+            "mrml-agent-edit-plan-v1\n",
+            "last\tfirst\tdocs/A.md\tB\tC\n",
+            "other\t-\tREADME.md\tOne\tTwo\n",
+            "first\t-\tdocs/A.md\tA\tB\n",
+            "after\t-\tdocs/A.md\tC\tD\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            plan.edits
+                .iter()
+                .map(|edit| edit.previous)
+                .collect::<Vec<_>>(),
+            [Some(2), None, None, Some(0)]
+        );
+        assert_eq!(plan.steps[3].needs, [0]);
+        let mut jobs = vec![Job::default(); plan.steps.len()];
+        assert_eq!(runnable(&plan.steps, &jobs), [1, 2]);
+        jobs[2].phase = Phase::Done;
+        assert_eq!(runnable(&plan.steps, &jobs), [0, 1]);
+    }
+
+    #[test]
+    fn edit_plan_refuses_case_aliases_and_ambiguous_authority() {
+        let plan = "mrml-agent-edit-plan-v1\none\t-\tdocs/A.md\tA\tB\ntwo\t-\tdocs/a.md\tB\tC\n";
+        assert!(parse_edit_plan(plan).is_err());
+        for fields in [
+            "one\t-\tdocs/../../foo.md\tA\tB",
+            "one\t-\tdocs/A.md\t\tB",
+            "one\t-\tdocs/A.md\tA\tA",
+            "one\t-\tdocs/A.md\tA\tB\tunexpected",
+        ] {
+            let plan = alloc::format!("mrml-agent-edit-plan-v1\n{fields}\n");
+            assert!(parse_edit_plan(&plan).is_err());
+        }
+        assert!(parse_edit_plan("mrml-agent-edit-plan-v1\none\t-\tdocs/A.md\tA\t\n").is_ok());
     }
 }

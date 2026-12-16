@@ -1,3 +1,6 @@
+#[path = "coding_worker.rs"]
+mod coding;
+
 use crate::coordination::{self as schedule, Job, Phase, Step};
 use std::fmt::Write as _;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -12,9 +15,9 @@ const MAX_STATE: usize = 4096;
 static TEMP_NUMBER: AtomicU32 = AtomicU32::new(0);
 
 pub const USAGE: &str = "\
-mrml agent run SESSION PLAN [--backend offline|manual|chatgpt-plan]
+mrml agent run SESSION PLAN [--backend offline|manual|chatgpt-plan|local-edits]
 mrml agent backends
-mrml agent status|resume|integrate SESSION
+mrml agent status|resume|integrate|preview SESSION
 mrml agent dispatch|retry|show SESSION STEP
 mrml agent record SESSION STEP ATTEMPT REPORT";
 
@@ -23,6 +26,7 @@ enum Backend {
     Fake,
     Manual,
     ChatGptPlan,
+    LocalEdits,
 }
 
 impl Backend {
@@ -31,6 +35,7 @@ impl Backend {
             Self::Fake => "offline fake",
             Self::Manual => "manual report import",
             Self::ChatGptPlan => "ChatGPT plan handoff (owner runs mrml-chatgpt-plan)",
+            Self::LocalEdits => "offline typed literal edits",
         }
     }
 }
@@ -41,6 +46,7 @@ struct Session {
     jobs: Vec<Job>,
     backend: Backend,
     integrated: bool,
+    coding: Option<coding::Authority>,
 }
 
 pub(super) fn command(args: &[String]) -> Result<(), String> {
@@ -55,6 +61,7 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
         println!("offline: deterministic local fixture worker");
         println!("manual: locally prepared handoff and explicit report import");
         println!("chatgpt-plan: operator-confirmed first-party Responses handoff");
+        println!("local-edits: offline scoped literal replacement proposals");
         return Ok(());
     }
     let [operation, id, rest @ ..] = args else {
@@ -62,7 +69,7 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
     };
     match (operation.as_str(), rest) {
         ("run", [_])
-        | ("status" | "resume" | "integrate", [])
+        | ("status" | "resume" | "integrate" | "preview", [])
         | ("dispatch" | "retry" | "show", [_])
         | ("record", [_, _, _]) => {}
         ("run", [_, flag, _]) if flag == "--backend" => {}
@@ -76,6 +83,7 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
         ("run", [_, _, name]) if name == "offline" => Backend::Fake,
         ("run", [_, _, name]) if name == "manual" => Backend::Manual,
         ("run", [_, _, name]) if name == "chatgpt-plan" => Backend::ChatGptPlan,
+        ("run", [_, _, name]) if name == "local-edits" => Backend::LocalEdits,
         ("run", [_, _, _]) => return Err("unknown backend; see mrml agent backends".into()),
         _ => Backend::Fake,
     };
@@ -102,11 +110,17 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
     let mut session = Session::load(path)?;
     match (operation.as_str(), rest) {
         ("run" | "resume", _) => {
-            session.resume(fake_review)?;
+            if session.coding.is_some() {
+                session.resume_edits(coding::propose)?;
+            } else {
+                session.resume(fake_review)?;
+            }
             session.status();
             Ok(())
         }
+        ("integrate", []) if session.coding.is_some() => session.validate_edits(&root, &base),
         ("integrate", []) => session.integrate(&root, &base),
+        ("preview", []) => session.preview_edits(&root, &base),
         ("dispatch", [step]) => session.dispatch(step),
         ("retry", [step]) => {
             let index = session.index(step)?;
@@ -117,7 +131,11 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
         }
         ("show", [step]) => {
             let index = session.index(step)?;
-            println!("{}", session.report(index)?);
+            if session.coding.is_some() {
+                session.show_edit(index)?;
+            } else {
+                println!("{}", session.report(index)?);
+            }
             Ok(())
         }
         ("record", [step, attempt, path]) => {
@@ -129,17 +147,33 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
 }
 
 fn create(root: &Path, base: &Path, id: &str, plan: &str, backend: Backend) -> Result<(), String> {
-    let steps = schedule::parse_plan(plan)?;
+    let (steps, edits) = if backend == Backend::LocalEdits {
+        let plan = schedule::parse_edit_plan(plan)?;
+        (plan.steps, Some(plan.edits))
+    } else {
+        (schedule::parse_plan(plan)?, None)
+    };
     let final_path = base.join(id);
     if final_path.symlink_metadata().is_ok() {
         return Err("session already exists; use status or resume".into());
     }
     let path = ephemeral_path(base, "prepare");
     fs::create_dir(&path).map_err(io_error)?;
+    let mut sources = std::collections::BTreeMap::new();
+    let mut digests = Vec::new();
     for step in &steps {
-        let source = read_source(root, &step.source)?;
-        publish(&path.join(format!("{}.source", step.id)), &source)?;
+        if !sources.contains_key(&step.source) {
+            sources.insert(step.source.clone(), read_source(root, &step.source)?);
+        }
+        let source = &sources[&step.source];
+        publish(&path.join(format!("{}.source", step.id)), source)?;
+        if edits.is_some() {
+            digests.push(coding::digest(source));
+        }
     }
+    let coding = edits
+        .map(|edits| coding::Authority::create(&path, plan, edits, digests))
+        .transpose()?;
     publish(&path.join("plan.tsv"), plan)?;
     Session {
         path: path.clone(),
@@ -147,6 +181,7 @@ fn create(root: &Path, base: &Path, id: &str, plan: &str, backend: Backend) -> R
         steps,
         backend,
         integrated: false,
+        coding,
     }
     .save()?;
     fs::rename(path, final_path).map_err(io_error)?;
@@ -155,7 +190,7 @@ fn create(root: &Path, base: &Path, id: &str, plan: &str, backend: Backend) -> R
 
 impl Session {
     fn load(path: PathBuf) -> Result<Self, String> {
-        let steps = schedule::parse_plan(&read_text(&path.join("plan.tsv"), schedule::MAX_PLAN)?)?;
+        let plan = read_text(&path.join("plan.tsv"), schedule::MAX_PLAN)?;
         let text = read_text(&path.join("state"), MAX_STATE)?;
         let mut lines = text.lines();
 
@@ -163,8 +198,17 @@ impl Session {
             Some("mrml-agent-state-v1\tfake") => Backend::Fake,
             Some("mrml-agent-state-v1\tmanual") => Backend::Manual,
             Some("mrml-agent-state-v1\tchatgpt-plan") => Backend::ChatGptPlan,
+            Some("mrml-agent-state-v1\tlocal-edits") => Backend::LocalEdits,
             _ => return Err("invalid session state version or backend".into()),
         };
+        let (steps, coding) = if backend == Backend::LocalEdits {
+            let edited = schedule::parse_edit_plan(&plan)?;
+            let authority = coding::Authority::load(&path, &plan, edited.edits)?;
+            (edited.steps, Some(authority))
+        } else {
+            (schedule::parse_plan(&plan)?, None)
+        };
+        let offline = matches!(backend, Backend::Fake | Backend::LocalEdits);
         let integrated = match lines.next() {
             Some("integrated") => true,
             Some("open") => false,
@@ -185,8 +229,8 @@ impl Session {
                     if attempt > schedule::MAX_ATTEMPTS
                         || (phase == Phase::Queued && attempt == schedule::MAX_ATTEMPTS)
                         || (phase != Phase::Queued && attempt == 0)
-                        || (backend == Backend::Fake && phase == Phase::AwaitingReport)
-                        || (backend != Backend::Fake && phase == Phase::Running)
+                        || (offline && phase == Phase::AwaitingReport)
+                        || (!offline && phase == Phase::Running)
                     {
                         return Err("invalid attempt state".into());
                     }
@@ -210,6 +254,7 @@ impl Session {
             jobs,
             backend,
             integrated,
+            coding,
         })
     }
 
@@ -218,6 +263,7 @@ impl Session {
             Backend::Fake => "fake",
             Backend::Manual => "manual",
             Backend::ChatGptPlan => "chatgpt-plan",
+            Backend::LocalEdits => "local-edits",
         };
         let gate = if self.integrated {
             "integrated"
@@ -308,16 +354,8 @@ impl Session {
             println!("Use dispatch for each ready step, then record the reviewed report.");
             return Ok(());
         }
-        if self.jobs.iter().any(|job| job.phase == Phase::Running) {
-            for job in self
-                .jobs
-                .iter_mut()
-                .filter(|job| job.phase == Phase::Running)
-            {
-                job.phase = Phase::Interrupted;
-            }
-            self.save()?;
-        }
+        self.mark_interrupted()?;
+
         loop {
             let batch = schedule::runnable(&self.steps, &self.jobs);
             if batch.is_empty() {
@@ -332,22 +370,7 @@ impl Session {
                 println!("{}: starting offline review", self.steps[index].id);
             }
             self.save()?;
-            let results = std::thread::scope(|scope| {
-                tasks
-                    .into_iter()
-                    .map(|task| {
-                        std::thread::Builder::new().spawn_scoped(scope, move || worker(task))
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|thread| match thread {
-                        Ok(thread) => thread
-                            .join()
-                            .unwrap_or_else(|_| Err("worker interrupted".into())),
-                        Err(_) => Err("worker could not start".into()),
-                    })
-                    .collect::<Vec<_>>()
-            });
+            let results = run_batch(tasks, worker);
             for (index, result) in batch.into_iter().zip(results) {
                 self.jobs[index].phase = match result.and_then(|text| normalize_report(&text)) {
                     Ok(text) => {
@@ -361,9 +384,23 @@ impl Session {
         }
     }
 
+    fn mark_interrupted(&mut self) -> Result<(), String> {
+        if self.jobs.iter().any(|job| job.phase == Phase::Running) {
+            for job in self
+                .jobs
+                .iter_mut()
+                .filter(|job| job.phase == Phase::Running)
+            {
+                job.phase = Phase::Interrupted;
+            }
+            self.save()?;
+        }
+        Ok(())
+    }
+
     fn dispatch(&mut self, id: &str) -> Result<(), String> {
         let index = self.index(id)?;
-        if self.backend == Backend::Fake
+        if matches!(self.backend, Backend::Fake | Backend::LocalEdits)
             || !schedule::ready(&self.steps[index], &self.jobs)
             || self
                 .jobs
@@ -399,7 +436,9 @@ impl Session {
 
     fn record(&mut self, id: &str, attempt: u8, path: &Path) -> Result<(), String> {
         let index = self.index(id)?;
-        if self.backend == Backend::Fake || !self.jobs[index].accepts_report(attempt) {
+        if matches!(self.backend, Backend::Fake | Backend::LocalEdits)
+            || !self.jobs[index].accepts_report(attempt)
+        {
             return Err("report does not match the active attempt".into());
         }
         let text = normalize_report(&read_text(path, MAX_REPORT)?)?;
@@ -436,6 +475,27 @@ impl Session {
         );
         Ok(())
     }
+}
+
+fn run_batch<T: Send, R: Send>(
+    tasks: Vec<T>,
+    work: impl Fn(T) -> Result<R, String> + Sync,
+) -> Vec<Result<R, String>> {
+    std::thread::scope(|scope| {
+        let work = &work;
+        tasks
+            .into_iter()
+            .map(|task| std::thread::Builder::new().spawn_scoped(scope, move || work(task)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| match thread {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|_| Err("worker interrupted".into())),
+                Err(_) => Err("worker could not start".into()),
+            })
+            .collect()
+    })
 }
 
 struct Review {
