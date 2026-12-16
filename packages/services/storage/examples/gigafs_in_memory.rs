@@ -994,6 +994,41 @@ mod tests {
     }
 
     #[test]
+    fn typed_sibling_pages_keep_equal_names_in_their_own_directory() {
+        let mut model = GigaFsNestedModel::<4, 2>::new(VolumeId::new([118; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let left = model.create(root, name("left"), directory).unwrap();
+        let right = model.create(root, name("right"), directory).unwrap();
+        let left_last = model.create(left, name("z"), file).unwrap();
+        let left_first = model.create(left, name("A"), file).unwrap();
+        let right_first = model.create(right, name("A"), directory).unwrap();
+        let right_last = model.create(right, name("z"), file).unwrap();
+
+        let sentinel = (name("unused"), root, directory);
+        let mut row = [sentinel];
+        let (count, left_cursor) = model.enumerate_page_typed(left, None, &mut row).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(row, [(name("A"), left_first, file)]);
+
+        row.fill(sentinel);
+        assert_eq!(
+            model.enumerate_page_typed(right, Some(left_cursor.unwrap()), &mut row),
+            Err(mrml_storage::DirectoryError::WrongDirectory.into()),
+        );
+        assert_eq!(row, [sentinel]);
+
+        let (count, right_cursor) = model.enumerate_page_typed(right, None, &mut row).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(row, [(name("A"), right_first, directory)]);
+        assert_eq!(model.enumerate_page_typed(right, right_cursor, &mut row), Ok((1, None)));
+        assert_eq!(row, [(name("z"), right_last, file)]);
+        assert_eq!(model.enumerate_page_typed(left, left_cursor, &mut row), Ok((1, None)));
+        assert_eq!(row, [(name("z"), left_last, file)]);
+    }
+
+    #[test]
     fn same_display_label_preserves_distinct_native_page_bindings() {
         let mut model = GigaFsNestedModel::<1, 2>::new(VolumeId::new([117; 16]).unwrap()).unwrap();
         let root = model.root();
