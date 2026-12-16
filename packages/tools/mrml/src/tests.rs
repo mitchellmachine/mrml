@@ -323,19 +323,25 @@ fn certificate_status_snapshot_rendering_is_exact_and_secret_free() {
     assert_eq!(decode_fixed_hex::<4>("0123ABCD"), None);
 }
 
-#[test]
 #[cfg(not(mrml_stage_zero))]
-fn account_rollover_plan_structured_summary_has_versioned_public_fields() {
+fn synthetic_account_rollover_request() -> [u8; 150] {
     // Canonical v1 account-rollover request with a synthetic payload and generations 11 and 7.
-    let bytes = decode_fixed_hex::<150>(concat!(
+    decode_fixed_hex::<150>(concat!(
         "4d524d4c41444d310001010000000004000000000000000b000000000000",
         "000700000000000000000000000000000000a5a5a5a5a5a5a5a5a5a5a5a5",
         "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5e3fe149a5f3202846855",
         "a4f504aa123062439f41c9ff869d743e698d0e9918980000001600000000",
         "000000000000000073796e7468657469632d6163636f756e742d706c616e",
     ))
-    .unwrap();
-    let plan = mrml_certificate::inspect_account_rollover_plan(&bytes).unwrap();
+    .unwrap()
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
+fn account_rollover_plan_structured_summary_has_versioned_public_fields() {
+    let plan =
+        mrml_certificate::inspect_account_rollover_plan(&synthetic_account_rollover_request())
+            .unwrap();
     assert_eq!(
         render_account_rollover_plan(plan, OutputMode::Structured),
         concat!(
@@ -350,6 +356,49 @@ fn account_rollover_plan_structured_summary_has_versioned_public_fields() {
             "request_generation=11 policy_generation=7 ",
             "request_sha256=ddaa583ec96861423cb4810e98945f30dfae631adb74da2d27c7b0bf912eec44",
         )
+    );
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
+fn account_rollover_plan_inspects_without_a_certificate_snapshot() {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "mrml-account-plan-{}-{suffix}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let request = directory.join("account-only.request");
+    let snapshot = directory.join("identity-status.snapshot");
+    fs::write(&request, synthetic_account_rollover_request()).unwrap();
+    let mut args = vec![
+        "account-rollover-plan".into(),
+        "--request".into(),
+        request.to_str().unwrap().into(),
+    ];
+    let human = cert_command(&args);
+    args.extend(["--output".into(), "structured".into()]);
+    let structured = cert_command(&args);
+    let status = cert_command(&[
+        "status".into(),
+        "--snapshot".into(),
+        snapshot.to_str().unwrap().into(),
+        "--output".into(),
+        "structured".into(),
+    ]);
+    assert!(!snapshot.exists());
+    fs::remove_file(&request).unwrap();
+    fs::remove_dir(&directory).unwrap();
+
+    assert_eq!(human, Ok(()));
+    assert_eq!(structured, Ok(()));
+    let error = status.unwrap_err();
+    assert!(
+        error.starts_with("CertificateStatusSnapshotUnreadable {"),
+        "{error}"
     );
 }
 
