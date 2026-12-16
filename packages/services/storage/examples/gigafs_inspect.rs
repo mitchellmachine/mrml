@@ -417,3 +417,20 @@ fn offline_read_joins_adjacent_data_extents() {
     assert_eq!(read(BLOCK as u64 - 2, 4), Ok(b"AABB".to_vec()));
     assert_eq!(read(BLOCK as u64, 2), Ok(b"BB".to_vec()));
 }
+
+#[test]
+fn offline_read_ends_a_wholly_sparse_range_at_the_next_data_extent() {
+    use offline_fixture::{BLOCK, FILE_ID, hex, image};
+
+    let bytes = image();
+    let digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let mut scratch = [0; BLOCK];
+    let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(&bytes, digest, &mut scratch).unwrap();
+    let data_start = 2 * BLOCK as u64;
+    let mut output = [0xff; 4];
+
+    assert_eq!(image.read_file(FILE_ID, data_start - 4, &mut output), Ok(4));
+    assert_eq!(output, [0; 4]);
+    assert_eq!(image.read_file(FILE_ID, data_start, &mut output), Ok(4));
+    assert_eq!(output, *b"BBBB");
+}
