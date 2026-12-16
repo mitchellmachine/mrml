@@ -684,6 +684,44 @@ mod tests {
     }
 
     #[test]
+    fn typed_file_move_invalidates_both_parents_and_preserves_identity() {
+        let mut model = GigaFsNestedModel::<3, 3>::new(VolumeId::new([120; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let source = model.create(root, name("source"), directory).unwrap();
+        let target = model.create(root, name("target"), directory).unwrap();
+        let moved = model.create(source, name("a"), file).unwrap();
+        let source_tail = model.create(source, name("z"), file).unwrap();
+        let target_first = model.create(target, name("b"), file).unwrap();
+        let target_tail = model.create(target, name("z"), file).unwrap();
+        let sentinel = (name("unused"), root, directory);
+        let mut page = [sentinel];
+        let (_, source_cursor) = model.enumerate_page_typed(source, None, &mut page).unwrap();
+        assert_eq!(page, [(name("a"), moved, file)]);
+        let (_, target_cursor) = model.enumerate_page_typed(target, None, &mut page).unwrap();
+        assert_eq!(page, [(name("b"), target_first, file)]);
+
+        model.move_empty_file(source, name("a"), moved, target, name("a")).unwrap();
+        assert_eq!(model.resolve_typed(source, &[name("a")]), Err(mrml_storage::DirectoryError::NotFound.into()));
+        assert_eq!(model.resolve_typed(target, &[name("a")]), Ok((moved, file)));
+        for (parent, cursor) in [(source, source_cursor.unwrap()), (target, target_cursor.unwrap())] {
+            page = [sentinel];
+            assert_eq!(
+                model.enumerate_page_typed(parent, Some(cursor), &mut page),
+                Err(GigaFsModelError::StaleCursor),
+            );
+            assert_eq!(page, [sentinel]);
+        }
+
+        assert_eq!(model.enumerate_page_typed(source, None, &mut page), Ok((1, None)));
+        assert_eq!(page, [(name("z"), source_tail, file)]);
+        let mut rows = [sentinel; 3];
+        assert_eq!(model.enumerate_page_typed(target, None, &mut rows), Ok((3, None)));
+        assert_eq!(rows, [(name("a"), moved, file), (name("b"), target_first, file), (name("z"), target_tail, file)]);
+    }
+
+    #[test]
     fn typed_page_inside_moved_directory_keeps_its_position() {
         let mut model = GigaFsNestedModel::<4, 3>::new(VolumeId::new([149; 16]).unwrap()).unwrap();
         let root = model.root();
