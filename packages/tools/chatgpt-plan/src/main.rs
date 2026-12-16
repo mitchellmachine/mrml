@@ -12,6 +12,7 @@ mod edit_batch_fixture;
 mod identity_test;
 mod oauth;
 mod plan_http;
+mod plan_usage;
 mod review;
 
 #[cfg(not(windows))]

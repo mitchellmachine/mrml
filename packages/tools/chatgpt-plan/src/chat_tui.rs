@@ -14,7 +14,7 @@ Local workers: /queue SESSION PATH REQUEST, /dispatch SESSION STEP, /status [SES
 
 enum UiAction { None, Quit, ChooseModel }
 
-type Finished = (usize, Pending, Result<String>);
+type Finished = (usize, Pending, Result<String>, Option<crate::plan_usage::Receipt>);
 type Progress = BTreeMap<usize, (Instant, Arc<Mutex<super::review::Preview>>)>;
 
 fn ui_error(error: io::Error) -> Error {
@@ -68,7 +68,7 @@ fn command(tree: &mut Tree, text: String) -> UiAction {
         ("/daybreak", ["off"]) => tree.set_daybreak(false),
         ("/usage", []) => {
             let note = match tree.billing().0 {
-                Route::Plan => format!("This sign-in does not report your remaining weekly balance. Check ChatGPT Usage at {}.", routes::USAGE_URL),
+                Route::Plan => format!("This header uses metadata supplied with Plan replies when present. For your remaining balance, check ChatGPT Usage at {}.", routes::USAGE_URL),
                 Route::Api => "API usage is billed separately from ChatGPT plan limits.".into(),
             };
             tree.log(note);
@@ -115,7 +115,7 @@ fn command(tree: &mut Tree, text: String) -> UiAction {
 
 fn submit(
     tree: &mut Tree, profile: &str, ready: &mpsc::Sender<Finished>,
-    api: Option<Arc<str>>, progress: &mut Progress,
+    api: Option<Arc<str>>, progress: &mut Progress, usage: &mut crate::plan_usage::Display,
 ) {
     let result = tree.begin();
     let (id, pending, body) = match result {
@@ -131,15 +131,20 @@ fn submit(
     let fallback = pending.clone();
     let preview = Arc::new(Mutex::new(super::review::Preview::default()));
     let target = Arc::downgrade(&preview);
-    progress.insert(id, (Instant::now(), preview));
+    let started = Instant::now();
+    progress.insert(id, (started, preview));
+    if pending.route == Route::Plan {
+        usage.begin(started);
+    }
     if std::thread::Builder::new().spawn(move || {
         let mut observe = |bytes: &[u8]| {
             let preview = target.upgrade().ok_or(Error::ChatCancelled)?;
             preview.lock().map_err(|_| Error::Transport)?.feed(bytes);
             Ok(())
         };
-        let response = routes::send_prepared(pending.route, &profile, pending.model, &body, api.as_deref(), &mut observe);
-        let _ = ready.send((id, pending, response));
+        let mut receipt = None;
+        let response = routes::send_prepared(pending.route, &profile, pending.model, &body, api.as_deref(), &mut observe, &mut receipt);
+        let _ = ready.send((id, pending, response, receipt));
     }).is_err() {
         progress.remove(&id);
         tree.received(id, fallback, Err(Error::Transport));
@@ -153,6 +158,8 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
     tree.log("Up/Down and Enter open a chat. /help lists commands.".into());
     let (ready, outcomes) = mpsc::channel::<Finished>();
     let mut progress = Progress::new();
+    let mut usage = crate::plan_usage::Display::default();
+    let mut last_usage_draw = Instant::now();
     let mut tree_focus = false;
     let mut model_choice: Option<usize> = None;
     let mut input = String::new();
@@ -164,16 +171,24 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
     let mut redraw = true;
     let mut ticks = 0u8;
     loop {
-        while let Ok((id, pending, reply)) = outcomes.try_recv() {
-            let reply = if progress.remove(&id).is_some() { reply } else { Err(Error::ChatCancelled) };
+        while let Ok((id, pending, reply, receipt)) = outcomes.try_recv() {
+            let reply = if let Some((started, _)) = progress.remove(&id) {
+                if pending.route == Route::Plan && reply.is_ok() {
+                    usage.finish(started, receipt);
+                }
+                reply
+            } else {
+                Err(Error::ChatCancelled)
+            };
             tree.received(id, pending, reply);
             redraw = true;
         }
         if redraw {
             let (route, model) = tree.billing();
             let access = if tree.daybreak() { " | Daybreak requested" } else { "" };
-            let header = format!("MRML | {} | {} | {}{access} | {}", tree.name(tree.active), model.label(),
-                route.label(), if route == Route::Plan { routes::WEEKLY_STATUS } else { "API usage: /usage" });
+            let usage_label = usage.label(route == Route::Plan, crate::now().unwrap_or(0));
+            let header = format!("MRML | {usage_label} | {} | {} | {}{access}", tree.name(tree.active), model.label(), route.label());
+            last_usage_draw = Instant::now();
             let (mut rows, mut selected) = tree.rows();
             let mut transcript = tree.lines();
             if let Some((started, preview)) = progress.get(&tree.active) {
@@ -215,7 +230,7 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
         if key == Key::Tick {
             ticks = ticks.wrapping_add(1);
             // Recapture dimensions periodically without resetting real input.
-            redraw = ticks.is_multiple_of(8) || progress.contains_key(&tree.active);
+            redraw = last_usage_draw.elapsed().as_secs() >= 1 || ticks.is_multiple_of(8) || progress.contains_key(&tree.active);
             continue;
         }
         redraw = true;
@@ -231,6 +246,7 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
                 Key::Escape => setup = None,
                 Key::Enter => {
                     setup = None;
+                    usage = crate::plan_usage::Display::default();
                     drop(screen);
                     let result = crate::account::command(&[verb.into(), "--profile".into(), profile.into()]);
                     screen = Screen::enter().map_err(ui_error)?;
@@ -303,7 +319,11 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
                             tree.log("Plan paused. Check Settings > Usage. Draft kept.".into());
                             continue;
                         }
-                        match crate::account::chat_readiness(profile) {
+                        let readiness = crate::account::chat_readiness(profile);
+                        if readiness.is_err() {
+                            usage = crate::plan_usage::Display::default();
+                        }
+                        match readiness {
                             Ok(()) => {}
                             Err(Error::Expired | Error::NoPlanSession) => { setup = Some("login"); continue; }
                             Err(Error::Scope) => { setup = Some("enable-plan"); continue; }
@@ -317,7 +337,7 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
                         tree.log(reason.into());
                         continue;
                     }
-                    submit(&mut tree, profile, &ready, if route == Route::Api { api.clone() } else { None }, &mut progress);
+                    submit(&mut tree, profile, &ready, if route == Route::Api { api.clone() } else { None }, &mut progress, &mut usage);
                     if tree.status() == State::Running { input.clear(); } else { tree.cancel(); }
                     continue;
                 }

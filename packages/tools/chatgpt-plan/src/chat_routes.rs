@@ -3,7 +3,7 @@ use crate::{Error, Result, account, now, plan_http::{self, Request}, review};
 use mrml_json::{Value, parse};
 
 pub(super) const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
-pub(super) const WEEKLY_STATUS: &str = "Weekly limits: /usage";
+
 pub(super) const DAYBREAK_UNAVAILABLE: &str =
     "Daybreak is not verified in standalone Plan mode. Use an eligible API project or the official Codex client.";
 
@@ -132,20 +132,14 @@ pub(super) fn request_body(route: Route, model: Model, body: String, daybreak: b
 #[cfg(test)]
 fn request_blocking(route: Route, profile: String, model: Model, body: String, daybreak: bool) -> Result<String> {
     let body = request_body(route, model, body, daybreak)?;
-    send_prepared(route, &profile, model, &body, None, &mut |_| Ok(()))
+    send_prepared(route, &profile, model, &body, None, &mut |_| Ok(()), &mut None)
 }
 
 pub(super) fn send_prepared(
     route: Route, profile: &str, model: Model, body: &str, api: Option<&str>,
     observe: &mut dyn FnMut(&[u8]) -> Result<()>,
+    receipt: &mut Option<crate::plan_usage::Receipt>,
 ) -> Result<String> {
-    let mut send = |query: Request<'_>| {
-        observe(&[])?;
-        if matches!(query, Request::Catalog(_)) {
-            return plan_http::send(query);
-        }
-        plan_http::send_with_policy(query, route == Route::Plan, observe)
-    };
     match route {
         Route::Plan => account::with_plan(profile, |bearer, expires| {
             if expires <= now()? {
@@ -155,11 +149,21 @@ pub(super) fn send_prepared(
                 if expires <= now()? {
                     return Err(Error::Expired);
                 }
-                send(query)
+                observe(&[])?;
+                match query {
+                    Request::Catalog(_) => plan_http::send(query),
+                    Request::Response { .. } => plan_http::send_with_policy(query, true, observe, Some((expires, receipt))),
+                }
             })
         }),
         Route::Api => {
-            send_on(route, api.ok_or(Error::LocalPolicy)?, model, body, |query| send(query))
+            send_on(route, api.ok_or(Error::LocalPolicy)?, model, body, |query| {
+                observe(&[])?;
+                match query {
+                    Request::Catalog(_) => plan_http::send(query),
+                    Request::Response { .. } => plan_http::send_with_policy(query, false, observe, None),
+                }
+            })
         }
     }
 }

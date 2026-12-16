@@ -106,7 +106,7 @@ fn query_content_type(request: &Handle, expected: &str) -> Result<()> {
     let mut field = [0u16; 256];
     let mut bytes = 0;
     let mut index = 0;
-    let found = query_string_header(request, CONTENT_TYPE, &mut field, &mut bytes, &mut index);
+    let found = query_string_header(request, CONTENT_TYPE, None, &mut field, &mut bytes, &mut index);
     if found == 0 {
         return Err(Error::ResponseMime(
             match io::Error::last_os_error().raw_os_error() {
@@ -119,7 +119,7 @@ fn query_content_type(request: &Handle, expected: &str) -> Result<()> {
     response_mime(&field, bytes, expected)?;
 
     // Check for a second field without copying or accepting its value.
-    let next = query_string_header(request, CONTENT_TYPE, &mut [], &mut bytes, &mut index);
+    let next = query_string_header(request, CONTENT_TYPE, None, &mut [], &mut bytes, &mut index);
     if next != 0 {
         return Err(Error::ResponseMime(MimeKind::Combined));
     }
@@ -132,6 +132,7 @@ fn query_content_type(request: &Handle, expected: &str) -> Result<()> {
 fn query_string_header(
     request: &Handle,
     kind: u32,
+    name: Option<&[u16]>,
     buffer: &mut [u16],
     bytes: &mut u32,
     index: &mut u32,
@@ -142,8 +143,33 @@ fn query_string_header(
         buffer.as_mut_ptr().cast()
     };
     *bytes = std::mem::size_of_val(buffer) as u32;
-    // SAFETY: the buffer size is derived from its slice; an empty slice queries the required size.
-    unsafe { WinHttpQueryHeaders(request.0, kind, ptr::null(), output, bytes, index) }
+    let name = name.map_or(ptr::null(), |name| name.as_ptr());
+    // SAFETY: custom names are NUL-terminated and live through the call. The output size is
+    // derived from its slice; an empty slice queries the required size.
+    unsafe { WinHttpQueryHeaders(request.0, kind, name, output, bytes, index) }
+}
+
+fn query_usage_header(request: &Handle, name: &str) -> Option<String> {
+    const CUSTOM: u32 = 65535;
+    const HEADER_NOT_FOUND: i32 = 12150;
+
+    let name = wide(name);
+    let mut field = [0u16; 17];
+    let mut bytes = 0;
+    let mut index = 0;
+    if query_string_header(request, CUSTOM, Some(&name), &mut field, &mut bytes, &mut index) == 0 {
+        return None;
+    }
+    let units = bytes as usize / 2;
+    if !bytes.is_multiple_of(2) || field.get(units) != Some(&0) {
+        return None;
+    }
+    if query_string_header(request, CUSTOM, Some(&name), &mut [], &mut bytes, &mut index) != 0
+        || io::Error::last_os_error().raw_os_error() != Some(HEADER_NOT_FOUND)
+    {
+        return None;
+    }
+    String::from_utf16(&field[..units]).ok()
 }
 
 fn open_session() -> Result<Handle> {
@@ -198,6 +224,7 @@ pub(super) fn send(
     operation: Request<'_>,
     allow_missing_stream_mime: bool,
     chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    usage: crate::plan_usage::Capture<'_>,
 ) -> Result<String> {
     let (method, body) = match &operation {
         Request::Catalog(_) => ("GET", &[][..]),
@@ -211,6 +238,7 @@ pub(super) fn send(
         body,
         allow_missing_stream_mime && matches!(operation, Request::Response { .. }),
         chunk,
+        usage.filter(|_| matches!(operation, Request::Response { .. })),
         |status| {
             operation
                 .body_spec(status)
@@ -230,6 +258,7 @@ pub(super) fn account(request: super::AccountRequest<'_>) -> Result<(u16, String
         body,
         false,
         &mut |_| Ok(()),
+        None,
         |status| request.body_spec(status).map(Some),
     )
 }
@@ -248,6 +277,7 @@ fn exchange(
     body: &[u8],
     allow_missing_stream_mime: bool,
     observe: &mut dyn FnMut(&[u8]) -> Result<()>,
+    usage: crate::plan_usage::Capture<'_>,
     response_spec: impl FnOnce(u16) -> Result<Option<(Option<&'static str>, usize)>>,
 ) -> Result<(u16, String)> {
     const SECURE: u32 = 0x00800000;
@@ -332,6 +362,11 @@ fn exchange(
             }
             result => result?,
         }
+    }
+    if let Some((expires, result)) = usage.filter(|_| status == 200 && mime == Some("text/event-stream")) {
+        *result = crate::now().ok().and_then(|now| {
+            crate::plan_usage::Receipt::read(expires, now, |name| query_usage_header(&request, name))
+        });
     }
     let mut buffer = [0u8; 8192];
     let mut body = Vec::new();
@@ -436,7 +471,7 @@ mod tests {
     }
 
     fn loopback_response(headers: &str) -> Result<(u16, String)> {
-        loopback_exchange(headers, "OK", false, &mut |_| Ok(()))
+        loopback_exchange(headers, "OK", false, &mut |_| Ok(()), None)
     }
 
     fn loopback_exchange(
@@ -444,6 +479,7 @@ mod tests {
         body: &str,
         allow_missing_stream_mime: bool,
         observe: &mut dyn FnMut(&[u8]) -> Result<()>,
+        usage: crate::plan_usage::Capture<'_>,
     ) -> Result<(u16, String)> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
@@ -506,6 +542,7 @@ mod tests {
             b"{}",
             allow_missing_stream_mime,
             observe,
+            usage,
             |_| Ok(Some((Some("text/event-stream"), 2048))),
         );
         server.join().unwrap();
@@ -557,7 +594,7 @@ mod tests {
         const COMPLETED: &str = "event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}}\r\n\r\n";
         let stream = format!("{DELTA}{COMPLETED}");
         let reply = |headers: &str, body: &str, allow_missing| {
-            loopback_exchange(headers, body, allow_missing, &mut |_| Ok(()))
+            loopback_exchange(headers, body, allow_missing, &mut |_| Ok(()), None)
                 .and_then(|(_, body)| crate::review::finish_chat(&body))
         };
         assert_eq!(reply("", &stream, true), Ok("OK".into()));
@@ -569,12 +606,12 @@ mod tests {
             preview.feed(chunk);
             before_end |= received < stream.len() && preview.reply == "OK";
             Ok(())
-        }).unwrap();
+        }, None).unwrap();
         assert!(before_end);
         assert_eq!(crate::review::finish_chat(&body), Ok("OK".into()));
         let mut cancel = |_: &[u8]| Err(Error::ChatCancelled);
         assert_eq!(
-            loopback_exchange("", &stream, true, &mut cancel),
+            loopback_exchange("", &stream, true, &mut cancel, None),
             Err(Error::ChatCancelled)
         );
         assert_eq!(reply("", &stream, false), Err(Error::ResponseMime(MimeKind::Missing)));
@@ -596,6 +633,31 @@ mod tests {
         assert_eq!(reply("", "", true), Err(Error::MissingCompletion));
         assert_eq!(reply("", DELTA, true), Err(Error::MissingCompletion));
         assert_eq!(reply("", stream.trim_end(), true), Err(Error::SseFraming));
+    }
+
+    #[test]
+    fn reads_only_unique_usage_headers_from_real_winhttp() {
+        use crate::plan_usage::Display;
+
+        let now = crate::now().unwrap();
+        let valid = format!(
+            "Content-Type: text/event-stream\r\nx-codex-primary-used-percent: 37.5\r\nx-codex-primary-window-minutes: 300\r\nx-codex-primary-reset-at: {}\r\n",
+            now + 60
+        );
+        for (extra, admitted) in [
+            ("", true),
+            ("x-codex-primary-used-percent: 37.5\r\n", false),
+        ] {
+            let mut receipt = None;
+            loopback_exchange(&format!("{valid}{extra}"), "OK", true, &mut |_| Ok(()), Some((now + 120, &mut receipt))).unwrap();
+            assert_eq!(receipt.is_some(), admitted);
+            let started = Instant::now();
+            let mut display = Display::default();
+            display.begin(started);
+            display.finish(started, receipt);
+            assert_eq!(display.label(true, crate::now().unwrap()).contains("37.5%"), admitted);
+            assert!(!display.label(false, now).contains("37.5%"));
+        }
     }
 
     #[test]

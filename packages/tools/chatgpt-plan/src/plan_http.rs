@@ -63,22 +63,23 @@ pub(super) fn append_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Re
 }
 
 pub(super) fn send(request: Request<'_>) -> Result<String> {
-    send_with_policy(request, false, &mut |_| Ok(()))
+    send_with_policy(request, false, &mut |_| Ok(()), None)
 }
 
 // Only the Plan chat route calls this after authorization and model admission.
 pub(super) fn send_plan_chat(request: Request<'_>) -> Result<String> {
-    send_with_policy(request, true, &mut |_| Ok(()))
+    send_with_policy(request, true, &mut |_| Ok(()), None)
 }
 
 pub(super) fn send_with_policy(
     request: Request<'_>,
     allow_missing_stream_mime: bool,
     chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    usage: crate::plan_usage::Capture<'_>,
 ) -> Result<String> {
     let size_error = request.size_error();
     let catalogue = matches!(request, Request::Catalog(_));
-    send_inner(request, allow_missing_stream_mime, chunk).map_err(|error| response_error(catalogue, size_error, error))
+    send_inner(request, allow_missing_stream_mime, chunk, usage).map_err(|error| response_error(catalogue, size_error, error))
 }
 
 fn response_error(catalogue: bool, size_error: Error, error: Error) -> Error {
@@ -94,13 +95,14 @@ fn send_inner(
     request: Request<'_>,
     allow_missing_stream_mime: bool,
     chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    usage: crate::plan_usage::Capture<'_>,
 ) -> Result<String> {
     if std::env::var_os("MRML_CA_BUNDLE").is_some() {
         return Err(Error::LocalPolicy);
     }
     #[cfg(windows)]
     {
-        windows::send(request, allow_missing_stream_mime, chunk)
+        windows::send(request, allow_missing_stream_mime, chunk, usage)
     }
     #[cfg(not(windows))]
     {
@@ -114,7 +116,17 @@ fn send_inner(
         }
         .map_err(crate::http_error)?;
         match request.body_spec(response.status)? {
-            Some((mime, limit)) => crate::limited(response, limit, mime, chunk),
+            Some((mime, limit)) => {
+                if let Some((expires, result)) = usage.filter(|_| matches!(request, Request::Response { .. })) {
+                    *result = crate::now().ok().and_then(|now| {
+                        crate::plan_usage::Receipt::read(expires, now, |name| {
+                            let values = response.headers.iter().filter(|header| header.name.eq_ignore_ascii_case(name));
+                            crate::plan_usage::unique(values.map(|header| header.value.as_str()))
+                        })
+                    });
+                }
+                crate::limited(response, limit, mime, chunk)
+            }
             None => Ok(String::new()),
         }
     }
