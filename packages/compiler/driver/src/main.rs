@@ -3952,6 +3952,43 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_batch_preserves_argument_order_for_distinct_errors() {
+        let arguments =
+            ["--target-os", "linux", "--features", "--", "zeta.rs", "alpha.rs"].map(Text::from);
+        let mut output = std::vec::Vec::new();
+        let result = inspect_sources_json(
+            &arguments,
+            |request| {
+                let source = match request.input {
+                    "zeta.rs" => "// example\n\nstruct ;\n",
+                    "alpha.rs" => "enum ;\n",
+                    other => panic!("unexpected input path: {other}"),
+                };
+                let result = parse_inspected_source::<1, 1>(request, source);
+                let record = source_inspection_json(request.input, source, &result);
+                (record, result.map(|_| ()).map_err(|_| anyhow!("source inspection failed")))
+            },
+            |record| {
+                output.push(mrml_json::stringify(record));
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().as_str(),
+            "source inspection failed for one or more files",
+        );
+
+        let records = output.iter().map(|record| record.as_str()).collect::<std::vec::Vec<_>>();
+        assert_eq!(
+            records,
+            [
+                r#"{"diagnostic":{"message":"expected a name after `struct`","span":{"byte_end":20,"byte_start":19,"column":8,"line":3}},"path":"zeta.rs","status":"error"}"#,
+                r#"{"diagnostic":{"message":"expected a name after `enum`","span":{"byte_end":6,"byte_start":5,"column":6,"line":1}},"path":"alpha.rs","status":"error"}"#,
+            ],
+        );
+    }
+
+    #[test]
     fn source_inspection_batch_stops_after_second_record_write_error() {
         let arguments =
             ["--target-os", "linux", "--features", "--", "first.rs", "second.rs", "third.rs"]
