@@ -10,14 +10,25 @@ pub(super) const LOGICAL_EOF: u64 = 2 * BLOCK as u64 + 5;
 pub(super) const FILE_ID: u64 = 7;
 
 pub(super) fn image() -> Vec<u8> {
-    build_image(false)
+    build_image(Layout::InteriorHole)
 }
 
 pub(super) fn trailing_hole_image() -> Vec<u8> {
-    build_image(true)
+    build_image(Layout::TrailingHole)
 }
 
-fn build_image(trailing_hole: bool) -> Vec<u8> {
+pub(super) fn adjacent_data_image() -> Vec<u8> {
+    build_image(Layout::AdjacentData)
+}
+
+enum Layout {
+    InteriorHole,
+    TrailingHole,
+    AdjacentData,
+}
+
+fn build_image(layout: Layout) -> Vec<u8> {
+    let trailing_hole = matches!(layout, Layout::TrailingHole);
     let volume = VolumeId::new([7; 16]).unwrap();
     let header = VolumeHeader::new(volume, BLOCK as u32, 11, 1, 2).unwrap();
     let root = StorageObjectId::new(volume, 1).unwrap();
@@ -45,10 +56,15 @@ fn build_image(trailing_hole: bool) -> Vec<u8> {
         ExtentRecord::data(file, 3, 2, 1, 10, hex(LAST_DIGEST)).unwrap(),
     ];
     let final_hole = [first, ExtentRecord::hole(file, 3, 1, 2).unwrap()];
-    let (extents, logical_digest): (&[ExtentRecord], &str) = if trailing_hole {
-        (&final_hole, TRAILING_HOLE_DIGEST)
-    } else {
-        (&interior_hole, LOGICAL_DIGEST)
+    let adjacent_data = [
+        first,
+        ExtentRecord::data(file, 3, 1, 1, 10, hex(LAST_DIGEST)).unwrap(),
+        ExtentRecord::hole(file, 3, 2, 1).unwrap(),
+    ];
+    let (extents, logical_digest): (&[ExtentRecord], &str) = match layout {
+        Layout::InteriorHole => (&interior_hole, LOGICAL_DIGEST),
+        Layout::TrailingHole => (&final_hole, TRAILING_HOLE_DIGEST),
+        Layout::AdjacentData => (&adjacent_data, ADJACENT_DATA_DIGEST),
     };
     FileMetadata::new(
         header, file, 3, LOGICAL_EOF, extents.len() as u32, pointer(6), hex(logical_digest),
@@ -91,3 +107,4 @@ const FIRST_DIGEST: &str = "d83ed197f063082934b3a2ad7d5ed2f628effaa6779e7fef1947
 const LAST_DIGEST: &str = "66517844ec4c830a57adb1a997dba2a558aa66f740cdd2e6c770f58c6b2ece1c";
 const LOGICAL_DIGEST: &str = "e9f561b59cc367631ce70a6b757f5a27c67fa8d32de50fc8242872331beb50f0";
 const TRAILING_HOLE_DIGEST: &str = "b3868a624236a0a417353933544665c83ed01a64ce5b9afdb75cc364863c46db";
+const ADJACENT_DATA_DIGEST: &str = "17e666f9d69f80f5a7bfe15c5cc585a6dea105b4629b72fccdd05e5dbb716084";

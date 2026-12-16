@@ -395,3 +395,25 @@ fn offline_read_zero_fills_a_trailing_hole_through_unaligned_eof() {
     assert!(image.read_file(FILE_ID, LOGICAL_EOF - 5, &mut tail).is_err());
     assert_eq!(tail, [0xff; 6]);
 }
+
+#[test]
+fn offline_read_joins_adjacent_data_extents() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use offline_fixture::{BLOCK, FILE_ID, adjacent_data_image, hex};
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let path = Path::new("target").join(format!("gigafs-adjacent-{}-{nonce}.img", std::process::id()));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut fixture = fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+    fixture.write_all(&adjacent_data_image()).unwrap();
+    drop(fixture);
+
+    // Independently pinned with OpenSSL over the complete synthetic image.
+    let digest = hex("769784693420685f8e7ed5980aa80b948e7a0a0b2c6eda7b54cd7b9b9878728f");
+    let read = |offset, length| {
+        inspect(&path, true, Inspection::OfflineRead { digest, object: FILE_ID, offset, length })
+    };
+    assert_eq!(read(BLOCK as u64 - 2, 4), Ok(b"AABB".to_vec()));
+    assert_eq!(read(BLOCK as u64, 2), Ok(b"BB".to_vec()));
+}
