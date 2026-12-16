@@ -7,7 +7,66 @@ use mrml_windows_compat::{
     hosted::{HostedConsole, STD_ERROR_HANDLE},
 };
 
+fn check_reopen_after_draining_closed_streams() {
+    let mut stdout = [b'.'; 8];
+    let mut stderr = [b'.'; 8];
+    let (old_stdout, old_stderr, old_exit, old_out_token, old_err_token) = {
+        let mut first = HostedConsole::new(Some(&mut stdout), Some(&mut stderr)).unwrap();
+        let out_token = first.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+        let err_token = first.get_std_handle(STD_ERROR_HANDLE).unwrap();
+        assert_eq!(first.write_prefix(out_token, b"old"), Ok(3));
+        assert_eq!(first.write_prefix(err_token, b"warn"), Ok(4));
+        assert_eq!(first.close_output(out_token), Ok(()));
+        assert_eq!(first.close_output(err_token), Ok(()));
+        assert_eq!(
+            first.get_std_handle(STD_OUTPUT_HANDLE),
+            Err(FixtureError::ConsoleNotGranted)
+        );
+        assert_eq!(
+            first.get_std_handle(STD_ERROR_HANDLE),
+            Err(FixtureError::ConsoleNotGranted)
+        );
+        assert_eq!(first.exit_process(0), Ok(()));
+        (
+            first.stdout().to_vec(),
+            first.stderr().unwrap().to_vec(),
+            first.exit_status(),
+            out_token,
+            err_token,
+        )
+    };
+
+    let mut replacement = HostedConsole::new(Some(&mut stdout), Some(&mut stderr)).unwrap();
+    let new_out = replacement.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+    let new_err = replacement.get_std_handle(STD_ERROR_HANDLE).unwrap();
+    for stale_token in [old_out_token, old_err_token] {
+        assert_eq!(
+            replacement.write_prefix(stale_token, b"x"),
+            Err(FixtureError::InvalidHandle)
+        );
+        assert_eq!(
+            replacement.close_output(stale_token),
+            Err(FixtureError::InvalidHandle)
+        );
+    }
+    assert!(replacement.stdout().is_empty());
+    assert_eq!(replacement.stderr(), Some(b"".as_slice()));
+    assert_eq!(replacement.exit_status(), None);
+    assert_eq!(replacement.write_prefix(new_out, b"new!"), Ok(4));
+    assert_eq!(replacement.write_prefix(new_err, b"ok"), Ok(2));
+    assert_eq!(replacement.close_output(new_out), Ok(()));
+    assert_eq!(replacement.close_output(new_err), Ok(()));
+    assert_eq!(replacement.exit_process(37), Ok(()));
+    assert_eq!(replacement.stdout(), b"new!");
+    assert_eq!(replacement.stderr(), Some(b"ok".as_slice()));
+    assert_eq!(replacement.exit_status(), Some(37));
+    assert_eq!(old_stdout, b"old");
+    assert_eq!(old_stderr, b"warn");
+    assert_eq!(old_exit, Some(0));
+}
+
 fn main() {
+    check_reopen_after_draining_closed_streams();
     let mut first_stdout = [b'.'; 8];
     let mut first_stderr = [b'.'; 8];
     let mut second_stdout = [b'.'; 8];
