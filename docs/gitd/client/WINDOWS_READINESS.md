@@ -86,6 +86,7 @@ tracked and untracked records with full object IDs and file modes.
 In primary and registered linked checkouts, ordinary porcelain v2 text reports paths
 relative to the invocation directory. With `-z`, paths are relative to the
 checkout root.
+The porcelain v2 status pathname scope remains ASCII in both output modes.
 Add `--branch` for branch and supported upstream headers and `-z` for
 NUL-terminated records. In the porcelain v2 branch profile,
 `--no-ahead-behind` compares verified tips without walking their histories.
@@ -499,6 +500,11 @@ and accepts a single file or directory selector up to 4,096 bytes. Patterns,
 pathspec magic, traversal and multiple selectors are outside this profile.
 Name-status retains the status field followed by a tab in LF mode or a NUL
 in `-z` mode, followed by the checkout-relative path.
+With a literal file selector from a primary checkout subdirectory, both
+two-commit name forms were checked with `café note.txt` in SHA-1 and
+SHA-256 fixtures. With default quoting, LF output uses
+`"nested/caf\303\251 note.txt"`. With `-z`, the checkout-relative path
+`nested/café note.txt` is literal UTF-8 followed by NUL.
 A trailing slash selects descendants only. Without it, the selector also
 includes a file at that exact path if the path is a file in one commit and
 a directory in the other. A neighboring path that merely shares the same
