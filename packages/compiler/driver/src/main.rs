@@ -3989,6 +3989,53 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_batch_keeps_shared_features_and_zero_item_success() {
+        let inspect = |inputs: &[&str]| {
+            let arguments = ["--target-os", "linux", "--features", "trace", "--"]
+                .into_iter()
+                .chain(inputs.iter().copied())
+                .map(Text::from)
+                .collect::<std::vec::Vec<_>>();
+            let mut records = std::vec::Vec::new();
+            let outcome = inspect_sources_json(
+                &arguments,
+                |request| {
+                    let source = match request.input {
+                        "feature.rs" => "#[cfg(feature = \"trace\")]\nfn enabled() {}\n",
+                        "bad.rs" => "struct ;\n",
+                        "inactive.rs" => {
+                            "#[cfg(any(windows, not(feature = \"trace\")))]\nfn optional() {}\n"
+                        }
+                        other => panic!("unexpected input path: {other}"),
+                    };
+                    let result = parse_inspected_source::<1, 1>(request, source);
+                    let record = source_inspection_json(request.input, source, &result);
+                    (record, result.map(|_| ()).map_err(|_| anyhow!("source inspection failed")))
+                },
+                |record| {
+                    records.push(mrml_json::stringify(record));
+                    Ok(())
+                },
+            );
+            (outcome, records)
+        };
+
+        let enabled = r#"{"active_items":1,"path":"feature.rs","status":"ok"}"#;
+        let failed = r#"{"diagnostic":{"message":"expected a name after `struct`","span":{"byte_end":8,"byte_start":7,"column":8,"line":1}},"path":"bad.rs","status":"error"}"#;
+        let inactive = r#"{"active_items":0,"path":"inactive.rs","status":"ok"}"#;
+
+        let (outcome, records) = inspect(&["feature.rs", "bad.rs", "inactive.rs"]);
+        assert_eq!(outcome.unwrap_err().as_str(), "source inspection failed for one or more files");
+        let records = records.iter().map(|record| record.as_str()).collect::<std::vec::Vec<_>>();
+        assert_eq!(records, [enabled, failed, inactive]);
+
+        let (outcome, records) = inspect(&["feature.rs", "inactive.rs"]);
+        outcome.unwrap();
+        let records = records.iter().map(|record| record.as_str()).collect::<std::vec::Vec<_>>();
+        assert_eq!(records, [enabled, inactive]);
+    }
+
+    #[test]
     fn source_inspection_batch_stops_after_second_record_write_error() {
         let arguments =
             ["--target-os", "linux", "--features", "--", "first.rs", "second.rs", "third.rs"]
