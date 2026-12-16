@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 74f9b4309c8b840d4fa3aa30e924d62ed57efacf (committed 2026-12-16T01:29:29-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 34ec3fb5c40cd674426ff68be40209819e93a901 (committed 2026-12-16T01:32:48-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 239 | 223455 | 8151562 | 8151566 | 1630313–4075781 | 81.516–203.789 | Uncalibrated |
-| High | 683 | 528337 | 20096341 | 20096461 | 4019269–10048171 | 200.963–502.409 | Uncalibrated |
-| Medium | 218 | 110884 | 3961325 | 3961800 | 792265–1980663 | 39.613–99.033 | Uncalibrated |
+| High | 694 | 531931 | 20223534 | 20223654 | 4044707–10111767 | 202.235–505.588 | Uncalibrated |
+| Medium | 219 | 111191 | 3970886 | 3971361 | 794178–1985443 | 39.709–99.272 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 239 | 66790 | 2709630 | 2710205 | 541926–1354815 | 27.096–67.741 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1385 | 930765 | 34960621 | 34961862 | 6992125–17480311 | 349.606–874.016 | Uncalibrated |
+| **Total** | 1397 | 934666 | 35097375 | 35098616 | 7019475–17548688 | 350.974–877.434 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -47,12 +47,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Compiler and build integrity | 33 | 165909 | 1384838–3462093 | 69.242–173.105 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 40240 | 285516–713789 | 14.276–35.689 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 195 | 126102 | 953162–2382904 | 47.658–119.145 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 131 | 53972 | 380752–951879 | 19.038–47.594 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Runtime and host adapters | 142 | 57566 | 406191–1015476 | 20.310–50.774 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38644 | 293428–733569 | 14.671–36.678 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 176 | 103470 | 721575–1803937 | 36.079–90.197 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 16094 | 112399–280997 | 5.620–14.050 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
-| Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
-| Medium | Package and data parsing | 87 | 69114 | 500427–1251067 | 25.021–62.553 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
+| Medium | Local model and accelerator execution | 62 | 25677 | 179444–448610 | 8.972–22.431 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
+| Medium | Package and data parsing | 88 | 69420 | 502335–1255837 | 25.117–62.792 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
 | Very Low | Test fixtures | 236 | 65813 | 534835–1337088 | 26.742–66.854 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
@@ -173,6 +173,7 @@ None.
 - <code>packages/gpu/tensor/src/gpt_oss_harmony.rs</code>
 - <code>packages/gpu/tensor/src/mxfp4.rs</code>
 - <code>packages/interfaces/org.mrml.interface.storage.block-provider/1.sdk.rs</code>
+- <code>packages/libraries/agent/src/coordination.rs</code>
 - <code>packages/libraries/agent/src/response_metadata.rs</code>
 - <code>packages/libraries/crypto/src/hqc256_round4/inner.rs</code>
 - <code>packages/libraries/crypto/src/hqc256_round4/mod.rs</code>
@@ -342,6 +343,16 @@ None.
 - <code>packages/tests/tor-protocol/src/cancelled_caller.rs</code>
 - <code>packages/tests/tor-protocol/src/sequential_caller.rs</code>
 - <code>packages/tests/tor-protocol/src/tests/hosted_stream_fixture.rs</code>
+- <code>packages/tools/chatgpt-plan/src/account.rs</code>
+- <code>packages/tools/chatgpt-plan/src/account_tests.rs</code>
+- <code>packages/tools/chatgpt-plan/src/account_vault.rs</code>
+- <code>packages/tools/chatgpt-plan/src/browser.rs</code>
+- <code>packages/tools/chatgpt-plan/src/identity_test.rs</code>
+- <code>packages/tools/chatgpt-plan/src/main.rs</code>
+- <code>packages/tools/chatgpt-plan/src/oauth.rs</code>
+- <code>packages/tools/chatgpt-plan/src/plan_http.rs</code>
+- <code>packages/tools/chatgpt-plan/src/plan_winhttp.rs</code>
+- <code>packages/tools/chatgpt-plan/src/review.rs</code>
 - <code>packages/tools/git/src/initial_fetch_metadata.rs</code>
 - <code>packages/tools/git/src/initial_fetch_retained_tests.rs</code>
 - <code>packages/tools/git/src/initial_fetch_transfer_tests.rs</code>
@@ -354,6 +365,7 @@ None.
 - <code>packages/tools/git/tests/socket-free-admitted-fetch.rs</code>
 - <code>packages/tools/keygen/src/main.rs</code>
 - <code>packages/tools/keygen/src/prompt.rs</code>
+- <code>packages/tools/mrml/src/agent_cli.rs</code>
 - <code>packages/tools/mrml/src/application_isolation_report.rs</code>
 - <code>packages/tools/mrml/src/cli_args.rs</code>
 - <code>packages/tools/mrml/src/cli_output.rs</code>
