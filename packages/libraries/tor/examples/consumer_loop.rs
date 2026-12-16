@@ -152,3 +152,81 @@ pub fn run_with_buffers(replies: &mut [[u8; 4]; 2], output: &mut [[u8; 4]; 2]) {
 fn bounded_turns_advance_a_ready_peer_while_the_other_waits() {
     run();
 }
+
+#[cfg(test)]
+#[test]
+fn cancellation_before_first_progress_leaves_the_other_reply_intact() {
+    use mrml_tor::StreamStatus;
+
+    let destination = Destination::new("echo.example", NonZeroU16::MIN).unwrap();
+    let requests = [1, 2].map(|label| Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::new(label).unwrap()),
+        deadline: 10 + label,
+    });
+    let slots = requests.map(|request| ConsumerSlot::new(destination, request.isolation));
+    let ready = Cell::new(false);
+    let drained = [Cell::new(false), Cell::new(false)];
+    let payload = b"ok";
+    let [mut cancelled, mut active] = [0, 1].map(|index| {
+        slots[index]
+            .connect(requests[index], |admitted| {
+                Ok(FixtureOwner {
+                    admitted,
+                    step: Step::Begin,
+                    input: payload,
+                    echoed: 0,
+                    echo_ready: &ready,
+                    drained: &drained[index],
+                    close_offer: None,
+                })
+            })
+            .unwrap()
+    });
+
+    assert_eq!(active.poll_open(), Ok(Poll::Pending));
+    assert_eq!(active.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(active.poll_write(payload), Ok(Poll::Ready(payload.len())));
+    let mut reply = [0; 2];
+    let mut reader = FixedReply::new(&mut active, &mut reply);
+    let budget = NonZeroUsize::MIN;
+    assert_eq!(reader.poll_step(budget), Ok(Poll::Pending));
+    let initial_progress = FixedReplyProgress::Reading {
+        filled: 0,
+        remaining: 2,
+    };
+    assert_eq!(reader.progress(), initial_progress);
+
+    // The first session is cancelled before its opening exchange is polled.
+    assert_eq!(cancelled.status(), StreamStatus::Opening);
+    cancelled.cancel();
+    assert_eq!(cancelled.poll_retire(), Ok(Poll::Pending));
+    assert_eq!(reader.progress(), initial_progress);
+    assert_eq!(reader.poll_step(budget), Ok(Poll::Pending));
+    assert_eq!(reader.progress(), initial_progress);
+
+    ready.set(true);
+    assert_eq!(
+        reader.poll_step(budget),
+        Ok(Poll::Ready(FixedReplyProgress::Reading {
+            filled: 1,
+            remaining: 1,
+        }))
+    );
+    assert_eq!(
+        reader.poll_step(budget),
+        Ok(Poll::Ready(FixedReplyProgress::Complete))
+    );
+    assert_eq!(&reply, payload);
+    let mut result = active.retire_with(reply);
+    assert_eq!(result.poll_complete(), Ok(Poll::Pending));
+    drained[1].set(true);
+    assert_eq!(result.poll_complete(), Ok(Poll::Ready(*payload)));
+    assert_eq!(slots[1].status(), ConsumerSlotStatus::Available);
+
+    assert_eq!(cancelled.poll_retire(), Ok(Poll::Pending));
+    assert_eq!(slots[0].status(), ConsumerSlotStatus::Reserved);
+    drained[0].set(true);
+    assert_eq!(cancelled.poll_retire(), Ok(Poll::Ready(())));
+    assert_eq!(slots[0].status(), ConsumerSlotStatus::Available);
+}
