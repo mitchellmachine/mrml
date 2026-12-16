@@ -410,8 +410,9 @@ revision expressions, shallow history, and configuration overrides
 before writing stdout.
 
 Use `--format=%H%x09%s` in place of `--format=%s` to put the full commit
-ID and a tab before the subject. Use `-n N` as an alternative to `--max-count=N`.
-Add `-z` after the count to
+ID and a tab before the subject. Use `-n N` or `-nN` as an alternative to
+`--max-count=N`. Supply exactly one count. Repeated count options are
+refused before stdout, regardless of spelling. Add `-z` after the count to
 terminate each record with NUL. Either fixed format accepts that option.
 
 The recovery guide's `mrml-git log --oneline --decorate -20` form

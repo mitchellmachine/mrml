@@ -2813,11 +2813,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let (cap, options) = match &tail[1..] {
                 [flag, cap, options @ ..] if flag == "-n" => (cap.as_str(), options),
                 [cap, options @ ..] => (
-                    cap.strip_prefix("--max-count=")
-                        .ok_or_else(|| anyhow!("expected --max-count=N or -n N"))?,
+                    cap.strip_prefix("--max-count=").or_else(|| cap.strip_prefix("-n"))
+                        .ok_or_else(|| anyhow!("expected --max-count=N, -n N, or -nN"))?,
                     options,
                 ),
-                [] => return Err(anyhow!("expected --max-count=N or -n N")),
+                [] => return Err(anyhow!("expected --max-count=N, -n N, or -nN")),
             };
             let (reference, nul) = match options {
                 [] => ("HEAD", false),

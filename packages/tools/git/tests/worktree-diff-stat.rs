@@ -5094,7 +5094,7 @@ fn exact_ancestry_fixture(stock: &Path, native: &Path, root: &Path, format: &str
 }
 
 
-fn short_history_dash_n_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn short_history_dash_n_fixture(stock: &Path, native: &Path, root: &Path, format: &str, compact: bool) {
     let scope = root.join(format);
     let repo = scope.join("p");
     fs::create_dir_all(&repo).unwrap();
@@ -5121,6 +5121,43 @@ fn short_history_dash_n_fixture(stock: &Path, native: &Path, root: &Path, format
 
     let before = ref_inventory_snapshot(&scope);
     let framed = format!("{last}\tSecond path\0{empty}\tEmpty commit\0{first}\tFirst path\0");
+    if compact {
+        let all = b"Second path\nEmpty commit\nFirst path\n";
+        for (args, expected) in [
+            (&["log", "--format=%s", "-n3"][..], all.as_slice()),
+            (&["log", "--format=%H%x09%s", "-n20", "-z", "refs/heads/main"][..], framed.as_bytes()),
+            (&["log", "--format=%s", "-n0"][..], b"".as_slice()),
+        ] {
+            for exe in [stock, native] {
+                let out = run(exe, &repo, &scope, args);
+                assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?} {out:?}");
+                assert!(out.stderr.is_empty(), "{format}: {exe:?} {args:?} {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {exe:?} {args:?}");
+                assert_eq!(ref_inventory_snapshot(&scope), before);
+            }
+        }
+        for (args, stock_expected) in [
+            (&["log", "--format=%s", "--max-count=1", "--max-count=2"][..], b"Second path\nEmpty commit\n".as_slice()),
+            (&["log", "--format=%s", "--max-count=2", "--max-count=0"][..], b"".as_slice()),
+            (&["log", "--format=%s", "-n3", "--max-count=1"][..], b"Second path\n".as_slice()),
+        ] {
+            let oracle = run(stock, &repo, &scope, args);
+            assert_eq!(oracle.status.code(), Some(0), "{format}: {args:?} {oracle:?}");
+            assert!(oracle.stderr.is_empty());
+            assert_eq!(oracle.stdout, stock_expected);
+            let out = run(native, &repo, &scope, args);
+            assert_eq!(out.status.code(), Some(1), "{format}: {args:?} {out:?}");
+            assert!(out.stdout.is_empty(), "{format}: {args:?} {out:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        }
+        let out = run(native, &repo, &scope, &["log", "--format=%s", "-n21"]);
+        assert_eq!(out.status.code(), Some(1), "{format}: {out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: three compact count matches and four empty-output refusals; fixture unchanged");
+        return;
+    }
+
     for (args, expected) in [
         (&["log", "--format=%s", "-n", "2"][..], b"Second path\nEmpty commit\n".as_slice()),
         (&["log", "--format=%H%x09%s", "-n", "3", "-z", "refs/heads/main"][..], framed.as_bytes()),
@@ -5788,12 +5825,14 @@ fn ordered_directory_pair_fixture(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--short-history-dash-n" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && matches!(mode.to_str(), Some("--short-history-dash-n" | "--short-history-compact-n"))
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            short_history_dash_n_fixture(stock, native, root, format);
+            short_history_dash_n_fixture(stock, native, root, format, mode == "--short-history-compact-n");
         }
         return;
     }
