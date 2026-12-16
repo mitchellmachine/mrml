@@ -5429,6 +5429,27 @@ mod tests {
     }
 
     #[test]
+    fn invalidated_route_takes_precedence_at_the_dispatch_deadline() {
+        use core::cell::Cell;
+
+        let timeout = Duration::from_millis(100);
+        let clock = Cell::new(timeout - Duration::from_millis(1));
+        let result: Result<(), _> = dispatch_after_route_check(
+            || {
+                // The selected route stops being current during final revalidation.
+                clock.set(timeout);
+                false
+            },
+            || panic!("invalidated route must return before sampling the deadline"),
+            timeout,
+            || panic!("invalidated route must never dispatch"),
+        );
+
+        assert_eq!(clock.get(), timeout);
+        assert_eq!(result, Err(HappyEyeballsError::NetworkChanged));
+    }
+
+    #[test]
     fn simultaneous_address_replies_keep_the_started_winner_until_the_deadline() {
         use crate::dns::reply_from_answers;
 
