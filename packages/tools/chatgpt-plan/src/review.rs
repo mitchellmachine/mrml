@@ -119,7 +119,7 @@ pub(super) fn response_request(model: &str, instructions: &str, handoff: &str) -
     .to_string()
 }
 
-fn output_text(response: &Value) -> Result<String> {
+fn output_text(response: &Value, text_limit: usize) -> Result<String> {
     if field(response, "status")? != "completed" {
         return Err(Error::InvalidResponse);
     }
@@ -142,8 +142,8 @@ fn output_text(response: &Value) -> Result<String> {
                         return Err(Error::InvalidResponse);
                     }
                     text.push_str(field(part, "text")?);
-                    if text.len() > MAX_REPORT {
-                        return Err(Error::Size);
+                    if text.len() > text_limit {
+                        return Err(Error::ReplyTooLarge);
                     }
                 }
                 if text.trim().is_empty() || text.chars().any(unsafe_terminal_char) {
@@ -163,6 +163,14 @@ pub(super) fn unsafe_terminal_char(c: char) -> bool {
 }
 
 pub(super) fn finish(sse: &str) -> Result<String> {
+    finish_with_limit(sse, MAX_REPORT)
+}
+
+pub(super) fn finish_chat(sse: &str) -> Result<String> {
+    finish_with_limit(sse, super::chat::LINE)
+}
+
+fn finish_with_limit(sse: &str, text_limit: usize) -> Result<String> {
     let mut data = String::new();
     let mut report = None;
     for line in sse.lines() {
@@ -185,6 +193,7 @@ pub(super) fn finish(sse: &str) -> Result<String> {
                 "response.completed" => {
                     report = Some(output_text(
                         event.get("response").ok_or(Error::InvalidResponse)?,
+                        text_limit,
                     )?);
                 }
                 "response.failed" | "error" => {

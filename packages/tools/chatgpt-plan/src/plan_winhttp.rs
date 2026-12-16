@@ -266,10 +266,7 @@ fn exchange(
             break;
         }
         let chunk = buffer.get(..used as usize).ok_or(Error::InvalidResponse)?;
-        if body.len() + chunk.len() > limit {
-            return Err(Error::Size);
-        }
-        body.extend_from_slice(chunk);
+        super::append_chunk(&mut body, chunk, limit)?;
     }
     String::from_utf8(body)
         .map(|body| (status, body))

@@ -72,13 +72,15 @@ fn api_model_present(text: &str, model: Model) -> Result<bool> {
     }))
 }
 
-fn send_on(
+pub(super) fn send_on(
     route: Route,
     bearer: &str,
     model: Model,
     body: &str,
     mut send: impl FnMut(Request<'_>) -> Result<String>,
 ) -> Result<String> {
+    let request = Request::Response { bearer, body };
+    request.check_request()?;
     let catalogue = send(Request::Catalog(bearer))?;
     let available = match route {
         Route::Plan => review::catalog(&catalogue)?.iter().any(|slug| slug == model.slug()),
@@ -87,8 +89,8 @@ fn send_on(
     if !available {
         return Err(Error::ModelUnavailable);
     }
-    let response = send(Request::Response { bearer, body })?;
-    review::finish(&response)
+    let response = send(request)?;
+    review::finish_chat(&response)
 }
 
 pub(super) fn api_bearer(mut key: String) -> Result<String> {

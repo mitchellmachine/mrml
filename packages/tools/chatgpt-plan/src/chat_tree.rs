@@ -270,7 +270,19 @@ impl Tree {
                 self.plan_paused = true;
                 chat.log("Plan limit reached. Local controls still work. No retry or billing switch.".into());
             }
-            Err(error) => chat.log(format!("Request stopped ({error:?}). No retry.")),
+            Err(error) => {
+                let reason = match error {
+                    crate::Error::RequestTooLarge => "Request and chat context exceed the local size limit.",
+                    crate::Error::CatalogueTooLarge => "The model catalogue exceeds the local size limit. The message was not sent.",
+                    crate::Error::ResponseStreamTooLarge => "The response stream exceeds the local size limit.",
+                    crate::Error::ReplyTooLarge => "The reply text exceeds the chat size limit.",
+                    _ => {
+                        chat.log(format!("Request stopped ({error:?}). No retry."));
+                        return;
+                    }
+                };
+                chat.log(reason.into());
+            }
         }
     }
 
@@ -351,6 +363,40 @@ mod tests {
         tree.focus("worker");
         assert!(tree.lines().iter().any(|line| line.contains("ready")));
         assert!(tree.propose("second API request".into()).is_ok());
+    }
+
+    #[test]
+    fn short_chat_survives_stream_overhead_and_large_reply() {
+        use super::super::routes;
+        use crate::plan_http::{Request, append_chunk};
+        let mut tree = Tree::new(Model::Sol62);
+        tree.propose("hi".into()).unwrap();
+        let (id, pending, body) = tree.begin().unwrap();
+        let body = routes::request_body(pending.route, pending.model, body, pending.daybreak).unwrap();
+        let text = "x".repeat(5000);
+        let completed = format!(
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}]}}}}\n\n"
+        );
+        let stream = "data: {\"type\":\"response.output_text.delta\"}\n\n".repeat(4000) + &completed;
+        assert!(stream.len() > 128 * 1024);
+        assert_eq!(crate::review::finish(&stream), Err(crate::Error::ReplyTooLarge));
+        assert_eq!(append_chunk(&mut Vec::new(), stream.as_bytes(), 128 * 1024), Err(crate::Error::Size));
+        let reply = routes::send_on(pending.route, "fixture", pending.model, &body, |request| {
+            match request {
+                Request::Catalog(_) => Ok(r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}"#.into()),
+                Request::Response { .. } => {
+                    let (_, limit) = request.body_spec(200)?.unwrap();
+                    let mut wire = Vec::new();
+                    for chunk in stream.as_bytes().chunks(8192) {
+                        append_chunk(&mut wire, chunk, limit).map_err(|_| request.size_error())?;
+                    }
+                    Ok(String::from_utf8(wire).unwrap())
+                }
+            }
+        });
+        assert_eq!(reply, Ok(text));
+        tree.received(id, pending, reply);
+        assert!(tree.lines().iter().any(|line| line.starts_with("MRML: xxx")));
     }
 
     #[test]

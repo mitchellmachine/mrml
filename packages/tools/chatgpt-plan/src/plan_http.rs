@@ -7,6 +7,20 @@ pub(super) enum Request<'a> {
     Response { bearer: &'a str, body: &'a str },
 }
 impl Request<'_> {
+    pub(super) fn size_error(&self) -> Error {
+        match self {
+            Self::Catalog(_) => Error::CatalogueTooLarge,
+            Self::Response { .. } => Error::ResponseStreamTooLarge,
+        }
+    }
+
+    pub(super) fn check_request(&self) -> Result<()> {
+        if matches!(self, Self::Response { body, .. } if body.len() > 256 * 1024) {
+            return Err(Error::RequestTooLarge);
+        }
+        Ok(())
+    }
+
     fn path(&self) -> &'static str {
         match self {
             Self::Catalog(_) => "/v1/models",
@@ -24,10 +38,10 @@ impl Request<'_> {
     }
     // Decide whether to read a bounded success body. A reachability check
     // consumes neither a credential nor any response body.
-    fn body_spec(&self, status: u16) -> Result<Option<(&'static str, usize)>> {
+    pub(super) fn body_spec(&self, status: u16) -> Result<Option<(&'static str, usize)>> {
         match (self, status) {
-            (Self::Catalog(_), 200) => Ok(Some(("application/json", 512 * 1024))),
-            (Self::Response { .. }, 200) => Ok(Some(("text/event-stream", 128 * 1024))),
+            (Self::Catalog(_), 200) => Ok(Some(("application/json", 2 * 1024 * 1024))),
+            (Self::Response { .. }, 200) => Ok(Some(("text/event-stream", 2 * 1024 * 1024))),
             (_, status) => Err(Error::Http(status)),
         }
     }
@@ -37,7 +51,26 @@ impl Request<'_> {
 #[path = "plan_winhttp.rs"]
 mod windows;
 
+#[cfg(any(windows, test))]
+pub(super) fn append_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<()> {
+    if chunk.len() > limit.saturating_sub(body.len()) {
+        return Err(Error::Size);
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
 pub(super) fn send(request: Request<'_>) -> Result<String> {
+    let size_error = request.size_error();
+    send_inner(request).map_err(|error| {
+        if error == Error::Size {
+            size_error
+        } else {
+            error
+        }
+    })
+}
+fn send_inner(request: Request<'_>) -> Result<String> {
     if std::env::var_os("MRML_CA_BUNDLE").is_some() {
         return Err(Error::LocalPolicy);
     }
@@ -89,7 +122,7 @@ impl AccountRequest<'_> {
         }
     }
 
-    fn body_spec(&self, status: u16) -> Result<(Option<&'static str>, usize)> {
+    pub(super) fn body_spec(&self, status: u16) -> Result<(Option<&'static str>, usize)> {
         match (self, status) {
             (Self::Keys | Self::Token(_), 200) => Ok((Some("application/json"), 128 * 1024)),
             (Self::Discovery, 200) => Ok((Some("application/json"), 64 * 1024)),
@@ -147,6 +180,24 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn chat_limits_distinguish_request_catalogue_and_stream() {
+        use super::{Error, Request, append_chunk};
+        let oversized = "x".repeat(256 * 1024 + 1);
+        let request = Request::Response { bearer: "fixture", body: &oversized };
+        assert_eq!(request.check_request(), Err(Error::RequestTooLarge));
+        for (request, expected) in [
+            (Request::Catalog("fixture"), Error::CatalogueTooLarge),
+            (Request::Response { bearer: "fixture", body: "{}" }, Error::ResponseStreamTooLarge),
+        ] {
+            let (_, limit) = request.body_spec(200).unwrap().unwrap();
+            let mut buffer = vec![0; limit];
+            assert_eq!(append_chunk(&mut buffer, b"x", limit), Err(Error::Size));
+            assert_eq!(buffer.len(), limit);
+            assert_eq!(request.size_error(), expected);
+        }
+    }
+
+    #[test]
     fn account_routes_share_only_the_supplied_plan_credential() {
         let catalog = Request::Catalog("Bearer fixture");
         let response = Request::Response {
@@ -165,11 +216,11 @@ mod tests {
         );
         assert_eq!(
             catalog.body_spec(200),
-            Ok(Some(("application/json", 512 * 1024)))
+            Ok(Some(("application/json", 2 * 1024 * 1024)))
         );
         assert_eq!(
             response.body_spec(200),
-            Ok(Some(("text/event-stream", 128 * 1024)))
+            Ok(Some(("text/event-stream", 2 * 1024 * 1024)))
         );
         for request in [catalog, response] {
             for status in [301, 307, 401, 403, 407, 429, 503] {

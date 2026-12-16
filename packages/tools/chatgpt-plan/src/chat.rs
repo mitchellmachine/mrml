@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::Command;
 
-const LINE: usize = 8192;
+pub(super) const LINE: usize = 8192;
 const PAIRS: usize = 4;
 const INSTRUCTIONS: &str = "You are the MRML terminal coordinator. Help the owner plan ordinary \
 development, documentation, and defensive code maintenance in concise language. Do not claim to \
@@ -96,7 +96,9 @@ fn request(profile: String, model: String, body: String) -> Result<String> {
         if expires <= now()? {
             return Err(Error::Expired);
         }
-        review::finish(&plan_http::send(Request::Response { bearer, body: &body })?)
+        let request = Request::Response { bearer, body: &body };
+        request.check_request()?;
+        review::finish_chat(&plan_http::send(request)?)
     }))
 }
 
