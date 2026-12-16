@@ -72,6 +72,13 @@ compile_name = "mrml-storage"
 package = "org.mrml.service.storage"
 scope = "compile"
 
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+provider_profile = "core"
+scope = "compile"
+
 [[binary]]
 crate_name = "gigafs_inspect"
 output = "gigafs_inspect"

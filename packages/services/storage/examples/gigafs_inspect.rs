@@ -6,17 +6,28 @@ use std::{
     path::Path,
     process::ExitCode,
 };
+use mrml_crypto::Sha3_256;
 use mrml_storage::{DIRECTORY_METADATA_BYTES, GigaFsImageReader, GigaFsReadAt, GigaFsReadAtError, GigaFsRootEntriesError, MAX_OFFLINE_IMAGE_BYTES, OfflineGigaFsImage, SUPERBLOCK_BYTES};
 
 const MAX_IMAGE_BYTES: u64 = MAX_OFFLINE_IMAGE_BYTES as u64;
-const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
+const ROOT_ENTRY_LIMIT: usize = 8;
+const PAGE_SIZE: usize = 4;
+const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
 
 #[derive(Clone, Copy)]
 enum Inspection {
     Superblocks,
     Root(bool),
     Entries(bool),
+    EntriesPage(EntryPage),
     OfflineRead { digest: [u8; 32], object: u64, offset: u64, length: usize },
+}
+
+#[derive(Clone, Copy)]
+struct EntryPage {
+    digest: [u8; 32],
+    secondary: bool,
+    start: usize,
 }
 
 struct SeekSource<R>(R);
@@ -68,6 +79,13 @@ fn inspect(path: &Path, memory: bool, inspection: Inspection) -> Result<Vec<u8>,
             })?;
             output
         } else {
+            if let Inspection::EntriesPage(page) = inspection {
+                let mut sha3 = Sha3_256::new();
+                sha3.update(&bytes);
+                if sha3.finalize() != page.digest {
+                    return Err("image SHA3-256 does not match");
+                }
+            }
             report(&mut SeekSource(Cursor::new(bytes)), extent, inspection)?.into_bytes()
         }
     } else {
@@ -103,10 +121,15 @@ fn report(source: &mut impl GigaFsReadAt, extent: u64, inspection: Inspection) -
             root.object().local(), root.generation(), root.entry_count()
         ));
     }
-    if let Inspection::Entries(secondary) = inspection {
+    let entries_request = match inspection {
+        Inspection::Entries(secondary) => Some((secondary, None)),
+        Inspection::EntriesPage(page) => Some((page.secondary, Some(page))),
+        _ => None,
+    };
+    if let Some((secondary, page)) = entries_request {
         // VolumeHeader limits a logical block to 64 KiB.
         let mut scratch = vec![0; reader.header().block_size() as usize];
-        let entries = reader.inspect_root_entries::<8>(secondary, &mut scratch).map_err(|error| {
+        let entries = reader.inspect_root_entries::<ROOT_ENTRY_LIMIT>(secondary, &mut scratch).map_err(|error| {
             match error {
                 GigaFsRootEntriesError::UnsupportedExtent => "unsupported directory entries extent",
                 GigaFsRootEntriesError::EntryLimit => "root directory entry limit exceeded",
@@ -120,11 +143,31 @@ fn report(source: &mut impl GigaFsReadAt, extent: u64, inspection: Inspection) -
         let state = entries.state();
         let copy = if secondary { "secondary" } else { "primary" };
         let mut output = format!("root copy={copy} entries={}\n", state.len());
-        for index in 0..state.len() {
+        let (start, end) = if let Some(page) = page {
+            if page.start != 0 && page.start >= state.len() {
+                return Err("continuation is past the final entry");
+            }
+            (page.start, (page.start + PAGE_SIZE).min(state.len()))
+        } else {
+            (0, state.len())
+        };
+        for index in start..end {
             use std::fmt::Write as _;
             let entry = state.entry(index).expect("decoded directory has one entry per slot");
             writeln!(output, "entry={} object={} kind={:?}", index, entry.object().local(), entry.kind())
                 .expect("writing to a String cannot fail");
+        }
+        if let Some(page) = page {
+            use std::fmt::Write as _;
+            if end < state.len() {
+                output.push_str("next=");
+                for byte in page.digest {
+                    write!(output, "{byte:02x}").expect("writing to a String cannot fail");
+                }
+                writeln!(output, ":{copy}:{end}").expect("writing to a String cannot fail");
+            } else {
+                output.push_str("next=none\n");
+            }
         }
         return Ok(output);
     }
@@ -151,25 +194,67 @@ fn report(source: &mut impl GigaFsReadAt, extent: u64, inspection: Inspection) -
     Ok(output)
 }
 
-fn offline_inspection(args: &[std::ffi::OsString]) -> Option<Inspection> {
-    let [digest, object, offset, length, _] = args else {
-        return None;
-    };
-    let digest = digest.to_str()?.as_bytes();
+fn parse_digest(digest: &str) -> Option<[u8; 32]> {
+    let digest = digest.as_bytes();
     let digest: &[u8; 64] = digest.try_into().ok()?;
     let mut expected = [0; 32];
     for (pair, output) in digest.chunks_exact(2).zip(&mut expected) {
         let pair = std::str::from_utf8(pair).ok()?;
         *output = u8::from_str_radix(pair, 16).ok().filter(|_| pair.bytes().all(|b| b.is_ascii_hexdigit()))?;
     }
+    Some(expected)
+}
+
+fn offline_inspection(args: &[std::ffi::OsString]) -> Option<Inspection> {
+    let [digest, object, offset, length, _] = args else {
+        return None;
+    };
+    let expected = parse_digest(digest.to_str()?)?;
     let object = object.to_str()?.parse::<u64>().ok().filter(|&id| id != 0)?;
     let offset = offset.to_str()?.parse().ok()?;
     let length = length.to_str()?.parse::<usize>().ok().filter(|&size| size <= 65536)?;
     Some(Inspection::OfflineRead { digest: expected, object, offset, length })
 }
 
+fn offline_entries_page(args: &[std::ffi::OsString]) -> Result<Inspection, &'static str> {
+    const USAGE: &str = "expected SHA3_256 primary|secondary start|TOKEN IMAGE; see --help";
+    let [digest, slot, continuation, _] = args else {
+        return Err(USAGE);
+    };
+    let digest = parse_digest(digest.to_str().ok_or(USAGE)?).ok_or(USAGE)?;
+    let slot = slot.to_str().ok_or(USAGE)?;
+    let secondary = match slot {
+        "primary" => false,
+        "secondary" => true,
+        _ => return Err(USAGE),
+    };
+    let continuation = continuation.to_str().ok_or(USAGE)?;
+    let start = if continuation == "start" {
+        0
+    } else {
+        const INVALID: &str = "invalid root entries continuation";
+        let (token_digest, tail) = continuation.split_once(':').ok_or(INVALID)?;
+        let (token_slot, position) = tail.split_once(':').ok_or(INVALID)?;
+        let token_digest = parse_digest(token_digest).ok_or(INVALID)?;
+        if token_digest != digest || token_slot != slot {
+            return Err("root entries continuation does not match image digest and slot");
+        }
+        if position.parse::<usize>().ok() != Some(PAGE_SIZE) {
+            return Err(INVALID);
+        }
+        PAGE_SIZE
+    };
+    Ok(Inspection::EntriesPage(EntryPage { digest, secondary, start }))
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--offline-entries-page").is_some() {
+        let operands: Vec<_> = args.take(5).collect();
+        let result = offline_entries_page(&operands)
+            .and_then(|mode| inspect(Path::new(&operands[3]), true, mode));
+        return print_result(result);
+    }
     if args.next_if(|arg| arg == "--offline-read").is_some() {
         // Collect only the supported operands plus one to detect extras.
         let operands: Vec<_> = args.take(6).collect();
@@ -528,6 +613,7 @@ entry=7 object=6 kind=File\n";
     fs::create_dir(&dir).unwrap();
     for (count, wanted) in [
         (0, Ok(b"root copy=primary entries=0\n".as_slice())),
+        (4, Ok(b"root copy=primary entries=4\nentry=0 object=9 kind=File\nentry=1 object=3 kind=Directory\nentry=2 object=7 kind=File\nentry=3 object=2 kind=File\n".as_slice())),
         (8, Ok(expected.as_slice())),
         (9, Err("root directory entry limit exceeded")),
     ] {

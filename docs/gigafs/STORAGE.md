@@ -373,6 +373,22 @@ typed records only after decoding succeeds. The header plus the selected
 superblock, root prefix and one entries block are the only reads. It does not
 follow children, select a generation, or supply mount or recovery authority.
 
+### Page through a digest-pinned offline root
+
+Run the following against a synthetic regular image of at most 1 MiB. Obtain
+the expected whole-image SHA3-256 independently and reuse it for every page.
+
+    gigafs_inspect --offline-entries-page SHA3_256 primary start IMAGE
+    gigafs_inspect --offline-entries-page SHA3_256 primary TOKEN IMAGE
+
+Replace TOKEN with the value after next=. The last page prints next=none.
+Use the same slot and image on every invocation. Each invocation validates
+the digest of its bounded memory copy before decoding the selected root.
+Up to four rows are printed per page, in stored order with absolute ordinals.
+The existing eight-entry total limit still applies. Refusals exit 1 with a
+diagnostic on stderr and no page on stdout. The digest pins the supplied bytes
+and the command reads only immediate root records.
+
 ### Run the joined diagnostic workflow
 
 Build `org.mrml.tool.gigafs-inspect` and run the resulting executable's
