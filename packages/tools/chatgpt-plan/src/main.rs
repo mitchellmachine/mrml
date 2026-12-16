@@ -141,7 +141,7 @@ fn new_host_id() -> Result<String> {
 }
 
 const USAGE: &str = "mrml-chatgpt-plan login|enable-plan|status|logout|models|resume-plan [--profile LABEL]\n\
-mrml-chatgpt-plan chat [--model SLUG] [--profile LABEL]\n\
+mrml-chatgpt-plan chat [--plain] [--model SLUG] [--profile LABEL]\n\
 mrml-chatgpt-plan review HANDOFF REPORT --model SLUG [--profile LABEL]\n\
 mrml-chatgpt-plan batch-view DIRECTORY DIGEST\n\
 mrml-chatgpt-plan batch-fixture DIRECTORY DIGEST REPORT";

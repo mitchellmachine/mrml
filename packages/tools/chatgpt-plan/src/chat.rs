@@ -1,4 +1,13 @@
 //! Prompt-first, text-only organizer. A reply cannot invoke local commands.
+#[path = "chat_routes.rs"]
+mod routes;
+#[path = "chat_screen.rs"]
+mod screen;
+#[path = "chat_tree.rs"]
+mod tree;
+#[path = "chat_tui.rs"]
+mod tui;
+
 use crate::{Error, Result, account, now, plan_http::{self, Request}, review};
 use mrml_json::{json, stringify};
 use std::collections::VecDeque;
@@ -93,16 +102,23 @@ fn request(profile: String, model: String, body: String) -> Result<String> {
 
 pub(super) fn command(args: &[String]) -> Result<()> {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{HELP}");
+        println!("mrml agent [chat [--plain] [--model SOL-6.2|ASTRA-6.3|SOL-6] [--profile LABEL]]");
+        println!("By default, opens the MRML full-screen chat. Use --plain for Plan-only line mode.");
         return Ok(());
     }
+    let (plain, args) = match args {
+        [flag, rest @ ..] if flag == "--plain" => (true, rest),
+        _ => (false, args),
+    };
     let (model, options) = match args {
-        [flag, value, rest @ ..] if flag == "--model" && review::valid_slug(value) => {
-            (Some(value.to_owned()), rest)
+        [flag, value, rest @ ..] if flag == "--model" => {
+            (routes::Model::parse(value).ok_or(Error::ModelUnavailable)?, rest)
         }
-        _ => (None, args),
+        _ => (routes::Model::default(), args),
     };
     let profile = review::profile(options)?;
+    if !plain { return tui::run(profile, model); }
+    let model = Some(model.slug().to_owned());
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(Error::LocalConfirmation);
     }
@@ -150,10 +166,15 @@ fn run_chat(
                 ["/quit"] => return Ok(()),
                 ["/help"] => println!("{HELP}"),
                 ["/new"] => { *history = History::default(); println!("Started a new conversation."); }
-                ["/model", slug] if review::valid_slug(slug) => {
-                    model = Some((*slug).to_owned());
-                    *history = History::default();
-                    println!("Model: {slug}. Started a new conversation.");
+                ["/model", ..] => {
+                    let choice = line_trim.strip_prefix("/model").unwrap_or("").trim();
+                    if let Some(selected) = routes::Model::parse(choice) {
+                        model = Some(selected.slug().to_owned());
+                        *history = History::default();
+                        println!("Model: {}. Started a new conversation.", selected.label());
+                    } else {
+                        println!("Choose Sol 6.2, Astra 6.3 or Sol 6.");
+                    }
                 }
                 ["/models"] if inference_paused => println!("Plan access is paused for this chat."),
                 ["/models"] => {

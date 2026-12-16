@@ -27,7 +27,7 @@ const MAX_SNAPSHOTS: usize = 64 * 1024 * 1024;
 static TEMP_NUMBER: AtomicU32 = AtomicU32::new(0);
 
 pub const USAGE: &str = "\
-mrml agent [chat [--model SLUG] [--profile LABEL]]
+mrml agent [chat [--plain] [--model SLUG] [--profile LABEL]]
 mrml agent run|init SESSION PLAN [--backend BACKEND] [--policy mrml|generic] [--workers N]
 mrml agent queue SESSION PATH REQUEST
 mrml agent backends

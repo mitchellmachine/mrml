@@ -8,23 +8,48 @@ MRML does not apply proposals, run report instructions, push, or deploy.
 
 ## Start a terminal chat
 
-Put `mrml` and `mrml-chatgpt-plan` side by side, then run `mrml agent` to
-open a prompt. There is no plan file to create first. Use `/models` and
-`/model SLUG` to choose an eligible exact model after signing in through
-the helper. You can also start with `mrml agent chat --model SLUG`.
-Enable plan access separately before sending a message.
+Put `mrml` and `mrml-chatgpt-plan` side by side. Run `mrml agent` in a
+Windows or Linux terminal to open the main chat. Up and Down move through the
+indented chat tree; Enter opens the selected chat. Tab changes focus. There is
+no plan file to create first. Use `mrml agent chat --plain` for Plan-only line
+mode if you prefer ordinary scrollback.
 
-Chat is text-only. It confirms each plan request and sends the typed message
-with up to four recent exchanges. It does not automatically read the checkout,
-run commands, edit files, or switch to API billing. Typed `/status SESSION`,
-`/inbox SESSION` and `/steer SESSION STEP ATTEMPT NOTE` operate existing local
-worker sessions. `/queue SESSION PATH REQUEST` creates a single-file local
-review without a plan file. `/dispatch SESSION review` prepares its handoff,
-without sending data to any provider. Model replies cannot invoke those commands. Use `/new`
-to clear the conversation or `/quit` to exit. The conversation is held in
-memory and is not restored on exit. A plan usage-limit response pauses further
-requests without closing chat or interrupting local worker controls. The
-separate task dashboard remains available through `mrml agent tui SESSION`.
+- `/spawn ID TASK` creates a child of the open chat. The same command in a
+  child creates a nested chat. `/focus ID` opens a chat by name.
+- Type a message, then `/send` to approve exactly one request or `/cancel`
+  to discard it. Pending approvals are separate per chat. Up to four
+  explicitly sent requests can be active while the TUI remains usable.
+- `/done [RESULT]` posts a completion note to the parent (and to main for
+  nested chats). `/results` shows recent child results.
+- `/model` opens a three-choice picker: Sol 6.2 (default), Astra 6.3, and
+  Sol 6. Provider eligibility is checked before inference; unavailable models
+  are not substituted.
+- `/plan` uses the signed-in ChatGPT profile; `/api` uses the OpenAI project
+  key supplied through the `OPENAI_API_KEY` environment variable. Set the key
+  outside chat. These are explicit per-chat changes. Hitting a plan limit
+  pauses Plan requests without interrupting local work or switching billing.
+- `/daybreak` requests Daybreak Blue with Sol 6 on the API route only.
+  The API project must have access; the provider makes that decision.
+  `/daybreak off` clears the request. The standalone Plan route does not
+  assume the entitlements of the separate Codex CLI.
+- The weekly balance is shown as unavailable because the standalone Plan
+  route does not provide a verified balance. `/usage` points to
+  [ChatGPT Settings > Usage](https://chatgpt.com/settings/usage).
+
+Keyboard commands for persistent local worker sessions include
+`/queue SESSION PATH REQUEST`, `/status SESSION`, `/dispatch SESSION STEP`,
+`/inbox SESSION`, `/hold SESSION STEP`, `/allow SESSION STEP`, and
+`/steer SESSION STEP ATTEMPT NOTE`. Dispatch stages a local handoff, not a
+provider request. Model replies cannot create chats, run commands, or edit
+files. The separate worker dashboard is `mrml agent tui SESSION`.
+
+Chat context keeps a bounded window of recent turns plus extracts of older
+exchanges. User-assigned tasks, pending approvals and child results are tracked
+separately; these aren't silently summarized away. TUI conversations are held
+in memory and not restored after exit. Persistent local worker sessions are
+separate. The chat sends only typed prompts and bounded chat context; it does
+not automatically upload checkout files.
+
 
 ## First run
 

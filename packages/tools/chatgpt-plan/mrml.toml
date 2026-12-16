@@ -133,3 +133,19 @@ kind = "external-command"
 line = 74
 path = "packages/tools/chatgpt-plan/src/chat.rs"
 reason = "Dispatch explicitly typed local worker subcommands to the sibling MRML executable as structured arguments."
+
+[[build_input]]
+fingerprint = "fnv1a64:75d8d5a0ba5e6f33"
+id = "native-link.chat.windows-console"
+kind = "native-link"
+line = 245
+path = "packages/tools/chatgpt-plan/src/chat_screen.rs"
+reason = "Use Windows console modes and input events while the local chat TUI owns the terminal."
+
+[[build_input]]
+fingerprint = "fnv1a64:0224ad4d2e7af7ee"
+id = "external-command.chat.tui-local-worker"
+kind = "external-command"
+line = 25
+path = "packages/tools/chatgpt-plan/src/chat_tui.rs"
+reason = "Capture explicitly typed worker commands from the sibling MRML executable without passing arguments through a shell."
