@@ -656,10 +656,10 @@ impl Repository {
             | StatusOutput::V1Literal { nul: true, .. } | StatusOutput::V2 { nul: true, .. });
         #[cfg(windows)]
         let mut status_directory_pins = Vector::new();
-        let linked_text_v2 = matches!(output, StatusOutput::V2 {
+        let text_v2 = matches!(output, StatusOutput::V2 {
             nul: false, renames: StatusRenames::Conservative | StatusRenames::Exact, ..
         });
-        let (repo, prefix) = if short_branch || linked_text_v2 {
+        let (repo, prefix) = if short_branch || text_v2 {
             let resolved = canonical_path(start)?;
             #[cfg(windows)]
             require_local_worktree_path(&resolved)?;
@@ -671,7 +671,7 @@ impl Repository {
                 parent_path(&resolved).ok_or(RepositoryError::NotRepository)?.into()
             };
             let repo = Self::discover_from_directory(directory.clone(), true)?;
-            let prefix = if directory == repo.worktree || (!short_branch && repo.linked_admin.is_none()) {
+            let prefix = if directory == repo.worktree {
                 Text::new()
             } else {
                 let separator = if cfg!(windows) { '\\' } else { '/' };

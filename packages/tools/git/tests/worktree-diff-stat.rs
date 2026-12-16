@@ -2508,14 +2508,16 @@ fn status_v2_linked_local_upstream_fixture(stock: &Path, native: &Path, root: &P
     }
 }
 
-fn status_v2_primary_fixture(stock: &Path, native: &Path, root: &Path, format: &str, clean: bool) {
+fn status_v2_primary_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
+    let clean = mode == "--status-v2-primary-empty";
+    let nested = mode == "--status-v2-primary-nested";
     let scope = root.join(format);
     let repo = scope.join("repo");
     let xdg = scope.join("xdg");
     fs::create_dir_all(repo.join("nested")).unwrap();
     fs::create_dir_all(xdg.join("git")).unwrap();
-    let invoke = |exe: &Path, args: &[&str]| {
-        command(exe, &repo, &scope, args)
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        command(exe, cwd, &scope, args)
             .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
             .env("XDG_CONFIG_HOME", &xdg)
             .env("GIT_AUTHOR_NAME", "Disposable Fixture")
@@ -2527,7 +2529,7 @@ fn status_v2_primary_fixture(stock: &Path, native: &Path, root: &Path, format: &
             .stdin(std::process::Stdio::null())
             .output().unwrap()
     };
-    let stock_bytes = |args: &[&str]| checked(invoke(stock, args));
+    let stock_bytes = |args: &[&str]| checked(invoke(stock, &repo, args));
     let id = |args: &[&str]| String::from_utf8(stock_bytes(args)).unwrap().trim_end().to_owned();
     stock_bytes(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
     stock_bytes(&["config", "--local", "core.autocrlf", "false"]);
@@ -2550,25 +2552,36 @@ fn status_v2_primary_fixture(stock: &Path, native: &Path, root: &Path, format: &
         let zero = "0".repeat(blob.len());
         format!("1 A. N... 000000 100644 100644 {zero} {blob} {path}")
     };
+    let cwd = if nested { repo.join("nested") } else { repo.clone() };
     let before = ref_inventory_snapshot(&scope);
     for (nul, terminator) in [(false, '\n'), (true, '\0')] {
         let mut args = vec!["status", "--porcelain=v2", "-uno"];
         if nul {
             args.push("-z");
         }
-        let mut expected = row.clone();
+        let mut expected = if nested && !nul {
+            row.strip_suffix(path).unwrap().to_owned() + "spaced name.txt"
+        } else {
+            row.clone()
+        };
         if !expected.is_empty() {
             expected.push(terminator);
         }
         for exe in [stock, native] {
-            let out = invoke(exe, &args);
+            let out = invoke(exe, &cwd, &args);
             assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?} {out:?}");
             assert!(out.stderr.is_empty(), "{format}: {exe:?} {args:?} {out:?}");
             assert_eq!(out.stdout, expected.as_bytes(), "{format}: {exe:?} {args:?}");
             assert_eq!(ref_inventory_snapshot(&scope), before);
         }
     }
-    let case = if clean { "clean tracked, zero-byte stdout" } else { "staged name with a space" };
+    let case = if nested {
+        "subdirectory path spelling"
+    } else if clean {
+        "clean tracked, zero-byte stdout"
+    } else {
+        "staged name with a space"
+    };
     println!("{format}: 2 primary porcelain v2 comparisons ({case}); fixture unchanged");
 }
 
@@ -5727,13 +5740,15 @@ fn ordered_directory_pair_fixture(
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--status-v2-primary-add" | "--status-v2-primary-empty"))
+        && matches!(mode.to_str(), Some(
+            "--status-v2-primary-add" | "--status-v2-primary-empty" | "--status-v2-primary-nested"
+        ))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            status_v2_primary_fixture(stock, native, root, format, mode == "--status-v2-primary-empty");
+            status_v2_primary_fixture(stock, native, root, format, mode.to_str().unwrap());
         }
         return;
     }

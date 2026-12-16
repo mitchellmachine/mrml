@@ -83,7 +83,7 @@ tracked changes only. The repository-local `status.showUntrackedFiles` sets
 the default for porcelain and `status --short --branch`. An explicit
 porcelain option takes precedence. Use `--porcelain=v2` for ordinary
 tracked and untracked records with full object IDs and file modes.
-In a registered linked checkout, ordinary porcelain v2 text reports paths
+In primary and registered linked checkouts, ordinary porcelain v2 text reports paths
 relative to the invocation directory. With `-z`, paths are relative to the
 checkout root.
 Add `--branch` for branch and supported upstream headers and `-z` for
