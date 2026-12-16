@@ -28,6 +28,10 @@ pub(super) struct Subscription {
 }
 
 impl Subscription {
+    pub(super) fn current(&self) -> Option<&View> {
+        self.current.as_ref()
+    }
+
     pub(super) fn newest(&mut self, wire: &[u8; WIRE_BYTES]) -> Option<&View> {
         if self.observe(wire)? != Update::Newer {
             return None;

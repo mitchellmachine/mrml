@@ -152,10 +152,13 @@ mod publisher_lifetime {
         }
     }
 
-    struct Owner {
-        active: Rc<()>,
-        revisions: Subscription,
-        reader: LocalReader,
+    enum Owner {
+        Withdrawn,
+        Subscribed {
+            active: Rc<()>,
+            revisions: Subscription,
+            reader: LocalReader,
+        },
     }
 
     impl Owner {
@@ -171,7 +174,7 @@ mod publisher_lifetime {
                 desktop: panes,
             };
             (
-                Self {
+                Self::Subscribed {
                     active,
                     revisions: Subscription::default(),
                     reader,
@@ -186,12 +189,30 @@ mod publisher_lifetime {
             source
         }
 
+        fn withdraw(&mut self) {
+            *self = Self::Withdrawn;
+        }
+
+        fn current_view(&self) -> Option<&View> {
+            match self {
+                Self::Withdrawn => None,
+                Self::Subscribed { revisions, .. } => revisions.current(),
+            }
+        }
+
         fn receive(&mut self, delivery: &Delivery) -> Option<Reading> {
-            if !Rc::ptr_eq(&self.active, &delivery.source) {
+            let Self::Subscribed {
+                active,
+                revisions,
+                reader,
+            } = self
+            else {
+                return None;
+            };
+            if !Rc::ptr_eq(active, &delivery.source) {
                 return None;
             }
-            self.reader
-                .read_view(self.revisions.newest(&delivery.frame)?)
+            reader.read_view(revisions.newest(&delivery.frame)?)
         }
     }
 
@@ -252,5 +273,49 @@ mod publisher_lifetime {
         assert_eq!(refresh.focused, presented.focused);
         assert_eq!(refresh.reviewed, presented.reviewed);
         assert!(refresh.announcements.is_empty());
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted reader with a withdrawn publisher"]
+    fn withdrawn_reader_stays_unavailable_until_a_fresh_publication() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (mut owner, mut old) = Owner::attach(terminals(&status, &[]));
+        let published = old.capture();
+        let initial = owner.receive(&published).unwrap();
+        assert_eq!(initial.focused.1, "Shell ready");
+        assert_eq!(owner.current_view().unwrap().revision, 1);
+
+        old.desktop.panes[0].press(0x1b); // x, never submitted
+        assert_eq!(
+            old.desktop.panes[0].route.shell.as_ref().unwrap().input(),
+            &['x']
+        );
+        let pending = old.capture();
+        assert_eq!(pending.frame[..4], published.frame[..4]);
+        assert_eq!(pending.frame[8..], published.frame[8..]);
+
+        owner.withdraw();
+        drop(old);
+        assert!(owner.current_view().is_none());
+        assert!(owner.receive(&pending).is_none());
+        assert!(owner.current_view().is_none());
+
+        let mut fresh = owner.replace(terminals(&[], &status));
+        assert!(!Rc::ptr_eq(&pending.source, &fresh.identity));
+        assert!(owner.current_view().is_none());
+        let first = fresh.capture();
+        let reading = owner.receive(&first).unwrap();
+        assert_eq!(owner.current_view().unwrap().revision, 1);
+        assert_eq!(
+            reading.focused,
+            public_terminal_fields(fresh.desktop.panes[0].view())
+        );
+        assert!(reading.focused.1.is_empty());
+        assert_eq!(reading.reviewed.1, "Shell ready");
+        assert_eq!(
+            reading.announcements,
+            [Announcement::Focus(Control::Terminal, false)]
+        );
+        assert!(owner.receive(&first).is_none());
     }
 }
