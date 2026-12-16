@@ -192,3 +192,5 @@ fn replacing_background_terminal_preserves_reader_and_input() {
     assert!(replacement.view().history().next().is_none());
     assert!(replacement.route.shell.as_ref().unwrap().input().is_empty());
 }
+
+mod codec;
