@@ -45,7 +45,7 @@ pub fn open(url: &str) -> Result<()> {
     #[cfg(not(windows))]
     {
         use std::process::{Command, Stdio};
-        Command::new("/usr/bin/xdg-open")
+        Command::new("/usr/bin/xdg-open").env_remove("OPENAI_API_KEY")
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

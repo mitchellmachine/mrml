@@ -80,7 +80,7 @@ const HELP: &str = "Type a message to chat. /model SLUG, /models, /new, /status 
 fn worker(args: &[&str]) -> Result<()> {
     let exe = std::env::current_exe().map_err(|_| Error::LocalPolicy)?
         .with_file_name(format!("mrml{}", std::env::consts::EXE_SUFFIX));
-    let status = Command::new(exe).arg("agent").args(args).status().map_err(|_| Error::LocalPolicy)?;
+    let status = Command::new(exe).env_remove("OPENAI_API_KEY").arg("agent").args(args).status().map_err(|_| Error::LocalPolicy)?;
     if !status.success() {
         eprintln!("Worker command did not complete ({status}).");
     }

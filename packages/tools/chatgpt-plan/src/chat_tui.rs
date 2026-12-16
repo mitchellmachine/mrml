@@ -22,7 +22,7 @@ fn ui_error(error: io::Error) -> Error {
 fn capture_worker(args: &[&str]) -> Result<String> {
     let exe = std::env::current_exe().map_err(|_| Error::LocalPolicy)?
         .with_file_name(format!("mrml{}", std::env::consts::EXE_SUFFIX));
-    let output = Command::new(&exe).arg("agent").args(args).output().map_err(|_| Error::LocalPolicy)?;
+    let output = Command::new(&exe).env_remove("OPENAI_API_KEY").arg("agent").args(args).output().map_err(|_| Error::LocalPolicy)?;
     if output.stdout.len() > 64 * 1024 || output.stderr.len() > 64 * 1024 {
         return Err(Error::Size);
     }
