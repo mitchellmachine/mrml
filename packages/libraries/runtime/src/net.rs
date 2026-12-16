@@ -82,9 +82,13 @@ impl IoBudget {
 
     /// Limit one attempt without extending the original operation or losing cancellation.
     pub fn capped(&self, duration: core::time::Duration) -> Self {
+        self.capped_at(self.elapsed(), duration)
+    }
+
+    fn capped_at(&self, elapsed: core::time::Duration, duration: core::time::Duration) -> Self {
         Self {
             started: self.started,
-            duration: self.duration.min(self.elapsed().saturating_add(duration)),
+            duration: self.duration.min(elapsed.saturating_add(duration)),
             cancelled: self.cancelled.clone(),
         }
     }
@@ -102,10 +106,14 @@ impl IoBudget {
     }
 
     pub fn remaining_millis(&self) -> Option<u64> {
+        self.remaining_millis_with(|| self.elapsed())
+    }
+
+    fn remaining_millis_with(&self, elapsed: impl FnOnce() -> core::time::Duration) -> Option<u64> {
         if self.cancelled.load(core::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        let left = self.duration.checked_sub(self.elapsed())?;
+        let left = self.duration.checked_sub(elapsed())?;
         if left.is_zero() {
             return None;
         }
@@ -347,6 +355,51 @@ impl TcpStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_pending_polls_keep_the_budget_spent_on_dns() {
+        use core::{cell::Cell, task::Poll, time::Duration};
+
+        for (completed_at, expected) in [(99, Some(())), (100, None)] {
+            let clock = Cell::new(Duration::ZERO);
+            let operation = IoBudget::new(Duration::from_millis(100));
+            let discovery = operation.clone();
+            assert_eq!(discovery.remaining_millis_with(|| clock.get()), Some(100));
+
+            // DNS returns at 60 ms. The transport's longer per-attempt allowance
+            // cannot replenish the 60 ms spent on discovery.
+            clock.set(Duration::from_millis(60));
+            assert_eq!(discovery.remaining_millis_with(|| clock.get()), Some(40));
+            let transport = operation.capped_at(clock.get(), Duration::from_secs(3));
+            assert_eq!(transport.duration(), operation.duration());
+            assert_eq!(transport.started, operation.started);
+
+            let mut steps = [
+                (60, Poll::Pending),
+                (80, Poll::Pending),
+                (95, Poll::Pending),
+                (completed_at, Poll::Ready(())),
+            ]
+            .into_iter();
+            let mut remaining = [40, 20, 5].into_iter();
+            let result = loop {
+                let (at, progress) = steps.next().unwrap();
+                clock.set(Duration::from_millis(at));
+                let Some(left) = transport.remaining_millis_with(|| clock.get()) else {
+                    break None;
+                };
+                match progress {
+                    Poll::Pending => assert_eq!(left, remaining.next().unwrap()),
+                    Poll::Ready(result) => {
+                        assert_eq!(left, 1);
+                        break Some(result);
+                    }
+                }
+            };
+            assert_eq!(result, expected);
+            assert!(remaining.next().is_none());
+        }
+    }
 
     #[test]
     fn loopback_listener_exchanges_bytes() {
