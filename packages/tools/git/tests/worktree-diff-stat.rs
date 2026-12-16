@@ -2508,6 +2508,70 @@ fn status_v2_linked_local_upstream_fixture(stock: &Path, native: &Path, root: &P
     }
 }
 
+fn status_v2_primary_fixture(stock: &Path, native: &Path, root: &Path, format: &str, clean: bool) {
+    let scope = root.join(format);
+    let repo = scope.join("repo");
+    let xdg = scope.join("xdg");
+    fs::create_dir_all(repo.join("nested")).unwrap();
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    let invoke = |exe: &Path, args: &[&str]| {
+        command(exe, &repo, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .stdin(std::process::Stdio::null())
+            .output().unwrap()
+    };
+    let stock_bytes = |args: &[&str]| checked(invoke(stock, args));
+    let id = |args: &[&str]| String::from_utf8(stock_bytes(args)).unwrap().trim_end().to_owned();
+    stock_bytes(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    stock_bytes(&["config", "--local", "core.autocrlf", "false"]);
+    stock_bytes(&["config", "--local", "core.filemode", "false"]);
+
+    let path = "nested/spaced name.txt";
+    // Materialize the empty tree so the same verified object is available to both readers.
+    let empty_tree = id(&["hash-object", "-w", "-t", "tree", "--stdin"]);
+    fs::write(repo.join(path), b"tracked fixture\n").unwrap();
+    stock_bytes(&["add", "--", path]);
+    let tree = if clean { id(&["write-tree"]) } else { empty_tree };
+    let tip = id(&["-c", "commit.gpgSign=false", "commit-tree", &tree, "-m", "Fixture"]);
+    stock_bytes(&["update-ref", "refs/heads/main", &tip]);
+
+    let row = if clean {
+        fs::write(repo.join("untracked.txt"), b"excluded fixture\n").unwrap();
+        String::new()
+    } else {
+        let blob = id(&["rev-parse", ":nested/spaced name.txt"]);
+        let zero = "0".repeat(blob.len());
+        format!("1 A. N... 000000 100644 100644 {zero} {blob} {path}")
+    };
+    let before = ref_inventory_snapshot(&scope);
+    for (nul, terminator) in [(false, '\n'), (true, '\0')] {
+        let mut args = vec!["status", "--porcelain=v2", "-uno"];
+        if nul {
+            args.push("-z");
+        }
+        let mut expected = row.clone();
+        if !expected.is_empty() {
+            expected.push(terminator);
+        }
+        for exe in [stock, native] {
+            let out = invoke(exe, &args);
+            assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?} {out:?}");
+            assert!(out.stderr.is_empty(), "{format}: {exe:?} {args:?} {out:?}");
+            assert_eq!(out.stdout, expected.as_bytes(), "{format}: {exe:?} {args:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        }
+    }
+    let case = if clean { "clean tracked, zero-byte stdout" } else { "staged name with a space" };
+    println!("{format}: 2 primary porcelain v2 comparisons ({case}); fixture unchanged");
+}
+
 fn status_v2_linked_text_path_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let primary = scope.join("main");
@@ -5662,6 +5726,18 @@ fn ordered_directory_pair_fixture(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice()
+        && matches!(mode.to_str(), Some("--status-v2-primary-add" | "--status-v2-primary-empty"))
+    {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_v2_primary_fixture(stock, native, root, format, mode == "--status-v2-primary-empty");
+        }
+        return;
+    }
+
     if let [stock, native, root, mode] = args.as_slice() && mode == "--cat-file-batch-type-size" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
