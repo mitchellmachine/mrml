@@ -195,3 +195,11 @@ kind = "external-command"
 line = 17
 path = "packages/services/gitd/src/mirror_smart_tests.rs"
 reason = "Run stock Git only in the ignored disposable local SHA-256 mirror compatibility fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:cdb1161e9fb3eae8"
+id = "external-command.offline-scratch-margin-preflight"
+kind = "external-command"
+line = 19
+path = "packages/services/gitd/tests/mirror_intake_preflight_cli.rs"
+reason = "Run the standalone preflight CLI with fixed synthetic scratch declarations."
