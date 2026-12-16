@@ -86,6 +86,14 @@ reason = "Run the same offline test executable once to reopen private fixture da
 fingerprint = "fnv1a64:0d1a1a4554c2d68b"
 id = "external-command.offline-ref-counts-local-cli"
 kind = "external-command"
-line = 38
+line = 39
 path = "packages/tests/gitd-offline-intake/src/ref_counts_cli.rs"
 reason = "Run the caller-selected native Gitd executable with fixed offline inputs from the shared stock ref inventory."
+
+[[build_input]]
+fingerprint = "fnv1a64:6715976dc4363f11"
+id = "external-command.offline-ref-counts-summary"
+kind = "external-command"
+line = 96
+path = "packages/tests/gitd-offline-intake/src/ref_counts_cli.rs"
+reason = "Pass the exact synthetic counts output to the standalone read-only summary executable."

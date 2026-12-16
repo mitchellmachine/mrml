@@ -5,9 +5,10 @@ mod stock;
 
 use std::{
     env, fs,
+    io::Write,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -34,7 +35,7 @@ fn assert_case(
     args: &[&str],
     status: i32,
     record: &str,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let output = Command::new(cli)
         .current_dir(root)
         .env_clear()
@@ -51,23 +52,94 @@ fn assert_case(
         .into());
     }
     println!("{name} exit={status} {record}");
-    Ok(())
+    Ok(output.stdout)
+}
+
+/// Feed the actual counts record to the portable summary and keep both outputs visible.
+fn counts_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
+    if !root.is_absolute() || fs::read_dir(root)?.next().is_some() {
+        return Err("expected an empty absolute fixture directory".into());
+    }
+    let [sha1, _] = stock::inventories();
+    let files = [("refs.txt", sha1.previous.as_str()), ("HEAD.txt", stock::PREVIOUS_HEAD)];
+    for (name, bytes) in files {
+        fs::write(root.join(name), bytes)?;
+    }
+
+    let ok = format!("result=ok format=sha1 previous=7 candidate=9 {UNCHANGED}");
+    let unchanged = concat!(
+        "inventory_input=reported inventory_refs=unchanged inventory_head=unchanged ",
+        "inventory_format=sha1 previous_generation=7 candidate_generation=9 ",
+        "previous_refs=3 candidate_refs=3",
+    );
+    let unavailable = concat!(
+        "inventory_input=unavailable inventory_refs=unknown inventory_head=unknown ",
+        "inventory_format=unknown previous_generation=unknown candidate_generation=unknown ",
+        "previous_refs=unknown candidate_refs=unknown",
+    );
+    for (label, previous_refs, candidate_refs, status, report, inventory) in [
+        ("same", "refs.txt", "refs.txt", 0, ok.as_str(), unchanged),
+        ("missing-previous", "missing.txt", "refs.txt", 2, "result=invalid-previous", unavailable),
+        ("missing-candidate", "refs.txt", "missing.txt", 2, "result=invalid-candidate", unavailable),
+    ] {
+        let raw = assert_case(
+            cli,
+            root,
+            label,
+            &[
+                COMMAND, "owner/fixture", "sha1", "7", "9",
+                previous_refs, "HEAD.txt", candidate_refs, "HEAD.txt",
+            ],
+            status,
+            &format!("{COMMAND} {report} input=unverified"),
+        )?;
+        let mut child = Command::new(summary)
+            .current_dir(root)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().ok_or("missing summary stdin")?.write_all(&raw)?;
+        let output = child.wait_with_output()?;
+        let expected = format!(
+            "mirror-readout-summary-v1 pointer=unknown pointer_generation=unknown \
+             pointer_format=unknown {inventory} preview_input=missing preview=unknown \
+             association=unchecked object=unchecked backing=unverified admission=not-assessed"
+        );
+        if output.status.code() != Some(0)
+            || !output.stderr.is_empty()
+            || output.stdout != format!("{expected}\n").as_bytes()
+        {
+            return Err(format!("{label}: expected exit 0, exact summary stdout and empty stderr").into());
+        }
+        println!("{label} summary exit=0 {expected}");
+    }
+    assert_inventory_inputs(root, &files)
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (cli, selector) = match args.as_slice() {
-        [cli] => (cli, None),
+    let (cli, selector, smoke) = match args.as_slice() {
+        [cli] => (cli, None, None),
+        [cli, selector, summary, root] if selector == "--summary-smoke" => {
+            (cli, None, Some((summary, root)))
+        }
         [cli, selector]
             if selector == "--help-only"
                 || selector == "--scope-only"
                 || selector == "--head-only"
                 || selector == "--head-ref-only" =>
         {
-            (cli, selector.to_str())
+            (cli, selector.to_str(), None)
         }
         _ => return Err(
-            "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH [--help-only|--scope-only|--head-only|--head-ref-only]".into(),
+            concat!(
+                "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
+                "[--help-only|--scope-only|--head-only|--head-ref-only]",
+                "\n       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
+                "--summary-smoke ABSOLUTE_SUMMARY EMPTY_ABSOLUTE_DIR",
+            ).into(),
         ),
     };
     let cli = Path::new(cli);
@@ -77,6 +149,13 @@ fn main() -> Result<()> {
     let cli = cli.canonicalize()?;
     if !cli.is_file() {
         return Err("expected a regular Gitd fixture executable".into());
+    }
+    if let Some((summary, root)) = smoke {
+        let summary = Path::new(summary);
+        if !summary.is_absolute() || !summary.is_file() {
+            return Err("expected the absolute path to the standalone summary binary".into());
+        }
+        return counts_to_summary(&cli, summary, Path::new(root));
     }
     let path = env::temp_dir()
         .canonicalize()?
