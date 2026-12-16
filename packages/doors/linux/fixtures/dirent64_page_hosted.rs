@@ -232,3 +232,73 @@ fn empty_and_exact_directory_pages_do_not_poll_a_saved_cursor() {
     assert_eq!(listing.read_dirent64_page(&mut output, must_not_poll), eof);
     assert_eq!(output, previous);
 }
+
+#[test]
+fn exact_multi_record_page_resumes_in_a_fresh_buffer() {
+    // Provider cursors and record positions belong to different interfaces.
+    let mut listing = DirectoryListing::<u8>::default();
+    let mut first = [0xa5; 58];
+    let page = listing.read_dirent64_page(&mut first[1..57], |cursor| {
+        let (inode, stream_position, name, next): (u64, i64, &[u8], u8) = match cursor {
+            None => (1, 291, b"a", 7),
+            Some(&7) => (2, 17, b"gamma", 42),
+            _ => panic!("exact fill must stop before polling the saved cursor"),
+        };
+        Ok::<_, Infallible>(Some((
+            Dirent64Entry {
+                inode,
+                stream_position,
+                file_type: 8,
+                name,
+            },
+            Some(next),
+        )))
+    });
+    assert_eq!(
+        page,
+        Dirent64Page {
+            bytes_written: 56,
+            end: Dirent64PageEnd::BufferFull,
+        }
+    );
+    assert_eq!(first[0], 0xa5);
+    assert_eq!(first[57], 0xa5);
+    assert_eq!(
+        &first[1..25],
+        &[1, 0, 0, 0, 0, 0, 0, 0, 35, 1, 0, 0, 0, 0, 0, 0, 24, 0, 8, b'a', 0, 0, 0, 0]
+    );
+    assert_eq!(
+        &first[25..57],
+        &[
+            2, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 32, 0, 8, b'g', b'a', b'm', b'm',
+            b'a', 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+    );
+
+    let previous = first;
+    let mut tail = [0x5a; 25];
+    let page = listing.read_dirent64_page(&mut tail, |cursor| {
+        assert_eq!(cursor, Some(&42));
+        Ok::<_, Infallible>(Some((
+            Dirent64Entry {
+                inode: 3,
+                stream_position: 99,
+                file_type: 4,
+                name: b"z",
+            },
+            None,
+        )))
+    });
+    assert_eq!(
+        page,
+        Dirent64Page {
+            bytes_written: 24,
+            end: Dirent64PageEnd::Exhausted,
+        }
+    );
+    assert_eq!(
+        tail,
+        [3, 0, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0, 24, 0, 4, b'z', 0, 0, 0, 0, 0x5a]
+    );
+    assert_eq!(first, previous);
+}
