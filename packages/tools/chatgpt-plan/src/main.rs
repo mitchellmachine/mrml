@@ -54,7 +54,8 @@ enum Error {
     InvalidResponse,
     CatalogueFormat,
     HttpResponseFormat,
-    ResponseMime,
+    CatalogueMime(MimeKind),
+    ResponseMime(MimeKind),
     ResponseEncoding,
     SseFraming,
     SseJson,
@@ -95,13 +96,61 @@ fn http_error(error: mrml_http::HttpError) -> Error {
     }
 }
 
-fn matches_mime(field: &str, expected: &str) -> bool {
-    field
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .eq_ignore_ascii_case(expected)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MimeKind {
+    EventStream,
+    Json,
+    Html,
+    Other,
+    MissingOrInvalid,
+}
+
+impl MimeKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::EventStream => "SSE",
+            Self::Json => "JSON",
+            Self::Html => "HTML",
+            Self::Other => "other",
+            Self::MissingOrInvalid => "missing or invalid",
+        }
+    }
+}
+
+fn check_mime(field: Option<&str>, expected: &str) -> Result<()> {
+    let Some(field) = field.filter(|value| {
+        !value.contains(',')
+            && value
+                .bytes()
+                .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+    }) else {
+        return Err(Error::ResponseMime(MimeKind::MissingOrInvalid));
+    };
+    let media = field.split(';').next().unwrap_or("").trim();
+    if media.eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+    let token = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    };
+    let actual = if media.eq_ignore_ascii_case("text/event-stream") {
+        MimeKind::EventStream
+    } else if media.eq_ignore_ascii_case("application/json") {
+        MimeKind::Json
+    } else if media.eq_ignore_ascii_case("text/html") {
+        MimeKind::Html
+    } else if media
+        .split_once('/')
+        .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
+    {
+        MimeKind::Other
+    } else {
+        MimeKind::MissingOrInvalid
+    };
+    Err(Error::ResponseMime(actual))
 }
 
 #[cfg(not(windows))]
@@ -109,12 +158,7 @@ fn limited(mut response: Response, limit: usize, kind: &str) -> Result<String> {
     if response.status != 200 {
         return Err(Error::Http(response.status));
     }
-    if !response
-        .header("content-type")
-        .is_some_and(|mime| matches_mime(mime, kind))
-    {
-        return Err(Error::ResponseMime);
-    }
+    check_mime(response.header("content-type"), kind)?;
     let raw = response.read_to_end(limit).map_err(http_error)?;
     String::from_utf8(raw.to_vec()).map_err(|_| Error::ResponseEncoding)
 }

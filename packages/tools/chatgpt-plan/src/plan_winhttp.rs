@@ -68,6 +68,28 @@ fn last_error() -> Error {
 fn checked(ok: i32) -> Result<()> {
     if ok == 0 { Err(last_error()) } else { Ok(()) }
 }
+fn request_headers(fields: &[(&str, &str)]) -> Result<(Vec<u16>, u32)> {
+    let mut headers = String::new();
+    for (name, value) in fields {
+        if value.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+            return Err(Error::LocalPolicy);
+        }
+        headers.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let headers = wide(&headers);
+    let characters = u32::try_from(headers.len() - 1).map_err(|_| Error::LocalPolicy)?;
+    Ok((headers, characters))
+}
+
+fn response_mime(field: &[u16], bytes: u32, expected: &str) -> Result<()> {
+    // WinHttpQueryHeaders reports bytes, excluding the terminating UTF-16 NUL.
+    let units = bytes as usize / 2;
+    let decoded = (bytes.is_multiple_of(2) && field.get(units) == Some(&0))
+        .then(|| String::from_utf16(&field[..units]).ok())
+        .flatten();
+    crate::check_mime(decoded.as_deref(), expected)
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
@@ -183,21 +205,14 @@ fn exchange(
     })?;
     request.option(DISABLE_FEATURE, &[NO_COOKIES_REDIRECTS_AUTH_OR_KEEPALIVE])?;
     request.option(ENABLE_FEATURE, &[SSL_REVOCATION])?;
-    let mut headers = String::new();
-    for (name, value) in fields {
-        if value.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
-            return Err(Error::LocalPolicy);
-        }
-        headers.push_str(&format!("{name}: {value}\r\n"));
-    }
-    let headers = wide(&headers);
+    let (headers, header_characters) = request_headers(fields)?;
     let body_len = u32::try_from(body.len()).map_err(|_| Error::LocalPolicy)?;
     // SAFETY: the synchronous request borrows bounded live header and body buffers of the given sizes.
     checked(unsafe {
         WinHttpSendRequest(
             request.0,
             headers.as_ptr(),
-            (headers.len() - 1) as u32,
+            header_characters,
             body.as_ptr().cast(),
             body_len,
             body_len,
@@ -229,7 +244,7 @@ fn exchange(
         let mut field = [0u16; 256];
         size = std::mem::size_of_val(&field) as u32;
         // SAFETY: the header query uses a writable UTF-16 buffer and reports its actual byte extent.
-        checked(unsafe {
+        let found = unsafe {
             WinHttpQueryHeaders(
                 request.0,
                 CONTENT_TYPE,
@@ -238,20 +253,15 @@ fn exchange(
                 &mut size,
                 ptr::null_mut(),
             )
-        })
-        .map_err(|error| {
-            if error == Error::InvalidResponse {
-                Error::ResponseMime
-            } else {
-                error
-            }
-        })?;
-        let count = usize::try_from(size).map_err(|_| Error::ResponseMime)? / 2;
-        let field = String::from_utf16(field.get(..count).ok_or(Error::ResponseMime)?)
-            .map_err(|_| Error::ResponseMime)?;
-        if !crate::matches_mime(field.trim_end_matches('\0'), mime) {
-            return Err(Error::ResponseMime);
+        };
+        if found == 0 {
+            return Err(match io::Error::last_os_error().raw_os_error() {
+                Some(12150 | 122) => Error::ResponseMime(crate::MimeKind::MissingOrInvalid),
+                Some(code) => classify(code),
+                None => Error::Transport,
+            });
         }
+        response_mime(&field, size, mime)?;
     }
     let mut buffer = [0u8; 8192];
     let mut body = Vec::new();
@@ -283,6 +293,55 @@ fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn serializes_actual_catalogue_and_response_headers_in_utf16_units() {
+        let requests = [
+            (
+                Request::Catalog("Bearer fixture"),
+                "Authorization: Bearer fixture\r\nAccept: application/json\r\n",
+            ),
+            (
+                Request::Response {
+                    bearer: "Bearer fixture",
+                    body: "{}",
+                },
+                "Authorization: Bearer fixture\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\n",
+            ),
+        ];
+        for (request, expected) in requests {
+            let (headers, characters) = request_headers(&request.headers()).unwrap();
+            assert_eq!(characters as usize, expected.encode_utf16().count());
+            assert_eq!(
+                String::from_utf16(&headers[..characters as usize]).unwrap(),
+                expected
+            );
+            assert_eq!(headers.get(characters as usize), Some(&0));
+        }
+    }
+
+    #[test]
+    fn mime_query_uses_byte_count_without_the_terminator() {
+        use crate::MimeKind;
+        let expected = wide("text/event-stream; charset=utf-8");
+        let bytes = ((expected.len() - 1) * 2) as u32;
+        assert_eq!(response_mime(&expected, bytes, "text/event-stream"), Ok(()));
+        for invalid in [bytes - 1, bytes + 2, u32::MAX] {
+            assert_eq!(
+                response_mime(&expected, invalid, "text/event-stream"),
+                Err(Error::ResponseMime(MimeKind::MissingOrInvalid))
+            );
+        }
+        let actual = wide("application/json");
+        assert_eq!(
+            response_mime(
+                &actual,
+                ((actual.len() - 1) * 2) as u32,
+                "text/event-stream"
+            ),
+            Err(Error::ResponseMime(MimeKind::Json))
+        );
+    }
+
     #[test]
     fn network_failures_expose_only_their_category() {
         for (code, expected) in [

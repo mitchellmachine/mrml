@@ -278,7 +278,14 @@ impl Tree {
                     crate::Error::ReplyTooLarge => "The reply text exceeds the chat size limit.",
                     crate::Error::CatalogueFormat => "The provider returned an invalid model catalogue. The message was not sent.",
                     crate::Error::HttpResponseFormat => "The provider returned invalid HTTP framing.",
-                    crate::Error::ResponseMime => "The provider returned an unexpected content type.",
+                    crate::Error::CatalogueMime(kind) => {
+                        chat.log(format!("Model catalogue content type: {}. Expected JSON. Message was not sent.", kind.label()));
+                        return;
+                    }
+                    crate::Error::ResponseMime(kind) => {
+                        chat.log(format!("Inference response content type: {}. Expected SSE. No retry.", kind.label()));
+                        return;
+                    }
                     crate::Error::ResponseEncoding => "The provider response is not valid UTF-8.",
                     crate::Error::SseFraming => "The provider event stream has invalid or truncated framing.",
                     crate::Error::SseJson => "The provider sent a malformed event.",

@@ -29,10 +29,13 @@ impl Request<'_> {
     }
     fn headers(&self) -> Vec<(&'static str, &str)> {
         match self {
-            Self::Catalog(bearer) => vec![("Authorization", bearer)],
+            Self::Catalog(bearer) => {
+                vec![("Authorization", bearer), ("Accept", "application/json")]
+            }
             Self::Response { bearer, .. } => vec![
                 ("Authorization", bearer),
                 ("Content-Type", "application/json"),
+                ("Accept", "text/event-stream"),
             ],
         }
     }
@@ -63,19 +66,17 @@ pub(super) fn append_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Re
 pub(super) fn send(request: Request<'_>) -> Result<String> {
     let size_error = request.size_error();
     let catalogue = matches!(request, Request::Catalog(_));
-    send_inner(request).map_err(|error| {
-        if error == Error::Size {
-            size_error
-        } else if error == Error::InvalidResponse {
-            if catalogue {
-                Error::CatalogueFormat
-            } else {
-                Error::HttpResponseFormat
-            }
-        } else {
-            error
-        }
-    })
+    send_inner(request).map_err(|error| response_error(catalogue, size_error, error))
+}
+
+fn response_error(catalogue: bool, size_error: Error, error: Error) -> Error {
+    match (catalogue, error) {
+        (_, Error::Size) => size_error,
+        (true, Error::ResponseMime(kind)) => Error::CatalogueMime(kind),
+        (true, Error::InvalidResponse) => Error::CatalogueFormat,
+        (false, Error::InvalidResponse) => Error::HttpResponseFormat,
+        (_, error) => error,
+    }
 }
 fn send_inner(request: Request<'_>) -> Result<String> {
     if std::env::var_os("MRML_CA_BUNDLE").is_some() {
@@ -214,6 +215,44 @@ mod tests {
     }
 
     #[test]
+    fn mime_mismatch_is_phase_specific_and_never_exposes_header_text() {
+        use crate::MimeKind;
+        for (header, kind) in [
+            (Some("text/html; charset=utf-8"), MimeKind::Html),
+            (Some("application/json"), MimeKind::Json),
+            (Some("application/private-fixture"), MimeKind::Other),
+            (
+                Some("text/event-stream, text/html"),
+                MimeKind::MissingOrInvalid,
+            ),
+            (Some(""), MimeKind::MissingOrInvalid),
+            (None, MimeKind::MissingOrInvalid),
+        ] {
+            let err = crate::check_mime(header, "text/event-stream").unwrap_err();
+            assert_eq!(
+                response_error(false, Error::ResponseStreamTooLarge, err),
+                Error::ResponseMime(kind)
+            );
+        }
+        let err = crate::check_mime(Some("text/event-stream"), "application/json").unwrap_err();
+        assert_eq!(
+            response_error(true, Error::CatalogueTooLarge, err),
+            Error::CatalogueMime(MimeKind::EventStream)
+        );
+        assert_eq!(
+            crate::check_mime(
+                Some("TEXT/EVENT-STREAM; charset=utf-8"),
+                "text/event-stream"
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            crate::check_mime(Some("application/json"), "application/json"),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn account_routes_share_only_the_supplied_plan_credential() {
         let catalog = Request::Catalog("Bearer fixture");
         let response = Request::Response {
@@ -222,12 +261,19 @@ mod tests {
         };
         assert_eq!(catalog.path(), "/v1/models");
         assert_eq!(response.path(), "/v1/responses");
-        assert_eq!(catalog.headers(), [("Authorization", "Bearer fixture")]);
+        assert_eq!(
+            catalog.headers(),
+            [
+                ("Authorization", "Bearer fixture"),
+                ("Accept", "application/json")
+            ]
+        );
         assert_eq!(
             response.headers(),
             [
                 ("Authorization", "Bearer fixture"),
-                ("Content-Type", "application/json")
+                ("Content-Type", "application/json"),
+                ("Accept", "text/event-stream"),
             ]
         );
         assert_eq!(
