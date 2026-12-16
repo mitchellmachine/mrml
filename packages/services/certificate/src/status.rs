@@ -565,6 +565,30 @@ mod tests {
     }
 
     #[test]
+    fn saved_status_uses_renewal_deadline_independently_of_certificate_expiry() {
+        let mut saved = status();
+        let mut schedule = saved.renewal.unwrap();
+        saved.renewal_lease = None;
+        let observed_at_unix = 85;
+        let mut output = [0u8; MAX_MANAGED_STATUS_BYTES];
+
+        for (deadline, due) in [(80, true), (90, false)] {
+            schedule.renew_at_unix = deadline;
+            saved.renewal = Some(schedule);
+            let written = encode_managed_identity_status(saved, &mut output).unwrap();
+            let reopened = decode_managed_identity_status(&output[..written]).unwrap();
+            let active = reopened.active.unwrap();
+            let renewal = reopened.renewal.unwrap();
+
+            assert_eq!(active.not_after, 100);
+            assert_eq!(renewal.not_after_unix, active.not_after);
+            assert!(observed_at_unix < active.not_after);
+            assert_eq!(renewal.renew_at_unix, deadline);
+            assert_eq!(renewal.is_due_at(observed_at_unix), due);
+        }
+    }
+
+    #[test]
     fn mutation_truncation_and_trailing_data_fail_closed() {
         let mut output = [0u8; MAX_MANAGED_STATUS_BYTES];
         let written = encode_managed_identity_status(status(), &mut output).unwrap();
