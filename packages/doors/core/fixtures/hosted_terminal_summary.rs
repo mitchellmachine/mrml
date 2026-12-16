@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 
 use mrml_windows_compat::{
     hosted_startup::EnvironmentBlockError,
@@ -56,22 +56,13 @@ fn main() {
             Err(CaptureRetirementError::PendingExit)
         ));
 
-        let peer_summary = {
-            let mut peer = start(&mut peer_out[..3], &mut peer_err[..2]);
-            assert_eq!(peer.write_stdout_prefix(b"ok"), Ok(2));
-            assert_eq!(peer.write_stderr_prefix(b"."), Ok(1));
-            peer.exit_process(259).unwrap();
-            let capture = peer.retire_capture().unwrap();
-            assert_eq!(peer.observe_exit(), ExitObservation::Exited(259));
-            assert_eq!(capture.stdout(), b"ok");
-            assert_eq!(capture.stderr(), Some(b".".as_slice()));
-            capture.into_summary()
-        };
-        assert_eq!(&peer_out, b"ok~~");
-        assert_eq!(&peer_err, b".~~");
-        peer_out.fill(0x11);
-        peer_err.fill(0x22);
-        verify(peer_summary, 2, Some(1), 259);
+        let mut peer = start(&mut peer_out[..3], &mut peer_err[..2]);
+        assert_eq!(peer.write_stdout_prefix(b"ok"), Ok(2));
+        assert_eq!(peer.write_stderr_prefix(b"."), Ok(1));
+        peer.exit_process(259).unwrap();
+        let peer_capture = peer.retire_capture().unwrap();
+        assert_eq!(peer.observe_exit(), ExitObservation::Exited(259));
+        let mut peer_stdout = peer_capture.stdout();
 
         assert_eq!(caller.observe_exit(), ExitObservation::Pending);
         assert_eq!(caller.write_stdout_prefix(&text[prefix..]), Ok(3));
@@ -92,11 +83,28 @@ fn main() {
         assert_eq!(destination, *b".......");
         assert_eq!(remaining_stdout.read(&mut destination[..2]).unwrap(), 2);
         assert_eq!(destination, *b"he.....");
+        let mut peer_byte = [0];
+        assert_eq!(peer_stdout.read(&mut peer_byte).unwrap(), 1);
+        assert_eq!(peer_byte, *b"o");
         assert_eq!(remaining_stdout.read(&mut destination[2..]).unwrap(), 3);
         assert_eq!(remaining_stdout.read(&mut destination[5..]).unwrap(), 0);
         assert_eq!(destination, *b"hello..");
         assert_eq!(capture.stdout(), text);
         assert_eq!(capture.stderr(), Some(b"not".as_slice()));
+        assert_eq!(peer_stdout, b"k");
+        assert_eq!(peer_capture.stderr(), Some(b".".as_slice()));
+
+        let error = peer_stdout.read_exact(&mut [0; 2]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(peer.process().exit_status(), Some(259));
+        assert_eq!(peer.observe_exit(), ExitObservation::AlreadyObserved);
+        assert_eq!(peer_capture.stdout(), b"ok");
+        let peer_summary = peer_capture.into_summary();
+        assert_eq!(&peer_out, b"ok~~");
+        assert_eq!(&peer_err, b".~~");
+        peer_out.fill(0x11);
+        peer_err.fill(0x22);
+        verify(peer_summary, 2, Some(1), 259);
         (capture.into_summary(), peer_summary)
     };
     assert_eq!(&out, b"hello\xa5");
