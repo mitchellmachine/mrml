@@ -434,3 +434,59 @@ fn offline_read_ends_a_wholly_sparse_range_at_the_next_data_extent() {
     assert_eq!(image.read_file(FILE_ID, data_start, &mut output), Ok(4));
     assert_eq!(output, *b"BBBB");
 }
+
+#[test]
+fn owned_offline_provider_keeps_one_generation_through_recovery_and_copy() {
+    use mrml_storage::{OwnedOfflineImage, OwnedOfflineReadError};
+    use offline_fixture::{BLOCK, FILE_ID, LOGICAL_EOF, hex, image, trailing_hole_image};
+
+    const BYTES: usize = 11 * BLOCK;
+    let mut original = [0; BYTES];
+    original.copy_from_slice(&image());
+    let mut provider = OwnedOfflineImage::new(original).unwrap_or_else(|_| panic!("bounded image"));
+    let mut identical = [0; BYTES];
+    identical.copy_from_slice(&image());
+    let other = OwnedOfflineImage::new(identical).unwrap_or_else(|_| panic!("bounded image"));
+    let first_digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let second_digest = hex("28dfca0ea48d0bf66d095a0381dfd4cb3db7b75ec722c6700c0faf2859a0a305");
+    let mut scratch = [0; BLOCK];
+    let mut bytes = [0xff; 5];
+
+    {
+        let guard = provider.read_guard();
+        assert_eq!(guard.generation(), 1);
+        assert!(matches!(
+            guard.open_recovered::<16, 16, 32, 16>(&other, 1, first_digest, &mut scratch),
+            Err(OwnedOfflineReadError::WrongProvider)
+        ));
+        assert!(matches!(
+            guard.open_recovered::<16, 16, 32, 16>(&provider, 2, first_digest, &mut scratch),
+            Err(OwnedOfflineReadError::WrongGeneration)
+        ));
+        let recovered = guard.open_recovered::<16, 16, 32, 16>(
+            &provider, 1, first_digest, &mut scratch,
+        ).unwrap_or_else(|_| panic!("original owned image must recover"));
+        assert_eq!(recovered.read_file(FILE_ID, LOGICAL_EOF - 5, &mut bytes), Ok(5));
+        assert_eq!(bytes, [b'B'; 5]);
+    }
+
+    let mut replacement = [0; BYTES];
+    replacement.copy_from_slice(&trailing_hole_image());
+    provider.replace(replacement).unwrap_or_else(|_| panic!("generation advances"));
+    let next = provider.read_guard();
+    assert_eq!(next.generation(), 2);
+    assert!(matches!(
+        next.open_recovered::<16, 16, 32, 16>(&provider, 1, first_digest, &mut scratch),
+        Err(OwnedOfflineReadError::WrongGeneration)
+    ));
+    assert!(matches!(
+        next.open_recovered::<16, 16, 32, 16>(&provider, 2, first_digest, &mut scratch),
+        Err(OwnedOfflineReadError::Image(mrml_storage::OfflineImageError::WrongDigest))
+    ));
+    let recovered = next.open_recovered::<16, 16, 32, 16>(
+        &provider, 2, second_digest, &mut scratch,
+    ).unwrap_or_else(|_| panic!("replacement owned image must recover"));
+    bytes.fill(0xff);
+    assert_eq!(recovered.read_file(FILE_ID, LOGICAL_EOF - 5, &mut bytes), Ok(5));
+    assert_eq!(bytes, [0; 5]);
+}

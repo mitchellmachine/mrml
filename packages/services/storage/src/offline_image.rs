@@ -30,6 +30,80 @@ pub enum OfflineFileReadError {
     Read(FileReadError<OfflineBackingError>),
 }
 
+/// A bounded hosted image whose bytes belong to this provider. This is an
+/// offline data source, not an admitted block session or mounted-file grant.
+/// There is no mutable byte access while a read guard exists.
+pub struct OwnedOfflineImage<const N: usize> {
+    bytes: [u8; N],
+    generation: u64,
+}
+
+/// One noncopyable borrow of the provider's original bytes and generation.
+/// Replacing the image requires an exclusive borrow of the provider, so safe
+/// Rust cannot replace it during recovery, verification, or a file read.
+pub struct OwnedOfflineRead<'a, const N: usize> {
+    provider: &'a OwnedOfflineImage<N>,
+    generation: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum OwnedOfflineReadError {
+    WrongProvider,
+    WrongGeneration,
+    Image(OfflineImageError),
+}
+
+impl<const N: usize> OwnedOfflineImage<N> {
+    pub fn new(bytes: [u8; N]) -> Result<Self, [u8; N]> {
+        if N == 0 || N > MAX_OFFLINE_IMAGE_BYTES {
+            return Err(bytes);
+        }
+        Ok(Self { bytes, generation: 1 })
+    }
+
+    /// The caller retains the original replacement on generation exhaustion.
+    /// This cannot run while a guard or recovered view borrows this provider.
+    pub fn replace(&mut self, bytes: [u8; N]) -> Result<(), [u8; N]> {
+        let Some(next) = self.generation.checked_add(1) else {
+            return Err(bytes);
+        };
+        self.bytes = bytes;
+        self.generation = next;
+        Ok(())
+    }
+
+    pub fn read_guard(&self) -> OwnedOfflineRead<'_, N> {
+        OwnedOfflineRead { provider: self, generation: self.generation }
+    }
+}
+
+impl<const N: usize> OwnedOfflineRead<'_, N> {
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Identity and generation only narrow an owned read; they never grant
+    /// authority. The digest must come from an independent trusted source.
+    pub fn open_recovered<'a, const E: usize, const O: usize,
+        const A: usize, const D: usize>(
+        &'a self,
+        expected_provider: &OwnedOfflineImage<N>,
+        expected_generation: u64,
+        expected_digest: [u8; 32],
+        scratch: &mut [u8],
+    ) -> Result<OfflineGigaFsImage<'a, E, O>, OwnedOfflineReadError> {
+        if !core::ptr::eq(self.provider, expected_provider) {
+            return Err(OwnedOfflineReadError::WrongProvider);
+        }
+        if self.generation != expected_generation {
+            return Err(OwnedOfflineReadError::WrongGeneration);
+        }
+        OfflineGigaFsImage::open::<A, D>(
+            &self.provider.bytes, expected_digest, scratch,
+        ).map_err(OwnedOfflineReadError::Image)
+    }
+}
+
 /// A recovered view tied to the immutable bytes selected by an offline caller.
 /// The expected SHA3-256 digest must come from the caller's independent trusted
 /// source. This view conveys only offline inspection of the supplied bytes.
