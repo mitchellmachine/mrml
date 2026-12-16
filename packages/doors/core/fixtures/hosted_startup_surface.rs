@@ -40,6 +40,25 @@ fn check_command(session: &StartupSession<'_>, original: &[u16], args: &[&[u16]]
     );
     assert_eq!(&destination[..length], original);
     assert!(destination[length..].iter().all(|&unit| unit == GUARD));
+
+    let program = args[0];
+    destination.fill(GUARD);
+    assert_eq!(
+        command_line.read_argument_into(0, &mut destination[..program.len()]),
+        Some(CommandLineRead::Required(program.len() as u32 + 1))
+    );
+    assert_eq!(destination, [GUARD; 32]);
+    assert_eq!(
+        command_line.read_argument_into(0, &mut destination),
+        Some(CommandLineRead::Written(program.len() as u32))
+    );
+    assert_eq!(&destination[..program.len()], program);
+    assert_eq!(destination[program.len()], 0);
+    assert!(
+        destination[program.len() + 1..]
+            .iter()
+            .all(|&unit| unit == GUARD)
+    );
 }
 
 fn check_directory(session: &StartupSession<'_>, expected: &[u16]) {
@@ -178,7 +197,7 @@ fn check_unicode_queries(first: &StartupSession<'_>, peer: &StartupSession<'_>) 
 }
 
 fn main() {
-    let first_command = wide("A  \"\" \"\u{1f642}\" \0");
+    let first_command = wide("\"A B\"  \"\" \"\u{1f642}\" \0");
     let peer_command = wide("B \"\u{e9}\"\0");
     let first = StartupSession::start(
         &first_command,
@@ -196,7 +215,11 @@ fn main() {
     .unwrap();
 
     check_command(&peer, &peer_command, &[&[66], &[0x00e9]]);
-    check_command(&first, &first_command, &[&[65], &[], &[0xd83d, 0xde42]]);
+    check_command(
+        &first,
+        &first_command,
+        &[&[65, 32, 66], &[], &[0xd83d, 0xde42]],
+    );
     check_directory(&first, &[81, 58, 92, 0x00e9, 0]);
     check_directory(&peer, &[82, 58, 92, 0xd83d, 0xde80, 0]);
 
