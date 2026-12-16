@@ -105,7 +105,9 @@ enum MimeKind {
     Missing,
     Malformed,
     Combined,
+    #[cfg(windows)]
     Oversize,
+    #[cfg(windows)]
     QueryFailed,
 }
 
@@ -119,7 +121,9 @@ impl MimeKind {
             Self::Missing => "missing",
             Self::Malformed => "malformed",
             Self::Combined => "combined values",
+            #[cfg(windows)]
             Self::Oversize => "too large",
+            #[cfg(windows)]
             Self::QueryFailed => "header query failed",
         }
     }
