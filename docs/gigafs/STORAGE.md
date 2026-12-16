@@ -401,6 +401,39 @@ The existing eight-entry total limit still applies. Refusals exit 1 with a
 diagnostic on stderr and no page on stdout. The digest pins the supplied bytes
 and the command reads only immediate root records.
 
+### Reproduce the synthetic offline images
+
+The hosted inspector's test harness generates the images into the worktree's
+target directory. Build the harness with the pinned host Rust compiler and the
+same release Storage and Crypto core archives as the inspector. In the command
+below, set HOST_LIB to target/mrml-native/linux/release or
+target/mrml-native/windows/release. On Windows, use the Oracle setup's linker.
+Use a .exe suffix for the Windows harness.
+
+    rustc --edition 2024 --test -C panic=abort -Zpanic-abort-tests -D warnings -L dependency=HOST_LIB --extern mrml_storage=HOST_LIB/libmrml_storage.rlib --extern mrml_crypto=HOST_LIB/libmrml_crypto__core.rlib packages/services/storage/examples/gigafs_inspect.rs -o target/gigafs-fixtures
+
+Run only the selector for the image you need. Use the emitted fixture path,
+or the newly created target/gigafs-offline-*.img for the sparse selector.
+
+| Selector | Image | Bytes | SHA3-256 |
+| --- | --- | ---: | --- |
+| root_report_uses_the_explicit_copy_with_its_own_root | Dual root copies | 32768 | d8f326ff4f01db2bd9871751bf136ee7e9b16e61d87918371d0ff38e5257e4f3 |
+| root_entries_report_encoded_order_and_enforce_the_eight_row_limit | 0.img | 24576 | 844070e9fa4fb314a336a429af4f525266449f0f48279cf90845334c3ed3a80e |
+| root_entries_report_encoded_order_and_enforce_the_eight_row_limit | 4.img | 24576 | 0af4cafd59f582e291153c6cf0640f4495ce640e5d918f016b541a9c18246235 |
+| root_entries_report_encoded_order_and_enforce_the_eight_row_limit | 8.img | 24576 | 140b43bd904ef683862052d34f43b4489e1f7857f0cb1ce62f2c46fe8980a2d5 |
+| root_entries_report_encoded_order_and_enforce_the_eight_row_limit | 9.img, over the report limit | 24576 | a69802f8eb375908ae29eead50f91cece12354755cc8d16f71739161422df9f1 |
+| offline_sparse_read_checks_empty_and_exact_eof_ranges | Object 7 with a logical hole | 45056 | c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e |
+
+    target/gigafs-fixtures --exact SELECTOR --nocapture
+    openssl dgst -sha3-256 IMAGE
+    gigafs_inspect --offline-root SHA3_256 secondary IMAGE
+    gigafs_inspect --offline-entries-page SHA3_256 primary start IMAGE
+    gigafs_inspect --offline-read SHA3_256 7 4094 4103 IMAGE
+
+Use the matching image and digest for each command. The pin identifies the
+bytes of a generated test image and carries no access rights. The images stay
+in local test output.
+
 ### Run the joined diagnostic workflow
 
 Build `org.mrml.tool.gigafs-inspect` and run the resulting executable's
