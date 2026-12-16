@@ -353,9 +353,8 @@ fn account_rollover_plan_structured_summary_has_versioned_public_fields() {
     );
 }
 
-#[test]
 #[cfg(not(mrml_stage_zero))]
-fn certificate_status_human_separates_staged_replacement_generation() {
+fn certificate_status_with_staged_replacement() -> ManagedIdentityStatus {
     let bytes = decode_fixed_hex::<299>(concat!(
         // status wire version 1 and all four record flags.
         "4d524d4c435354310001000f0000012b",
@@ -379,7 +378,13 @@ fn certificate_status_human_separates_staged_replacement_generation() {
         "007800000000000000a0",
     ))
     .unwrap();
-    let status = decode_managed_identity_status(&bytes).unwrap();
+    decode_managed_identity_status(&bytes).unwrap()
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
+fn certificate_status_human_separates_staged_replacement_generation() {
+    let status = certificate_status_with_staged_replacement();
     let active = status.active.unwrap();
     let current = status.renewal.unwrap();
     let lease = status.renewal_lease.unwrap();
@@ -410,6 +415,34 @@ fn certificate_status_human_separates_staged_replacement_generation() {
             "|policy_generation=7|generation=3|identifiers=git.example|health=warning",
             "|renewal_source=ari|renew_at=80|ari_requery_at=60|expires=100|failures=0",
             "|renewal_in_progress=true\n",
+        )
+    );
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
+fn certificate_status_keeps_renewal_deadline_absent_for_an_active_certificate() {
+    let mut saved = certificate_status_with_staged_replacement();
+    saved.renewal = None;
+    saved.renewal_lease = None;
+    saved.replacement = None;
+
+    let mut bytes = [0u8; MAX_MANAGED_STATUS_BYTES];
+    let written = mrml_certificate::encode_managed_identity_status(saved, &mut bytes).unwrap();
+    let status = decode_managed_identity_status(&bytes[..written]).unwrap();
+    assert_eq!(status.active.unwrap().not_after, 100);
+    assert!(status.renewal.is_none());
+
+    let human = render_certificate_status(status, OutputMode::Human);
+    assert!(human.lines().any(|line| line == "  expires: 100"));
+    assert!(human.lines().any(|line| line == "  renewal health: unconfigured"));
+    assert_eq!(
+        render_certificate_status(status, OutputMode::Structured),
+        concat!(
+            "cert-status|status=PASS|identity=2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+            "|policy_generation=7|generation=3|identifiers=git.example|health=unconfigured",
+            "|renewal_source=none|renew_at=0|ari_requery_at=0|expires=0|failures=0",
+            "|renewal_in_progress=false\n",
         )
     );
 }
