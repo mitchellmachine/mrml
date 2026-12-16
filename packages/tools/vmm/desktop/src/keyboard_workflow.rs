@@ -705,3 +705,41 @@ fn resize_review_with_a_pending_edit() {
     ]);
     print!("{text}");
 }
+
+#[test]
+#[ignore = "opt-in hosted review across the last and first visible controls"]
+fn review_wrap_keeps_terminal_draft_unsent() {
+    let route = with_console(|console| {
+        console.refresh().unwrap();
+        console.command("open").unwrap();
+        console.command("type status").unwrap();
+        let terminal = console.view;
+        let revision = console.revision;
+        assert_eq!(terminal.focus(), Control::Terminal);
+        assert!(terminal.history().next().is_none());
+
+        // At 40 cells each label fits. Start the narrower review on the final control.
+        console.command("pan next").unwrap();
+        console.command("pan next").unwrap();
+        assert_eq!(console.braille.description(terminal), "Diagnostics region");
+        console.command("cells 16").unwrap();
+        for (command, control, expected) in [
+            ("pan next", Control::Diagnostics, "on"),
+            ("pan next", Control::Workspace(1), "Workspace one ta"),
+            ("pan prev", Control::Diagnostics, "on"),
+        ] {
+            console.command(command).unwrap();
+            assert_eq!(console.braille.description(terminal), expected);
+            let epoch = console.braille.epoch();
+            assert_eq!(console.braille.route(revision, epoch, 0).unwrap(), [4, control.slot(), 0, 0]);
+            assert_eq!(console.revision, revision);
+            assert_eq!(console.view, terminal);
+        }
+        let mut announcements = Vec::new();
+        assert!(console.refresh_to(&mut announcements).unwrap().is_empty());
+        assert!(announcements.is_empty());
+    });
+    assert_eq!(route.generation, 1);
+    let shell = route.shell.unwrap();
+    assert!(shell.input().iter().copied().eq("status".chars()));
+}
