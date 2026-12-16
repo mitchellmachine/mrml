@@ -13,7 +13,8 @@ const HELP: &str = concat!(
     "mirror-intake-preview-compare-v1 records from stdin.\n",
     "Supply at most one record of each kind. Use counts-only inventory records.\n",
     "The summary reports supplied data with unchecked association and unverified backing.\n",
-    "--check-intake-pair verifies counts and a candidate preview with matching declarations.",
+    "--check-intake-pair checks the declared format and generations in counts and a candidate preview.\n",
+    "Different repositories can report the same values. association=unchecked means repository identity was not checked.",
 );
 
 fn read_transcript(input: impl Read) -> Result<String, &'static str> {

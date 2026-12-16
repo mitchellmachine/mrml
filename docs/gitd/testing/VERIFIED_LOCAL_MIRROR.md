@@ -705,7 +705,11 @@ conflict, unsupported scope or invalid record exits 64 with a diagnostic on
 stderr and no combined output. The default summary mode is unchanged.
 
 These independent records lack a shared repository identifier or digest.
-Even when their numeric declarations agree the result keeps
+For example, two repositories can both report SHA-1 and generations 7
+and 11. The pair check can accept those captures with
+`association=unchecked`. Keep each producer's repository and export context
+with its capture and confirm that context separately before using a pair.
+The result keeps
 `association=unchecked object=unchecked backing=unverified admission=not-assessed`.
 The check opens no files or repository. This is a developer-only output
 without a versioned service contract.
