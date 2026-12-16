@@ -3,6 +3,7 @@
 //! Only the explicit fields below are supported. No authority, freshness,
 //! relay eligibility or signature verification is implied.
 use super::authority_netdoc::{object, timestamp, utc};
+use core::num::NonZeroU64;
 
 const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
 const MAX_LINE: usize = 8192;
@@ -53,6 +54,98 @@ impl UntrustedConsensus<'_> {
         } else {
             AdvertisedSchedule::Expired
         })
+    }
+}
+
+/// Whether the offline caller can record a refresh attempt for this schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshStatus {
+    ClockUnavailable,
+    InvalidScheduleOrClock,
+    NotDue,
+    Due,
+    InFlight,
+    RetryAfter(NonZeroU64),
+    MonotonicClockRegressed,
+}
+
+/// Bookkeeping for one directory fixture and one caller's monotonic clock.
+/// The caller supplies a nonzero interval and serializes attempt completion.
+/// This type neither verifies directory inputs nor performs a refresh.
+pub struct RefreshBookkeeping {
+    retry_interval_ticks: NonZeroU64,
+    last_finished: Option<u64>,
+    started_at: Option<u64>,
+}
+
+impl RefreshBookkeeping {
+    pub fn new(retry_interval_ticks: NonZeroU64) -> Self {
+        Self {
+            retry_interval_ticks,
+            last_finished: None,
+            started_at: None,
+        }
+    }
+
+    /// Observe progress without starting an attempt. All ticks come from the
+    /// same monotonically increasing source. UTC is only for document dates.
+    pub fn status(
+        &self,
+        view: &UntrustedConsensus<'_>,
+        utc_now: Option<&str>,
+        now_tick: u64,
+    ) -> RefreshStatus {
+        if self.started_at.or(self.last_finished).is_some_and(|last| now_tick < last) {
+            return RefreshStatus::MonotonicClockRegressed;
+        }
+        if self.started_at.is_some() {
+            return RefreshStatus::InFlight;
+        }
+
+        match view.advertised_schedule(utc_now) {
+            None => return RefreshStatus::InvalidScheduleOrClock,
+            Some(AdvertisedSchedule::ClockUnavailable) => return RefreshStatus::ClockUnavailable,
+            Some(AdvertisedSchedule::NotYetValid | AdvertisedSchedule::Fresh) => {
+                return RefreshStatus::NotDue;
+            }
+            Some(AdvertisedSchedule::RefreshDue | AdvertisedSchedule::Expired) => {}
+        }
+
+        if let Some(finished_at) = self.last_finished {
+            let elapsed = now_tick - finished_at;
+            if let Some(remaining) =
+                NonZeroU64::new(self.retry_interval_ticks.get().saturating_sub(elapsed))
+            {
+                return RefreshStatus::RetryAfter(remaining);
+            }
+        }
+        RefreshStatus::Due
+    }
+
+    /// Record one attempt only when a fresh observation says it is due.
+    pub fn start(
+        &mut self,
+        view: &UntrustedConsensus<'_>,
+        utc_now: Option<&str>,
+        now_tick: u64,
+    ) -> Result<(), RefreshStatus> {
+        let status = self.status(view, utc_now, now_tick);
+        if status != RefreshStatus::Due {
+            return Err(status);
+        }
+        self.started_at = Some(now_tick);
+        Ok(())
+    }
+
+    /// Record completion or cancellation of the current attempt. Even a
+    /// canceled attempt starts the cooldown. A stale tick leaves it in flight.
+    pub fn finish(&mut self, now_tick: u64) -> bool {
+        if !self.started_at.is_some_and(|start| now_tick >= start) {
+            return false;
+        }
+        self.started_at = None;
+        self.last_finished = Some(now_tick);
+        true
     }
 }
 
@@ -247,6 +340,60 @@ mod tests {
         ] {
             assert_eq!(view.advertised_schedule(now), Some(expected));
         }
+    }
+
+    #[test]
+    fn schedule_crosses_leap_day_and_recovers_when_utc_returns() {
+        use AdvertisedSchedule::*;
+
+        let (body, sig) = fixture();
+        let doc = body
+            .replace("valid-after 2026-01-01 00:00:00", "valid-after 2028-02-29 23:00:00")
+            .replace("fresh-until 2026-01-01 01:00:00", "fresh-until 2028-03-01 00:00:00")
+            .replace("valid-until 2026-01-01 02:00:00", "valid-until 2028-03-01 01:00:00")
+            + &sig;
+        let view = parse(doc.as_bytes()).unwrap();
+
+        for (now, expected) in [
+            (Some("2028-02-29 23:59:59"), Fresh),
+            (None, ClockUnavailable),
+            (Some("2028-03-01 00:00:00"), RefreshDue),
+            (None, ClockUnavailable),
+            (Some("2028-03-01 01:00:00"), Expired),
+        ] {
+            assert_eq!(view.advertised_schedule(now), Some(expected));
+        }
+    }
+
+    #[test]
+    fn refresh_keeps_its_cooldown_across_clock_loss_and_expiry() {
+        use RefreshStatus::*;
+
+        let (body, sig) = fixture();
+        let doc = body + &sig;
+        let view = parse(doc.as_bytes()).unwrap();
+        let fresh = Some("2026-01-01 00:00:00");
+        let due = Some("2026-01-01 01:00:00");
+        let expired = Some("2026-01-01 02:00:00");
+        let mut refresh = RefreshBookkeeping::new(NonZeroU64::new(10).unwrap());
+
+        assert_eq!(refresh.start(&view, None, 1), Err(ClockUnavailable));
+        assert_eq!(refresh.start(&view, fresh, 2), Err(NotDue));
+        assert_eq!(refresh.status(&view, due, 3), Due);
+        assert_eq!(refresh.start(&view, due, 3), Ok(()));
+        assert_eq!(refresh.start(&view, None, 13), Err(InFlight));
+        assert!(!refresh.finish(2));
+        assert_eq!(refresh.status(&view, due, 13), InFlight);
+        assert!(refresh.finish(20));
+        assert!(!refresh.finish(21));
+
+        assert_eq!(refresh.status(&view, expired, 19), MonotonicClockRegressed);
+        assert_eq!(refresh.start(&view, None, 25), Err(ClockUnavailable));
+        assert_eq!(
+            refresh.start(&view, expired, 29),
+            Err(RetryAfter(NonZeroU64::MIN))
+        );
+        assert_eq!(refresh.start(&view, expired, 30), Ok(()));
     }
 
     #[test]

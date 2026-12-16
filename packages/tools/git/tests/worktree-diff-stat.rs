@@ -50,7 +50,8 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
     let status_path = path_boundary || mode == "--diff-two-commit-literal-status";
     let compare_path = status_path || mode == "--diff-two-commit-literal-path";
     let filter_status = mode == "--diff-two-commit-filter-status";
-    let compare_commits = compare_names || compare_path || filter_status || mode == "--diff-two-commit-status";
+    let filter_names = mode == "--diff-two-commit-filter-names";
+    let compare_commits = compare_names || compare_path || filter_status || filter_names || mode == "--diff-two-commit-status";
     let name_status = mode == "--show-exact-name-status";
     let include_deletion = name_status || compare_commits;
     let scope = root.join(format);
@@ -245,6 +246,33 @@ fn show_changed_names_fixture(stock: &Path, native: &Path, root: &Path, format: 
             assert_eq!(snapshot(), before, "{format}: refusal changed fixture state");
         }
         println!("{format}: {} literal {view} comparison cases and three refusals passed", cases.len());
+        return;
+    }
+    if filter_names {
+        let nested = linked.join("nested");
+        let before = ref_inventory_snapshot(&scope);
+        for (cwd, from, to, filter, nul, expected) in [
+            (&primary, &initial, &unchanged, "--diff-filter=AM", false, "\"caf\\303\\251.txt\"\nnested/edit.txt\nz new.txt\n"),
+            (&nested, &unchanged, &initial, "--diff-filter=D", true, "café.txt\0z new.txt\0"),
+            (&nested, &child, &unchanged, "--diff-filter=ADM", true, ""),
+        ] {
+            let mut args = vec!["diff", "--name-only", "--no-renames", filter];
+            if nul {
+                args.push("-z");
+            }
+            args.extend([from.as_str(), to.as_str()]);
+            for exe in [stock, native] {
+                let out = invoke(exe, cwd, &args);
+                assert!(out.status.success() && out.stderr.is_empty(), "{format}: {args:?} {out:?}");
+                assert_eq!(out.stdout, expected.as_bytes(), "{format}: {exe:?} {args:?}");
+                assert_eq!(ref_inventory_snapshot(&scope), before);
+            }
+        }
+        let args = ["diff", "--name-only", "--no-renames", "--diff-filter=d", &initial, &child];
+        let out = invoke(native, &linked, &args);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {out:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 3 filtered name-only comparisons and 1 refusal; fixture unchanged");
         return;
     }
     if filter_status {
@@ -3086,6 +3114,8 @@ enum WorktreeLocationScope {
     InfoExcludePath,
     HeadLogPath,
     OrigHeadPath,
+    CherryPickPath,
+    SequencerPaths,
     MergePaths,
 }
 
@@ -3361,7 +3391,7 @@ fn worktree_location_fixture(
         test_scope, WorktreeLocationScope::All | WorktreeLocationScope::GitPath
             | WorktreeLocationScope::PackedRefsPath | WorktreeLocationScope::HeadLogPath
             | WorktreeLocationScope::OrigHeadPath | WorktreeLocationScope::MergePaths | WorktreeLocationScope::ShallowPath
-            | WorktreeLocationScope::InfoExcludePath
+            | WorktreeLocationScope::InfoExcludePath | WorktreeLocationScope::CherryPickPath | WorktreeLocationScope::SequencerPaths
     ) {
         let unborn = scope.join("unborn");
         fs::create_dir(&unborn).unwrap();
@@ -3415,6 +3445,51 @@ fn worktree_location_fixture(
             assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
             assert_eq!(ref_inventory_snapshot(&scope), before);
             println!("{format}: 21 shallow path stock comparisons; 6 empty-output refusals; fixture paths and bytes unchanged");
+            return;
+        }
+        if matches!(test_scope, WorktreeLocationScope::SequencerPaths) {
+            let paths = ["REVERT_HEAD", "sequencer"];
+            for name in paths {
+                assert!(!primary_git.join(name).exists() && !admin.join(name).exists());
+                compare(&primary, &[], name);
+                compare(&linked_nested, &[], name);
+            }
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+
+            fs::write(admin.join("REVERT_HEAD"), git(&linked, &["rev-parse", "HEAD"])).unwrap();
+            fs::create_dir(admin.join("sequencer")).unwrap();
+            let before = ref_inventory_snapshot(&scope);
+            for name in paths {
+                compare(&primary_nested, &[], name);
+                compare(&linked, &[], name);
+                compare(&primary, &["-C", linked_nested.to_str().unwrap()], name);
+            }
+            let args = ["rev-parse", "--git-path", "sequencer/todo"];
+            let out = run(native, &linked, &scope, &args);
+            assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {out:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            println!("{format}: 30 revert and sequencer comparisons and 1 refusal; fixture unchanged");
+            return;
+        }
+        if matches!(test_scope, WorktreeLocationScope::CherryPickPath) {
+            let name = "CHERRY_PICK_HEAD";
+            assert!(!primary_git.join(name).exists() && !admin.join(name).exists());
+            compare(&primary, &[], name);
+            compare(&linked_nested, &[], name);
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+
+            // Materialize the ordinary marker in the private linked Git directory.
+            let head = git(&linked, &["rev-parse", "HEAD"]);
+            fs::write(admin.join(name), head).unwrap();
+            let before = ref_inventory_snapshot(&scope);
+            compare(&primary_nested, &[], name);
+            compare(&linked, &[], name);
+            compare(&primary, &["-C", linked_nested.to_str().unwrap()], name);
+            let args = ["rev-parse", "--git-path", "REBASE_HEAD"];
+            let out = run(native, &linked, &scope, &args);
+            assert!(!out.status.success() && out.stdout.is_empty(), "{format}: {out:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            println!("{format}: 15 cherry-pick path comparisons and 1 refusal; fixture unchanged");
             return;
         }
         if matches!(test_scope, WorktreeLocationScope::InfoExcludePath) {
@@ -5601,7 +5676,7 @@ fn main() {
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
             || mode == "--rev-parse-packed-refs-path" || mode == "--rev-parse-merge-paths" || mode == "--rev-parse-shallow-path"
-            || mode == "--rev-parse-info-exclude-path"
+            || mode == "--rev-parse-info-exclude-path" || mode == "--rev-parse-cherry-pick-path" || mode == "--rev-parse-sequencer-paths"
             || mode == "--rev-parse-head-log-path" || mode == "--rev-parse-orig-head-path")
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
@@ -5632,6 +5707,10 @@ fn main() {
                 WorktreeLocationScope::GitPath
             } else if mode == "--rev-parse-shallow-path" {
                 WorktreeLocationScope::ShallowPath
+            } else if mode == "--rev-parse-sequencer-paths" {
+                WorktreeLocationScope::SequencerPaths
+            } else if mode == "--rev-parse-cherry-pick-path" {
+                WorktreeLocationScope::CherryPickPath
             } else if mode == "--rev-parse-info-exclude-path" {
                 WorktreeLocationScope::InfoExcludePath
             } else if mode == "--rev-parse-merge-paths" {
@@ -5698,7 +5777,7 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--diff-two-commit-filter-status" | "--diff-two-commit-names" | "--diff-two-commit-literal-path" | "--diff-two-commit-literal-status" | "--diff-two-commit-literal-boundary" | "--show-first-parent"))
+        && let Some(mode @ ("--show-changed-names" | "--show-exact-name-status" | "--diff-two-commit-status" | "--diff-two-commit-filter-status" | "--diff-two-commit-filter-names" | "--diff-two-commit-names" | "--diff-two-commit-literal-path" | "--diff-two-commit-literal-status" | "--diff-two-commit-literal-boundary" | "--show-first-parent"))
             = mode.to_str()
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);

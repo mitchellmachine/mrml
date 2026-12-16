@@ -501,11 +501,29 @@ Use `--output structured` for the CLI's `cert-status` record. Its `generation`
 comes from the active descriptor, `expires` comes from the current renewal
 schedule and defaults to zero when the schedule is absent, and
 `renewal_in_progress` indicates a recorded lease. `status=PASS` confirms the
-snapshot was read and rendered. Automation that needs the staged generation
-should decode the original versioned binary payload (`MRMLCST1`, version 1),
-which carries the active descriptor, current schedule, lease, and staged
-schedule separately. Keep the snapshot's capture time and source with either
-text readout.
+snapshot was read and rendered. Keep the snapshot's capture time and source
+with either text readout.
+
+Use `check-active` to compare a local snapshot with an expected active
+generation before relying on its readout.
+
+~~~text
+mrml cert status check-active --snapshot ./identity-status.snapshot --expected-generation 3
+mrml cert status check-active --snapshot ./identity-status.snapshot --expected-generation 3 --output json
+~~~
+
+The check exits 0 when the snapshot's active descriptor matches. The human
+line reports the active match and any staged generation separately. JSON
+version 1 returns `source: "snapshot"`, `result: "match"`, and decimal strings
+for `active_generation` and `staged_generation` so the full 64-bit values
+survive JSON consumers. An absent staged generation is `null`.
+
+A match only to the staged generation exits 1 with
+`CertificateExpectedGenerationStaged`. An absent active descriptor or a
+different generation also exits 1. Refusals have empty standard output and
+a diagnostic on standard error in either mode. The result describes the
+supplied snapshot. Confirm live activation separately through an
+authenticated active descriptor and its chain.
 
 Renewal planning uses the worker's authenticated saved schedule. The Compose
 `renew-acme.sh preview` reports that schedule's `identity_generation`,

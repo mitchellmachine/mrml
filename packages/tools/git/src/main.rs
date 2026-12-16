@@ -573,7 +573,7 @@ fn help() {
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-status {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff {--name-only|--name-status} --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID",
-        "[-C PATH] diff --name-status --no-renames --diff-filter=<A/D/M letters> [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID",
+        "[-C PATH] diff {--name-only|--name-status} --no-renames --diff-filter=<A/D/M letters> [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID",
         "[-C PATH] diff {--name-only|--name-status} --no-renames [-z] FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID -- PATH",
         "[-C PATH] diff --cached --shortstat {--no-renames|--find-renames=100%} [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --no-renames [-- PATH...]",
@@ -629,7 +629,7 @@ fn help() {
         "[-C PATH] rev-parse --verify <full-object-id>^{}",
         "[-C PATH] rev-parse --verify [--quiet|-q] <exact-local-ref>",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-dir",
-        "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|logs/HEAD|ORIG_HEAD|MERGE_HEAD|MERGE_MSG|MERGE_MODE|config|objects|refs|packed-refs|shallow|info/exclude>",
+        "[-C PATH] rev-parse [--path-format=absolute|relative] --git-path <HEAD|index|logs/HEAD|ORIG_HEAD|MERGE_HEAD|MERGE_MSG|MERGE_MODE|CHERRY_PICK_HEAD|REVERT_HEAD|sequencer|config|objects|refs|packed-refs|shallow|info/exclude>",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --git-common-dir",
         "[-C PATH] rev-parse [--path-format=absolute|relative] PATH-QUERY [--path-format=absolute|relative] PATH-QUERY",
         "  PATH-QUERY pair: one common and one private directory query, with at least one format",
@@ -2876,7 +2876,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "diff" if matches!(tail, [view, renames, filter, ..]
-            if view == "--name-status" && renames == "--no-renames" && filter.starts_with("--diff-filter=")) =>
+            if (view == "--name-status" || view == "--name-only") && renames == "--no-renames" && filter.starts_with("--diff-filter=")) =>
         {
             let statuses = tail[2].strip_prefix("--diff-filter=").unwrap();
             if statuses.is_empty() || !statuses.bytes().all(|status| matches!(status, b'A' | b'D' | b'M')) {
@@ -2900,8 +2900,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     ""
                 };
                 if statuses.as_bytes().contains(&record.as_bytes()[0]) {
-                    selected.push_str(record);
-                    selected.push_str(path);
+                    if tail[0] == "--name-status" {
+                        selected.push_str(record);
+                        selected.push_str(path);
+                    } else if nul {
+                        selected.push_str(path);
+                    } else {
+                        let (_, name) = record.split_once('\t')
+                            .ok_or_else(|| anyhow!("incomplete commit comparison record"))?;
+                        selected.push_str(name);
+                    }
                 }
             }
             if !selected.is_empty() && !mrml_runtime::write_stdout_bytes(selected.as_bytes()) {

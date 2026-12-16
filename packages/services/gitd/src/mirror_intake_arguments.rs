@@ -10,6 +10,15 @@ fn decimal(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
+fn generation(value: &str) -> Option<u64> {
+    decimal(value).filter(|number| *number != 0 && number.to_string() == value)
+}
+
+/// Parse a caller-declared active generation, including a declared empty selection.
+pub(super) fn parse_active_generation(value: &str) -> Option<Option<u64>> {
+    if value == "none" { Some(None) } else { generation(value).map(Some) }
+}
+
 pub struct DeclaredTransition {
     pub expected_active: Option<u64>,
     pub proposed: u64,
@@ -17,13 +26,7 @@ pub struct DeclaredTransition {
 
 impl DeclaredTransition {
     pub fn parse(expected_active: &str, proposed: &str) -> Option<Self> {
-        let generation = |value: &str| {
-            decimal(value).filter(|number| *number != 0 && number.to_string() == value)
-        };
-        let expected_active = match expected_active {
-            "none" => None,
-            value => Some(generation(value)?),
-        };
+        let expected_active = parse_active_generation(expected_active)?;
         let proposed = generation(proposed)?;
         if expected_active.is_some_and(|previous| proposed <= previous) {
             return None;

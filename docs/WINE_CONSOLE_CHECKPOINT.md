@@ -44,12 +44,15 @@ borrows a complete UTF-16 environment block supplied by its caller.
 Entries use `name=value`, separated by NUL code units, and the block
 ends with two NUL code units. The fixture accepts at most 4,096 code
 units, including those terminators. An empty block is two NUL code
-units. For this profile, names use ASCII letters, digits, and
-underscores, in strictly increasing case-insensitive ordinal order.
-Duplicate names, drive-current-directory entries such as `=C:`,
-non-ASCII names, and invalid UTF-16 values are refused. Values preserve
-their exact units and may include an equal sign. Lookup distinguishes
-an empty value from a missing variable.
+units. The hosted profile accepts Unicode alphanumeric names and
+underscores in strictly increasing UTF-16 ordinal order after case
+mapping. It uses the pinned Rust Unicode tables to uppercase a scalar
+when that produces a single scalar. It preserves scalars whose uppercase
+mapping expands, and compares without normalization or locale rules.
+Duplicate keys, drive-current-directory entries such as `=C:`, and
+malformed UTF-16 are refused. Values preserve their exact units and may
+include an equal sign. Lookup distinguishes an empty value from a
+missing variable.
 [CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw) ·
 [Changing Environment Variables](https://learn.microsoft.com/en-us/windows/win32/procthread/changing-environment-variables)
 
@@ -108,8 +111,8 @@ invalid UTF-16 refused, peer startup succeeded after repair
 ### Query with a caller-supplied wide environment name
 
 Use `read_wide_value_into` when a hosted caller already has a NUL-terminated
-UTF-16 name. It accepts the block's ASCII letter, digit, and underscore
-profile and uses the same case-insensitive lookup as `read_value_into`.
+UTF-16 name. It accepts the block's Unicode alphanumeric and underscore
+profile and uses the same ordinal lookup as `read_value_into`.
 The name length is bounded by what can fit in one valid environment block.
 A missing terminator, unsupported spelling, or oversized name is refused
 before the destination changes. A valid absent name still yields `Missing`.
@@ -421,6 +424,14 @@ This is a hosted buffer API. The native API returns a system-owned pointer.
 Use the [startup surface developer program](../packages/doors/core/fixtures/hosted_startup_surface.rs)
 with the pinned build recipe in [Hosted stdout progress](#hosted-stdout-progress).
 The caller checks two independently owned command lines and directories.
+Use `read_argument_into(index, destination)` on the same command-line
+view to copy a single parsed argument, starting at argv[0]. An absent
+index returns `None`. A present empty argument requires one UTF-16 unit
+and returns `Some(Written(0))` after writing a NUL. Short destinations
+report the count including the NUL and stay unmodified. Successful
+copies report the count before the NUL and preserve the unused suffix.
+The example checks these results and Unicode environment lookups using
+both independently owned snapshots.
 
 ~~~text
 two command lines and directories copied with exact UTF-16 lengths

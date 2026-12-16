@@ -423,3 +423,77 @@ fn terminal_replacement() {
     ));
     print!("{text}");
 }
+
+#[test]
+#[ignore = "child of keyboard_workflow::workspace_return"]
+fn workspace_return_session() {
+    println!("BEGIN HOSTED TRANSCRIPT");
+    let route = with_console(|console| {
+        console.refresh().unwrap();
+        console.command("events labeled").unwrap();
+        console.command("open").unwrap();
+        let terminal = console.view.instance();
+        assert_ne!(terminal, 0);
+        console.command("type echo amber").unwrap();
+
+        console.command("workspace 2").unwrap();
+        assert_eq!(console.view.focus(), Control::Workspace(2));
+        assert!(console.view.selected(Control::Workspace(2)));
+        assert_eq!(console.view.instance(), 0);
+        assert!(console.view.nodes().all(|node| node != Control::Terminal && node != Control::CloseTerminal));
+        assert_eq!(console.view.history().count(), 0);
+
+        console.command("open").unwrap();
+        assert!(console.view.selected(Control::Workspace(1)));
+        assert_eq!(console.view.focus(), Control::Terminal);
+        assert_eq!(console.view.instance(), terminal);
+        console.command("type note").unwrap();
+        console.command("enter").unwrap();
+        assert!(console.view.history().map(|line| line.text()).eq(["Private output"]));
+    });
+    assert_eq!(route.generation, 1);
+    assert!(route.shell.unwrap().output().iter().copied().eq("ambernote".chars()));
+    println!("END HOSTED TRANSCRIPT");
+}
+
+#[test]
+#[ignore = "opt-in hosted workspace return"]
+fn workspace_return() {
+    let text = captured_session("keyboard_workflow::workspace_return_session");
+    assert_eq!(text, concat!(
+        "Open terminal button\n",
+        "Keyboard focus: CLISHELL terminal\n",
+        "Keyboard focus: Workspace two tab selected\n",
+        "Keyboard focus: CLISHELL terminal\n",
+        "Input submitted | Result ready: Private output\n",
+    ));
+    print!("{text}");
+}
+
+#[test]
+#[ignore = "opt-in hosted workspace repaint"]
+fn workspace_repaint() {
+    with_console(|console| {
+        console.refresh().unwrap();
+        console.command("workspace 2").unwrap();
+        let empty = console.frame().unwrap();
+        assert_eq!(empty.len(), raster::FRAME_BYTES);
+
+        console.command("workspace 1").unwrap();
+        console.command("open").unwrap();
+        let before_edit = console.frame().unwrap();
+        console.command("type violet").unwrap();
+        let edited = console.frame().unwrap();
+        assert!(edited != before_edit, "typing must change the visible terminal");
+        assert!(edited != empty, "the two visible workspaces must be distinct");
+
+        console.command("workspace 2").unwrap();
+        assert!(console.frame().unwrap() == empty, "hidden terminal affected the empty workspace");
+        console.command("open").unwrap();
+        assert!(console.frame().unwrap() == edited, "returning lost the visible draft");
+        let mut repeated = Vec::new();
+        assert!(console.refresh_to(&mut repeated).unwrap().is_empty());
+        assert!(repeated.is_empty());
+        assert!(console.frame().unwrap() == edited, "ordinary readback changed the frame");
+    });
+}

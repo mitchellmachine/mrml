@@ -673,6 +673,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::BooleanLiteralReturnTypeMismatch) => {
                 "returned Boolean literal does not match the declared return type"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::IntegerLiteralReturnTypeMismatch) => {
+                "returned integer literal type does not match the declared return type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition) => {
                 "name already defined in this namespace"
             }

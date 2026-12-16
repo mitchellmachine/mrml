@@ -423,8 +423,28 @@ typed page. The listing saves a successor only after its record is written.
 A non-fitting row stays pending for retry. The result carries the written
 byte prefix and a stop reason, so a full buffer stays distinct from EOF.
 An error after earlier records preserves their bytes and advances only
-through those records. The [hosted multi-record fixture](linux/fixtures/dirent64_page_hosted.rs)
-uses fabricated rows and cursors to check these transitions.
+through those records. Consume that prefix before retrying into fresh
+space. If the provider temporarily fails before supplying another row,
+the retry receives the same saved cursor. A zero-byte error leaves the
+destination intact. A separate listing can reach EOF while the first
+listing waits for the provider.
+
+With no remaining capacity, the page reader stops before calling the
+provider again. An exact-fit page with a saved cursor reports
+`BufferFull`. A later call with space can discover EOF at that cursor.
+Once exhausted, the listing reports `Exhausted` even with an empty
+destination and leaves the provider and destination untouched.
+
+The [hosted multi-record fixture](linux/fixtures/dirent64_page_hosted.rs)
+uses synthetic rows and cursors. Build `org.mrml.library.doors-linux`
+with the pinned MRML frontend and use the [Linux test-harness recipe](linux/README.md#observe-clean-exit-after-buffered-output-and-eof)
+with `packages/doors/linux/fixtures/dirent64_page_hosted.rs`. The
+additional selectors are:
+
+~~~text
+REPLAY paused_directory_page_keeps_its_prefix_and_retries_after_peer_eof --exact --test-threads=1
+REPLAY empty_and_exact_directory_pages_do_not_poll_a_saved_cursor --exact --test-threads=1
+~~~
 
 ### First-console admission evidence
 

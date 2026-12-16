@@ -270,6 +270,12 @@ their prior resolver and behavior. The returned `DirectResponse` wraps
 the existing HTTP/1.1 streaming response or the bounded HTTP/2 or HTTP/3
 response.
 
+The opt-in client requires lowercase caller header names and rejects ASCII
+space or tab at either end of a field value before it starts discovery.
+This also applies to the configured User-Agent. Empty values and interior
+spaces are accepted. The rule keeps the request valid across eligible
+transports. [HTTP/2 field validity](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2.1)
+
 ServiceMode hints can start the resolution delay while the matching address
 family is unresolved. An A or AAAA reply received at or before the HTTPS record
 supersedes that family's hints for timing, even if the scheduler drains the

@@ -23,12 +23,12 @@ pub enum CommandLineError {
     TooManyArguments,
 }
 
-/// Result of copying the original hosted command line.
+/// Result of copying hosted command-line text or one parsed argument.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommandLineRead {
     /// Required destination units, including the trailing NUL.
     Required(u32),
-    /// Command-line units written, excluding the trailing NUL.
+    /// Text units written, excluding the trailing NUL.
     Written(u32),
 }
 
@@ -180,6 +180,23 @@ impl ConsoleCommandLine {
         self.ends[..=self.count]
             .windows(2)
             .map(|ends| &self.units[ends[0]..ends[1]])
+    }
+
+    /// Copies one parsed argument, with argv[0] at index zero.
+    ///
+    /// A missing index returns `None`. A present empty argument needs one
+    /// unit and writes a NUL with `Written(0)`. Missing and short reads
+    /// leave the entire destination untouched.
+    pub fn read_argument_into(
+        &self,
+        index: usize,
+        destination: &mut [u16],
+    ) -> Option<CommandLineRead> {
+        let argument = self.args().nth(index)?;
+        Some(match crate::copy_terminated_utf16(argument, destination) {
+            Ok(written) => CommandLineRead::Written(written),
+            Err(required) => CommandLineRead::Required(required),
+        })
     }
 
     fn parse_argument(&mut self, input: &mut Units<'_>) -> Result<(), CommandLineError> {

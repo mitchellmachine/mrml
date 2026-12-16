@@ -5,7 +5,10 @@
 use mrml_windows_compat::{
     command_line::CommandLineRead,
     current_directory::DirectoryRead,
-    hosted_startup::{EnvironmentNameError, EnvironmentValueRead, MAX_ENVIRONMENT_UNITS},
+    hosted_startup::{
+        EnvironmentBlock, EnvironmentBlockError, EnvironmentNameError, EnvironmentValueRead,
+        MAX_ENVIRONMENT_UNITS,
+    },
     startup_session::StartupSession,
 };
 
@@ -72,7 +75,7 @@ fn check_wide_environment(first: &StartupSession<'_>, peer: &StartupSession<'_>)
         first.read_wide_value_into(&name[..name.len() - 1], &mut destination),
         Err(EnvironmentNameError::MissingTerminator)
     );
-    for unsupported in [&[0][..], &[0x00e9, 0], &[77, 0, 79, 0]] {
+    for unsupported in [&[0][..], &[0xd800, 0], &[77, 0, 79, 0]] {
         assert_eq!(
             first.read_wide_value_into(unsupported, &mut destination),
             Err(EnvironmentNameError::UnsupportedName)
@@ -109,19 +112,84 @@ fn check_wide_environment(first: &StartupSession<'_>, peer: &StartupSession<'_>)
     assert_eq!(destination, [0, 75, 0, GUARD]);
 }
 
+fn check_unicode_queries(first: &StartupSession<'_>, peer: &StartupSession<'_>) {
+    let first_env = first.environment();
+    let peer_env = peer.environment();
+    let name = wide("m\u{00d6}De\0");
+    let mut destination = [GUARD; 5];
+    assert_eq!(
+        first_env.read_wide_value_into(&name, &mut destination[..2]),
+        Ok(EnvironmentValueRead::Required(4))
+    );
+    assert_eq!(destination, [GUARD; 5]);
+    assert_eq!(
+        first_env.read_wide_value_into(&name, &mut destination[..4]),
+        Ok(EnvironmentValueRead::Written(3))
+    );
+    assert_eq!(destination, [0xd83d, 0xde80, 0x00e9, 0, GUARD]);
+    assert_eq!(
+        peer_env.read_value_into("m\u{00f6}DE", &mut []),
+        EnvironmentValueRead::Required(1)
+    );
+    assert_eq!(
+        peer_env.read_value_into("m\u{00f6}DE", &mut destination),
+        EnvironmentValueRead::Written(0)
+    );
+    assert_eq!(destination, [0, 0xde80, 0x00e9, 0, GUARD]);
+    assert_eq!(first_env.value("\u{10400}"), Some(&[u16::from(b'D')][..]));
+    assert_eq!(first_env.value("SS"), None);
+    assert_eq!(
+        EnvironmentBlock::parse(&wide("\u{00c9}=1\0\u{00e9}=2\0\0")),
+        Err(EnvironmentBlockError::NamesNotStrictlySorted)
+    );
+    assert_eq!(
+        EnvironmentBlock::parse(&wide("\u{ff21}=F\0\u{10428}=D\0\0")),
+        Err(EnvironmentBlockError::NamesNotStrictlySorted)
+    );
+
+    let first_args = first.process().command_line().unwrap();
+    let peer_args = peer.process().command_line().unwrap();
+    destination.fill(GUARD);
+    assert_eq!(
+        first_args.read_argument_into(1, &mut []),
+        Some(CommandLineRead::Required(1))
+    );
+    assert_eq!(
+        first_args.read_argument_into(2, &mut destination[..1]),
+        Some(CommandLineRead::Required(3))
+    );
+    assert_eq!(peer_args.read_argument_into(2, &mut destination), None);
+    assert_eq!(destination, [GUARD; 5]);
+    assert_eq!(
+        first_args.read_argument_into(2, &mut destination[..3]),
+        Some(CommandLineRead::Written(2))
+    );
+    assert_eq!(destination, [0xd83d, 0xde42, 0, GUARD, GUARD]);
+    assert_eq!(
+        peer_args.read_argument_into(1, &mut destination),
+        Some(CommandLineRead::Written(1))
+    );
+    assert_eq!(destination, [0x00e9, 0, 0, GUARD, GUARD]);
+    assert_eq!(
+        first_args.read_argument_into(1, &mut destination),
+        Some(CommandLineRead::Written(0))
+    );
+    assert_eq!(destination, [0, 0, 0, GUARD, GUARD]);
+}
+
 fn main() {
     let first_command = wide("A  \"\" \"\u{1f642}\" \0");
     let peer_command = wide("B \"\u{e9}\"\0");
     let first = StartupSession::start(
         &first_command,
-        &wide("EMPTY=\0Mode=\u{1f642}\0\0"),
+        &wide("EMPTY=\0Mode=\u{1f642}\0M\u{00f6}de=\u{1f680}\u{00e9}\0\u{00df}=sharp\0\u{10428}=D\0\u{ff21}=F\0\0"),
         &wide("Q:\\\u{e9}\0"),
         None,
     )
     .unwrap();
     let peer = StartupSession::start(
         &peer_command,
-        &wide("MODE=OK\0\0"),
+        &wide("MODE=OK\0M\u{00d6}DE=\0\0"),
         &wide("R:\\\u{1f680}\0"),
         None,
     )
@@ -145,6 +213,7 @@ fn main() {
     assert_eq!(value, [79, 75, 0]);
 
     check_wide_environment(&first, &peer);
+    check_unicode_queries(&first, &peer);
     println!("two command lines and directories copied with exact UTF-16 lengths");
     println!("refused environment names left the buffer intact; valid retry stayed session-local");
 }

@@ -941,7 +941,7 @@ impl Repository {
         relative: Option<bool>,
     ) -> Result<Text, RepositoryError> {
         let common = match selector {
-            "HEAD" | "index" | "logs/HEAD" | "ORIG_HEAD" | "MERGE_HEAD" | "MERGE_MSG" | "MERGE_MODE" => false,
+            "HEAD" | "index" | "logs/HEAD" | "ORIG_HEAD" | "MERGE_HEAD" | "MERGE_MSG" | "MERGE_MODE" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "sequencer" => false,
             "config" | "objects" | "refs" | "packed-refs" | "shallow" | "info/exclude" => true,
             _ => return Err(RepositoryError::UnsupportedLayout),
         };

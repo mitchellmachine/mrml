@@ -12,7 +12,7 @@ mod mirror_intake_arguments;
 pub mod mirror_intake_assessment;
 
 use super::mirror_head_inventory::{DeclaredHead, inspect_declared_head};
-use mirror_intake_arguments::{DeclaredTransition, parse, scratch_margins};
+use mirror_intake_arguments::{DeclaredTransition, parse, parse_active_generation, scratch_margins};
 use mirror_intake_assessment::{Assessment, Bound, Declared, Outcome, assess};
 
 #[derive(Clone, Copy)]
@@ -192,7 +192,7 @@ fn render_comparison(args: impl Iterator<Item = OsString>) -> (String, u8) {
 }
 
 const EXPECT_HEAD_RECORD: &str = "mirror-intake-preview-expect-head-v1";
-const EXPECT_HEAD_SCOPE: &str =
+const DECLARED_SCOPE: &str =
     "input=declared selection=unchecked object=unchecked backing=unverified admission=not-assessed";
 const EXPECT_HEAD_HELP: &str = concat!(
     "usage: mrml-gitd mirror-intake-preview --expect-head-v1 EXPECTED_REF EXPECTED_TIP PREVIEW_OPERANDS...\n",
@@ -225,7 +225,7 @@ fn expect_preview_head(args: &[String]) -> Option<(String, u8)> {
     };
     Some((
         format!(
-            "{EXPECT_HEAD_RECORD} result={result} reason={reason} {EXPECT_HEAD_SCOPE} \
+            "{EXPECT_HEAD_RECORD} result={result} reason={reason} {DECLARED_SCOPE} \
              format={} capacity_result={} scratch_bytes={} scratch_file_slots={}",
             preview.declared.format.name(),
             preview.capacity_result(),
@@ -245,7 +245,7 @@ fn render_head_expectation(args: impl Iterator<Item = OsString>) -> (String, u8)
         return (EXPECT_HEAD_HELP.to_owned(), 0);
     }
     args.as_deref().and_then(expect_preview_head).unwrap_or_else(|| (
-        format!("{EXPECT_HEAD_RECORD} result=usage {EXPECT_HEAD_SCOPE}"),
+        format!("{EXPECT_HEAD_RECORD} result=usage {DECLARED_SCOPE}"),
         64,
     ))
 }
@@ -261,6 +261,9 @@ pub fn render(args: impl IntoIterator<Item = OsString>) -> (String, u8) {
     }
     if args.next_if(|arg| arg == "--explain-scratch-v1").is_some() {
         return render_scratch_explanation(args);
+    }
+    if args.next_if(|arg| arg == "--check-plan-v1").is_some() {
+        return render_plan_check(args);
     }
     let args = args.take(15).map(|arg| arg.into_string().ok()).collect::<Option<Vec<_>>>();
     if let Some([option]) = args.as_deref()
@@ -279,8 +282,6 @@ pub fn render(args: impl IntoIterator<Item = OsString>) -> (String, u8) {
 }
 
 const SCRATCH_REPORT: &str = "mirror-intake-preview-scratch-v1";
-const SCRATCH_SCOPE: &str =
-    "input=declared selection=unchecked object=unchecked backing=unverified admission=not-assessed";
 const SCRATCH_HELP: &str = concat!(
     "usage: mrml-gitd mirror-intake-preview --explain-scratch-v1 PREVIEW_OPERANDS...\n",
     "Explain the calculated scratch bytes and file slots against caller-declared limits.\n",
@@ -295,7 +296,7 @@ fn render_scratch_explanation(args: impl Iterator<Item = OsString>) -> (String, 
         return (SCRATCH_HELP.to_owned(), 0);
     }
     let Some(preview) = args.as_deref().and_then(parse_preview) else {
-        return (format!("{SCRATCH_REPORT} result=usage {SCRATCH_SCOPE}"), 64);
+        return (format!("{SCRATCH_REPORT} result=usage {DECLARED_SCOPE}"), 64);
     };
     let (limit_bytes, limit_slots) = match preview.declared.scratch_capacity {
         Some((bytes, slots)) => (Bound::Upper(bytes), Bound::Upper(slots)),
@@ -307,7 +308,7 @@ fn render_scratch_explanation(args: impl Iterator<Item = OsString>) -> (String, 
     let margins = scratch_margins(" ", required_bytes, slots, preview.declared.scratch_capacity);
     (
         format!(
-            "{SCRATCH_REPORT} result=explained {SCRATCH_SCOPE} \
+            "{SCRATCH_REPORT} result=explained {DECLARED_SCOPE} \
              requirement_source=calculated-from-declarations limit_source=caller-declaration \
              decoded_bytes={decoded} type_bytes={slots} required_scratch_bytes={required_bytes} \
              declared_scratch_bytes={limit_bytes} required_scratch_slots={slots} \
@@ -315,6 +316,69 @@ fn render_scratch_explanation(args: impl Iterator<Item = OsString>) -> (String, 
         ),
         0,
     )
+}
+
+
+const PLAN_RECORD: &str = "mirror-intake-preview-plan-v1";
+const PLAN_HELP: &str = concat!(
+    "usage: mrml-gitd mirror-intake-preview --check-plan-v1 REPORTED_ACTIVE PERMISSION PREVIEW_OPERANDS...\n",
+    "REPORTED_ACTIVE is a nonzero generation, none, or unknown. PERMISSION is denied or unknown.\n",
+    "Exit 0 for consistent declarations, 1 for a known blocker, 2 for incomplete checks, 64 for usage.\n",
+    "The preview checks declarations only. Backing remains unverified and admission stays unassessed.",
+);
+
+fn check_preview_plan(args: &[String]) -> Option<(String, u8)> {
+    let ([reported, permission], preview_args) = args.split_first_chunk::<2>()?;
+    let preview = parse_preview(preview_args)?;
+    let (generation_check, stale) = match reported.as_str() {
+        "unknown" => ("unknown", false),
+        value if parse_active_generation(value)? == preview.transition.expected_active => {
+            ("declared-match", false)
+        }
+        _ => ("stale-plan", true),
+    };
+    let (permission, denied) = match permission.as_str() {
+        "denied" => ("declared-denied", true),
+        "unknown" => ("unverified", false),
+        _ => return None,
+    };
+    let capacity_result = match &preview.capacity.outcome {
+        Outcome::Fit(_) if preview.declared.scratch_capacity.is_none() => "indeterminate",
+        _ => preview.capacity_result(),
+    };
+    let (result, status) = if denied || stale || capacity_result == "over-limit" {
+        ("blocked", 1)
+    } else if generation_check == "unknown" || capacity_result == "indeterminate" {
+        ("incomplete", 2)
+    } else {
+        ("consistent", 0)
+    };
+    let margins = scratch_margins(
+        " ", preview.capacity.scratch_bytes, preview.declared.objects, preview.declared.scratch_capacity,
+    );
+    Some((
+        format!(
+            "{PLAN_RECORD} result={result} {DECLARED_SCOPE} permission={permission} \
+             generation_check={generation_check} capacity_result={capacity_result} \
+             required_scratch_bytes={} required_scratch_slots={}{margins}",
+            preview.capacity.scratch_bytes, preview.declared.objects,
+        ),
+        status,
+    ))
+}
+
+fn render_plan_check(args: impl Iterator<Item = OsString>) -> (String, u8) {
+    // Two check operands, at most 14 preview operands, and one excess operand.
+    let args = args.take(17).map(|arg| arg.into_string().ok()).collect::<Option<Vec<_>>>();
+    if let Some([option]) = args.as_deref()
+        && option == "--help"
+    {
+        return (PLAN_HELP.to_owned(), 0);
+    }
+    args.as_deref().and_then(check_preview_plan).unwrap_or_else(|| (
+        format!("{PLAN_RECORD} result=usage {DECLARED_SCOPE}"),
+        64,
+    ))
 }
 
 #[cfg(test)]
@@ -365,6 +429,63 @@ mod tests {
             ),
         );
         assert!(parse_preview(&make_args("none", "active", "", "none", &[])).is_none());
+    }
+
+    #[test]
+    fn checks_declared_plan_outcomes_independently() {
+        let run = |expected, reported, permission, decoder, limits: &[&str]| {
+            render(
+                [
+                    "--check-plan-v1", reported, permission, expected, "5", "candidate", "",
+                    "none", "sha256", "80", "40", "2", "30", decoder, "unused",
+                ]
+                .into_iter().chain(limits.iter().copied()).map(OsString::from),
+            )
+        };
+        assert_eq!(
+            run("2", "3", "denied", "200", &["41", "1"]),
+            (
+                format!(
+                    "{PLAN_RECORD} result=blocked {DECLARED_SCOPE} permission=declared-denied \
+                     generation_check=stale-plan capacity_result=over-limit \
+                     required_scratch_bytes=42 required_scratch_slots=2 \
+                     scratch_bytes_margin=short:1 scratch_slots_margin=short:1"
+                ),
+                1,
+            ),
+        );
+        assert_eq!(
+            run("none", "none", "unknown", "200", &["42", "2"]),
+            (
+                format!(
+                    "{PLAN_RECORD} result=consistent {DECLARED_SCOPE} permission=unverified \
+                     generation_check=declared-match capacity_result=within-logical-limits \
+                     required_scratch_bytes=42 required_scratch_slots=2 \
+                     scratch_bytes_margin=remaining:0 scratch_slots_margin=remaining:0"
+                ),
+                0,
+            ),
+        );
+        assert_eq!(
+            run("none", "unknown", "unknown", "200", &[]),
+            (
+                format!(
+                    "{PLAN_RECORD} result=incomplete {DECLARED_SCOPE} permission=unverified \
+                     generation_check=unknown capacity_result=indeterminate \
+                     required_scratch_bytes=42 required_scratch_slots=2 \
+                     scratch_bytes_margin=unknown scratch_slots_margin=unknown"
+                ),
+                2,
+            ),
+        );
+        assert_eq!(run("2", "2", "unknown", "unknown", &["42", "2"]).1, 2);
+        assert_eq!(run("none", "2", "unknown", "200", &["42", "2"]).1, 1);
+        assert_eq!(run("2", "02", "unknown", "200", &["42", "2"]).1, 64);
+        assert_eq!(run("2", "2", "unknown", "200", &["42", "2", "extra"]).1, 64);
+        assert_eq!(
+            run("2", "2", "allowed", "200", &["42", "2"]),
+            (format!("{PLAN_RECORD} result=usage {DECLARED_SCOPE}"), 64),
+        );
     }
 
     #[test]

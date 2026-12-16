@@ -458,14 +458,13 @@ compares the two selected trees directly and ignores the index and working
 files. Revision expressions, path selectors, implicit merge-base comparisons
 and rename detection are outside this profile.
 
-For the unscoped two-commit `--name-status` form, put `--diff-filter=LETTERS`
+For the unscoped two-commit `--name-status` and `--name-only` forms, put `--diff-filter=LETTERS`
 after `--no-renames` and before any `-z`. Supply one or more uppercase
 `A` (added), `D` (deleted), or `M` (modified) letters. For example,
 `--diff-filter=AM` keeps added and modified paths in normal output order.
 An empty selection exits successfully with empty stdout. This profile does
 not accept exclusion letters, the all-or-none modifier, rename or copy
-codes, or combinations with path selectors, staged listing, or name-only
-output.
+codes or combinations with path selectors or staged listing.
 
 Use `mrml-git diff --name-only --no-renames FULL_FROM_COMMIT_ID FULL_TO_COMMIT_ID`
 for just the changed paths. Put `-z` immediately before the IDs for
@@ -780,9 +779,9 @@ and recursive review forms are separate.
 ## Reporting fixed Git metadata paths
 
 Use `mrml-git rev-parse --git-path` with one of `HEAD`, `index`,
-`logs/HEAD`, `ORIG_HEAD`, `MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`, `config`, `objects`, `refs`, `packed-refs`, `shallow`, or `info/exclude`
+`logs/HEAD`, `ORIG_HEAD`, `MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `sequencer`, `config`, `objects`, `refs`, `packed-refs`, `shallow`, or `info/exclude`
 from an ordinary primary or registered linked checkout. `HEAD`, `index`,
-`logs/HEAD`, `ORIG_HEAD`, `MERGE_HEAD`, `MERGE_MSG`, and `MERGE_MODE` use
+`logs/HEAD`, `ORIG_HEAD`, `MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, and `sequencer` use
 the checkout's private Git directory.
 The other selectors, including
 `objects`, `packed-refs`, `shallow`, and `info/exclude`, use the common Git directory.

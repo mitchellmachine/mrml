@@ -415,8 +415,9 @@ impl Client {
     /// The budget covers discovery and establishment. Application I/O uses
     /// the selected HTTP transport's existing timeout and body behavior.
     /// No redirects, cleartext, alternate resolver, or scoped-route fallback.
-    /// Caller header names must be lowercase. This method owns the authority,
-    /// connection controls, and framing of its bodyless GET.
+    /// Caller header names must be lowercase. Field values cannot begin or end
+    /// with ASCII space or tab. This method owns the authority, connection
+    /// controls, and framing of its bodyless GET.
     pub fn get_happy_eyeballs(
         &self,
         url: &str,
@@ -563,7 +564,7 @@ fn validate_request_head(
     headers: &[(&str, &str)],
 ) -> Result<(), HttpError> {
     if headers.len() > MAX_CALLER_HEADER_FIELDS
-        || !valid_value(user_agent)
+        || !valid_direct_field_value(user_agent)
         || user_agent.len() > 1024
     {
         return Err(HttpError::InvalidUrl);
@@ -574,7 +575,7 @@ fn validate_request_head(
     for &(name, value) in headers {
         if !valid_header(name)
             || name.bytes().any(|byte| byte.is_ascii_uppercase())
-            || !valid_value(value)
+            || !valid_direct_field_value(value)
             || matches!(
                 name,
                 "host"
@@ -604,6 +605,10 @@ fn validate_request_head(
         return Err(HttpError::InvalidUrl);
     }
     Ok(())
+}
+
+fn valid_direct_field_value(value: &str) -> bool {
+    valid_value(value) && value == value.trim_matches([' ', '\t'])
 }
 
 type AddressLists = [Vector<IpAddr>; 2];
@@ -1875,9 +1880,12 @@ mod tests {
                 &self,
                 _: &Client,
                 origin: &Url,
-                _: &[(&str, &str)],
+                headers: &[(&str, &str)],
                 connection: Established,
             ) -> Result<Self::Response, HttpError> {
+                if !headers.is_empty() {
+                    assert_eq!(headers, &[("x-label", "two words"), ("x-empty", "")]);
+                }
                 assert!(connection.detached);
                 assert!(self.events.aaaa_joined.load(Ordering::Acquire));
                 self.events.dispatches.fetch_add(1, Ordering::Relaxed);
@@ -2067,6 +2075,80 @@ mod tests {
                     assert!(!report.deadline_exhausted);
                 }
             }
+        }
+
+        #[test]
+        fn public_opt_in_preflight_refuses_padded_fields_and_preserves_the_budget_error() {
+            use crate::dns::{DOQ_DEFAULT_PORT, DoqResolver};
+
+            let endpoint = SocketAddr::from(([192, 0, 2, 53], DOQ_DEFAULT_PORT));
+            let resolver = Shared::new(EncryptedResolver::Quic(
+                DoqResolver::new("resolver.example", endpoint).unwrap(),
+            ));
+            let url = "https://origin.example:8443/";
+            let client = Client::new();
+            let mut route = FixtureRoute;
+            for value in [
+                " text/plain",
+                "text/plain ",
+                "\ttext/plain",
+                "text/plain\t",
+                " ",
+            ] {
+                let result = client.get_happy_eyeballs(
+                    url,
+                    &[("accept", value)],
+                    resolver.clone(),
+                    &mut route,
+                    Duration::ZERO,
+                );
+                assert_eq!(
+                    result.err(),
+                    Some(HappyEyeballsError::Http(HttpError::InvalidUrl))
+                );
+            }
+            let result = Client::new().user_agent("fixture/1 ").get_happy_eyeballs(
+                url,
+                &[],
+                resolver.clone(),
+                &mut route,
+                Duration::ZERO,
+            );
+            assert_eq!(
+                result.err(),
+                Some(HappyEyeballsError::Http(HttpError::InvalidUrl))
+            );
+
+            let result = client.get_happy_eyeballs(
+                url,
+                &[("x-label", "two words"), ("x-empty", "")],
+                resolver,
+                &mut route,
+                Duration::ZERO,
+            );
+            assert_eq!(result.err(), Some(HappyEyeballsError::Deadline));
+        }
+
+        #[test]
+        fn client_dispatches_valid_fields_with_the_original_authority() {
+            let events = Shared::new(Events::default());
+            let ((endpoint, authority), source) = Client::new()
+                .get_happy_eyeballs_with_io(
+                    "https://origin.example:8443/",
+                    &[("x-label", "two words"), ("x-empty", "")],
+                    InMemoryIo {
+                        scenario: Scenario::Ready,
+                        events: events.clone(),
+                    },
+                    &mut FixtureRoute,
+                    Duration::from_secs(10),
+                    SocketRoute::Runtime,
+                )
+                .unwrap();
+            assert_eq!(endpoint, SocketAddr::from(([192, 0, 2, 42], 9443)));
+            assert_eq!(authority, Text::from("origin.example:8443"));
+            assert_eq!(source, DirectAddressSource::AddressRecord);
+            assert_eq!(events.dispatches.load(Ordering::Relaxed), 1);
         }
 
         #[test]

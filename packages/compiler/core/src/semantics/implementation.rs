@@ -240,6 +240,7 @@ pub enum SemanticErrorKind {
     UnsupportedParameterPattern,
     ScalarParameterReturnTypeMismatch,
     BooleanLiteralReturnTypeMismatch,
+    IntegerLiteralReturnTypeMismatch,
     UnknownUseTarget,
     PrimitiveTypeImportShadow,
     CyclicImport,
@@ -1071,15 +1072,16 @@ pub(crate) fn check_direct_scalar_returns<
             continue;
         }
 
-        let mut tokens = crate::Lexer::new(function.body_expression);
-        let Some(value) = tokens.next_token().ok().flatten() else { continue };
-        if !matches!(tokens.next_token(), Ok(None)) {
-            continue;
-        }
+        let Some(value) = direct_return_token(function.body_expression) else { continue };
         let Some(expected) = local_signature_scalar_type(module, return_type.text) else { continue };
         let (actual, mismatch) = match (value.kind, value.text) {
             (crate::TokenKind::Identifier, "true" | "false") => {
                 ("bool", SemanticErrorKind::BooleanLiteralReturnTypeMismatch)
+            }
+            (crate::TokenKind::Integer, _) => {
+                let Ok(literal) = crate::expression::decode_integer(value) else { continue };
+                let Some(suffix) = literal.suffix else { continue };
+                (suffix, SemanticErrorKind::IntegerLiteralReturnTypeMismatch)
             }
             _ => {
                 let Some(name) = value.value_identifier() else { continue };
@@ -1108,6 +1110,23 @@ pub(crate) fn check_direct_scalar_returns<
         }
     }
     Ok(())
+}
+
+// Skip only parentheses that enclose the entire single-token expression.
+fn direct_return_token(source: &str) -> Option<crate::Token<'_>> {
+    let mut tokens = crate::Lexer::new(source);
+    let mut value = tokens.next_token().ok()??;
+    let mut groups = 0;
+    while value.kind == crate::TokenKind::OpenParen {
+        groups += 1;
+        value = tokens.next_token().ok()??;
+    }
+    for _ in 0..groups {
+        if tokens.next_token().ok()??.kind != crate::TokenKind::CloseParen {
+            return None;
+        }
+    }
+    tokens.next_token().ok()?.is_none().then_some(value)
 }
 
 fn local_signature_scalar_type<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(

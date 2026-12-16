@@ -905,6 +905,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn state() -> (FileState<3>, Backend) {
+        sparse_state(object(7))
+    }
+
+    fn sparse_state(file: StorageObjectId) -> (FileState<3>, Backend) {
         let mut backend = Backend {
             bytes: std::vec![0; 40 * BLOCK_SIZE],
             calls: 0,
@@ -916,7 +920,7 @@ pub(crate) mod tests {
         backend.bytes[20 * BLOCK_SIZE..21 * BLOCK_SIZE].fill(b'B');
         let records = [
             ExtentRecord::data(
-                object(7),
+                file,
                 3,
                 0,
                 1,
@@ -924,9 +928,9 @@ pub(crate) mod tests {
                 digest(&backend.bytes[10 * BLOCK_SIZE..11 * BLOCK_SIZE]),
             )
             .unwrap(),
-            ExtentRecord::hole(object(7), 3, 1, 1).unwrap(),
+            ExtentRecord::hole(file, 3, 1, 1).unwrap(),
             ExtentRecord::data(
-                object(7),
+                file,
                 3,
                 2,
                 1,
@@ -937,8 +941,8 @@ pub(crate) mod tests {
         ];
         let header = VolumeHeader::new(volume(), BLOCK_SIZE as u32, 100, 1, 2).unwrap();
         let length = 2 * BLOCK_SIZE as u64 + 100;
-        let map = ExtentMap::build(header, object(7), 3, length, &records).unwrap();
-        (FileState::new(object(7), 3, length, map).unwrap(), backend)
+        let map = ExtentMap::build(header, file, 3, length, &records).unwrap();
+        (FileState::new(file, 3, length, map).unwrap(), backend)
     }
 
     #[test]
@@ -1047,6 +1051,57 @@ pub(crate) mod tests {
         assert_eq!(&output[..6], &[b'A'; 6]);
         assert!(output[6..4102].iter().all(|byte| *byte == 0));
         assert_eq!(&output[4102..], &[b'B'; 98]);
+        assert_eq!(backend.calls, 2);
+    }
+
+    #[test]
+    fn renamed_stable_selection_reads_sparse_tail_and_preserves_refused_output() {
+        use crate::{GigaFsNestedModel, StorageName};
+
+        let mut model = GigaFsNestedModel::<1, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let old = StorageName::new("draft").unwrap();
+        let renamed = StorageName::new("revised").unwrap();
+        let kind = StorageObjectKind::File;
+        let selected = model.create(root, old, kind).unwrap();
+        let (state, mut backend) = sparse_state(selected);
+
+        model.rename(root, old, selected, renamed).unwrap();
+        let replacement = model.create(root, old, kind).unwrap();
+        let binding = model.locate_binding_in_view(root, selected).unwrap();
+        assert_eq!(binding, Some((root, renamed, kind)));
+        assert_ne!(replacement, selected);
+
+        let mut authority = StorageAuthorityTable::<2>::new();
+        let handle = authority
+            .insert(selected, kind, StorageRights::READ, principal())
+            .unwrap();
+        let other = authority
+            .insert(replacement, kind, StorageRights::READ, principal())
+            .unwrap();
+        let offset = BLOCK_SIZE as u64 - 2;
+        let length = usize::try_from(state.length() - offset).unwrap();
+        let mut output = [0xff; BLOCK_SIZE + 103];
+        assert_eq!(
+            state.read(&authority, handle, principal(), offset, &mut output[..length], &mut backend),
+            Ok(length)
+        );
+        assert_eq!(&output[..2], b"AA");
+        assert_eq!(&output[2..2 + BLOCK_SIZE], &[0; BLOCK_SIZE]);
+        assert_eq!(&output[2 + BLOCK_SIZE..length], &[b'B'; 100]);
+        assert_eq!(output[length], 0xff);
+
+        let before = output;
+        assert_eq!(
+            state.read(&authority, handle, principal(), offset, &mut output, &mut backend),
+            Err(FileReadError::OutOfRange)
+        );
+        assert_eq!(output, before);
+        assert_eq!(
+            state.read(&authority, other, principal(), offset, &mut output[..length], &mut backend),
+            Err(FileReadError::WrongFile)
+        );
+        assert_eq!(output, before);
         assert_eq!(backend.calls, 2);
     }
 

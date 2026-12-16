@@ -3766,6 +3766,59 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_checks_suffixed_integer_returns() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<4, 2>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        let valid = "fn limit() -> Word { 0xff_u8 } type Word = u8; \
+            fn unsuffixed() -> u8 { 7 } fn cast() -> u8 { 1u16 as u8 }";
+        assert_eq!(inspect(valid).unwrap(), 4);
+        let mismatch = "// caf\u{e9}\r\n/* \u{03bb} */ pub fn limit() -> Word { 0x2a_u16 }\r\n\
+            pub type Word = u8;\r\n";
+        assert_eq!(
+            inspect(mismatch).unwrap_err().as_str(),
+            "example.rs:2:34: returned integer literal type does not match the declared return type at bytes 44..52",
+        );
+    }
+
+    #[test]
+    fn source_inspection_checks_parenthesized_scalar_returns() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<4, 2>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        let valid = "fn flag() -> bool { (( /* comment */ true )) } \
+            fn tuple() -> (bool,) { (true,) } \
+            fn cast() -> u8 { (1u16) as u8 } \
+            fn statement() { (false); }";
+        assert_eq!(inspect(valid).unwrap(), 4);
+        let mismatch = "// caf\u{e9}\r\n\
+            /* \u{03bb} */ pub fn flag(r#value: bool) -> u8 { (( /* inner */ r#value )) }\r\n";
+        assert_eq!(
+            inspect(mismatch).unwrap_err().as_str(),
+            "example.rs:2:59: returned parameter type does not match the declared return type at bytes 69..76",
+        );
+        let literal = "pub fn flag() -> u8 { ((false)) }";
+        assert_eq!(
+            inspect(literal).unwrap_err().as_str(),
+            "example.rs:1:25: returned Boolean literal does not match the declared return type at bytes 24..29",
+        );
+    }
+
+    #[test]
     fn source_inspection_batch_preserves_path_order_and_bounds() {
         let args = |rest: &[&str]| {
             ["--target-os", "windows", "--features"]

@@ -1568,6 +1568,52 @@ mod tests {
     }
 
     #[test]
+    fn typed_page_restart_distinguishes_native_name_reuse_from_renamed_identity() {
+        let mut model = GigaFsNestedModel::<1, 3>::new(volume()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        let decomposed = name("é");
+        let composed = name("é");
+        let renamed = name("é-revised");
+        let selected = model.create(root, decomposed, file).unwrap();
+        let peer = model.create(root, composed, file).unwrap();
+
+        let sentinel = [(name("sentinel"), root, StorageObjectKind::Directory)];
+        let mut page = sentinel;
+        let (written, cursor) = model.enumerate_page_typed(root, None, &mut page).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(page, [(decomposed, selected, file)]);
+        let cursor = cursor.unwrap();
+
+        model.rename(root, decomposed, selected, renamed).unwrap();
+        let replacement = model.create(root, decomposed, file).unwrap();
+        assert_ne!(replacement, selected);
+        page = sentinel;
+        assert_eq!(
+            model.enumerate_page_typed(root, Some(cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(page, sentinel);
+
+        let mut cursor = None;
+        for (index, expected) in [
+            (decomposed, replacement, file),
+            (composed, peer, file),
+            (renamed, selected, file),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (written, next) = model.enumerate_page_typed(root, cursor, &mut page).unwrap();
+            assert_eq!(written, 1);
+            assert_eq!(page, [expected]);
+            assert_eq!(model.lookup(root, expected.0), Ok(expected.1));
+            assert_eq!(next.is_some(), index < 2);
+            cursor = next;
+        }
+    }
+
+    #[test]
     fn subtree_star_visits_in_name_order_and_stops_at_prefix() {
         let mut model = GigaFsNestedModel::<1, 3>::new(volume()).unwrap();
         let root = model.root();

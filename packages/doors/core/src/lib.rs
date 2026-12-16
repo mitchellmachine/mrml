@@ -14,6 +14,19 @@ pub mod x64;
 pub use console_bytes::MAX_CONSOLE_BYTES;
 pub use mrml_doors_common::{console_bytes, launch_layout};
 pub const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
+
+// Startup parsers keep the input below the DWORD count limit.
+fn copy_terminated_utf16(value: &[u16], destination: &mut [u16]) -> Result<u32, u32> {
+    let required = value.len() + 1;
+    let Some(prefix) = destination.get_mut(..required) else {
+        return Err(required as u32);
+    };
+    let (text, terminator) = prefix.split_at_mut(value.len());
+    text.copy_from_slice(value);
+    terminator[0] = 0;
+    Ok(value.len() as u32)
+}
+
 /// Value-only events staged for the Doors application result collector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuestResultEvent<'a> {

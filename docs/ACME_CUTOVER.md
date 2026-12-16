@@ -110,6 +110,33 @@ account-only review tool built on the migration predecessor uses authenticated
 account state and an owner grant. The Compose account helper restarts the worker
 and Certd, and the immediate-renewal preview examines a certificate schedule.
 
+## Review a saved plan alongside a renewal deadline
+
+From an MRML workspace, read the supplied account request and certificate
+status snapshot independently. This example uses synthetic files.
+
+~~~text
+mrml cert account-rollover-plan --request ./synthetic-account-only.request --output structured
+mrml cert status --snapshot ./synthetic-active-and-staged.snapshot --output structured
+~~~
+
+The plan declares `scope=account-only` and
+`certificate_renewal=out-of-scope`. Its request and policy generations
+describe the account request. Read the certificate deadline from the
+snapshot's `renew_at` field and retain the snapshot identity, source and
+capture time with the result. If `renewal_source=none`, the zero deadline
+is a placeholder for an absent schedule.
+
+In the example, `renew_at=80` is the saved renewal deadline in Unix
+seconds, `ari_requery_at=60` is the ARI requery time, and `expires=100`
+is the expiry recorded in the current renewal schedule. The
+`renewal_in_progress=true` field records the presence of a lease.
+`status=PASS` confirms that the CLI rendered the supplied snapshot.
+
+Verify owner authorization separately against the intended account and
+operation. Use an authenticated receipt bound to that operation to establish
+its observed result.
+
 ## Existing ES256 accounts
 
 Stop before sending a production `keyChange` or an `onlyReturnExisting`

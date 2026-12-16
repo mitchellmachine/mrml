@@ -386,6 +386,13 @@ withdraws it before acknowledging drain. The caller handles three events:
    `new!` response under its own retirement. The old result is unavailable
    throughout the successor request.
 
+The [deferred delivery example](../../packages/libraries/tor/examples/deferred_delivery.rs)
+also accepts withdrawal between the owner's drain signal and the caller's
+next poll. The slot stays reserved until that poll confirms drain, then
+the caller receives `Ready(None)`. Once polling returns `Ready(Some(value))`,
+the caller owns that value, and withdrawing through the handle leaves it
+with the caller. The in-memory owner fixture exercises both orderings.
+
 #### Decide when to retry
 
 The [portable caller example](../../packages/libraries/tor/examples/deferred_delivery.rs)

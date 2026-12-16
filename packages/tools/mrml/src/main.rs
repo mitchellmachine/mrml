@@ -447,6 +447,12 @@ fn cert_restore_command(args: &[String]) -> Result<(), String> {
 
 #[cfg(not(mrml_stage_zero))]
 fn cert_status_command(args: &[String]) -> Result<(), String> {
+    if let Some((operation, options)) = args.split_first() {
+        if operation == "check-active" {
+            return cert_status_check_active(options);
+        }
+    }
+
     let mut snapshot = None;
     let mut endpoint = None;
     let mut session_capability = None;
@@ -518,17 +524,67 @@ fn cert_status_command(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(not(mrml_stage_zero))]
-fn read_certificate_status_snapshot(path: &str) -> Result<ManagedIdentityStatus, String> {
-    let metadata = fs::metadata(path)
-        .map_err(|error| format!("CertificateStatusSnapshotUnreadable {{ detail: {error} }}"))?;
-    if !metadata.is_file()
-        || metadata.len() == 0
-        || metadata.len() > MAX_MANAGED_STATUS_BYTES as u64
-    {
-        return Err("CertificateStatusSnapshotSizeInvalid".into());
+fn cert_status_check_active(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = concat!(
+        "CertificateActiveGenerationUsage { expected: --snapshot FILE",
+        " --expected-generation N [--output human|json] }",
+    );
+    let [snapshot_flag, path, generation_flag, expected, options @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    if snapshot_flag != "--snapshot" || generation_flag != "--expected-generation" {
+        return Err(USAGE.into());
     }
-    let bytes = fs::read(path)
-        .map_err(|error| format!("CertificateStatusSnapshotUnreadable {{ detail: {error} }}"))?;
+    let json = match options {
+        [] => false,
+        [flag, mode] if flag == "--output" && mode == "human" => false,
+        [flag, mode] if flag == "--output" && mode == "json" => true,
+        _ => return Err(USAGE.into()),
+    };
+    let expected = parse_nonzero_generation(expected)?;
+    let status = read_certificate_status_snapshot(path)?;
+    let active = status
+        .active
+        .ok_or("CertificateActiveGenerationMissing")?
+        .generation;
+    let staged = status.replacement.map(|schedule| schedule.identity_generation);
+    if active != expected {
+        let reason = if staged == Some(expected) {
+            "CertificateExpectedGenerationStaged"
+        } else {
+            "CertificateActiveGenerationMismatch"
+        };
+        return Err(format!("{reason} {{ expected: {expected}, active: {active} }}"));
+    }
+    if json {
+        let staged = staged.map_or_else(|| "null".into(), |generation| format!("\"{generation}\""));
+        println!(
+            concat!(
+                "{{\"version\":1,\"source\":\"snapshot\",\"result\":\"match\",",
+                "\"active_generation\":\"{}\",\"staged_generation\":{}}}"
+            ),
+            active, staged,
+        );
+    } else {
+        let staged = staged.map_or_else(|| "none".into(), |generation| generation.to_string());
+        println!("Snapshot active generation {active} matches. Staged replacement generation is {staged}.");
+    }
+    Ok(())
+}
+
+#[cfg(not(mrml_stage_zero))]
+fn read_certificate_status_snapshot(path: &str) -> Result<ManagedIdentityStatus, String> {
+    use repository_text::ReadError;
+
+    let bytes = repository_text::read_regular_bytes(
+        Path::new(path), 1, MAX_MANAGED_STATUS_BYTES as u64,
+    )
+    .map_err(|error| match error {
+        ReadError::Read(error) | ReadError::Metadata(error) => {
+            format!("CertificateStatusSnapshotUnreadable {{ detail: {error} }}")
+        }
+        ReadError::NotRegular | ReadError::Size(_) => "CertificateStatusSnapshotSizeInvalid".into(),
+    })?;
     decode_managed_identity_status(&bytes)
         .map_err(|error| format!("CertificateStatusSnapshotInvalid {{ detail: {error:?} }}"))
 }

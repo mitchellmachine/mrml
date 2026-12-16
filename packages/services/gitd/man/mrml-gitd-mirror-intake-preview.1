@@ -104,6 +104,26 @@ in addition to the declared decoded bytes. Calculated file slots equal the
 object count. The report distinguishes these requirements from the caller's
 limits and shows each margin independently. Omitted limits stay unknown.
 Backing remains unverified, and admission remains unassessed.
+.SS Checking a declared plan
+Prepend
+.B \-\-check-plan-v1 REPORTED_ACTIVE PERMISSION
+to the usual preview operands. Use a canonical nonzero generation,
+.B none
+for a reported empty selection, or
+.B unknown
+when a report is unavailable. Permission accepts
+.B denied
+or
+.BR unknown .
+The
+.B mirror-intake-preview-plan-v1
+record reports each check independently and includes both scratch margins.
+The record exits 0 for consistent generation and capacity declarations,
+1 for a reported denial, stale plan or known capacity deficit, 2 for
+incomplete generation or capacity checks, and 64 for invalid operands.
+Backing remains unverified and admission remains unassessed. Use
+.BR "\-\-check-plan-v1 \-\-help"
+for the synopsis.
 .SH EXIT STATUS
 .TP
 .B 0

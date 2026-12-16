@@ -171,6 +171,11 @@ terminal instance regained focus, completes the draft, and verifies that the
 public transcript announces each focus move once and reports only
 `Private output` for the result.
 
+Two opt-in checks use the same Windows or Linux desktop test binary and its in-memory console.
+
+- `--ignored --exact keyboard_workflow::workspace_return --nocapture` starts a draft in workspace one. `workspace 2` focuses the selected tab and removes the terminal from the visible tree. `open` returns to the existing terminal with its draft intact. After submission the public result reads `Private output`.
+- `--ignored --exact keyboard_workflow::workspace_repaint --nocapture` compares the entire empty workspace before and after hiding an edited terminal. Returning to the terminal restores its edited frame byte for byte. Reading it again emits no focus event. The comparison uses caller-owned pixel buffers.
+
 ## Verification and limits
 
 ```text

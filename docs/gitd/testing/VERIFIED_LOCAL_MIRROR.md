@@ -566,6 +566,32 @@ Omitting the limits leaves both margins unknown. The scratch explanation
 reports logical demand and both margins. Backing stays unverified, and
 admission stays unassessed.
 
+#### Check whether the declared plan still matches
+
+`--check-plan-v1` compares the expected active generation with a separate
+caller-reported generation and reports permission and logical capacity on
+the same line. The hosted command is available on Debian. The standalone
+developer preview exercises the same renderer.
+
+```sh
+mrml-gitd mirror-intake-preview --check-plan-v1 3 denied \
+  2 5 candidate '' none sha256 80 40 2 30 200 unused 41 1
+```
+
+The example exits 1. It reports `permission=declared-denied`,
+`generation_check=stale-plan` and `capacity_result=over-limit` together.
+The byte and slot margins are each `short:1`. Use `none` for a reported
+empty selection and `unknown` when a report is unavailable. Use
+`unknown` for permission whenever you have no denial to report. The
+command accepts no permission grant.
+
+Exit 0 means the generation declarations agree and logical capacity fits.
+Exit 1 reports a supplied denial, stale generation or known deficit.
+Exit 2 means some generation or capacity checks are incomplete. Omit the
+scratch limits to keep both margins unknown. Exit 64 rejects invalid
+operands. Each result reports `selection=unchecked`, `object=unchecked`,
+`backing=unverified` and `admission=not-assessed`.
+
 ### Keep the plan and the observation separate
 
 Record the preview before any configured mirror check. For an independently
@@ -588,6 +614,16 @@ authenticated observation, retaining its repository, object format,
 generation and statement digest. Associate observations with a plan only
 after checking the same repository and object format. Storage custody and
 release decisions still require independently verified owner evidence.
+
+Before future owner-backed staging, authenticate that the observed active
+generation belongs to the same repository and export directory capability.
+Require an owner-issued hold for the expected active generation, proposed
+generation and exact statement digest. The hold must cover bytes and inodes,
+allocation units, expiry, and capacity for retained and recovery generations.
+Acquire the hold before opening or creating `publisher.lock` and recheck the
+active selection and hold under that lock before creating the candidate.
+A denial, stale binding or insufficient hold requires a fresh owner decision.
+A consistent preview leaves every one of these conditions outstanding.
 
 ### Measure an owned fixture before sizing backing
 

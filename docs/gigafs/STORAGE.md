@@ -186,6 +186,38 @@ builds a synthetic image and reads its final block. The view borrows memory
 without allocating or issuing I/O. Gigakernel and EFI require separate target
 and owner integration evidence.
 
+## Storage build and adapter boundaries
+
+The [Storage manifest](../../packages/services/storage/mrml.toml) selects
+Crypto's `core` profile, Kernel, namespace ordering, block-provider v1, and
+filesystem v3. Kernel adds package-format and the GUI surface interface.
+USB and model CPU are test-only Storage dependencies. The FAT32
+`hosted_volume_fixture` dependency is also test-only and limited to Windows
+and Linux. The [namespace ordering library](../../packages/libraries/gigafs-namespace-order/mrml.toml)
+has its own dependency-free target graph.
+
+| Target | Existing entry and evidence |
+| --- | --- |
+| Windows x86-64 | MRML Windows release builds of Storage and the hosted [inspector component](../../packages/services/storage/examples/mrml.toml). The ordinary synthetic inspector and the `childfixture`, `extentfixture`, and `zstdfixture` profiles have hosted developer receipts. |
+| Linux x86-64 | The corresponding MRML Linux release builds and synthetic workflows have hosted receipts on non-root Debian. |
+| Gigakernel | Storage is declared for MRML and consumed by [service-image](../../packages/system/service-image/mrml.toml). Prior no-default Storage and extent consumer checks on `x86_64-unknown-none` produced a library and an ELF relocatable object. That probe leaves installed-image linkage and execution untested. |
+| EFI x86-64 | The Storage manifest projects UEFI. Prior `x86_64-unknown-uefi` Storage and extent consumer checks produced a library and a COFF object. A separate synthetic image/inventory fixture reached PE32+ link and import inspection. The [bootloader manifest](../../packages/system/bootloader/mrml.toml) declares no Storage service dependency. EFI execution and device integration remain untested. |
+
+The [Storage crate](../../packages/services/storage/src/lib.rs) is
+`no_std`. Its UEFI configuration excludes the supervised mount and
+filesystem provider launch modules. The hosted [inspector](../../packages/services/storage/examples/gigafs_inspect.rs)
+owns its `std::io` adapter, and the examples manifest selects Zstandard only
+for `zstdfixture`. These boundaries allow the other profiles to share
+Storage without taking the hosted I/O adapter or codec.
+
+The remaining adapter step for Gigakernel or EFI is an owner-supplied
+[`GigaFsReadAt`](../../packages/services/storage/src/gigafs_image_reader.rs)
+source with a stable exact extent and caller-owned scratch. The owner
+must define the source lifetime and distinguish short transfers from
+provider errors. For EFI, first qualify a read-only consumer of already
+admitted bytes during boot services. Any reader after
+`ExitBootServices` needs an independently retained source and lifetime.
+
 ## Hosted file inspector
 
 Build the registered opt-in [`gigafs-inspect` tool](../../packages/services/storage/examples/mrml.toml)
@@ -239,6 +271,51 @@ uses the same synthetic five-block image through memory and regular-file
 adapters. Build it with the hosted Storage archive in the same way as
 `gigafs_inspect`, then pass the synthetic image path. The example deliberately
 limits one source transfer and injects one source error in both adapters.
+
+### Size scratch and handle read refusals
+
+Start with an immutable owned byte array or slice. Implement
+[`GigaFsReadAt`](../../packages/services/storage/src/gigafs_image_reader.rs)
+over that slice with a checked offset and copy only the available bytes.
+Report the actual count copied. Pass the array's exact byte length to
+`GigaFsImageReader::new`. The reader checks that the decoded geometry
+accounts for that entire extent. Use its validated `header().block_size()`
+to check the caller's memory budget before choosing an operation.
+
+| Operation | Caller buffer requirement |
+| --- | --- |
+| `read_range_exact` | Output length is the request size, at most one logical block. Scratch must cover the output length. An empty range at or before the extent needs neither buffer. |
+| `read_block_exact` | Output is exactly one logical block. Scratch holds at least one logical block. |
+| `inspect_root_directory` | Scratch holds the larger of `SUPERBLOCK_BYTES` and `DIRECTORY_METADATA_BYTES`. The same prefix serves both reads. |
+| `inspect_root_entries::<N>` | Scratch holds one full logical block. Choose `N` separately as the maximum number of entries the caller is prepared to retain. The reader also enforces its one-block format limit. |
+
+For example, an eight-byte range needs eight bytes of scratch even if it
+crosses a block boundary. On a 4096-byte geometry, use 4096 bytes of scratch
+and 4096 bytes of output for a full-block read. The scratch and output
+slices are separate. Reuse the scratch on later calls and consume output
+only after success.
+
+- `Image(WrongBufferLength)` is a local sizing refusal. Check the output
+  shape and supply sufficient scratch before retrying. Root entry inspection
+  wraps this result in `GigaFsRootEntriesError::Read`.
+- `Image(InvalidExtent)` or `Image(BlockOutOfRange)` requires checking
+  the request or the supplied extent. Increasing scratch alone cannot
+  resolve it.
+- `ShortRead { expected, actual }` is an incomplete transfer into scratch
+  after the request passed preflight. Preserve both counts in diagnostics.
+  `Source(error)` retains the adapter's error. `InvalidReadCount` means
+  the adapter reported more bytes than the supplied slice could hold.
+- `EntryLimit` concerns row capacity or the one-block format limit.
+  Increasing scratch cannot increase either limit.
+
+Block and range reads leave output intact on each refusal or failed
+transfer. A transfer can modify scratch before returning an error, so
+treat the scratch prefix as temporary data. The reader returns no partial
+directory result. To migrate a range caller that currently reads directly
+into its destination, treat that slice as output, supply separate scratch,
+and map local sizing errors separately from short source transfers. The
+[inspector's synthetic tests](../../packages/services/storage/examples/gigafs_inspect.rs)
+exercise that distinction and the root prefix scratch checks.
 
 ### Inspect a root directory prefix
 

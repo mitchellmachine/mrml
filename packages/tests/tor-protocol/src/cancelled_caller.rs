@@ -264,8 +264,16 @@ mod deferred_delivery;
 
 #[cfg(test)]
 #[test]
-fn completed_reply_can_be_withdrawn_while_owner_drains() {
+fn completed_reply_can_be_withdrawn_until_the_caller_takes_it() {
+    for drain_already_signaled in [false, true] {
+        check_completed_reply_withdrawal(drain_already_signaled);
+    }
+}
+
+#[cfg(test)]
+fn check_completed_reply_withdrawal(drain_already_signaled: bool) {
     use deferred_delivery::DeferredDelivery;
+    use mrml_tor::ConsumerSlotStatus::{Available, Reserved};
 
     struct DropMarker<'a>(&'a Cell<bool>);
 
@@ -313,24 +321,38 @@ fn completed_reply_can_be_withdrawn_while_owner_drains() {
         );
         assert_eq!(response, expected);
 
+        dropped.set(false);
+        let mut delivery = DeferredDelivery::new(stream, (response, DropMarker(&dropped)));
+        assert!(matches!(delivery.poll_complete(), Ok(Poll::Pending)));
         if id == 11 {
-            let reply = (response, DropMarker(&dropped));
-            let mut delivery = DeferredDelivery::new(stream, reply);
-            assert!(matches!(delivery.poll_complete(), Ok(Poll::Pending)));
+            if drain_already_signaled {
+                signals.drained.set(Some(id));
+            }
+            assert_eq!(slot.status(), Reserved);
             assert!(!dropped.get());
+
             delivery.withdraw();
             assert!(dropped.get());
-            assert!(matches!(delivery.poll_complete(), Ok(Poll::Pending)));
+            assert_eq!(slot.status(), Reserved);
             assert_eq!(signals.fenced.get(), Some(id));
-            signals.drained.set(Some(id));
+            if !drain_already_signaled {
+                assert!(matches!(delivery.poll_complete(), Ok(Poll::Pending)));
+                signals.drained.set(Some(id));
+            }
             assert!(matches!(delivery.poll_complete(), Ok(Poll::Ready(None))));
         } else {
-            let mut delivery = DeferredDelivery::new(stream, response);
-            assert_eq!(delivery.poll_complete(), Ok(Poll::Pending));
             signals.drained.set(Some(id));
-            assert_eq!(delivery.poll_complete(), Ok(Poll::Ready(Some(expected))));
-            assert_eq!(delivery.poll_complete(), Err(Error::Cancelled));
+            let Poll::Ready(Some(result)) = delivery.poll_complete().unwrap() else {
+                panic!("the completed reply should belong to the caller");
+            };
+            assert_eq!(result.0, expected);
+            delivery.withdraw();
+            assert!(!dropped.get());
+            assert!(matches!(delivery.poll_complete(), Err(Error::Cancelled)));
+            drop(result);
+            assert!(dropped.get());
         }
+        assert_eq!(slot.status(), Available);
     }
     assert_eq!((owner.issued, owner.retired), (2, 2));
 }

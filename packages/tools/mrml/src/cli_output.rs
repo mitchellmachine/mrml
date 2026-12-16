@@ -32,6 +32,9 @@ pub(super) fn print_help() {
     println!(
         "       mrml cert status (--snapshot FILE | --endpoint 127.0.0.1:PORT --session-capability FILE --identity HEX) [--output human|structured]"
     );
+    println!(
+        "       mrml cert status check-active --snapshot FILE --expected-generation N [--output human|json]"
+    );
     println!("       mrml cert backup check-digest --input FILE --expected-digest HEX");
     println!("       mrml cert backup inspect --input FILE");
     println!(
