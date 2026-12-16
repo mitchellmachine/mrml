@@ -1029,6 +1029,34 @@ mod tests {
     }
 
     #[test]
+    fn typed_resolution_distinguishes_equal_names_of_different_kinds() {
+        let mut model = GigaFsNestedModel::<4, 2>::new(VolumeId::new([119; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let left = model.create(root, name("left"), directory).unwrap();
+        let right = model.create(root, name("right"), directory).unwrap();
+        let flat = model.create(left, name("shared"), file).unwrap();
+        let branch = model.create(right, name("shared"), directory).unwrap();
+        let leaf = model.create(branch, name("leaf"), file).unwrap();
+
+        let left_path = [name("left"), name("shared")];
+        let right_path = [name("right"), name("shared")];
+        assert_eq!(model.resolve_typed(root, &left_path), Ok((flat, file)));
+        assert_eq!(model.resolve_typed(root, &right_path), Ok((branch, directory)));
+
+        let through_file = [left_path[0], left_path[1], name("leaf")];
+        assert_eq!(
+            model.resolve_typed(root, &through_file),
+            Err(mrml_storage::DirectoryError::WrongDirectory.into()),
+        );
+        assert_eq!(through_file, [name("left"), name("shared"), name("leaf")]);
+        assert_eq!(model.resolve_typed(root, &left_path), Ok((flat, file)));
+        let through_directory = [right_path[0], right_path[1], name("leaf")];
+        assert_eq!(model.resolve_typed(root, &through_directory), Ok((leaf, file)));
+    }
+
+    #[test]
     fn same_display_label_preserves_distinct_native_page_bindings() {
         let mut model = GigaFsNestedModel::<1, 2>::new(VolumeId::new([117; 16]).unwrap()).unwrap();
         let root = model.root();
