@@ -421,6 +421,66 @@ fn certificate_status_human_separates_staged_replacement_generation() {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn certificate_status_snapshot_reload_clears_the_saved_plan() {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "mrml-cert-status-reload-{}-{suffix}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("identity-status.snapshot");
+    let snapshot_path = path.to_str().unwrap();
+    let mut saved = certificate_status_with_staged_replacement();
+    saved.renewal_lease = None;
+    saved.replacement = None;
+    let mut bytes = [0u8; MAX_MANAGED_STATUS_BYTES];
+    let length = mrml_certificate::encode_managed_identity_status(saved, &mut bytes).unwrap();
+    fs::write(&path, &bytes[..length]).unwrap();
+    let planned = read_certificate_status_snapshot(snapshot_path).unwrap();
+
+    saved.renewal = None;
+    let length = mrml_certificate::encode_managed_identity_status(saved, &mut bytes).unwrap();
+    fs::write(&path, &bytes[..length]).unwrap();
+    let unplanned = read_certificate_status_snapshot(snapshot_path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&directory).unwrap();
+
+    assert_eq!(planned.identity.0, unplanned.identity.0);
+    assert!(planned.active == unplanned.active, "the active descriptor changed");
+    assert_eq!(unplanned.active.unwrap().not_after, 100);
+    assert_eq!(planned.renewal.unwrap().renew_at_unix, 80);
+    assert!(unplanned.renewal.is_none());
+    let planned_human = render_certificate_status(planned, OutputMode::Human);
+    let unplanned_human = render_certificate_status(unplanned, OutputMode::Human);
+    assert!(planned_human.lines().any(|line| line == "  expires: 100"));
+    assert!(planned_human.lines().any(|line| line == "  renewal health: warning"));
+    assert!(unplanned_human.lines().any(|line| line == "  expires: 100"));
+    assert!(unplanned_human.lines().any(|line| line == "  renewal health: unconfigured"));
+    assert_eq!(
+        render_certificate_status(planned, OutputMode::Structured),
+        concat!(
+            "cert-status|status=PASS|identity=2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+            "|policy_generation=7|generation=3|identifiers=git.example|health=warning",
+            "|renewal_source=ari|renew_at=80|ari_requery_at=60|expires=100|failures=0",
+            "|renewal_in_progress=false\n",
+        )
+    );
+    assert_eq!(
+        render_certificate_status(unplanned, OutputMode::Structured),
+        concat!(
+            "cert-status|status=PASS|identity=2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+            "|policy_generation=7|generation=3|identifiers=git.example|health=unconfigured",
+            "|renewal_source=none|renew_at=0|ari_requery_at=0|expires=0|failures=0",
+            "|renewal_in_progress=false\n",
+        )
+    );
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn certificate_status_keeps_renewal_deadline_absent_for_an_active_certificate() {
     let mut saved = certificate_status_with_staged_replacement();
     saved.renewal = None;
