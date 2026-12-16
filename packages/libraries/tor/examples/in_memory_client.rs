@@ -427,6 +427,61 @@ mod tests {
     }
 
     #[test]
+    fn zero_length_fixed_reply_leaves_the_ready_echo_for_a_nonempty_read() {
+        use core::num::NonZeroUsize;
+        use mrml_tor::{FixedReply, FixedReplyProgress};
+
+        let destination = Destination::new("echo.example", NonZeroU16::MIN).unwrap();
+        let request = Connect {
+            destination,
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 10,
+        };
+        let slot = ConsumerSlot::new(destination, request.isolation);
+        let echo_ready = Cell::new(false);
+        let drained = Cell::new(false);
+        let mut stream = slot
+            .connect(request, |admitted| {
+                Ok(FixtureOwner {
+                    admitted,
+                    step: Step::Begin,
+                    input: PAYLOAD,
+                    echoed: 0,
+                    echo_ready: &echo_ready,
+                    drained: &drained,
+                    close_offer: None,
+                })
+            })
+            .unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(stream.poll_write(PAYLOAD), Ok(Poll::Ready(PAYLOAD.len())));
+
+        let mut scratch = [0xa5; 4];
+        for _ in 0..2 {
+            assert_eq!(stream.poll_read(&mut scratch), Ok(Poll::Pending));
+            assert_eq!(scratch, [0xa5; 4]);
+        }
+
+        {
+            let mut empty = FixedReply::new(&mut stream, &mut []);
+            let complete = Ok(Poll::Ready(FixedReplyProgress::Complete));
+            assert_eq!(empty.progress(), FixedReplyProgress::Complete);
+            assert_eq!(empty.poll_step(NonZeroUsize::MIN), complete);
+            echo_ready.set(true);
+            assert_eq!(empty.poll_step(NonZeroUsize::MIN), complete);
+        }
+
+        assert_eq!(stream.poll_read(&mut scratch), Ok(Poll::Ready(PAYLOAD.len())));
+        assert_eq!(&scratch[..PAYLOAD.len()], PAYLOAD);
+        assert_eq!(&scratch[PAYLOAD.len()..], &[0xa5; 2]);
+
+        stream.cancel();
+        drained.set(true);
+        assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+    }
+
+    #[test]
     fn bounded_echo_finishes_on_final_bytes_before_owner_drain() {
         let mut input = [0x3d; MAX_RELAY_DATA + 1];
         input[MAX_RELAY_DATA] = 0x59;
