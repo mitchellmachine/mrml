@@ -625,6 +625,55 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn cancel_while_waiting_for_connected_keeps_the_slot_until_drain() {
+        use crate::{ConsumerDrainStatus, StreamStatus};
+        use core::num::NonZeroU16;
+
+        let request = Connect {
+            destination: Destination::new("offline.example", NonZeroU16::MIN).unwrap(),
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 5,
+        };
+        let slot = ConsumerSlot::new(request.destination, request.isolation);
+        let now = Cell::new(1);
+        let fence_calls = Cell::new(0);
+        let drain_calls = Cell::new(0);
+        let drain_error = Cell::new(false);
+        let mut stream = slot
+            .connect(request, |request| {
+                Ok(FixtureOwner {
+                    owner_scope: None,
+                    request,
+                    now: &now,
+                    connected: false,
+                    fenced: false,
+                    reply: Reply::Pending,
+                    fence_calls: &fence_calls,
+                    drain_error: &drain_error,
+                    drain_calls: &drain_calls,
+                })
+            })
+            .unwrap();
+
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert!(stream.observation().awaiting_connected);
+        stream.cancel();
+        stream.cancel();
+        assert_eq!(stream.poll_open(), Err(Error::Cancelled));
+        assert_eq!(stream.status(), StreamStatus::Draining);
+        assert!(!stream.observation().awaiting_connected);
+        assert_eq!(fence_calls.get(), 1);
+        assert_eq!(drain_calls.get(), 0);
+
+        assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+        assert_eq!(slot.drain_status(), ConsumerDrainStatus::Reserved);
+        assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+        assert_eq!(slot.drain_status(), ConsumerDrainStatus::Confirmed);
+        assert_eq!(fence_calls.get(), 1);
+        assert_eq!(drain_calls.get(), 2);
+    }
+
+    #[test]
     fn local_cancel_discards_unread_data_and_keeps_the_slot_until_owner_drain() {
         let request = Connect {
             destination: Destination::new("offline.example", core::num::NonZeroU16::MIN).unwrap(),
