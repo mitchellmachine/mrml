@@ -489,6 +489,32 @@ mod tests {
     }
 
     #[test]
+    fn spare_declared_capacity_does_not_override_a_denial() {
+        for (permission, result, decision, status) in [
+            ("unknown", "consistent", "unverified", 0),
+            ("denied", "blocked", "declared-denied", 1),
+        ] {
+            let args = [
+                "--check-plan-v1", "2", permission, "2", "5", "candidate", "", "none",
+                "sha256", "80", "40", "2", "30", "200", "unused", "48", "4",
+            ];
+            assert_eq!(
+                render(args.into_iter().map(OsString::from)),
+                (
+                    format!(
+                        "mirror-intake-preview-plan-v1 result={result} input=declared selection=unchecked \
+                         object=unchecked backing=unverified admission=not-assessed permission={decision} \
+                         generation_check=declared-match capacity_result=within-logical-limits \
+                         required_scratch_bytes=42 required_scratch_slots=2 \
+                         scratch_bytes_margin=remaining:6 scratch_slots_margin=remaining:2"
+                    ),
+                    status,
+                ),
+            );
+        }
+    }
+
+    #[test]
     fn compares_declarations_without_echoing_inputs() {
         for (format, id_len, index) in [("sha1", 40, "100"), ("sha256", 64, "unused")] {
             let original = format!("refs/heads/main {}\n", "1".repeat(id_len));

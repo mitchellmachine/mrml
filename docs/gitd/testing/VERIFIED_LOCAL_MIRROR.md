@@ -46,6 +46,28 @@ The [owner handoff](#storage-owner-handoff) describes the request and proof.
 An observed free-space sample, an exact declared fit, and a successful
 post-reboot selection check each leave this owner obligation open.
 
+### Decide what the preflight evidence supports
+
+Keep the raw record and its input identity together. Treat each result as
+evidence for the decision in its row.
+
+| Evidence | Decision with that evidence | Evidence needed to go further |
+| --- | --- | --- |
+| Candidate pack, refs and HEAD digests, or a byte-exact synthetic receipt | Check that the reviewed bytes match the intended statement or known fixture. A mismatch calls for a fresh comparison. | For publication, require the publisher signature for the exact statement and the configured commit policy where applicable. A digest identifies bytes. |
+| Supplied local refs and HEAD | Compare named rows, exact tip IDs and HEAD within the supplied scope. Keep a filtered inventory's scope with the result. | To establish the active selection, authenticate the configured export and its retained proof. Ref rows alone leave object availability unchecked. |
+| Logical scratch estimate, synthetic measurement, or a supplied free-space sample | Refuse a known shortfall, seek missing bounds, or record that declared bytes and slots fit. Record a free-space sample with its filesystem, time and units. | The storage owner must hold actual bytes and inodes for the exact export. A sample can change and logical scratch excludes separate metadata, retention and recovery obligations. |
+| Matching plan generations and positive declared margins | Record a consistent declaration. An explicit denial still blocks the plan. Keep `backing=unverified` and `admission=not-assessed`. | Require independent authority for staging and publication. Preview has no permission-grant operand. |
+| Authenticated review of the currently selected snapshot | Record the generation and statement digest observed for that export. A changed generation requires a fresh plan and owner decision. | Bind a live hold to the authenticated export and prior selection, proposed generation and exact statement. The observation supplies no hold or durability proof. |
+| Proposed staging or promotion | Prepare the exact request and keep it separate from the write decision. | Before the first write, require owner-held capacity for the candidate, retained generations and recovery through the authorized window, plus the applicable publication approvals. Recheck the selection and hold under the publisher lock. |
+| Selection visible after uncertain publication | Record the authenticated selection or its unavailability. Preserve the attempt diagnostic. | Keep applicable holds until the owner reconciles the durable state and explicitly authorizes release for the exact attempt and reservation. |
+
+The released publisher has no deployed storage-owner lease provider. Without separately authenticated owner evidence, stop at the offline handoff.
+
+For the detailed gates, see [fixture receipt verification](#verify-a-saved-fixture-receipt),
+[the plan readout](#check-whether-the-declared-plan-still-matches),
+[storage-owner handoff](#storage-owner-handoff) and
+[readouts after an uncertain publication](#readouts-after-an-uncertain-publication).
+
 ### Handoff for an offline check
 
 Send the coordinator the exact signed base and candidate tree, pinned
