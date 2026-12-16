@@ -402,6 +402,65 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_transport_stops_before_reading_the_clock() {
+        use core::{cell::Cell, time::Duration};
+
+        let timeout = Duration::from_millis(100);
+        let elapsed = Cell::new(Duration::from_millis(25));
+        let operation = IoBudget::new(timeout);
+        let transport = operation.capped_at(elapsed.get(), timeout);
+        let uncancelled = IoBudget::new(timeout);
+
+        assert_eq!(transport.remaining_millis_with(|| elapsed.get()), Some(75));
+        assert_eq!(uncancelled.remaining_millis_with(|| elapsed.get()), Some(75));
+        operation.cancel();
+        assert_eq!(
+            transport.remaining_millis_with(|| panic!("cancelled poll sampled the clock")),
+            None
+        );
+        assert_eq!(uncancelled.remaining_millis_with(|| elapsed.get()), Some(75));
+
+        elapsed.set(timeout);
+        let clock_read = Cell::new(false);
+        assert_eq!(
+            uncancelled.remaining_millis_with(|| {
+                clock_read.set(true);
+                elapsed.get()
+            }),
+            None
+        );
+        assert!(clock_read.get());
+    }
+
+    #[test]
+    fn early_completion_leaves_a_later_operation_with_its_own_budget() {
+        use core::time::Duration;
+
+        let timeout = Duration::from_millis(100);
+        let first = IoBudget::new(timeout);
+        let first_finished_at = Duration::from_millis(25);
+        let synthetic_reply = 42;
+        assert_eq!(
+            first.remaining_millis_with(|| first_finished_at).map(|_| synthetic_reply),
+            Some(42)
+        );
+        // Finishing the first operation cancels any workers still using its budget.
+        first.cancel();
+
+        let second_started_at = Duration::from_millis(95);
+        let second = IoBudget::new(timeout);
+        assert_eq!(second.remaining_millis_with(|| Duration::ZERO), Some(100));
+
+        // The first operation's original deadline leaves the second with 95 ms.
+        let now = timeout;
+        assert_eq!(first.remaining_millis_with(|| now), None);
+        assert_eq!(
+            second.remaining_millis_with(|| now - second_started_at),
+            Some(95)
+        );
+    }
+
+    #[test]
     fn loopback_listener_exchanges_bytes() {
         let listener = TcpListener::bind([127, 0, 0, 1], 0).unwrap();
         let port = listener.local_port().unwrap();
