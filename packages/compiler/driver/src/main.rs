@@ -4054,6 +4054,30 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_distinguishes_raw_struct_names_from_reserved_keywords() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<1, 1>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+
+        assert_eq!(inspect("struct r#gen;").unwrap(), 1);
+        assert_eq!(
+            inspect("struct gen;").unwrap_err().as_str(),
+            "example.rs:1:8: expected a name after `struct` at bytes 7..10",
+        );
+        assert_eq!(
+            inspect("struct r#gen =").unwrap_err().as_str(),
+            "example.rs:1:14: expected `{`, `(`, or `;` after the struct name at bytes 13..14",
+        );
+    }
+
+    #[test]
     fn source_inspection_counts_unicode_scalars_before_parse_error() {
         let request = SourceInspection {
             input: "example.rs",
