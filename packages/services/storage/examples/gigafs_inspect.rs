@@ -338,3 +338,37 @@ fn root_prefix_walk_checks_scratch_and_reads_only_explicit_slot_and_root() {
     assert_eq!(source.count, 3);
     assert_eq!(source.calls, [(0, mrml_storage::VOLUME_HEADER_BYTES), (4 * 4096, SUPERBLOCK_BYTES), (2 * 4096, DIRECTORY_METADATA_BYTES)]);
 }
+
+
+#[cfg(test)]
+#[path = "gigafs_offline_fixture.rs"]
+mod offline_fixture;
+
+#[test]
+fn offline_sparse_read_checks_empty_and_exact_eof_ranges() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use offline_fixture::{BLOCK, FILE_ID, LOGICAL_EOF, hex, image};
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let path = Path::new("target").join(format!("gigafs-offline-{}-{nonce}.img", std::process::id()));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut fixture = fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+    fixture.write_all(&image()).unwrap();
+    drop(fixture);
+
+    // SHA3-256 pinned independently over the complete generated fixture.
+    let digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let read = |offset, length, digest| {
+        inspect(&path, true, Inspection::OfflineRead { digest, object: FILE_ID, offset, length })
+    };
+    let mut expected = vec![0; BLOCK + 7];
+    expected[..2].fill(b'A');
+    expected[BLOCK + 2..].fill(b'B');
+    assert_eq!(read(BLOCK as u64 - 2, expected.len(), digest), Ok(expected));
+    assert_eq!(read(BLOCK as u64, 0, digest), Ok(Vec::new()));
+    assert_eq!(read(LOGICAL_EOF, 0, digest), Ok(Vec::new()));
+    assert_eq!(read(LOGICAL_EOF + 1, 0, digest), Err("offline file read refused"));
+    assert_eq!(read(LOGICAL_EOF - 1, 2, digest), Err("offline file read refused"));
+    assert_eq!(read(LOGICAL_EOF, 0, [0; 32]), Err("image SHA3-256 does not match"));
+}
