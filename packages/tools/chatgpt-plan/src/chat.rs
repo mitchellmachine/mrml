@@ -96,7 +96,7 @@ pub(super) fn command(args: &[String]) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let (mut model, options) = match args {
+    let (model, options) = match args {
         [flag, value, rest @ ..] if flag == "--model" && review::valid_slug(value) => {
             (Some(value.to_owned()), rest)
         }
@@ -109,12 +109,31 @@ pub(super) fn command(args: &[String]) -> Result<()> {
     println!("MRML agent chat | profile {profile}\n{HELP}");
     println!("Chat sends only what you type and up to {PAIRS} recent exchanges. No checkout files are sent automatically.");
     println!("Use /models to list eligible models; no automatic fallback.");
-    let mut history = History::default();
-    let mut input = io::stdin().lock();
+    run_chat(
+        &mut io::stdin().lock(),
+        model,
+        profile,
+        options,
+        &mut History::default(),
+        request,
+        worker,
+    )
+}
+
+fn run_chat(
+    input: &mut impl BufRead,
+    mut model: Option<String>,
+    profile: &str,
+    options: &[String],
+    history: &mut History,
+    mut send: impl FnMut(String, String, String) -> Result<String>,
+    mut local: impl FnMut(&[&str]) -> Result<()>,
+) -> Result<()> {
+    let mut inference_paused = false;
     loop {
         print!("\nmrml> ");
         io::stdout().flush().map_err(|_| Error::LocalConfirmation)?;
-        let line = match read_line(&mut input) {
+        let line = match read_line(input) {
             Ok(Some(line)) => line,
             Ok(None) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -130,28 +149,37 @@ pub(super) fn command(args: &[String]) -> Result<()> {
             match fields.as_slice() {
                 ["/quit"] => return Ok(()),
                 ["/help"] => println!("{HELP}"),
-                ["/new"] => { history = History::default(); println!("Started a new conversation."); }
+                ["/new"] => { *history = History::default(); println!("Started a new conversation."); }
                 ["/model", slug] if review::valid_slug(slug) => {
                     model = Some((*slug).to_owned());
-                    history = History::default();
+                    *history = History::default();
                     println!("Model: {slug}. Started a new conversation.");
                 }
+                ["/models"] if inference_paused => println!("Plan access is paused for this chat."),
                 ["/models"] => {
-                    if let Err(error) = review::models(options) { eprintln!("Could not list models ({error:?})."); }
+                    match review::models(options) {
+                        Ok(()) => {}
+                        Err(Error::NetworkTimeout) => return Err(Error::NetworkTimeout),
+                        Err(error) => eprintln!("Could not list models ({error:?})."),
+                    }
                 }
-                ["/status", id] => worker(&["status", id])?,
-                ["/inbox", id] => worker(&["inbox", id])?,
+                ["/status", id] => local(&["status", id])?,
+                ["/inbox", id] => local(&["inbox", id])?,
                 ["/queue", id, source, ..] if fields.len() >= 4 => {
                     let note = fields[3..].join(" ");
-                    worker(&["queue", id, source, &note])?;
+                    local(&["queue", id, source, &note])?;
                 }
-                ["/dispatch", id, step] => worker(&["dispatch", id, step])?,
+                ["/dispatch", id, step] => local(&["dispatch", id, step])?,
                 ["/steer", id, step, attempt, ..] if fields.len() >= 5 => {
                     let note = fields[4..].join(" ");
-                    worker(&["steer", id, step, attempt, &note])?;
+                    local(&["steer", id, step, attempt, &note])?;
                 }
                 _ => eprintln!("Unknown or incomplete command. Try /help."),
             }
+            continue;
+        }
+        if inference_paused {
+            println!("Plan access is paused. Local worker commands still work; try /help.");
             continue;
         }
         let Some(slug) = &model else {
@@ -160,19 +188,25 @@ pub(super) fn command(args: &[String]) -> Result<()> {
         };
         println!("Send one ChatGPT plan request to {slug} using {profile}? Credits may apply if enabled. [y/N]");
         io::stdout().flush().map_err(|_| Error::LocalConfirmation)?;
-        match read_line(&mut input) {
+        match read_line(input) {
             Ok(Some(answer)) if answer.eq_ignore_ascii_case("y") => {}
             Ok(Some(_)) => { println!("Not sent."); continue; }
             Ok(None) => return Ok(()),
             Err(_) => return Err(Error::LocalConfirmation),
         }
         let body = history.body(slug, &line);
-        match request(profile.to_owned(), slug.clone(), body) {
+        match send(profile.to_owned(), slug.clone(), body) {
             Ok(answer) => {
                 println!("\nMRML: {answer}");
                 history.append(line, answer);
             }
-            // Do not retry a request after an ambiguous transport failure.
+            Err(Error::PlanLimitReached) => {
+                inference_paused = true;
+                println!("Plan requests are paused. Local controls still work.");
+                println!("Check https://chatgpt.com/settings/usage. When eligible, use mrml-chatgpt-plan resume-plan for this profile, then reopen chat.");
+            }
+            // A deadline can leave the transport running. Exit to close it;
+            // do not turn an ambiguous failure into a second request.
             Err(error) => return Err(error),
         }
     }
@@ -181,6 +215,62 @@ pub(super) fn command(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_limit_preserves_context_and_local_commands_without_a_retry() {
+        let mut input = b"first\ny\nsecond\ny\nthird\n/status demo\n/inbox demo\n/quit\n".as_slice();
+        let mut history = History::default();
+        let mut requests = Vec::new();
+        let mut local_calls = Vec::new();
+        run_chat(
+            &mut input,
+            Some("chosen-model".into()),
+            "default",
+            &[],
+            &mut history,
+            |profile, model, body| {
+                assert_eq!(profile, "default");
+                assert_eq!(model, "chosen-model");
+                requests.push(body);
+                if requests.len() == 1 {
+                    Ok("first reply".into())
+                } else {
+                    review::finish(concat!(
+                        "data: {\"type\":\"error\",\"code\":",
+                        "\"subscription_sharing_usage_limit_exceeded\"}\n\n",
+                    ))
+                }
+            },
+            |args| {
+                local_calls.push(args.join(" "));
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("first reply"));
+        assert_eq!(history.0, VecDeque::from([("first".into(), "first reply".into())]));
+        assert_eq!(local_calls, ["status demo", "inbox demo"]);
+    }
+
+    #[test]
+    fn ambiguous_timeout_exits_without_attempting_more_work() {
+        let mut input = b"first\ny\n/status demo\n/quit\n".as_slice();
+        let mut count = 0;
+        let result = run_chat(
+            &mut input,
+            Some("chosen-model".into()),
+            "default",
+            &[],
+            &mut History::default(),
+            |_, _, _| {
+                count += 1;
+                Err(Error::NetworkTimeout)
+            },
+            |_| panic!("must close the timed-out transport before further activity"),
+        );
+        assert_eq!(result, Err(Error::NetworkTimeout));
+        assert_eq!(count, 1);
+    }
 
     #[test]
     fn retains_bounded_ordered_conversation_without_tool_fields() {

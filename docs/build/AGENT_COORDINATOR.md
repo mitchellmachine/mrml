@@ -22,8 +22,10 @@ worker sessions. `/queue SESSION PATH REQUEST` creates a single-file local
 review without a plan file. `/dispatch SESSION review` prepares its handoff,
 without sending data to any provider. Model replies cannot invoke those commands. Use `/new`
 to clear the conversation or `/quit` to exit. The conversation is held in
-memory and is not restored on exit. The separate task dashboard remains
-available through `mrml agent tui SESSION`.
+memory and is not restored on exit. A plan usage-limit response pauses further
+requests without closing chat or interrupting local worker controls. The
+separate task dashboard remains available through `mrml agent tui SESSION`.
+
 ## First run
 
 Run these commands from the MRML checkout root. Build the `mrml` frontend as
