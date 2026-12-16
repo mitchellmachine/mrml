@@ -816,6 +816,29 @@ was added. The separate read-only diagnostic must preserve that distinction.
 For the experimental Rust toolchain and the default pin, see
 [Toolchain and test-platform forks](human/GETTING_STARTED.md#toolchain-and-test-platform-forks).
 
+## Hosted Alder Lake-U RFDS applicability
+
+The x86-64 evaluator covers the hybrid Intel family 06h, model 9Ah,
+stepping 4 signature. Intel also lists this signature on non-hybrid
+Arizona Beach, so the classifier requires verified hybrid and core-type
+evidence. Linux v6.18 marks model 9Ah at model scope. With same-CPU
+capability evidence and a nonzero microcode revision, Atom is affected
+in the absence of RFDS_NO. Core remains unknown unless the capability
+sample supplies consistent RFDS_NO. Intel documents shared capability
+enumeration across hybrid cores, so RFDS_CLEAR alone grants no Core
+immunity. Missing or contradictory evidence leaves the result unknown.
+
+The hosted fixture supplies synthetic observations. Native use requires
+a same-CPU evidence owner and independent verification of mitigation
+completion. Generic cross-domain protection continues to apply.
+Retire this row and its tests if the support policy excludes the affected
+configuration or a verified permanent replacement covers every remaining
+affected transition.
+
+- [Intel RFDS guidance](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/advisory-guidance/register-file-data-sampling.html)
+- [Intel affected signatures](https://www.intel.com/content/dam/develop/public/us/en/include/software-security/affected-processors-2022tab-may2024.html)
+- [Linux v6.18 x86 applicability table](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/cpu/common.c)
+
 ## Kernel hardening order
 
 1. Finish live DMA isolation. Prove default-deny hardware ownership and

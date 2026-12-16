@@ -3,7 +3,7 @@
 
 use mrml_storage::{ExtentKind, ExtentMap, ExtentRecord, LogicalExtent, LogicalExtentRangeError, StorageObjectId, VolumeHeader, VolumeId};
 
-pub fn check_logical_extents() -> [LogicalExtent; 3] {
+fn synthetic_extent_map() -> ExtentMap<3> {
     let volume = VolumeId::new([42; 16]).unwrap();
     let header = VolumeHeader::new(volume, 4096, 16, 1, 2).unwrap();
     let file = StorageObjectId::new(volume, 7).unwrap();
@@ -12,7 +12,11 @@ pub fn check_logical_extents() -> [LogicalExtent; 3] {
         ExtentRecord::hole(file, 1, 1, 1).unwrap(),
         ExtentRecord::data(file, 1, 2, 1, 9, [2; 32]).unwrap(),
     ];
-    let map = ExtentMap::<3>::build(header, file, 1, 8197, &records).unwrap();
+    ExtentMap::build(header, file, 1, 8197, &records).unwrap()
+}
+
+pub fn check_logical_extents() -> [LogicalExtent; 3] {
+    let map = synthetic_extent_map();
     let rows = core::array::from_fn(|index| map.logical_extent(index).unwrap());
     assert_eq!(rows, [
         LogicalExtent { offset: 0, length: 4096, kind: ExtentKind::Data },
@@ -21,7 +25,7 @@ pub fn check_logical_extents() -> [LogicalExtent; 3] {
     ]);
     assert_eq!(map.logical_extent(rows.len()), None);
 
-    let empty = ExtentMap::<0>::build(header, file, 1, 0, &[]).unwrap();
+    let empty = ExtentMap::<0>::build(VolumeHeader::new(map.file().volume(), 4096, 16, 1, 2).unwrap(), map.file(), 1, 0, &[]).unwrap();
     assert_eq!(empty.logical_extent(0), None);
 
     let sentinel = LogicalExtent { offset: u64::MAX, length: 0, kind: ExtentKind::Hole };
@@ -60,12 +64,30 @@ fn main() -> std::process::ExitCode {
     use std::{eprintln, println, process::ExitCode};
 
     let mut args = std::env::args().skip(1);
-    const HELP: &str = "usage: gigafs_extent_report --report\nReports logical ranges from an in-memory fixture only.";
-    match (args.next().as_deref(), args.next()) {
-        (Some("--help"), None) => println!("{HELP}"),
-        (Some("--report"), None) => {
+    const HELP: &str = "usage: gigafs_extent_report --report | --range OFFSET LENGTH\nReports logical ranges from an in-memory fixture only.";
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (Some("--help"), None, None) => println!("{HELP}"),
+        (Some("--report"), None, None) => {
             println!("in-memory extent fixture: object=7");
             for row in check_logical_extents() {
+                println!("offset={} length={} kind={:?}", row.offset, row.length, row.kind);
+            }
+        }
+        (Some("--range"), Some(offset), Some(length)) if args.next().is_none() => {
+            let (Ok(offset), Ok(length)) = (offset.parse::<u64>(), length.parse::<u64>()) else {
+                eprintln!("{HELP}");
+                return ExitCode::FAILURE;
+            };
+            let map = synthetic_extent_map();
+            let mut rows = [LogicalExtent { offset: 0, length: 0, kind: ExtentKind::Hole }; 3];
+            let count = match map.logical_extents_in_range(offset, length, &mut rows) {
+                Ok(count) => count,
+                Err(error) => {
+                    eprintln!("gigafs_extent_report: {error:?}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            for row in &rows[..count] {
                 println!("offset={} length={} kind={:?}", row.offset, row.length, row.kind);
             }
         }

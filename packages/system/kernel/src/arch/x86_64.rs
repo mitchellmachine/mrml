@@ -15,6 +15,8 @@ mod page_table;
 mod pe_mapping;
 mod platform_mmio;
 mod privilege_stack;
+#[cfg(target_arch = "x86_64")]
+pub mod rfds;
 mod service_space;
 mod topology;
 mod trap;

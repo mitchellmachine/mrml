@@ -399,6 +399,13 @@ insufficient capacity leave all output intact. `Needed` gives the exact
 row count for an unchanged map and request. The operation uses at most
 two scans of the bounded map and allocates no memory.
 
+Run `gigafs_extent_report --range 4094 4101` to show the portion of the
+synthetic map from byte 4094 up to byte 8195. It prints the two-byte data
+prefix, the 4096-byte hole and a three-byte final data row. Offsets and
+lengths are unsigned decimal byte counts. A valid empty range emits no
+rows. An invalid argument, overflow or out-of-bounds request exits with
+a diagnostic on stderr and empty stdout. The command reads no file data.
+
 ### Run the synthetic compression check
 
 The Windows and Linux Storage examples component has an explicit
