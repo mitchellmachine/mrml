@@ -206,7 +206,7 @@ packages/tools/mrml/src/main.rs	1	0	0	1	0	0	Baseline-admitted stage-zero host ex
 packages/tools/mrml/src/usb_linux.rs	3	0	0	1	0	0	Bounded Linux disk-generation, capacity and sector queries and cache flush on a File-owned exclusive device, plus effective-UID query.
 packages/tools/chatgpt-plan/src/account_vault.rs	13	0	0	9	0	0	Hosted OAuth vault uses current-user DPAPI or typed libsecret calls under the user session lock. Owned platform-allocated buffers and handles are released once.
 packages/tools/chatgpt-plan/src/browser.rs	1	0	0	1	0	0	Windows opens one fixed HTTPS OAuth authorization URL in the system browser using a bounded NUL-terminated argument.
-packages/tools/chatgpt-plan/src/plan_winhttp.rs	11	0	0	1	0	0	Hosted plan WinHTTP sends only fixed TLS endpoints with owned synchronous handles and bounded request, header and response buffers.
+packages/tools/chatgpt-plan/src/plan_winhttp.rs	12	0	0	1	0	0	Hosted plan WinHTTP uses fixed TLS origins, synchronous owned handles, bounded buffers and a writable DWORD availability query for incremental SSE.
 packages/tools/mrml/src/nvidia_firmware_windows.rs	3	0	0	1	0	0	Hosted Windows local path and system directory checks and no-replace publication using bounded UTF-16 filesystem arguments.
 packages/tools/mrml/src/usb_windows.rs	15	0	0	3	0	0	Bounded Win32 storage and policy queries, volume lock and dismount on verified handles, and native UAC with a scoped writer and owned process handle.
 packages/tools/vmm/kvm-run/src/main.rs	11	0	3	0	0	9	Baseline-admitted KVM runner host ABI boundary; count growth is blocked pending focused file-level invariant review.

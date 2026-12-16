@@ -3,16 +3,19 @@ use super::{routes::{self, Model, Route}, screen::{Key, Screen}, tree::{Pending,
 use crate::{Error, Result};
 use std::io;
 use std::process::Command;
-use std::sync::mpsc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 const HELP: &str = "Up/Down then Enter: open chat. Tab: switch focus. Enter sends your message. \
 /spawn ID TASK, /focus ID, /done [RESULT], /results, /model, /api, /plan, /daybreak, /usage. \
 Local workers: /queue SESSION PATH REQUEST, /dispatch SESSION STEP, /status [SESSION], \
-/inbox [SESSION], /hold SESSION STEP, /allow SESSION STEP, /steer SESSION STEP ATTEMPT NOTE. /quit exits.";
+/inbox [SESSION], /hold SESSION STEP, /allow SESSION STEP, /steer SESSION STEP ATTEMPT NOTE. /cancel stops the current reply locally. /quit exits.";
 
 enum UiAction { None, Quit, ChooseModel }
 
 type Finished = (usize, Pending, Result<String>);
+type Progress = BTreeMap<usize, (Instant, Arc<Mutex<super::review::Preview>>)>;
 
 fn ui_error(error: io::Error) -> Error {
     eprintln!("Terminal TUI unavailable: {error}. Use mrml agent chat --plain for line mode.");
@@ -64,7 +67,11 @@ fn command(tree: &mut Tree, text: String) -> UiAction {
         ("/daybreak", [] | ["on"]) => tree.set_daybreak(true),
         ("/daybreak", ["off"]) => tree.set_daybreak(false),
         ("/usage", []) => {
-            tree.log(format!("{}. Check {}.", routes::WEEKLY_STATUS, routes::USAGE_URL));
+            let note = match tree.billing().0 {
+                Route::Plan => format!("This sign-in does not report your remaining weekly balance. Check ChatGPT Usage at {}.", routes::USAGE_URL),
+                Route::Api => "API usage is billed separately from ChatGPT plan limits.".into(),
+            };
+            tree.log(note);
             Ok(())
         }
         ("/focus", [id]) if tree.focus(id) => Ok(()),
@@ -106,7 +113,10 @@ fn command(tree: &mut Tree, text: String) -> UiAction {
     UiAction::None
 }
 
-fn submit(tree: &mut Tree, profile: &str, ready: &mpsc::Sender<Finished>, api: Option<std::sync::Arc<str>>) {
+fn submit(
+    tree: &mut Tree, profile: &str, ready: &mpsc::Sender<Finished>,
+    api: Option<Arc<str>>, progress: &mut Progress,
+) {
     let result = tree.begin();
     let (id, pending, body) = match result {
         Ok(work) => work,
@@ -119,10 +129,19 @@ fn submit(tree: &mut Tree, profile: &str, ready: &mpsc::Sender<Finished>, api: O
     let ready = ready.clone();
     let profile = profile.to_owned();
     let fallback = pending.clone();
+    let preview = Arc::new(Mutex::new(super::review::Preview::default()));
+    let target = Arc::downgrade(&preview);
+    progress.insert(id, (Instant::now(), preview));
     if std::thread::Builder::new().spawn(move || {
-        let response = routes::send_prepared(pending.route, &profile, pending.model, &body, api.as_deref());
+        let mut observe = |bytes: &[u8]| {
+            let preview = target.upgrade().ok_or(Error::ChatCancelled)?;
+            preview.lock().map_err(|_| Error::Transport)?.feed(bytes);
+            Ok(())
+        };
+        let response = routes::send_prepared(pending.route, &profile, pending.model, &body, api.as_deref(), &mut observe);
         let _ = ready.send((id, pending, response));
     }).is_err() {
+        progress.remove(&id);
         tree.received(id, fallback, Err(Error::Transport));
     }
 }
@@ -133,6 +152,7 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
     tree.log("Chat sends only typed text and bounded conversation context. No checkout files are sent automatically.".into());
     tree.log("Up/Down and Enter open a chat. /help lists commands.".into());
     let (ready, outcomes) = mpsc::channel::<Finished>();
+    let mut progress = Progress::new();
     let mut tree_focus = false;
     let mut model_choice: Option<usize> = None;
     let mut input = String::new();
@@ -145,6 +165,7 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
     let mut ticks = 0u8;
     loop {
         while let Ok((id, pending, reply)) = outcomes.try_recv() {
+            let reply = if progress.remove(&id).is_some() { reply } else { Err(Error::ChatCancelled) };
             tree.received(id, pending, reply);
             redraw = true;
         }
@@ -152,9 +173,21 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
             let (route, model) = tree.billing();
             let access = if tree.daybreak() { " | Daybreak requested" } else { "" };
             let header = format!("MRML | {} | {} | {}{access} | {}", tree.name(tree.active), model.label(),
-                route.label(), routes::WEEKLY_STATUS);
+                route.label(), if route == Route::Plan { routes::WEEKLY_STATUS } else { "API usage: /usage" });
             let (mut rows, mut selected) = tree.rows();
             let mut transcript = tree.lines();
+            if let Some((started, preview)) = progress.get(&tree.active) {
+                if let Ok(preview) = preview.lock() {
+                    let phase = if preview.received { "Receiving" } else { "Waiting for response" };
+                    transcript.push(format!("{phase} · {}s · /cancel", started.elapsed().as_secs()));
+                    if !preview.summary.is_empty() {
+                        transcript.push(format!("Provider reasoning summary (provisional)\n{}", preview.summary));
+                    }
+                    if !preview.reply.is_empty() {
+                        transcript.push(format!("Reply (provisional)\n{}", preview.reply));
+                    }
+                }
+            }
             if let Some(cursor) = model_choice {
                 rows = Model::ALL.iter().map(|choice| choice.label().into()).collect();
                 selected = cursor;
@@ -169,6 +202,8 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
             } else if let Some(verb) = setup {
                 if verb == "login" { "ChatGPT sign-in required   Enter: open account setup   Esc: cancel" }
                 else { "Plan permission required   Enter: enable Plan   Esc: cancel" }
+            } else if progress.contains_key(&tree.active) {
+                "Provisional preview   /cancel: stop   Tab: focus"
             } else {
                 "Enter: send   Up/Down: chats   Tab: focus   /help"
             };
@@ -180,7 +215,7 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
         if key == Key::Tick {
             ticks = ticks.wrapping_add(1);
             // Recapture dimensions periodically without resetting real input.
-            redraw = ticks.is_multiple_of(8);
+            redraw = ticks.is_multiple_of(8) || progress.contains_key(&tree.active);
             continue;
         }
         redraw = true;
@@ -282,8 +317,17 @@ pub(super) fn run(profile: &str, model: Model) -> Result<()> {
                         tree.log(reason.into());
                         continue;
                     }
-                    submit(&mut tree, profile, &ready, if route == Route::Api { api.clone() } else { None });
+                    submit(&mut tree, profile, &ready, if route == Route::Api { api.clone() } else { None }, &mut progress);
                     if tree.status() == State::Running { input.clear(); } else { tree.cancel(); }
+                    continue;
+                }
+                if input.trim() == "/cancel" {
+                    input.clear();
+                    if progress.remove(&tree.active).is_some() {
+                        tree.log("Reply cancelled locally. Waiting for the request to stop.".into());
+                    } else {
+                        tree.log("No active reply to cancel.".into());
+                    }
                     continue;
                 }
                 let old = tree.active;

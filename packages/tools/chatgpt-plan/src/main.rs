@@ -38,6 +38,7 @@ enum Error {
     Identity,
     Scope,
     Transport,
+    ChatCancelled,
     #[cfg(windows)]
     Dns,
     Connect,
@@ -227,13 +228,28 @@ fn check_mime(field: Option<&str>, expected: &str) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn limited(mut response: Response, limit: usize, kind: &str) -> Result<String> {
+fn limited(
+    mut response: Response,
+    limit: usize,
+    kind: &str,
+    observe: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<String> {
     if response.status != 200 {
         return Err(Error::Http(response.status));
     }
     check_mime(response.header("content-type"), kind)?;
-    let raw = response.read_to_end(limit).map_err(http_error)?;
-    String::from_utf8(raw.to_vec()).map_err(|_| Error::ResponseEncoding)
+    let mut raw = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let read = response.read(&mut buffer).map_err(http_error)?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &buffer[..read];
+        plan_http::append_chunk(&mut raw, chunk, limit)?;
+        observe(chunk)?;
+    }
+    String::from_utf8(raw).map_err(|_| Error::ResponseEncoding)
 }
 
 fn public_keys() -> Result<Value> {

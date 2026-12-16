@@ -54,7 +54,6 @@ impl Request<'_> {
 #[path = "plan_winhttp.rs"]
 mod windows;
 
-#[cfg(any(windows, test))]
 pub(super) fn append_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<()> {
     if chunk.len() > limit.saturating_sub(body.len()) {
         return Err(Error::Size);
@@ -64,18 +63,22 @@ pub(super) fn append_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Re
 }
 
 pub(super) fn send(request: Request<'_>) -> Result<String> {
-    send_with_policy(request, false)
+    send_with_policy(request, false, &mut |_| Ok(()))
 }
 
 // Only the Plan chat route calls this after authorization and model admission.
 pub(super) fn send_plan_chat(request: Request<'_>) -> Result<String> {
-    send_with_policy(request, true)
+    send_with_policy(request, true, &mut |_| Ok(()))
 }
 
-fn send_with_policy(request: Request<'_>, allow_missing_stream_mime: bool) -> Result<String> {
+pub(super) fn send_with_policy(
+    request: Request<'_>,
+    allow_missing_stream_mime: bool,
+    chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<String> {
     let size_error = request.size_error();
     let catalogue = matches!(request, Request::Catalog(_));
-    send_inner(request, allow_missing_stream_mime).map_err(|error| response_error(catalogue, size_error, error))
+    send_inner(request, allow_missing_stream_mime, chunk).map_err(|error| response_error(catalogue, size_error, error))
 }
 
 fn response_error(catalogue: bool, size_error: Error, error: Error) -> Error {
@@ -87,13 +90,17 @@ fn response_error(catalogue: bool, size_error: Error, error: Error) -> Error {
         (_, error) => error,
     }
 }
-fn send_inner(request: Request<'_>, allow_missing_stream_mime: bool) -> Result<String> {
+fn send_inner(
+    request: Request<'_>,
+    allow_missing_stream_mime: bool,
+    chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<String> {
     if std::env::var_os("MRML_CA_BUNDLE").is_some() {
         return Err(Error::LocalPolicy);
     }
     #[cfg(windows)]
     {
-        windows::send(request, allow_missing_stream_mime)
+        windows::send(request, allow_missing_stream_mime, chunk)
     }
     #[cfg(not(windows))]
     {
@@ -107,7 +114,7 @@ fn send_inner(request: Request<'_>, allow_missing_stream_mime: bool) -> Result<S
         }
         .map_err(crate::http_error)?;
         match request.body_spec(response.status)? {
-            Some((mime, limit)) => crate::limited(response, limit, mime),
+            Some((mime, limit)) => crate::limited(response, limit, mime, chunk),
             None => Ok(String::new()),
         }
     }
@@ -173,7 +180,7 @@ pub(super) fn account(request: AccountRequest<'_>) -> Result<(u16, String)> {
         let status = response.status;
         let (mime, limit) = request.body_spec(status)?;
         let body = if let Some(mime) = mime {
-            crate::limited(response, limit, mime)?
+            crate::limited(response, limit, mime, &mut |_| Ok(()))?
         } else {
             let bytes = response.read_to_end(limit).map_err(crate::http_error)?;
             String::from_utf8(bytes.to_vec()).map_err(|_| Error::InvalidResponse)?

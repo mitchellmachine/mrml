@@ -47,6 +47,7 @@ unsafe extern "system" {
         size: *mut u32,
         index: *mut u32,
     ) -> i32;
+    fn WinHttpQueryDataAvailable(handle: Raw, available: *mut u32) -> i32;
     fn WinHttpReadData(handle: Raw, buffer: Raw, size: u32, used: *mut u32) -> i32;
     fn WinHttpCloseHandle(handle: Raw) -> i32;
 }
@@ -193,7 +194,11 @@ impl Drop for Handle {
     }
 }
 
-pub(super) fn send(operation: Request<'_>, allow_missing_stream_mime: bool) -> Result<String> {
+pub(super) fn send(
+    operation: Request<'_>,
+    allow_missing_stream_mime: bool,
+    chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<String> {
     let (method, body) = match &operation {
         Request::Catalog(_) => ("GET", &[][..]),
         Request::Response { body, .. } => ("POST", body.as_bytes()),
@@ -205,6 +210,7 @@ pub(super) fn send(operation: Request<'_>, allow_missing_stream_mime: bool) -> R
         &operation.headers(),
         body,
         allow_missing_stream_mime && matches!(operation, Request::Response { .. }),
+        chunk,
         |status| {
             operation
                 .body_spec(status)
@@ -223,6 +229,7 @@ pub(super) fn account(request: super::AccountRequest<'_>) -> Result<(u16, String
         headers,
         body,
         false,
+        &mut |_| Ok(()),
         |status| request.body_spec(status).map(Some),
     )
 }
@@ -240,6 +247,7 @@ fn exchange(
     fields: &[(&str, &str)],
     body: &[u8],
     allow_missing_stream_mime: bool,
+    observe: &mut dyn FnMut(&[u8]) -> Result<()>,
     response_spec: impl FnOnce(u16) -> Result<Option<(Option<&'static str>, usize)>>,
 ) -> Result<(u16, String)> {
     const SECURE: u32 = 0x00800000;
@@ -331,13 +339,22 @@ fn exchange(
         if Instant::now() > deadline {
             return Err(Error::NetworkTimeout);
         }
+        let mut amount = buffer.len() as u32;
+        if mime == Some("text/event-stream") {
+            let mut available = 0;
+            // SAFETY: the synchronous request is live and the DWORD output is writable.
+            checked(unsafe { WinHttpQueryDataAvailable(request.0, &mut available) })?;
+            if available != 0 {
+                amount = amount.min(available);
+            }
+        }
         let mut used = 0;
         // SAFETY: the synchronous read writes at most the full live buffer and returns its count.
         checked(unsafe {
             WinHttpReadData(
                 request.0,
                 buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
+                amount,
                 &mut used,
             )
         })?;
@@ -346,6 +363,7 @@ fn exchange(
         }
         let chunk = buffer.get(..used as usize).ok_or(Error::InvalidResponse)?;
         super::append_chunk(&mut body, chunk, limit)?;
+        observe(chunk)?;
     }
     let body = String::from_utf8(body).map_err(|_| Error::ResponseEncoding)?;
     if missing_stream_mime {
@@ -418,10 +436,15 @@ mod tests {
     }
 
     fn loopback_response(headers: &str) -> Result<(u16, String)> {
-        loopback_exchange(headers, "OK", false)
+        loopback_exchange(headers, "OK", false, &mut |_| Ok(()))
     }
 
-    fn loopback_exchange(headers: &str, body: &str, allow_missing_stream_mime: bool) -> Result<(u16, String)> {
+    fn loopback_exchange(
+        headers: &str,
+        body: &str,
+        allow_missing_stream_mime: bool,
+        observe: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<(u16, String)> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -464,7 +487,16 @@ mod tests {
             let mut body = [0; 2];
             reader.read_exact(&mut body).unwrap();
             assert_eq!(&body, b"{}");
-            conn.write_all(reply.as_bytes()).unwrap();
+            let split = reply.find("\r\n\r\n").unwrap() + 4;
+            conn.write_all(&reply.as_bytes()[..split]).unwrap();
+            for chunk in reply.as_bytes()[split..].chunks(128) {
+                if conn.write_all(chunk).is_err() {
+                    break; // A cancelled reader can close the connection before the fixture ends.
+                }
+                if reply.len() > 128 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
         });
         let result = exchange(
             Origin::Loopback(port),
@@ -473,6 +505,7 @@ mod tests {
             &[("Accept", "text/event-stream")],
             b"{}",
             allow_missing_stream_mime,
+            observe,
             |_| Ok(Some((Some("text/event-stream"), 2048))),
         );
         server.join().unwrap();
@@ -524,10 +557,26 @@ mod tests {
         const COMPLETED: &str = "event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}}\r\n\r\n";
         let stream = format!("{DELTA}{COMPLETED}");
         let reply = |headers: &str, body: &str, allow_missing| {
-            loopback_exchange(headers, body, allow_missing)
+            loopback_exchange(headers, body, allow_missing, &mut |_| Ok(()))
                 .and_then(|(_, body)| crate::review::finish_chat(&body))
         };
         assert_eq!(reply("", &stream, true), Ok("OK".into()));
+        let mut preview = crate::review::Preview::default();
+        let mut before_end = false;
+        let mut received = 0;
+        let (_, body) = loopback_exchange("", &stream, true, &mut |chunk| {
+            received += chunk.len();
+            preview.feed(chunk);
+            before_end |= received < stream.len() && preview.reply == "OK";
+            Ok(())
+        }).unwrap();
+        assert!(before_end);
+        assert_eq!(crate::review::finish_chat(&body), Ok("OK".into()));
+        let mut cancel = |_: &[u8]| Err(Error::ChatCancelled);
+        assert_eq!(
+            loopback_exchange("", &stream, true, &mut cancel),
+            Err(Error::ChatCancelled)
+        );
         assert_eq!(reply("", &stream, false), Err(Error::ResponseMime(MimeKind::Missing)));
         assert_eq!(
             reply("Content-Type: application/json\r\n", &stream, true),

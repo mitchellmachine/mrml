@@ -303,6 +303,141 @@ fn finish_with_limit(sse: &str, text_limit: usize) -> Result<String> {
     report.ok_or(Error::MissingCompletion)
 }
 
+
+// A display-only decoder. The complete reply still goes through finish_chat before
+// it can enter history. Treat malformed framing as the end of provisional updates.
+#[derive(Default)]
+pub(super) struct Preview {
+    line: Vec<u8>,
+    data: String,
+    event: Option<String>,
+    started: bool,
+    stopped: bool,
+    pub received: bool,
+    pub reply: String,
+    pub summary: String,
+}
+
+impl Preview {
+    pub fn feed(&mut self, mut bytes: &[u8]) {
+        self.received |= !bytes.is_empty();
+        while !self.stopped && !bytes.is_empty() {
+            let newline = bytes.iter().position(|byte| *byte == b'\n');
+            let end = newline.unwrap_or(bytes.len());
+            if end > (64 * 1024usize).saturating_sub(self.line.len()) {
+                self.stopped = true;
+                return;
+            }
+            self.line.extend_from_slice(&bytes[..end]);
+            if newline.is_none() {
+                return;
+            }
+            let mut line = std::mem::take(&mut self.line);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.stopped = self.accept_line(&line).is_none();
+            self.started = true;
+            bytes = &bytes[end + 1..];
+        }
+    }
+
+    fn accept_line(&mut self, bytes: &[u8]) -> Option<()> {
+        let line = std::str::from_utf8(bytes).ok()?;
+        let line = if self.started { line } else { line.strip_prefix('\u{feff}').unwrap_or(line) };
+        if line.contains('\r') {
+            return None;
+        }
+        if line.is_empty() {
+            let name = self.event.take();
+            let data = std::mem::take(&mut self.data);
+            if data.is_empty() {
+                return Some(());
+            }
+            let event = parse(&data).ok()?;
+            let kind = event.get("type")?.as_str()?;
+            if name.as_deref().is_some_and(|name| !name.is_empty() && name != "message" && name != kind) {
+                return None;
+            }
+            return self.accept_event(kind, &event);
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "" | "id" | "retry" => {}
+            "event" => self.event = Some(value.into()),
+            "data" => {
+                if self.data.len() + value.len() + 1 > 64 * 1024 {
+                    return None;
+                }
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn accept_event(&mut self, kind: &str, event: &Value) -> Option<()> {
+        let (index, output, limit) = match kind {
+            "response.output_text.delta" => ("content_index", &mut self.reply, super::chat::LINE),
+            "response.reasoning_summary_text.delta" => ("summary_index", &mut self.summary, 4096),
+            "response.completed" | "response.failed" | "response.incomplete" | "error"
+            | "response.refusal.delta" | "response.refusal.done" => return None,
+            _ => return Some(()),
+        };
+        let item = event.get("item_id")?.as_str()?;
+        if item.is_empty() || item.len() > 128 {
+            return None;
+        }
+        event.get("output_index")?.as_u64()?;
+        event.get(index)?.as_u64()?;
+        let delta = event.get("delta")?.as_str()?;
+        if delta.chars().any(unsafe_terminal_char) {
+            return None;
+        }
+        append_text(output, delta, limit).ok()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn provisional_progress_is_incremental_public_and_isolated() {
+    const SUMMARY: &str = "event: response.reasoning_summary_text.delta\r\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_fixture\",\"output_index\":0,\"summary_index\":0,\"delta\":\"Public summary\"}\r\n\r\n";
+    const PRIVATE: &str = "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"PRIVATE\"}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"encrypted_content\":\"PRIVATE\"}}\n\n";
+    const REPLY: &str = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_fixture\",\"output_index\":1,\"content_index\":0,\"delta\":\"Héllo\"}\n\n";
+    let mut first = Preview::default();
+    let mut second = Preview::default();
+    first.feed(PRIVATE.as_bytes());
+    assert!(first.received && first.reply.is_empty() && first.summary.is_empty());
+    for byte in SUMMARY.bytes() {
+        first.feed(&[byte]);
+    }
+    for chunk in REPLY.as_bytes().chunks(2) {
+        second.feed(chunk);
+    }
+    assert_eq!(first.summary, "Public summary");
+    assert!(first.reply.is_empty());
+    assert_eq!(second.reply, "Héllo");
+    assert!(second.summary.is_empty());
+    assert_eq!(finish_chat(REPLY), Err(Error::MissingCompletion));
+
+    for invalid in [
+        REPLY.replace("Héllo", "\\u001b"),
+        REPLY.replace("Héllo", &"x".repeat(super::chat::LINE + 1)),
+        "data: {malformed}\n\n".into(),
+        format!("<html>\n{REPLY}"),
+        format!("data: {}\n\n", "x".repeat(64 * 1024)),
+    ] {
+        let mut preview = Preview::default();
+        preview.feed(invalid.as_bytes());
+        preview.feed(REPLY.as_bytes());
+        assert!(preview.reply.is_empty());
+    }
+}
+
 pub(super) fn with_deadline<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
