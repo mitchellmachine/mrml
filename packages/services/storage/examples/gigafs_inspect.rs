@@ -372,3 +372,26 @@ fn offline_sparse_read_checks_empty_and_exact_eof_ranges() {
     assert_eq!(read(LOGICAL_EOF - 1, 2, digest), Err("offline file read refused"));
     assert_eq!(read(LOGICAL_EOF, 0, [0; 32]), Err("image SHA3-256 does not match"));
 }
+
+
+#[test]
+fn offline_read_zero_fills_a_trailing_hole_through_unaligned_eof() {
+    use offline_fixture::{BLOCK, FILE_ID, LOGICAL_EOF, hex, trailing_hole_image};
+
+    let bytes = trailing_hole_image();
+    let digest = hex("28dfca0ea48d0bf66d095a0381dfd4cb3db7b75ec722c6700c0faf2859a0a305");
+    let mut scratch = [0; BLOCK];
+    let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(&bytes, digest, &mut scratch).unwrap();
+
+    let mut boundary = [0xff; 4];
+    assert_eq!(image.read_file(FILE_ID, BLOCK as u64 - 2, &mut boundary), Ok(4));
+    assert_eq!(boundary, *b"AA\0\0");
+
+    let mut tail = [0xff; 6];
+    assert_eq!(image.read_file(FILE_ID, LOGICAL_EOF - 5, &mut tail[..5]), Ok(5));
+    assert_eq!(tail, [0, 0, 0, 0, 0, 0xff]);
+
+    tail.fill(0xff);
+    assert!(image.read_file(FILE_ID, LOGICAL_EOF - 5, &mut tail).is_err());
+    assert_eq!(tail, [0xff; 6]);
+}

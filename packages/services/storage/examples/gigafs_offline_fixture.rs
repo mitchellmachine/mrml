@@ -10,6 +10,14 @@ pub(super) const LOGICAL_EOF: u64 = 2 * BLOCK as u64 + 5;
 pub(super) const FILE_ID: u64 = 7;
 
 pub(super) fn image() -> Vec<u8> {
+    build_image(false)
+}
+
+pub(super) fn trailing_hole_image() -> Vec<u8> {
+    build_image(true)
+}
+
+fn build_image(trailing_hole: bool) -> Vec<u8> {
     let volume = VolumeId::new([7; 16]).unwrap();
     let header = VolumeHeader::new(volume, BLOCK as u32, 11, 1, 2).unwrap();
     let root = StorageObjectId::new(volume, 1).unwrap();
@@ -30,15 +38,24 @@ pub(super) fn image() -> Vec<u8> {
     ).unwrap();
     DirectoryImage::<1>::build(header, root, 2, pointer(4), &[entry])
         .unwrap().encode(blocks.next().unwrap()).unwrap();
-    FileMetadata::new(header, file, 3, LOGICAL_EOF, 3, pointer(6), hex(LOGICAL_DIGEST))
-        .unwrap()
-        .encode(blocks.next().unwrap()[..FILE_METADATA_BYTES].as_mut().try_into().unwrap());
-    let extents = [
-        ExtentRecord::data(file, 3, 0, 1, 9, hex(FIRST_DIGEST)).unwrap(),
+    let first = ExtentRecord::data(file, 3, 0, 1, 9, hex(FIRST_DIGEST)).unwrap();
+    let interior_hole = [
+        first,
         ExtentRecord::hole(file, 3, 1, 1).unwrap(),
         ExtentRecord::data(file, 3, 2, 1, 10, hex(LAST_DIGEST)).unwrap(),
     ];
-    ExtentImage::<3>::build(header, file, 3, LOGICAL_EOF, pointer(6), &extents)
+    let final_hole = [first, ExtentRecord::hole(file, 3, 1, 2).unwrap()];
+    let (extents, logical_digest): (&[ExtentRecord], &str) = if trailing_hole {
+        (&final_hole, TRAILING_HOLE_DIGEST)
+    } else {
+        (&interior_hole, LOGICAL_DIGEST)
+    };
+    FileMetadata::new(
+        header, file, 3, LOGICAL_EOF, extents.len() as u32, pointer(6), hex(logical_digest),
+    )
+        .unwrap()
+        .encode(blocks.next().unwrap()[..FILE_METADATA_BYTES].as_mut().try_into().unwrap());
+    ExtentImage::<3>::build(header, file, 3, LOGICAL_EOF, pointer(6), extents)
         .unwrap().encode(blocks.next().unwrap()).unwrap();
     let records = [
         (root, 2, 3, AllocationKind::ObjectMetadata),
@@ -52,12 +69,15 @@ pub(super) fn image() -> Vec<u8> {
     ].map(|(id, generation, block, kind)| {
         AllocationRecord::new(id, generation, block, 1, kind).unwrap()
     });
-    AllocationImage::<8>::build(header, 5, pointer(7), &records)
+    let record_count = if trailing_hole { 7 } else { 8 };
+    AllocationImage::<8>::build(header, 5, pointer(7), &records[..record_count])
         .unwrap().encode(blocks.next().unwrap()).unwrap();
     ObjectIdAllocatorImage::build(header, 5, Some(8), pointer(8))
         .unwrap().encode(blocks.next().unwrap()).unwrap();
     blocks.next().unwrap().fill(b'A');
-    blocks.next().unwrap().fill(b'B');
+    if !trailing_hole {
+        blocks.next().unwrap().fill(b'B');
+    }
     image
 }
 
@@ -70,3 +90,4 @@ pub(super) fn hex(text: &str) -> [u8; 32] {
 const FIRST_DIGEST: &str = "d83ed197f063082934b3a2ad7d5ed2f628effaa6779e7fef194724bec4f750d5";
 const LAST_DIGEST: &str = "66517844ec4c830a57adb1a997dba2a558aa66f740cdd2e6c770f58c6b2ece1c";
 const LOGICAL_DIGEST: &str = "e9f561b59cc367631ce70a6b757f5a27c67fa8d32de50fc8242872331beb50f0";
+const TRAILING_HOLE_DIGEST: &str = "b3868a624236a0a417353933544665c83ed01a64ce5b9afdb75cc364863c46db";
