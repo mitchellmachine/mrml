@@ -1741,6 +1741,8 @@ mod tests {
         use crate::dns::reply_from_answers;
         use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+        const APPLICATION_HEADERS: &[(&str, &str)] = &[("x-label", "two words"), ("x-empty", "")];
+
         #[derive(Clone, Copy)]
         enum Scenario {
             Ready,
@@ -1756,6 +1758,7 @@ mod tests {
             attempts: AtomicUsize,
             dispatches: AtomicUsize,
             dispatched_target: Option<mrml_runtime::OnceCell<Text>>,
+            expected_user_agent: Option<&'static str>,
         }
 
         #[derive(Clone)]
@@ -1898,13 +1901,16 @@ mod tests {
 
             fn dispatch_get(
                 &self,
-                _: &Client,
+                client: &Client,
                 origin: &Url,
                 headers: &[(&str, &str)],
                 connection: Established,
             ) -> Result<Self::Response, HttpError> {
-                if !headers.is_empty() {
-                    assert_eq!(headers, &[("x-label", "two words"), ("x-empty", "")]);
+                if let Some(expected) = self.events.expected_user_agent {
+                    assert_eq!(client.user_agent.as_str(), expected);
+                }
+                if self.events.expected_user_agent.is_some() || !headers.is_empty() {
+                    assert_eq!(headers, APPLICATION_HEADERS);
                 }
                 assert!(connection.detached);
                 assert!(self.events.aaaa_joined.load(Ordering::Acquire));
@@ -2225,11 +2231,16 @@ mod tests {
 
         #[test]
         fn client_dispatches_valid_fields_with_the_original_authority() {
-            let events = Shared::new(Events::default());
+            let user_agent = "fixture/1";
+            let events = Shared::new(Events {
+                expected_user_agent: Some(user_agent),
+                ..Events::default()
+            });
             let ((endpoint, authority), source) = Client::new()
+                .user_agent(user_agent)
                 .get_happy_eyeballs_with_io(
                     "https://origin.example:8443/",
-                    &[("x-label", "two words"), ("x-empty", "")],
+                    APPLICATION_HEADERS,
                     InMemoryIo {
                         scenario: Scenario::Ready,
                         events: events.clone(),
