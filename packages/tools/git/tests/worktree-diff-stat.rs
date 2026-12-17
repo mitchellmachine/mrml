@@ -4826,6 +4826,52 @@ fn exact_tree_long_fixture(stock: &Path, native: &Path, root: &Path, format: &st
     println!("{format}: 15 long ls-tree stock comparisons; 6 empty-output refusals; metadata unchanged");
 }
 
+fn unicode_tree_batch_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    use std::{io::Write, process::Stdio};
+
+    let scope = root.join(format);
+    let primary = scope.join("a");
+    fs::create_dir_all(&primary).unwrap();
+    let leaf = "a caf\u{e9}.txt";
+    let payload = b"Synthetic text payload\n";
+    let stock_setup = |args: &[&str]| checked(run(stock, &primary, &scope, args));
+    stock_setup(&["init", "-q", &format!("--object-format={format}")]);
+    fs::write(primary.join(leaf), payload).unwrap();
+    stock_setup(&["-c", "core.autocrlf=false", "add", "--", leaf]);
+    let tree = String::from_utf8(stock_setup(&["write-tree"])).unwrap();
+    let tree = tree.trim_end();
+
+    // Pinned stock Git produced these direct blob IDs for the same fixture.
+    let blob = match format {
+        "sha1" => "a5796c5b96596310272012cbff36016a656cdfc8",
+        "sha256" => "4a3f5d7ef3ec616f5af1d36c1a435bb0c695bcb8584a472099ca6db666ddecd8",
+        _ => unreachable!(),
+    };
+    let before = ref_inventory_snapshot(&scope);
+    let selection = run(native, &primary, &scope, &["ls-tree", "--object-only", "-z", tree, "--", leaf]);
+    assert_eq!(selection.status.code(), Some(0), "{format} ls-tree: {selection:?}");
+    assert!(selection.stderr.is_empty(), "{format} ls-tree: {selection:?}");
+    assert_eq!(selection.stdout, format!("{blob}\0").as_bytes(), "{format}: exact selection");
+    assert_eq!(ref_inventory_snapshot(&scope), before, "{format}: ls-tree changed the fixture");
+
+    let mut child = command(native, &primary, &scope, &["cat-file", "--batch", "-Z"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&selection.stdout).unwrap();
+    let batch = child.wait_with_output().unwrap();
+    assert_eq!(batch.status.code(), Some(0), "{format} cat-file: {batch:?}");
+    assert!(batch.stderr.is_empty(), "{format} cat-file: {batch:?}");
+    let mut expected = format!("{blob} blob {}\0", payload.len()).into_bytes();
+    expected.extend_from_slice(payload);
+    expected.push(0);
+    assert_eq!(batch.stdout, expected, "{format}: exact header, payload, and trailer");
+    assert_eq!(ref_inventory_snapshot(&scope), before, "{format}: cat-file changed the fixture");
+    println!(
+        "{format}: Unicode tree selection fed {} exact bytes to batch; {} output bytes, both exits 0, empty stderr, fixture unchanged",
+        selection.stdout.len(), batch.stdout.len(),
+    );
+}
+
 fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
     let packed = mode != "--cat-file-batch-check";
     let nul = mode == "--cat-file-batch-check-packed-nul";
@@ -6873,6 +6919,16 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             staged_blob_bytes_fixture(stock, native, root, format);
+        }
+        return;
+    }
+
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--ls-tree-batch-unicode" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            unicode_tree_batch_fixture(stock, native, root, format);
         }
         return;
     }
