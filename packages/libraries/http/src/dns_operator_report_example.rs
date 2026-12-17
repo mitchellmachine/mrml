@@ -21,6 +21,7 @@ fn address_outcome(
         Some(Ok(DiscoveryAnswer::Reply(reply))) if reply.records().next().is_none() => "no-records",
         Some(Ok(DiscoveryAnswer::Reply(_))) => "records-present",
         Some(Err(DnsError::Quic(QuicError::SocketTimeout))) => "transport-timeout",
+        Some(Err(DnsError::DnsFailure(2))) => "server-failure",
         Some(_) => "lookup-failed",
     }
 }
@@ -75,9 +76,13 @@ fn operator_aaaa_report_preserves_negative_and_unavailable_results() {
         question: question.clone(),
         answer: Err(DnsError::Quic(QuicError::SocketTimeout)),
     });
-    let other_failure = DnsObservation {
+    let server_failure = DnsObservation {
         question: question.clone(),
         answer: Err(DnsError::DnsFailure(2)),
+    };
+    let other_failure = DnsObservation {
+        question: question.clone(),
+        answer: Err(DnsError::DnsFailure(5)),
     };
     let other_name = DnsObservation {
         question: DnsQuestion::new("other.example", RecordType::Aaaa).unwrap(),
@@ -100,6 +105,7 @@ fn operator_aaaa_report_preserves_negative_and_unavailable_results() {
         (Some(&empty), "no-records"),
         (Some(&missing), "name-not-found"),
         (Some(&timeout), "transport-timeout"),
+        (Some(&server_failure), "server-failure"),
         (Some(&other_failure), "lookup-failed"),
         (Some(&positive), "records-present"),
     ] {
@@ -182,5 +188,47 @@ fn operator_family_report_retains_a_across_distinct_aaaa_outcomes() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn operator_family_report_preserves_aaaa_alongside_a_servfail() {
+    use super::{DnsDiscovery, DnsQuestion, DnsReply, reply_from_answers, tests::wire_reply_from_answers};
+
+    let a = DnsQuestion::new("origin.example", RecordType::A).unwrap();
+    let aaaa = DnsQuestion::new("origin.example", RecordType::Aaaa).unwrap();
+    let address = core::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets();
+    for aaaa_first in [false, true] {
+        let mut packet = wire_reply_from_answers(&a, &[]);
+        packet[3] = 0x82; // SERVFAIL.
+        let result = DnsReply::parse(&a, packet).map(DiscoveryAnswer::Reply);
+        assert!(matches!(&result, Err(DnsError::DnsFailure(2))));
+        let failed = DnsObservation { question: a.clone(), answer: result };
+        let positive = DnsObservation {
+            question: aaaa.clone(),
+            answer: Ok(DiscoveryAnswer::Reply(reply_from_answers(&aaaa, &[&address]))),
+        };
+        let (send, receive) = mrml_runtime::blocking_channel(2);
+        for observation in if aaaa_first { [positive, failed] } else { [failed, positive] } {
+            assert!(send.try_send(observation).is_ok());
+        }
+        let mut batch = DnsDiscovery::with_queued_answers_for_test(receive);
+        let first = batch.next_answer().unwrap().unwrap();
+        let (seen_a, seen_aaaa, expected) = if aaaa_first {
+            (None, Some(&first), "a=not-observed|aaaa=records-present")
+        } else {
+            (Some(&first), None, "a=server-failure|aaaa=not-observed")
+        };
+        assert_eq!(
+            address_family_report(a.name(), seen_a, seen_aaaa, false),
+            mrml_format!("dns-address-report|preferred-family=ipv4|{expected}")
+        );
+
+        let second = batch.next_answer().unwrap().unwrap();
+        let (failed, positive) = if aaaa_first { (&second, &first) } else { (&first, &second) };
+        assert_eq!(
+            address_family_report(a.name(), Some(failed), Some(positive), false).as_str(),
+            "dns-address-report|preferred-family=ipv4|a=server-failure|aaaa=records-present"
+        );
     }
 }

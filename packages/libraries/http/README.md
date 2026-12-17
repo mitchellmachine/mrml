@@ -243,8 +243,8 @@ HTTPS AliasMode the question reflects the final lookup name.
 
 A hosted diagnostic can report an A answer alongside “no AAAA records” when
 an AAAA lookup succeeds with an empty answer. If the AAAA lookup instead
-returns an error such as `DnsError::DnsFailure(2)` (SERVFAIL), report “AAAA
-lookup failed” and keep the A result visible. DNS names compare
+returns `DnsError::DnsFailure(2)` (SERVFAIL), report the server failure and
+keep the A result visible. DNS names compare
 case-insensitively, including in the reply's echoed question.
 
 `next_answer` returns `None` after the batch is consumed. `poll_answer`
@@ -279,6 +279,11 @@ dns-address-report|preferred-family=ipv6|a=records-present|aaaa=no-records
 dns-address-report|preferred-family=ipv6|a=records-present|aaaa=name-not-found
 dns-address-report|preferred-family=ipv6|a=records-present|aaaa=transport-timeout
 ```
+
+The combined report labels a SERVFAIL reply `server-failure`. For example,
+with an A lookup returning SERVFAIL and an independently observed AAAA reply,
+report `a=server-failure|aaaa=records-present`. This describes the two results
+without promising retryability or reachability.
 
 ## HTTPS ServiceMode compatibility checkpoint
 
