@@ -370,6 +370,52 @@ fn evicted_review_reports_once_while_peer_reads_live_output() {
     assert_eq!(review.braille.description(after), "Shell re");
     assert_eq!(peer.braille.epoch(), peer_epoch);
     assert_eq!(peer.braille.description(after), "Shell ready");
+
+    // A redraw of the same public state has no delivery for either subscriber.
+    current.set((3, after, event_batch(&mut reader, after, 3)));
+    for c in [&mut review, &mut peer] {
+        c.revision = 3;
+        let mut output = Vec::new();
+        assert!(c.refresh_to(&mut output).unwrap().is_empty());
+        assert!(output.is_empty());
+        assert_eq!(c.braille.first_visible_cell(), old_peer_offset);
+    }
+
+    for key in [0x0b, 0x08, 0x0f, 0x13, 0x28] { // help, Enter
+        pane.press(key);
+    }
+    let later = pane.view();
+    current.set((4, later, event_batch(&mut reader, later, 4)));
+    for c in [&mut review, &mut peer] {
+        c.revision = 4;
+        let mut output = Vec::new();
+        assert_eq!(
+            c.refresh_to(&mut output).unwrap(),
+            [Announcement::Line(mrml_terminal_probe::PublicLine::Help)]
+        );
+        assert!(c.refresh_to(&mut output).unwrap().is_empty());
+        assert_eq!(output, b"Input submitted | Result ready: Commands: status, help, echo\n");
+        assert_eq!(c.view.focus(), Control::Terminal);
+        assert_eq!(c.view.instance(), before.instance());
+        // The first ready row has fallen out. The previously latest row survives.
+        assert_eq!(c.braille.first_visible_cell(), old_peer_offset - 12);
+    }
+    assert_eq!(review.braille.description(later), "Shell re");
+    assert_eq!(peer.braille.description(later), "Shell ready Commands");
+    let peer_epoch = peer.braille.epoch();
+    review.command("review latest").unwrap();
+    assert_eq!(review.braille.description(later), "Commands");
+    assert_eq!(review.braille.cells(), &braille::preview_cells("Commands")[..8]);
+    assert_eq!(peer.braille.epoch(), peer_epoch);
+    review.command("pan prev").unwrap();
+    let earlier = old_peer_offset - 8;
+    assert_eq!(review.braille.first_visible_cell(), earlier);
+    assert_eq!(review.braille.description(later), "l ready ");
+    let review_epoch = review.braille.epoch();
+    peer.command("review latest").unwrap();
+    assert_eq!(peer.braille.description(later), "Commands: status, he");
+    assert_eq!(review.braille.epoch(), review_epoch);
+    assert_eq!(review.braille.first_visible_cell(), earlier);
 }
 
 #[test]

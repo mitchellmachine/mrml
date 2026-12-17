@@ -151,7 +151,7 @@ Start a fresh ordinary hosted console. Enter each command on its own line. The c
 
 `history` and `tree` are explicit reads of public state. Reading the same revision again produces no new focus or result event. This walkthrough checks the hosted text interface.
 
-In the ordinary text console, `review latest` moves this reader to the first character of the newest retained public terminal row. Use `pan next` for the rest of a long row. With no public row, the console reports **No public terminal output** and keeps your place. Keyboard focus and other readers keep their positions.
+In the ordinary text console, `review latest` moves this reader to the first character of the newest retained public terminal row. Use `pan next` for the rest of a long row. With no public row, the console reports **No public terminal output** and keeps your place. Keyboard focus and other readers keep their positions. The jump happens once. When another result arrives, the console announces it and keeps review on the previous row while that row remains in history. Use `review latest` again to read the new result, or `pan prev` to read earlier text.
 
 #### Read an earlier page, then catch up
 
