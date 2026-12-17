@@ -2440,6 +2440,30 @@ impl Repository {
         .map(|_| ())
     }
 
+    /// Run the strict graph walker against an offline caller-owned object collection.
+    /// The loader is the only object source. No repository is opened or consulted.
+    #[cfg(feature = "gitd_offline_graph_fixture")]
+    pub fn verify_offline_object_closure<'a>(
+        format: ObjectFormat,
+        refs: &[(crate::FullRefName, ObjectId)],
+        max_entries: usize,
+        load: impl FnMut(ObjectId) -> Result<(ObjectKind, &'a [u8]), RepositoryError>,
+    ) -> Result<usize, RepositoryError> {
+        if max_entries == 0 || max_entries > MAX_WORKTREE_ENTRIES
+            || refs.is_empty() || refs.len() > max_entries
+        {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        if refs.iter().any(|(_, id)| id.format() != format) {
+            return Err(RepositoryError::InvalidReference);
+        }
+        let roots = refs.iter().map(|(name, id)| {
+            let kind = name.as_str().starts_with("refs/heads/").then_some(ObjectKind::Commit);
+            (*id, kind)
+        }).collect();
+        Self::walk_object_links(format, roots, load, true, max_entries)
+    }
+
     fn walk_object_links<T: AsRef<[u8]>>(
         format: ObjectFormat,
         mut pending: Vector<(ObjectId, Option<ObjectKind>)>,

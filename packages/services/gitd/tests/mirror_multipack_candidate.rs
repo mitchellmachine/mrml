@@ -3,7 +3,13 @@
 #[path = "../src/mirror_intake_limits.rs"]
 mod intake_limits;
 
+#[path = "../src/mirror_ref_inventory.rs"]
+mod mirror_ref_inventory;
+
+use mirror_ref_inventory::parse_snapshot_inventory;
 use mrml_crypto::Sha256;
+use mrml_git::{Repository, RepositoryError};
+use std::collections::btree_map::{BTreeMap, Entry};
 use mrml_git_core::{ObjectFormat, ObjectId, build_pack_index_v2, parse_pack_with_index_bounded};
 use std::fmt::Write as _;
 
@@ -12,6 +18,7 @@ const FILE_LIMIT: usize = intake_limits::MAX_PACK_BYTES as usize;
 const MAX_REPOSITORY_BYTES: usize = 256;
 const MAX_REFS_BYTES: usize = 1024 * 1024;
 const MAX_HEAD_BYTES: usize = 1024;
+const GRAPH_READ_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct PairRecord {
@@ -69,6 +76,8 @@ pub(super) enum Refusal {
     Digest,
     Pack,
     Index,
+    ConflictingObject,
+    Closure(RepositoryError),
 }
 
 #[derive(Debug)]
@@ -76,11 +85,12 @@ pub(super) struct CheckedPairs {
     pub(super) statement: String,
     pub(super) encoded_bytes: usize,
     pub(super) objects: usize,
+    pub(super) reachable: usize,
 }
 
 /// Return a statement only after every supplied pair matches its declaration
-/// and its canonical index. Refs and HEAD are bound byte-for-byte. The result
-/// does not assert ref closure, authentication, storage backing or admission.
+/// and all selected objects resolve within those decoded packs. Refs and HEAD
+/// are bound byte-for-byte. The result provides no authentication or admission.
 pub(super) fn check(
     candidate: &Candidate<'_>,
     files: &[PairBytes<'_>],
@@ -163,13 +173,14 @@ pub(super) fn check_bounded(
     }
 
     let mut expanded_remaining = limits.expanded_bytes;
+    let mut loaded = BTreeMap::new();
     for (record, bytes) in candidate.pairs.iter().zip(files) {
         if Sha256::digest(bytes.pack) != record.pack_sha256
             || Sha256::digest(bytes.index) != record.index_sha256
         {
             return Err(Refusal::Digest);
         }
-        let (_, entries) =
+        let (decoded, entries) =
             parse_pack_with_index_bounded(bytes.pack, FORMAT, &mut expanded_remaining)
                 .map_err(|_| Refusal::Pack)?;
         // The pack parser has checked the SHA-1 trailer and reconstructed every entry.
@@ -180,7 +191,34 @@ pub(super) fn check_bounded(
         if &index[..] != bytes.index {
             return Err(Refusal::Index);
         }
+        for object in decoded {
+            match loaded.entry(object.id) {
+                Entry::Vacant(entry) => { entry.insert(object); }
+                Entry::Occupied(entry) if entry.get().kind == object.kind
+                    && entry.get().contents == object.contents => {}
+                Entry::Occupied(_) => return Err(Refusal::ConflictingObject),
+            }
+        }
     }
+
+    let refs = std::str::from_utf8(candidate.refs).map_err(|_| Refusal::Selection)?;
+    let head = std::str::from_utf8(candidate.head).map_err(|_| Refusal::Selection)?;
+    let (_, roots) = parse_snapshot_inventory(FORMAT, refs, head).map_err(|_| Refusal::Selection)?;
+
+    let mut remaining_links = 4 * limits.objects;
+    let mut remaining_bytes = GRAPH_READ_BYTES;
+    let reachable = Repository::verify_offline_object_closure(
+        FORMAT,
+        &roots,
+        limits.objects,
+        |id| {
+            remaining_links = remaining_links.checked_sub(1).ok_or(RepositoryError::TooManyFiles)?;
+            let object = loaded.get(&id).ok_or(RepositoryError::ReferenceMissing)?;
+            remaining_bytes = remaining_bytes.checked_sub(object.contents.len())
+                .ok_or(RepositoryError::FileTooLarge)?;
+            Ok((object.kind, &object.contents[..]))
+        },
+    ).map_err(Refusal::Closure)?;
 
     let mut statement = format!(
         "MRML offline SHA-1 multi-pack candidate v1\nrepository-sha256={}\ngeneration={}\nrefs-sha256={}\nhead-sha256={}\npairs={}\n",
@@ -206,6 +244,7 @@ pub(super) fn check_bounded(
         statement,
         encoded_bytes,
         objects,
+        reachable,
     })
 }
 

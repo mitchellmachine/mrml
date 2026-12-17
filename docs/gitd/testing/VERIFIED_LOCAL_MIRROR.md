@@ -1177,8 +1177,10 @@ backing unverified, and admission unassessed.
 
 `mirror_intake_multipack_example.rs` runs one fixed SHA-1 example in memory.
 Build it with the pinned native compiler, ordinary Git Core and Crypto
-archives, and their matching dependency search path. Run the example
-without arguments. It has no installed Gitd command or repository operand.
+archives, and their matching dependency search path. Link the Git provider
+with the explicit `gitd_offline_graph_fixture` feature for the strict
+graph walker. Run the example without arguments. It has no installed Gitd
+command or repository operand.
 
 The example checks the declared order and verifies both pack/index pairs
 before generating a candidate statement digest. Each pair binds its pack
@@ -1191,12 +1193,15 @@ encoded bytes to 64 MiB, the expansion charge to 16 MiB, and the list to
 32 pairs and 65,536 objects. Missing, extra, duplicate, and over-budget
 pairs produce no statement.
 
-The success record has `closure=unchecked`, `input=unverified`,
-`backing=unverified`, and `admission=not-assessed`. The supplied refs and
-HEAD are byte commitments. Canonical ref validation and complete graph
-checking need a loader confined to the verified pack set, including links
-whose targets are in another pack. The shipped single-pack export and
-the publisher and reader entry points remain in force.
+The same canonical ref and HEAD parser used by the single-pack reader
+supplies every declared ref root to Git's strict typed graph walker.
+Its loader uses only the objects decoded from the verified candidate
+pairs. It bounds lookup count and payload bytes and refuses missing links
+or conflicting duplicate objects. The example checks a commit, tree and
+blob across the two packs. It emits `closure=complete` only after every
+reachable object resolves. The record retains `input=unverified`,
+`backing=unverified`, and `admission=not-assessed`. The shipped single-pack
+export and the publisher and reader entry points remain in force.
 
 ### Storage-owner handoff
 

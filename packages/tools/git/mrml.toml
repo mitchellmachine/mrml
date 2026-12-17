@@ -51,6 +51,9 @@ features = []
 targets = ["LINUX", "WINDOWS"]
 
 [[feature]]
+name = "gitd_offline_graph_fixture"
+
+[[feature]]
 name = "gitd_intake_fixture"
 
 [[feature_profile]]

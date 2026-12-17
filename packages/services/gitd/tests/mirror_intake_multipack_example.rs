@@ -60,21 +60,32 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_blob(true)
+    }
+
+    fn with_blob(include_blob: bool) -> Self {
         let object = |kind, contents: &[u8]| PackObject {
             id: hash_object(FORMAT, kind, contents),
             kind,
             contents: contents.iter().copied().collect(),
         };
-        let tree = object(ObjectKind::Tree, b"");
+        let blob = object(ObjectKind::Blob, b"fixture contents\n");
+        let mut tree_bytes = b"100644 README\0".to_vec();
+        tree_bytes.extend_from_slice(blob.id.as_bytes());
+        let tree = object(ObjectKind::Tree, &tree_bytes);
         let commit = format!(
             "tree {}\nauthor Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\nfixture\n",
             tree.id.to_hex(),
         );
         let tip = object(ObjectKind::Commit, commit.as_bytes());
-        let refs = format!("refs/heads/main {}\n", tip.id.to_hex());
+        let refs = format!("refs/heads/main {}\nrefs/heads/topic {}\n", tip.id.to_hex(), tip.id.to_hex());
+        let mut commit_pack = vec![tip];
+        if include_blob {
+            commit_pack.push(blob);
+        }
         Self {
             first: FixturePair::new(&[tree]),
-            second: FixturePair::new(&[tip]),
+            second: FixturePair::new(&commit_pack),
             refs,
         }
     }
@@ -97,10 +108,11 @@ fn main() -> ExitCode {
     match check(&fixture.candidate(&records), &files) {
         Ok(checked) => {
             println!(
-                "offline-multipack-candidate-v1 result=pairs-checked pairs={} encoded_bytes={} objects={} statement_sha256={} closure=unchecked input=unverified backing=unverified admission=not-assessed",
+                "offline-multipack-candidate-v1 result=closure-checked pairs={} encoded_bytes={} objects={} reachable={} statement_sha256={} closure=complete input=unverified backing=unverified admission=not-assessed",
                 records.len(),
                 checked.encoded_bytes,
                 checked.objects,
+                checked.reachable,
                 hex(&Sha256::digest(checked.statement.as_bytes())),
             );
             ExitCode::SUCCESS
@@ -124,7 +136,8 @@ mod tests {
         let files = [fixture.first.bytes(), fixture.second.bytes()];
         let candidate = fixture.candidate(&records);
         let checked = check(&candidate, &files).unwrap();
-        assert_eq!(checked.objects, 2);
+        assert_eq!(checked.objects, 3);
+        assert_eq!(checked.reachable, 3);
         assert_eq!(
             checked.encoded_bytes,
             files
@@ -202,6 +215,12 @@ mod tests {
             check(&candidate, &[files[0], files[1], files[1]]).unwrap_err(),
             Refusal::ExtraPair
         );
+        let mut different_digest = records;
+        different_digest[1].pack_sha256 = records[0].index_sha256;
+        assert_eq!(
+            check(&fixture.candidate(&different_digest), &files).unwrap_err(),
+            Refusal::Digest
+        );
         let duplicates = [records[0], records[0]];
         assert_eq!(
             check(&fixture.candidate(&duplicates), &[files[0], files[0]]).unwrap_err(),
@@ -225,11 +244,24 @@ mod tests {
         );
         assert_eq!(
             check(&candidate, &[files[0], swapped]).unwrap_err(),
-            Refusal::Digest
+            Refusal::Length
         );
         assert_eq!(
             check(&fixture.candidate(&[crossed]), &[swapped]).unwrap_err(),
             Refusal::Index
+        );
+    }
+
+    #[test]
+    fn every_pair_can_verify_while_a_referenced_blob_is_missing() {
+        let full = Fixture::new();
+        let missing = Fixture::with_blob(false);
+        assert_eq!(missing.refs, full.refs);
+        let files = [missing.first.bytes(), missing.second.bytes()];
+        let records = [missing.first.record(), missing.second.record()];
+        assert_eq!(
+            check(&missing.candidate(&records), &files).unwrap_err(),
+            Refusal::Closure(mrml_git::RepositoryError::ReferenceMissing)
         );
     }
 
@@ -266,7 +298,7 @@ mod tests {
                 .iter()
                 .map(|pair| pair.pack.len() + pair.index.len())
                 .sum(),
-            objects: 2,
+            objects: 3,
             ..OFFLINE_LIMITS
         };
         assert!(check_bounded(&candidate, &files, exact).is_ok());
