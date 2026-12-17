@@ -1,9 +1,12 @@
 //! Fixed-size scratch files for the offline two-pack traversal fixture.
 
-use super::{FORMAT, PairBytes, Repository, RepositoryError, check, parse_snapshot_inventory};
+use super::{
+    FORMAT, Limits, OFFLINE_LIMITS, PairBytes, Refusal, Repository, RepositoryError, check,
+    check_bounded, parse_snapshot_inventory,
+};
 use crate::{BlobPlacement, Fixture, HEAD};
 use mrml_git::{FullRefName, RetainedFixturePack};
-use mrml_git_core::{ObjectId, ObjectKind, PackError};
+use mrml_git_core::{ObjectId, ObjectKind, PackError, parse_pack_with_index_bounded};
 use mrml_runtime::FileError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -249,4 +252,59 @@ fn retained_bodies_match_memory_and_refuse_short_read_budget() {
             println!("read_limit={read_limit} result=refused selected_generation=2");
         }
     }
+}
+
+#[test]
+#[ignore = "run with an absolute nonexistent disposable frontier directory"]
+fn two_packs_share_exact_decoded_byte_budget() {
+    let root = PathBuf::from(std::env::var_os("MRML_GITD_FRONTIER_ROOT").unwrap());
+    assert!(root.is_absolute());
+    fs::create_dir(&root).unwrap();
+
+    let active = Fixture::new();
+    let active_records = [active.first.record(), active.second.record()];
+    let before = check(
+        &active.candidate(&active_records),
+        &[active.first.bytes(), active.second.bytes()],
+    ).unwrap().statement;
+    let selected = root.join("selected.statement");
+    fs::write(&selected, before.as_bytes()).unwrap();
+
+    let pending = Fixture::at_generation(BlobPlacement::CommitPack, true);
+    let pairs = [pending.first.bytes(), pending.second.bytes()];
+    let records = [pending.first.record(), pending.second.record()];
+    let candidate = pending.candidate(&records);
+
+    // Measure each pair in isolation. The decoder charges inflated delta
+    // instructions as well as reconstructed bodies, so final payload lengths
+    // alone cannot supply the shared limit for these ordinary encoded packs.
+    let measured = pairs.map(|pair| {
+        const MEASUREMENT_LIMIT: usize = 4096;
+        let mut remaining = MEASUREMENT_LIMIT;
+        parse_pack_with_index_bounded(pair.pack, FORMAT, &mut remaining).unwrap();
+        let charged = MEASUREMENT_LIMIT - remaining;
+        assert!(charged > 0);
+        charged
+    });
+    let exact_bytes = measured[0].checked_add(measured[1]).unwrap();
+    let short_bytes = exact_bytes - 1;
+    assert!(measured.into_iter().all(|charged| charged <= short_bytes));
+    println!("pack_decode_debits={},{}", measured[0], measured[1]);
+
+    let exact = check_bounded(
+        &candidate, &pairs, Limits { expanded_bytes: exact_bytes, ..OFFLINE_LIMITS },
+    ).unwrap();
+    assert_eq!(exact.reachable, 4);
+    assert_ne!(exact.statement, before);
+    assert_eq!(fs::read(&selected).unwrap(), before.as_bytes());
+    println!("decoded_limit={exact_bytes} reachable={}", exact.reachable);
+
+    assert_eq!(
+        check_bounded(
+            &candidate, &pairs, Limits { expanded_bytes: short_bytes, ..OFFLINE_LIMITS },
+        ).unwrap_err(),
+        Refusal::Pack,
+    );
+    assert_eq!(fs::read(&selected).unwrap(), before.as_bytes());
+    println!("decoded_limit={short_bytes} result=refused selected_generation=2");
 }
