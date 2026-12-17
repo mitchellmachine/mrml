@@ -2135,6 +2135,33 @@ mod tests {
     }
 
     #[test]
+    fn hosted_notice_relay_joins_after_consumer_error_with_pending_delivery() {
+        let [mut out_storage, mut err_storage] = [[0; 1]; 2];
+        let mut view = HostedOutputView::new([
+            ReadyOutput::new(&mut out_storage),
+            ReadyOutput::new(&mut err_storage),
+        ]);
+        for (stream, bytes) in [b"a", b"b"].into_iter().enumerate() {
+            view.arm(stream);
+            let accepted = view.sinks[stream].offer_available(bytes).unwrap();
+            assert_eq!(accepted.get(), 1);
+            view.queue_ready(stream);
+        }
+
+        let result = with_notice_relay(|submit, _delivered| {
+            submit.send(view.take_notice().unwrap()).unwrap();
+            // The relay can accept the second submission only after the first
+            // occupies the sole delivery slot. Leave both notices unread.
+            submit.send(view.take_notice().unwrap()).unwrap();
+            Err("hosted consumer stopped")
+        });
+        // Returning the original error means the relay joined after the
+        // callback dropped its sole submission and delivery endpoints.
+        assert_eq!(result, Err("hosted consumer stopped"));
+        assert_eq!(view.take_notice(), None);
+    }
+
+    #[test]
     fn worker_lines_drains_both_replies_before_taking_exit() {
         let calls = Cell::new(0);
         let result = run_worker_lines(b"ping\nhelp\n", 2, || {
