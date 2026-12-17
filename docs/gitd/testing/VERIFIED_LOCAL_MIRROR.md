@@ -379,6 +379,30 @@ The counts report describes those declarations. The stock filesystem checks
 establish the fixture's ref layout. Object availability stays unchecked,
 backing unverified, and admission unassessed.
 
+#### Compare a mixed change with an unchanged nested ref
+
+In a disposable stock Git repository, start with `main`, `old`, and
+`topic/keep` at the same commit. With HEAD on `main`, save the sorted
+`git for-each-ref --sort=refname --format='%(refname) %(objectname)'` output
+as `previous.refs` and `git symbolic-ref HEAD` output as `symbolic.HEAD`.
+Advance `main` by one child commit, create `new` at the child, and delete
+`old`. Save the sorted rows as `candidate.refs`. Keep the three captures in
+each of the `sha1` and `sha256` directories.
+
+Use the Linux fixture and summary from the
+[first-ref workflow](#check-a-fresh-repository-through-its-first-ref-move).
+
+    target/mrml-native/linux/release/mrml-gitd-ref-counts-fixture \
+      "$PWD/target/mrml-native/linux/release/mrml-gitd" \
+      --mixed-branches-smoke "$PWD/target/mirror-readout-summary" /absolute/scratch/captures
+
+The fixture checks the comparator's typed ref names and tips against the
+stock captures. The counts-only CLI reports one added, one moved, one
+removed, and one unchanged ref. The summary reports a changed inventory
+and unchanged symbolic HEAD. The fixture rechecks the capture bytes after
+the reads. Association and objects remain unchecked, backing unverified,
+and admission unassessed.
+
 ### Record metadata from a verified selection
 
 Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the

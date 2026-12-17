@@ -475,6 +475,87 @@ fn ref_repack_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> 
     Ok(())
 }
 
+fn mixed_branches_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
+    use mrml_git_core::{ObjectFormat, ObjectId};
+    use mrml_gitd::{
+        ExpectedSnapshotTransition, RefChange, RefCounts, SnapshotInventory, compare_snapshot_inventories,
+    };
+    use mrml_gitd_edge::RepositoryIdentity;
+
+    if !root.is_absolute() {
+        return Err("expected an absolute stock fixture directory".into());
+    }
+    let repository = RepositoryIdentity::parse("owner/fixture").map_err(|_| "invalid fixture repository label")?;
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let label = format.name();
+        let dir = root.join(label);
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err("expected a local stock fixture subdirectory".into());
+        }
+        let previous = read_capture(&dir, "previous.refs")?;
+        let candidate = read_capture(&dir, "candidate.refs")?;
+        let head = read_capture(&dir, "symbolic.HEAD")?;
+        let main_tip = |refs: &str| -> Result<String> {
+            let row = refs.split_inclusive('\n').next().ok_or("missing main ref row")?;
+            Ok(main_ref_tip(row, format.hash_len() * 2)?.to_owned())
+        };
+        let old = main_tip(&previous)?;
+        let new = main_tip(&candidate)?;
+        if old == new
+            || head != stock::PREVIOUS_HEAD
+            || previous != format!("refs/heads/main {old}\nrefs/heads/old {old}\nrefs/heads/topic/keep {old}\n")
+            || candidate != format!("refs/heads/main {new}\nrefs/heads/new {new}\nrefs/heads/topic/keep {old}\n")
+        {
+            return Err("expected moved main, one added and removed branch, and the same nested ref".into());
+        }
+        let files = [
+            ("previous.refs", previous.as_str()),
+            ("candidate.refs", candidate.as_str()),
+            ("symbolic.HEAD", head.as_str()),
+        ];
+        assert_inventory_inputs(&dir, &files)?;
+
+        let expected = ExpectedSnapshotTransition { repository: &repository, format, previous: 7, candidate: 9 };
+        let inventory = |generation, refs| SnapshotInventory {
+            repository: &repository, format, generation, refs, head: &head,
+        };
+        let comparison = compare_snapshot_inventories(
+            expected, inventory(7, &previous), inventory(9, &candidate),
+        ).map_err(|error| format!("typed comparison failed: {error:?}"))?;
+        let old_id = ObjectId::parse_for(format, &old).ok_or("invalid old fixture tip")?;
+        let new_id = ObjectId::parse_for(format, &new).ok_or("invalid new fixture tip")?;
+        let expected_changes = [
+            ("refs/heads/main", RefChange::Moved { previous: old_id, candidate: new_id }),
+            ("refs/heads/new", RefChange::Added(new_id)),
+            ("refs/heads/old", RefChange::Removed(old_id)),
+        ];
+        if comparison.counts != (RefCounts { added: 1, moved: 1, removed: 1, unchanged: 1 })
+            || comparison.previous_head.as_str() != "refs/heads/main"
+            || comparison.candidate_head != comparison.previous_head
+            || !comparison.changes.iter().map(|delta| (delta.name.as_str(), &delta.change))
+                .eq(expected_changes.iter().map(|(name, change)| (*name, change)))
+        {
+            return Err("typed changes, counts, or symbolic HEAD differ from the stock captures".into());
+        }
+        println!("{label}-mixed-delta moved=refs/heads/main:{old}:{new} added=refs/heads/new:{new} \
+                  removed=refs/heads/old:{old} unchanged=refs/heads/topic/keep:{old} input=unverified");
+        let case = format!("{label}-mixed-branches");
+        let raw = assert_case(cli, &dir, &case,
+            &[COMMAND, "owner/fixture", label, "7", "9",
+              "previous.refs", "symbolic.HEAD", "candidate.refs", "symbolic.HEAD"],
+            0, &format!(
+                "{COMMAND} result=ok format={label} previous=7 candidate=9 {} \
+                 head_changed=false input=unverified", comparison.counts
+            ))?;
+        assert_summary(summary, &dir, &case, &raw, &format!(
+            "inventory_input=reported inventory_refs=changed inventory_head=unchanged \
+             inventory_format={label} previous_generation=7 candidate_generation=9 previous_refs=3 candidate_refs=3"
+        ))?;
+        assert_inventory_inputs(&dir, &files)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (cli, selector, smoke) = match args.as_slice() {
@@ -482,7 +563,8 @@ fn main() -> Result<()> {
         [cli, selector, summary, root]
             if selector == "--summary-smoke" || selector == "--first-ref-smoke"
                 || selector == "--lost-head-smoke" || selector == "--detached-head-smoke"
-                || selector == "--branch-changes-smoke" || selector == "--ref-repack-smoke" =>
+                || selector == "--branch-changes-smoke" || selector == "--ref-repack-smoke"
+                || selector == "--mixed-branches-smoke" =>
         {
             (cli, selector.to_str(), Some((summary, root)))
         }
@@ -509,7 +591,9 @@ fn main() -> Result<()> {
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
                 "--branch-changes-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
-                "--ref-repack-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
+                "--ref-repack-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
+                "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
+                "--mixed-branches-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
             ).into(),
         ),
     };
@@ -532,6 +616,7 @@ fn main() -> Result<()> {
             Some("--detached-head-smoke") => detached_head_to_summary(&cli, summary, Path::new(root)),
             Some("--branch-changes-smoke") => branch_changes_to_summary(&cli, summary, Path::new(root)),
             Some("--ref-repack-smoke") => ref_repack_to_summary(&cli, summary, Path::new(root)),
+            Some("--mixed-branches-smoke") => mixed_branches_to_summary(&cli, summary, Path::new(root)),
             _ => counts_to_summary(&cli, summary, Path::new(root)),
         };
     }
