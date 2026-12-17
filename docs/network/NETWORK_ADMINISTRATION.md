@@ -467,7 +467,9 @@ the surviving requests in their original order. An allocator refusal keeps
 the head ahead of its followers until it is admitted, withdrawn, or expires.
 The caller dispatches the next request on a later turn, after polling the
 original owner's confirmed drain. A different slot's retirement has no
-effect on that queue.
+effect on that queue. Withdrawing a middle entry frees one position.
+Repeating the withdrawal leaves the queue unchanged. A new request joins
+behind the surviving entries.
 
 #### Retry a read-only fetch after temporary owner loss
 

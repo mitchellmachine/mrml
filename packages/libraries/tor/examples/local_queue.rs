@@ -494,4 +494,127 @@ mod waiting_queue {
         );
         assert_eq!(scenario.slots[0].drain_status(), Confirmed);
     }
+
+    fn withdraw_waiting<const N: usize>(
+        waiting: &mut [Option<Request>; N],
+        scope: Connect<'static, u64>,
+    ) -> Option<Outcome> {
+        let entry = waiting
+            .iter_mut()
+            .find(|entry| entry.as_ref().is_some_and(|request| request.scope == scope))?;
+        entry.take().map(|_| Outcome::Withdrawn)
+    }
+
+    fn append_waiting<const N: usize>(
+        waiting: &mut [Option<Request>; N],
+        request: Request,
+    ) -> Result<(), Request> {
+        if waiting.iter().all(Option::is_some) {
+            return Err(request);
+        }
+        let mut ordered = waiting
+            .iter()
+            .flatten()
+            .copied()
+            .chain(core::iter::once(request));
+        *waiting = core::array::from_fn(|_| ordered.next());
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_middle_withdrawal_releases_only_one_queue_position() {
+        let requests = requests([20, 20]);
+        let scenario = Scenario::new(requests);
+        scenario.available[1].set(true);
+        scenario.ready[1].set(false);
+        let mut lanes = [Lane::Idle, Lane::Idle];
+        assert!(lanes[1].submit(requests[1]).is_ok());
+        for _ in 0..4 {
+            assert_eq!(scenario.round(&mut lanes, 1), [None; 2]);
+        }
+        assert!(matches!(lanes[1], Lane::Exchange(..)));
+
+        let [first, middle, last, replacement, overflow] = [
+            (10, b"head"),
+            (11, b"skip"),
+            (12, b"last"),
+            (13, b"next"),
+            (14, b"full"),
+        ]
+        .map(|(deadline, payload)| request_for_slot(requests[0], deadline, payload));
+        let mut waiting = [Some(first), Some(middle), Some(last)];
+        assert!(append_waiting(&mut waiting, replacement).is_err());
+
+        assert_eq!(
+            withdraw_waiting(&mut waiting, middle.scope),
+            Some(Outcome::Withdrawn)
+        );
+        assert_eq!(
+            waiting.map(|entry| entry.map(|request| request.payload)),
+            [Some(b"head"), None, Some(b"last")]
+        );
+        assert!(append_waiting(&mut waiting, replacement).is_ok());
+        assert_eq!(withdraw_waiting(&mut waiting, middle.scope), None);
+        assert!(append_waiting(&mut waiting, overflow).is_err());
+        assert_eq!(
+            waiting.map(|entry| entry.map(|request| request.payload)),
+            [Some(b"head"), Some(b"last"), Some(b"next")]
+        );
+        assert_eq!(
+            scenario.slots.each_ref().map(ConsumerSlot::drain_status),
+            [Idle, Reserved]
+        );
+        assert_eq!(scenario.attempts.each_ref().map(Cell::get), [0, 1]);
+
+        scenario.ready[0].set(true);
+        for (payload, attempts) in [(b"head", 1), (b"last", 2), (b"next", 3)] {
+            scenario.drained[0].set(false);
+            assert_eq!(
+                turn(&scenario, &mut lanes, &mut waiting, 1),
+                (None, [None; 2])
+            );
+            assert!(matches!(&lanes[0], Lane::Opening(_, admitted) if *admitted == payload));
+            for _ in 0..7 {
+                assert_eq!(
+                    turn(&scenario, &mut lanes, &mut waiting, 1),
+                    (None, [None; 2])
+                );
+            }
+            assert_eq!(scenario.attempts.each_ref().map(Cell::get), [attempts, 1]);
+            assert_eq!(
+                scenario.slots.each_ref().map(ConsumerSlot::drain_status),
+                [Reserved; 2]
+            );
+            scenario.drained[0].set(true);
+            assert_eq!(
+                turn(&scenario, &mut lanes, &mut waiting, 1),
+                (None, [Some(Replied(*payload)), None])
+            );
+            assert_eq!(
+                scenario.slots.each_ref().map(ConsumerSlot::drain_status),
+                [Confirmed, Reserved]
+            );
+        }
+        assert!(waiting.iter().all(Option::is_none));
+        assert!(matches!(lanes[1], Lane::Exchange(..)));
+
+        scenario.ready[1].set(true);
+        for _ in 0..4 {
+            assert_eq!(
+                turn(&scenario, &mut lanes, &mut waiting, 1),
+                (None, [None; 2])
+            );
+        }
+        assert_eq!(scenario.slots[1].drain_status(), Reserved);
+        scenario.drained[1].set(true);
+        assert_eq!(
+            turn(&scenario, &mut lanes, &mut waiting, 1),
+            (None, [None, Some(Replied(*b"fast"))])
+        );
+        assert_eq!(
+            scenario.slots.each_ref().map(ConsumerSlot::drain_status),
+            [Confirmed; 2]
+        );
+        assert_eq!(scenario.allocations.each_ref().map(Cell::get), [3, 1]);
+    }
 }
