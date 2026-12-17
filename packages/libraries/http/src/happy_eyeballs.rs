@@ -2339,6 +2339,86 @@ mod tests {
         }
 
         #[test]
+        fn client_rechecks_endpoint_permission_after_winner_cleanup() {
+            struct EndpointPolicy<'a> {
+                events: &'a Events,
+                permit_after_cleanup: bool,
+                final_checks: usize,
+            }
+
+            impl DirectRoutePolicy for EndpointPolicy<'_> {
+                fn network_is_current(&mut self) -> bool {
+                    true
+                }
+
+                fn permits_endpoint(
+                    &mut self,
+                    origin: &Url,
+                    endpoint: SocketAddr,
+                    transport: DirectTransport,
+                ) -> bool {
+                    assert_eq!(origin.authority(), Text::from("origin.example:8443"));
+                    assert_eq!(endpoint, SocketAddr::from(([192, 0, 2, 42], 9443)));
+                    assert_eq!(transport, DirectTransport::Tcp);
+                    if self.events.aaaa_joined.load(Ordering::Acquire) {
+                        self.final_checks += 1;
+                        return self.permit_after_cleanup;
+                    }
+                    true
+                }
+
+                fn prefer_ipv6(&self) -> bool {
+                    false
+                }
+
+                fn ipv4_route_available(&self, _: Ipv4Addr) -> bool {
+                    true
+                }
+
+                fn nat64_prefix(&self) -> Option<Nat64Prefix> {
+                    None
+                }
+            }
+
+            for permit_after_cleanup in [false, true] {
+                let events = Shared::new(Events::default());
+                let mut route = EndpointPolicy {
+                    events: &events,
+                    permit_after_cleanup,
+                    final_checks: 0,
+                };
+                let outcome = Client::new().get_happy_eyeballs_with_io(
+                    "https://origin.example:8443/",
+                    &[],
+                    InMemoryIo { scenario: Scenario::Ready, events: events.clone() },
+                    &mut route,
+                    Duration::from_secs(10),
+                    SocketRoute::Runtime,
+                );
+
+                assert_eq!(events.attempts.load(Ordering::Relaxed), 1);
+                assert!(events.aaaa_joined.load(Ordering::Acquire));
+                assert_eq!(route.final_checks, 1);
+                if permit_after_cleanup {
+                    assert_eq!(
+                        outcome,
+                        Ok((
+                            (
+                                SocketAddr::from(([192, 0, 2, 42], 9443)),
+                                Text::from("origin.example:8443"),
+                            ),
+                            DirectAddressSource::AddressRecord,
+                        ))
+                    );
+                    assert_eq!(events.dispatches.load(Ordering::Relaxed), 1);
+                } else {
+                    assert_eq!(outcome, Err(HappyEyeballsError::NetworkChanged));
+                    assert_eq!(events.dispatches.load(Ordering::Relaxed), 0);
+                }
+            }
+        }
+
+        #[test]
         fn client_interleaves_and_refreshes_while_the_preferred_service_is_unresolved() {
             use crate::dns::reply_from_answers_with_ttl;
             use mrml_runtime::SpinMutex;
