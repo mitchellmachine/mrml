@@ -557,6 +557,100 @@ mod tests {
         }
     }
 
+    /// Request identity comes from the synthetic caller, outside the DNS reply.
+    struct RequestObservation<'a> {
+        request_id: u64,
+        observation: &'a DnsObservation,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum DnsDisposition {
+        EmptyAnswer,
+        NameNotFound,
+        RecordsPresent,
+        ServiceUnavailable,
+        LookupFailed,
+    }
+
+    fn dns_disposition(
+        current_request: u64,
+        captured: Option<RequestObservation<'_>>,
+    ) -> Option<DnsDisposition> {
+        let captured = captured.filter(|entry| entry.request_id == current_request)?;
+        Some(match &captured.observation.answer {
+            Ok(DiscoveryAnswer::Reply(reply)) if reply.is_nxdomain() => {
+                DnsDisposition::NameNotFound
+            }
+            Ok(DiscoveryAnswer::Reply(reply)) if reply.records().next().is_none() => {
+                DnsDisposition::EmptyAnswer
+            }
+            Ok(DiscoveryAnswer::Reply(_)) => DnsDisposition::RecordsPresent,
+            Ok(DiscoveryAnswer::ServiceUnavailable) => DnsDisposition::ServiceUnavailable,
+            Err(_) => DnsDisposition::LookupFailed,
+        })
+    }
+
+    #[test]
+    fn offline_dns_disposition_checks_request_identity_before_classifying_replies() {
+        let request_id = 7;
+        let question = DnsQuestion::new("origin.example", RecordType::A).unwrap();
+        let empty = answer(&question, &[]);
+        let mut wire = crate::dns::tests::wire_reply_from_answers(&question, &[]);
+        wire[3] = 0x83; // NXDOMAIN on an otherwise ordinary empty reply.
+        let missing = DnsReply::parse(&question, wire).unwrap();
+
+        for (reply, expected) in [
+            (empty, DnsDisposition::EmptyAnswer),
+            (missing, DnsDisposition::NameNotFound),
+        ] {
+            let observation = DnsObservation {
+                question: question.clone(),
+                answer: Ok(DiscoveryAnswer::Reply(reply)),
+            };
+            let report = |current| {
+                dns_disposition(current, Some(RequestObservation {
+                    request_id,
+                    observation: &observation,
+                }))
+            };
+            assert_eq!(report(request_id), Some(expected));
+            assert_eq!(report(request_id + 1), None);
+            assert_eq!(report(request_id), Some(expected));
+        }
+    }
+
+    #[test]
+    fn offline_dns_disposition_distinguishes_other_matched_outcomes_from_absence() {
+        let request_id = 8;
+        let address = DnsQuestion::new("origin.example", RecordType::A).unwrap();
+        let https = DnsQuestion::new("origin.example", RecordType::Https).unwrap();
+        let positive = answer(&address, &[&[192, 0, 2, 9]]);
+        let cases = [
+            (
+                address.clone(),
+                Ok(DiscoveryAnswer::Reply(positive)),
+                DnsDisposition::RecordsPresent,
+            ),
+            (address, Err(DnsError::DnsFailure(2)), DnsDisposition::LookupFailed),
+            (
+                https,
+                Ok(DiscoveryAnswer::ServiceUnavailable),
+                DnsDisposition::ServiceUnavailable,
+            ),
+        ];
+        assert_eq!(dns_disposition(request_id, None), None);
+        for (question, answer, expected) in cases {
+            let observation = DnsObservation { question, answer };
+            assert_eq!(
+                dns_disposition(request_id, Some(RequestObservation {
+                    request_id,
+                    observation: &observation,
+                })),
+                Some(expected)
+            );
+        }
+    }
+
     #[test]
     fn discovery_reports_terminal_https_alias_alongside_address_answers() {
         use core::net::Ipv4Addr;
