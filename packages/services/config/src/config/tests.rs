@@ -357,6 +357,8 @@ mod tests {
     mod offline_metadata_diagnostic {
         use super::*;
 
+        const REPORT_VERSION: u8 = 1;
+
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub(super) struct Identity {
             pub statement_digest: [u8; 64],
@@ -393,14 +395,60 @@ mod tests {
             }
 
             pub(super) fn owner_review(&self) -> (u8, Identity, Freshness) {
-                (1, self.identity, Freshness::Unavailable)
+                (REPORT_VERSION, self.identity, Freshness::Unavailable)
+            }
+        }
+
+        // Fixed bytes for this in-process test reader: version, integrity,
+        // freshness, then the eight-byte big-endian Config revision.
+        pub(super) struct ReportBytes([u8; 11]);
+
+        impl ReportBytes {
+            pub(super) fn from_observation(observation: Option<DiagnosticV1>) -> Self {
+                let mut record = [0; 11];
+                record[0] = REPORT_VERSION;
+                if let Some(diagnostic) = observation {
+                    let (version, identity, freshness) = diagnostic.owner_review();
+                    record[0] = version;
+                    record[1] = 1;
+                    record[2] = match freshness {
+                        Freshness::Unavailable => 0,
+                    };
+                    record[3..].copy_from_slice(&identity.config_revision.to_be_bytes());
+                }
+                Self(record)
+            }
+
+            pub(super) fn as_bytes(&self) -> &[u8; 11] {
+                &self.0
+            }
+
+            pub(super) fn read(&self) -> Option<(&'static str, &'static str, Option<u64>)> {
+                let [REPORT_VERSION, integrity, 0, revision @ ..] = self.0 else {
+                    return None;
+                };
+                let config_revision = u64::from_be_bytes(revision);
+                match (integrity, config_revision) {
+                    (0, 0) => Some(("Integrity: unverified", "Freshness: unavailable", None)),
+                    (1, revision) if revision != 0 => {
+                        Some(("Integrity: verified", "Freshness: unavailable", Some(revision)))
+                    }
+                    _ => None,
+                }
             }
         }
     }
 
-    #[test]
-    fn offline_metadata_diagnostic_requires_exact_current_integrity() {
-        use offline_metadata_diagnostic::{DiagnosticV1, Freshness, Identity};
+    fn with_offline_metadata_observation(
+        check: impl FnOnce(
+            &dyn Fn(Capability, offline_metadata_diagnostic::Identity)
+                -> Option<offline_metadata_diagnostic::DiagnosticV1>,
+            Capability,
+            Capability,
+            offline_metadata_diagnostic::Identity,
+        ),
+    ) {
+        use offline_metadata_diagnostic::{DiagnosticV1, Identity};
 
         let (encoded, n, signer, _) = configuration_release_records();
         let release = &encoded[..n];
@@ -430,22 +478,55 @@ mod tests {
             release_digest: Sha3_512::digest(release),
             config_revision: revision,
         };
-        let report = |read, expected| {
+        let observe = |read, expected| {
             DiagnosticV1::from_checked(&config, &caps, control, read, &checked, expected)
-                .map(|diagnostic| diagnostic.owner_review())
         };
-        let expected = Some((1, matching, Freshness::Unavailable));
-        assert_eq!(report(read, matching), expected);
-        for mismatched in [
-            Identity { statement_digest: [0; 64], ..matching },
-            Identity { release_digest: [0; 64], ..matching },
-            Identity { config_revision: revision + 1, ..matching },
-        ] {
-            assert_eq!(report(read, mismatched), None);
-        }
-        assert_eq!(report(write, matching), None);
-        assert_eq!(report(read, matching), expected);
+        check(&observe, read, write, matching);
         assert_eq!(config.revision(), revision);
+    }
+
+    #[test]
+    fn offline_metadata_diagnostic_requires_exact_current_integrity() {
+        use offline_metadata_diagnostic::{Freshness, Identity};
+
+        with_offline_metadata_observation(|observe, read, write, matching| {
+            let report = |read, expected| {
+                observe(read, expected).map(|diagnostic| diagnostic.owner_review())
+            };
+            let expected = Some((1, matching, Freshness::Unavailable));
+            assert_eq!(report(read, matching), expected);
+            for mismatched in [
+                Identity { statement_digest: [0; 64], ..matching },
+                Identity { release_digest: [0; 64], ..matching },
+                Identity { config_revision: matching.config_revision + 1, ..matching },
+            ] {
+                assert_eq!(report(read, mismatched), None);
+            }
+            assert_eq!(report(write, matching), None);
+            assert_eq!(report(read, matching), expected);
+        });
+    }
+
+    #[test]
+    fn offline_report_distinguishes_integrity_from_freshness() {
+        use offline_metadata_diagnostic::{Identity, ReportBytes};
+
+        with_offline_metadata_observation(|observe, read, _, matching| {
+            let verified = || ReportBytes::from_observation(observe(read, matching));
+            let report = verified();
+            assert_eq!(matching.config_revision, 1);
+            assert_eq!(report.as_bytes(), &[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            assert_eq!(report.read(), Some(("Integrity: verified", "Freshness: unavailable", Some(1))));
+
+            let mismatched = Identity { release_digest: [0; 64], ..matching };
+            let refused = ReportBytes::from_observation(observe(read, mismatched));
+            let missing = ReportBytes::from_observation(None);
+            for absent in [refused, missing] {
+                assert_eq!(absent.as_bytes(), &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(absent.read(), Some(("Integrity: unverified", "Freshness: unavailable", None)));
+            }
+            assert_eq!(verified().as_bytes(), report.as_bytes());
+        });
     }
 
     fn activated_configuration_release(
