@@ -118,8 +118,8 @@ fn parse(text: &str, version: &str, edit_plan: bool) -> Result<EditPlan, &'stati
     let mut edits = Vec::new();
     for row in lines.filter(|line| !line.is_empty()) {
         let fields: Vec<_> = row.split('\t').take(6).collect();
-        let (id, deps, source, request) = match fields.as_slice() {
-            &[id, deps, source, request] if !edit_plan => {
+        let (id, deps, source, request) = match *fields.as_slice() {
+            [id, deps, source, request] if !edit_plan => {
                 if request.trim().is_empty()
                     || request.len() > 2048
                     || request.chars().any(char::is_control)
@@ -128,7 +128,7 @@ fn parse(text: &str, version: &str, edit_plan: bool) -> Result<EditPlan, &'stati
                 }
                 (id, deps, source, request)
             }
-            &[id, deps, source, expected, replacement] if edit_plan => {
+            [id, deps, source, expected, replacement] if edit_plan => {
                 if expected.is_empty()
                     || expected == replacement
                     || !plain_literal(expected)
