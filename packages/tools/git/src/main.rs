@@ -4725,20 +4725,28 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        "ls-tree" if tail.first().is_some_and(|flag| flag == "-d") => {
-            let (projection, operands) = match &tail[1..] {
-                [flag, rest @ ..] if matches!(flag.as_str(), "--name-only" | "--object-only" | "--long" | "-l") =>
-                    (flag.as_str(), rest),
-                operands => ("", operands),
-            };
-            let (nul, operands) = match operands {
-                [flag, rest @ ..] if flag == "-z" => (true, rest),
-                operands => (false, operands),
-            };
+        "ls-tree" if tail.first().is_some_and(|flag| flag.starts_with('-'))
+            || matches!(tail, [_, separator, ..] if separator == "--") =>
+        {
+            let mut directories_only = false;
+            let mut nul = false;
+            let mut projection = "";
+            let mut operands = tail;
+            while let [flag, rest @ ..] = operands {
+                match flag.as_str() {
+                    "-d" if !directories_only => directories_only = true,
+                    "-z" if !nul => nul = true,
+                    "--name-only" | "--object-only" | "--long" | "-l" if projection.is_empty() =>
+                        projection = flag.as_str(),
+                    text if !text.starts_with('-') => break,
+                    _ => return Err(anyhow!("unsupported, repeated or conflicting ls-tree option")),
+                }
+                operands = rest;
+            }
             let (id, selected) = match operands {
                 [id] => (id, &[][..]),
                 [id, separator, names @ ..] if separator == "--" && !names.is_empty() => (id, names),
-                _ => return Err(anyhow!("expected ls-tree -d [--name-only|--object-only|--long|-l] [-z] FULL_TREE_ID [-- NAME...]")),
+                _ => return Err(anyhow!("expected ls-tree [OPTIONS] FULL_TREE_ID [-- NAME...]")),
             };
             let mode = match projection {
                 "--name-only" => ExactTreeOutput::Names { nul },
@@ -4746,64 +4754,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 "--long" | "-l" => ExactTreeOutput::Long { nul },
                 _ => ExactTreeOutput::Records { nul },
             };
-            list_exact_tree(repository.unwrap_or("."), id, mode, selected, true)
-        }
-        "ls-tree" if matches!(tail, [id, separator, ..] if !id.starts_with('-') && separator == "--") => {
-            let (id, selected) = (&tail[0], &tail[2..]);
-            if selected.is_empty() {
-                return Err(anyhow!("expected ls-tree FULL_TREE_ID -- NAME..."));
-            }
-            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Records { nul: false }, selected, false)
-        }
-        "ls-tree" if matches!(tail, [flag, _] if flag == "-z")
-            || matches!(tail, [flag, _, separator, _, ..] if flag == "-z" && separator == "--") =>
-        {
-            let (id, selected) = match tail {
-                [_, id] => (id, &[][..]),
-                [_, id, separator, names @ ..] if separator == "--" && !names.is_empty() => (id, names),
-                _ => return Err(anyhow!("expected ls-tree -z FULL_TREE_ID [-- NAME...]")),
-            };
-            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Records { nul: true }, selected, false)
-        }
-        "ls-tree" if tail.first().is_some_and(|flag| flag == "--name-only") => {
-            let (id, nul, selected) = match tail {
-                [_, id] => (id, false, &[][..]),
-                [_, flag, id] if flag == "-z" => (id, true, &[][..]),
-                [_, flag, id, separator, names @ ..] if flag == "-z" && separator == "--" && !names.is_empty() =>
-                    (id, true, names),
-                [_, id, separator, names @ ..] if separator == "--" && !names.is_empty() =>
-                    (id, false, names),
-                _ => return Err(anyhow!("expected ls-tree --name-only [-z] FULL_TREE_ID [-- NAME...]")),
-            };
-            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Names { nul }, selected, false)
-        }
-        "ls-tree" if matches!(tail, [long, ..] if matches!(long.as_str(), "--long" | "-l"))
-            || matches!(tail, [flag, long, ..] if flag == "-z" && matches!(long.as_str(), "--long" | "-l")) =>
-        {
-            let (id, nul, selected) = match tail {
-                [long, id] if matches!(long.as_str(), "--long" | "-l") => (id, false, &[][..]),
-                [long, id, separator, names @ ..]
-                    if matches!(long.as_str(), "--long" | "-l") && separator == "--" && !names.is_empty() =>
-                    (id, false, names),
-                [first, second, id] if first == "-z" || second == "-z" => (id, true, &[][..]),
-                [first, second, id, separator, names @ ..]
-                    if (first == "-z" || second == "-z") && separator == "--" && !names.is_empty() =>
-                    (id, true, names),
-                _ => return Err(anyhow!("expected ls-tree --long [-z] FULL_TREE_ID [-- NAME...]")),
-            };
-            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Long { nul }, selected, false)
-        }
-        "ls-tree" if tail.first().is_some_and(|flag| flag == "--object-only") => {
-            let (id, nul, selected) = match tail {
-                [_, id] => (id, false, &[][..]),
-                [_, flag, id] if flag == "-z" => (id, true, &[][..]),
-                [_, flag, id, separator, names @ ..] if flag == "-z" && separator == "--" && !names.is_empty() =>
-                    (id, true, names),
-                [_, id, separator, names @ ..] if separator == "--" && !names.is_empty() =>
-                    (id, false, names),
-                _ => return Err(anyhow!("expected ls-tree --object-only [-z] FULL_TREE_ID [-- NAME...]")),
-            };
-            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::ObjectIds { nul }, selected, false)
+            list_exact_tree(repository.unwrap_or("."), id, mode, selected, directories_only)
         }
         #[cfg(any(windows, target_os = "linux"))]
         "cat-file" if tail.first().is_some_and(|arg|

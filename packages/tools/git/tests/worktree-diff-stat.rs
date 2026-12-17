@@ -4996,6 +4996,9 @@ fn exact_tree_nul_fixture(
     ] {
         fs::write(primary.join(path), bytes).unwrap();
     }
+    if mode == "--ls-tree-option-order" {
+        fs::write(primary.join("--long"), b"an ordinary option-like name\n").unwrap();
+    }
     if mode == "--ls-tree-directories" {
         let alpha = primary.join("alpha dir");
         fs::create_dir(&alpha).unwrap();
@@ -5008,6 +5011,64 @@ fn exact_tree_nul_fixture(
     let tree = git_id(&["rev-parse", "HEAD^{tree}"]);
     let child = git_id(&["rev-parse", "HEAD:dir"]);
     let blob = git_id(&["rev-parse", &format!("HEAD:{utf8_name}")]);
+    if mode == "--ls-tree-option-order" {
+        let option_blob = git_id(&["rev-parse", "HEAD:--long"]);
+        let row = format!("040000 tree {child}\tdir\0");
+        let ids = format!("{child}\0");
+        let long = format!("040000 tree {child}       -\tdir\0");
+        let option_row = format!("100644 blob {option_blob}\t--long\n");
+        let before = ref_inventory_snapshot(&scope);
+        let compare = |args: &[&str], expected: &[u8]| {
+            for binary in [stock, native] {
+                let result = run(binary, &primary, &scope, args);
+                assert_eq!(result.status.code(), Some(0), "{format}: {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected, "{format}: {args:?}: {result:?}");
+                assert!(result.stderr.is_empty(), "{result:?}");
+            }
+        };
+        for flags in [["-z", "-d"], ["-d", "-z"]] {
+            compare(&["ls-tree", flags[0], flags[1], &tree], row.as_bytes());
+        }
+        for (projection, expected) in [
+            ("--name-only", b"dir\0".as_slice()),
+            ("--object-only", ids.as_bytes()),
+            ("--long", long.as_bytes()),
+            ("-l", long.as_bytes()),
+        ] {
+            for flags in [
+                ["-d", "-z", projection], ["-d", projection, "-z"],
+                ["-z", "-d", projection], ["-z", projection, "-d"],
+                [projection, "-d", "-z"], [projection, "-z", "-d"],
+            ] {
+                compare(&["ls-tree", flags[0], flags[1], flags[2], &tree, "--", "dir", "--long"], expected);
+            }
+        }
+        for (args, expected) in [
+            (&["ls-tree", &tree, "--", "--long"][..], option_row.as_bytes()),
+            (&["ls-tree", "-z", "--name-only", &tree, "--", "--long"][..], b"--long\0".as_slice()),
+            (&["ls-tree", "-z", "--object-only", &tree, "--", "dir"][..], ids.as_bytes()),
+            (&["ls-tree", "--name-only", "-d", &tree, "--", "dir"][..], b"dir\n".as_slice()),
+        ] {
+            compare(args, expected);
+        }
+        for args in [
+            &["ls-tree", "--name-only", "--object-only", &tree][..],
+            &["ls-tree", "-d", "--long", "-l", &tree][..],
+            &["ls-tree", "-z", "-z", &tree][..],
+            &["ls-tree", "-d", "-d", &tree][..],
+            &["ls-tree", "-d", &tree, "-z"][..],
+            &["ls-tree", "-z", "-d", &tree, "--"][..],
+            &["ls-tree", "-z", "-d", &tree, "--", "dir/child"][..],
+            &["ls-tree", "-z", "-d", "-r", &tree][..],
+        ] {
+            let result = run(native, &primary, &scope, args);
+            assert_eq!(result.status.code(), Some(1), "{format}: {args:?}: {result:?}");
+            assert!(result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 30 option-order stock comparisons; eight empty-output refusals; metadata unchanged");
+        return;
+    }
     if mode == "--ls-tree-directories" {
         let alpha = git_id(&["rev-parse", "HEAD:alpha dir"]);
         let rows = format!("040000 tree {alpha}\talpha dir\n040000 tree {child}\tdir\n");
@@ -6623,7 +6684,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-names-lf" | "--ls-tree-records-lf" | "--ls-tree-directories" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--ls-tree-names-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-names-lf" | "--ls-tree-records-lf" | "--ls-tree-directories" | "--ls-tree-option-order" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--ls-tree-names-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

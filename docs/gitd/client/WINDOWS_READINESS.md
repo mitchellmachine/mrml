@@ -798,8 +798,9 @@ overrides are outside these direct record forms.
 Use `mrml-git ls-tree -d FULL_TREE_ID` to list only direct subtree
 rows. For a packaging checklist, use
 `mrml-git ls-tree -d --name-only FULL_TREE_ID -- assets resources`.
-Place `-d` first, then optionally `--name-only`, `--object-only`,
-or `--long` (also `-l`), followed by an optional `-z`.
+Place `-d`, optional `-z`, and at most one projection
+(`--name-only`, `--object-only`, `--long` or `-l`) in any order
+before the full tree ID. Separate literal names with `--` after the ID.
 The output follows tree order and uses the same LF name restrictions
 and NUL framing as the corresponding direct projection. A selected
 file contributes no row. The listing uses the parent tree's directory
@@ -807,7 +808,7 @@ entries without opening the listed subtrees or walking their contents.
 
 Use `mrml-git ls-tree --name-only FULL_TREE_ID` for one name per LF
 record. Text output accepts printable ASCII names that need no quoting,
-including spaces. Add `-z` after `--name-only` for literal UTF-8 names
+including spaces. Add `-z` with `--name-only` for literal UTF-8 names
 and NUL terminators. Append `-- NAME...` in either form to select
 direct entries using the same names, ordering and limits as the NUL
 record form. For a local packaging checklist, run
