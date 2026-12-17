@@ -2,12 +2,15 @@
 
 mod mirror_multipack_candidate;
 
-use mirror_multipack_candidate::{Candidate, PairBytes, PairRecord, check, hex};
+use mirror_multipack_candidate::{Candidate, ExportView, PairBytes, PairRecord, check, hex};
 use mrml_crypto::Sha256;
 use mrml_git_core::{
     ObjectFormat, ObjectId, ObjectKind, PackObject, build_pack_index_v2, encode_pack_with_format,
     hash_object, parse_pack_with_index_bounded,
 };
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 const FORMAT: ObjectFormat = ObjectFormat::Sha1;
@@ -56,6 +59,7 @@ struct Fixture {
     first: FixturePair,
     second: FixturePair,
     refs: String,
+    generation: u64,
 }
 
 impl Fixture {
@@ -64,6 +68,10 @@ impl Fixture {
     }
 
     fn with_blob(include_blob: bool) -> Self {
+        Self::at_generation(include_blob, false)
+    }
+
+    fn at_generation(include_blob: bool, advanced: bool) -> Self {
         let object = |kind, contents: &[u8]| PackObject {
             id: hash_object(FORMAT, kind, contents),
             kind,
@@ -78,8 +86,26 @@ impl Fixture {
             tree.id.to_hex(),
         );
         let tip = object(ObjectKind::Commit, commit.as_bytes());
-        let refs = format!("refs/heads/main {}\nrefs/heads/topic {}\n", tip.id.to_hex(), tip.id.to_hex());
+        let previous_tip = tip.id;
         let mut commit_pack = vec![tip];
+        let main_tip = if advanced {
+            let commit = format!(
+                "tree {}\nparent {}\nauthor Fixture <fixture@example.invalid> 2 +0000\ncommitter Fixture <fixture@example.invalid> 2 +0000\n\nnext fixture\n",
+                tree.id.to_hex(),
+                previous_tip.to_hex(),
+            );
+            let next = object(ObjectKind::Commit, commit.as_bytes());
+            let id = next.id;
+            commit_pack.push(next);
+            id
+        } else {
+            previous_tip
+        };
+        let refs = format!(
+            "refs/heads/main {}\nrefs/heads/topic {}\n",
+            main_tip.to_hex(),
+            previous_tip.to_hex(),
+        );
         if include_blob {
             commit_pack.push(blob);
         }
@@ -87,13 +113,14 @@ impl Fixture {
             first: FixturePair::new(&[tree]),
             second: FixturePair::new(&commit_pack),
             refs,
+            generation: if advanced { 3 } else { 2 },
         }
     }
 
     fn candidate<'a>(&'a self, pairs: &'a [PairRecord]) -> Candidate<'a> {
         Candidate {
             repository: "owner/synthetic",
-            generation: 2,
+            generation: self.generation,
             refs: self.refs.as_bytes(),
             head: HEAD,
             pairs,
@@ -101,7 +128,77 @@ impl Fixture {
     }
 }
 
+fn write_export(root: &Path, view: &ExportView<'_>) -> io::Result<()> {
+    std::fs::create_dir(root)?;
+    std::fs::create_dir(root.join("refs"))?;
+    let write_new = |relative: &str, contents: &[u8]| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("file has parent"))?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .write_all(contents)
+    };
+    for path in view.paths() {
+        let response = view
+            .response(path)
+            .ok_or_else(|| io::Error::other("fixture response exceeds limit"))?;
+        write_new(path, response)?;
+    }
+    // Git's bare-repository framing is outside the response view.
+    write_new(
+        "config",
+        b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+    )?;
+    let refs = view
+        .response("info/refs")
+        .ok_or_else(|| io::Error::other("missing fixture refs"))?;
+    let packed: Vec<u8> = refs
+        .iter()
+        .map(|&byte| if byte == b'\t' { b' ' } else { byte })
+        .collect();
+    write_new("packed-refs", &packed)
+}
+
+fn write_stock_fixture(root: &Path) -> io::Result<()> {
+    let previous = Fixture::new();
+    let candidate = Fixture::at_generation(true, true);
+    let previous_records = [previous.first.record(), previous.second.record()];
+    let candidate_records = [candidate.first.record(), candidate.second.record()];
+    let previous = check(
+        &previous.candidate(&previous_records),
+        &[previous.first.bytes(), previous.second.bytes()],
+    )
+    .map_err(|error| io::Error::other(format!("previous fixture: {error:?}")))?;
+    let candidate = check(
+        &candidate.candidate(&candidate_records),
+        &[candidate.first.bytes(), candidate.second.bytes()],
+    )
+    .map_err(|error| io::Error::other(format!("candidate fixture: {error:?}")))?;
+    std::fs::create_dir(root)?;
+    write_export(&root.join("previous.git"), &previous.export)?;
+    write_export(&root.join("candidate.git"), &candidate.export)
+}
+
 fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [option, root] = args.as_slice() {
+        if option == "--write-stock-fixture" {
+            return match write_stock_fixture(Path::new(root)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("stock fixture refused: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
+    if !args.is_empty() {
+        eprintln!("usage: mirror-intake-multipack-example [--write-stock-fixture NEW_DIRECTORY]");
+        return ExitCode::FAILURE;
+    }
+
     let fixture = Fixture::new();
     let records = [fixture.first.record(), fixture.second.record()];
     let files = [fixture.first.bytes(), fixture.second.bytes()];
@@ -262,6 +359,54 @@ mod tests {
         assert_eq!(
             check(&missing.candidate(&records), &files).unwrap_err(),
             Refusal::Closure(mrml_git::RepositoryError::ReferenceMissing)
+        );
+    }
+
+    #[test]
+    fn export_returns_only_exact_individual_members_and_selected_metadata() {
+        let fixture = Fixture::new();
+        let files = [fixture.first.bytes(), fixture.second.bytes()];
+        let records = [fixture.first.record(), fixture.second.record()];
+        let checked = check(&fixture.candidate(&records), &files).unwrap();
+        let view = checked.export;
+        let first = ObjectId::from_bytes(FORMAT, &files[0].pack[files[0].pack.len() - 20..])
+            .unwrap()
+            .to_hex();
+        let second = ObjectId::from_bytes(FORMAT, &files[1].pack[files[1].pack.len() - 20..])
+            .unwrap()
+            .to_hex();
+        let names = [first, second];
+        let listing = format!("P pack-{}.pack\nP pack-{}.pack\n\n", names[0], names[1]);
+        assert_eq!(
+            view.response("objects/info/packs"),
+            Some(listing.as_bytes())
+        );
+        assert_eq!(view.response("HEAD"), Some(&b"ref: refs/heads/main\n"[..]));
+        let refs: String = fixture
+            .refs
+            .lines()
+            .map(|row| {
+                let (name, id) = row.split_once(' ').unwrap();
+                format!("{id}\t{name}\n")
+            })
+            .collect();
+        assert_eq!(view.response("info/refs"), Some(refs.as_bytes()));
+        for (name, pair) in names.iter().zip(files) {
+            assert_eq!(
+                view.response(&format!("objects/pack/pack-{name}.pack")),
+                Some(pair.pack)
+            );
+            assert_eq!(
+                view.response(&format!("objects/pack/pack-{name}.idx")),
+                Some(pair.index)
+            );
+        }
+        assert_eq!(view.paths().count(), 7);
+        assert_eq!(view.response("objects/info/alternates"), None);
+        assert_eq!(view.response("config"), None);
+        assert_eq!(
+            view.response("objects/pack/pack-0000000000000000000000000000000000000000.pack"),
+            None
         );
     }
 

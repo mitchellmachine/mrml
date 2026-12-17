@@ -1203,6 +1203,31 @@ reachable object resolves. The record retains `input=unverified`,
 `backing=unverified`, and `admission=not-assessed`. The shipped single-pack
 export and the publisher and reader entry points remain in force.
 
+For a file-backed stock Git check, pass `--write-stock-fixture NEW_DIRECTORY`
+to the same developer example. It writes two new disposable bare repositories.
+The export view is built after closure validation and maps exact request
+names to the verified pack/index bytes and derived HEAD, ref advertisement,
+and pack listing. It opens no source paths. Every response is at most
+16 MiB. Bare-repository config and packed refs are fixture framing and
+cannot be requested through the view.
+
+Use a fresh scratch client and restrict Git transport to `file`. Replace
+PREVIOUS_URI and CANDIDATE_URI with `file://` URLs for `previous.git` and
+`candidate.git` in the output directory.
+
+    git clone --no-local --no-hardlinks --no-checkout --template= PREVIOUS_URI CLIENT
+    git -C CLIENT fetch --no-tags CANDIDATE_URI refs/heads/main:refs/remotes/origin/main refs/heads/topic:refs/remotes/origin/topic
+    git -C CLIENT fsck --strict --no-reflogs --no-dangling
+
+The candidate advances `main` by one commit and retains `topic`. Compare the
+full ref IDs with the `info/refs` files, check the fetched parent and blob,
+and require that the client has no `objects/info/alternates` file.
+For a separate literal pack-list check, initialize a fresh bare SHA-1
+client and run stock `git http-fetch -a -w refs/heads/main TIP URI` first
+with the previous tip and file URL, then with the candidate tip and file
+URL. This exercises stock static pack discovery without a listener.
+Compare the client's pack/index bytes with the admitted source pairs.
+
 ### Storage-owner handoff
 
 The model's `assess` produces a `LogicalFit` only when all applicable bounds

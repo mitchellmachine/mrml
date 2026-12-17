@@ -9,12 +9,14 @@ mod mirror_ref_inventory;
 use mirror_ref_inventory::parse_snapshot_inventory;
 use mrml_crypto::Sha256;
 use mrml_git::{Repository, RepositoryError};
-use std::collections::btree_map::{BTreeMap, Entry};
 use mrml_git_core::{ObjectFormat, ObjectId, build_pack_index_v2, parse_pack_with_index_bounded};
+use std::borrow::Cow;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::fmt::Write as _;
 
 const FORMAT: ObjectFormat = ObjectFormat::Sha1;
 const FILE_LIMIT: usize = intake_limits::MAX_PACK_BYTES as usize;
+const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_REPOSITORY_BYTES: usize = 256;
 const MAX_REFS_BYTES: usize = 1024 * 1024;
 const MAX_HEAD_BYTES: usize = 1024;
@@ -80,8 +82,27 @@ pub(super) enum Refusal {
     Closure(RepositoryError),
 }
 
+/// An offline view over exactly the verified member bytes and derived Git metadata.
+/// Request strings are matched literally and never opened as paths.
 #[derive(Debug)]
-pub(super) struct CheckedPairs {
+pub(super) struct ExportView<'a> {
+    files: BTreeMap<String, Cow<'a, [u8]>>,
+}
+
+impl ExportView<'_> {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
+    pub(super) fn response(&self, path: &str) -> Option<&[u8]> {
+        let bytes = self.files.get(path)?;
+        (bytes.len() <= RESPONSE_LIMIT).then_some(bytes.as_ref())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct CheckedPairs<'a> {
+    pub(super) export: ExportView<'a>,
     pub(super) statement: String,
     pub(super) encoded_bytes: usize,
     pub(super) objects: usize,
@@ -91,18 +112,18 @@ pub(super) struct CheckedPairs {
 /// Return a statement only after every supplied pair matches its declaration
 /// and all selected objects resolve within those decoded packs. Refs and HEAD
 /// are bound byte-for-byte. The result provides no authentication or admission.
-pub(super) fn check(
+pub(super) fn check<'a>(
     candidate: &Candidate<'_>,
-    files: &[PairBytes<'_>],
-) -> Result<CheckedPairs, Refusal> {
+    files: &[PairBytes<'a>],
+) -> Result<CheckedPairs<'a>, Refusal> {
     check_bounded(candidate, files, OFFLINE_LIMITS)
 }
 
-pub(super) fn check_bounded(
+pub(super) fn check_bounded<'a>(
     candidate: &Candidate<'_>,
-    files: &[PairBytes<'_>],
+    files: &[PairBytes<'a>],
     limits: Limits,
-) -> Result<CheckedPairs, Refusal> {
+) -> Result<CheckedPairs<'a>, Refusal> {
     if candidate.generation == 0
         || candidate.repository.is_empty()
         || candidate.repository.len() > MAX_REPOSITORY_BYTES
@@ -174,6 +195,8 @@ pub(super) fn check_bounded(
 
     let mut expanded_remaining = limits.expanded_bytes;
     let mut loaded = BTreeMap::new();
+    let mut export_files = BTreeMap::new();
+    let mut pack_listing = String::new();
     for (record, bytes) in candidate.pairs.iter().zip(files) {
         if Sha256::digest(bytes.pack) != record.pack_sha256
             || Sha256::digest(bytes.index) != record.index_sha256
@@ -191,11 +214,27 @@ pub(super) fn check_bounded(
         if &index[..] != bytes.index {
             return Err(Refusal::Index);
         }
+        let name = format!("pack-{}", checksum.to_hex());
+        let pack_path = format!("objects/pack/{name}.pack");
+        // Two individually valid members must not claim the same SHA-1
+        // filename, even if their separately committed SHA-256 digests differ.
+        if export_files.contains_key(&pack_path) {
+            return Err(Refusal::DuplicatePack);
+        }
+        export_files.insert(pack_path, Cow::Borrowed(bytes.pack));
+        export_files.insert(
+            format!("objects/pack/{name}.idx"),
+            Cow::Borrowed(bytes.index),
+        );
+        writeln!(pack_listing, "P {name}.pack").expect("formatting a string succeeds");
         for object in decoded {
             match loaded.entry(object.id) {
-                Entry::Vacant(entry) => { entry.insert(object); }
-                Entry::Occupied(entry) if entry.get().kind == object.kind
-                    && entry.get().contents == object.contents => {}
+                Entry::Vacant(entry) => {
+                    entry.insert(object);
+                }
+                Entry::Occupied(entry)
+                    if entry.get().kind == object.kind
+                        && entry.get().contents == object.contents => {}
                 Entry::Occupied(_) => return Err(Refusal::ConflictingObject),
             }
         }
@@ -203,22 +242,39 @@ pub(super) fn check_bounded(
 
     let refs = std::str::from_utf8(candidate.refs).map_err(|_| Refusal::Selection)?;
     let head = std::str::from_utf8(candidate.head).map_err(|_| Refusal::Selection)?;
-    let (_, roots) = parse_snapshot_inventory(FORMAT, refs, head).map_err(|_| Refusal::Selection)?;
+    let (_, roots) =
+        parse_snapshot_inventory(FORMAT, refs, head).map_err(|_| Refusal::Selection)?;
 
     let mut remaining_links = 4 * limits.objects;
     let mut remaining_bytes = GRAPH_READ_BYTES;
-    let reachable = Repository::verify_offline_object_closure(
-        FORMAT,
-        &roots,
-        limits.objects,
-        |id| {
-            remaining_links = remaining_links.checked_sub(1).ok_or(RepositoryError::TooManyFiles)?;
+    let reachable =
+        Repository::verify_offline_object_closure(FORMAT, &roots, limits.objects, |id| {
+            remaining_links = remaining_links
+                .checked_sub(1)
+                .ok_or(RepositoryError::TooManyFiles)?;
             let object = loaded.get(&id).ok_or(RepositoryError::ReferenceMissing)?;
-            remaining_bytes = remaining_bytes.checked_sub(object.contents.len())
+            remaining_bytes = remaining_bytes
+                .checked_sub(object.contents.len())
                 .ok_or(RepositoryError::FileTooLarge)?;
             Ok((object.kind, &object.contents[..]))
-        },
-    ).map_err(Refusal::Closure)?;
+        })
+        .map_err(Refusal::Closure)?;
+
+    let mut info_refs = String::new();
+    for (name, id) in &roots {
+        writeln!(info_refs, "{}	{}", id.to_hex(), name.as_str())
+            .expect("formatting a string succeeds");
+    }
+    pack_listing.push('\n');
+    export_files.insert(
+        "HEAD".into(),
+        Cow::Owned(format!("ref: {head}").into_bytes()),
+    );
+    export_files.insert("info/refs".into(), Cow::Owned(info_refs.into_bytes()));
+    export_files.insert(
+        "objects/info/packs".into(),
+        Cow::Owned(pack_listing.into_bytes()),
+    );
 
     let mut statement = format!(
         "MRML offline SHA-1 multi-pack candidate v1\nrepository-sha256={}\ngeneration={}\nrefs-sha256={}\nhead-sha256={}\npairs={}\n",
@@ -241,6 +297,9 @@ pub(super) fn check_bounded(
         .expect("formatting a string succeeds");
     }
     Ok(CheckedPairs {
+        export: ExportView {
+            files: export_files,
+        },
         statement,
         encoded_bytes,
         objects,
