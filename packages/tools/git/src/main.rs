@@ -562,7 +562,7 @@ fn help() {
         "[-C PATH] publish-dual <remote> <branch> <commit> <expected-branch> <expected-notes> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "[-C PATH] fetch-dual <remote> <branch> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "verify-mrml --mirrors BASE TIP BRANCH MAILBOX SSH_KEY COMMIT_PQ_KEY LOG_PQ_KEY NEW_STORE_A NEW_STORE_B",
-        "[-C PATH] verify-dual [--all] <revision> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
+        "[-C PATH] verify-dual [--all] <revision> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>  (legacy; see verify-dual --help)",
         "[-C PATH] verify-commit --mrml-guide-p521 FULL_COMMIT_ID",
         "[-C PATH] init [--object-format=sha1|--object-format=sha256] [path]",
         "[-C PATH] clone <url> [path]",
@@ -4234,6 +4234,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "format-patch" | "am" | "verify-mailbox" => mailbox_command(cli.command.as_str(), tail, repository),
+        "verify-dual" if matches!(tail, [flag] if flag == "--help") => {
+            println!("usage: mrml-git [-C PATH] verify-dual [--all] REV TRUSTED_SSH_SIGNERS TRUSTED_PQ_KEY");
+            println!("Verifies the legacy Ed25519 and MRML-GIT-ML-DSA-65-V1 detached note.");
+            println!("TRUSTED_PQ_KEY must contain {} raw ML-DSA-65 public-key bytes.", mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES);
+            println!("Verification requires MRML_GIT_EXPERIMENTAL_SSH=1. Use --all only with complete history.");
+            Ok(())
+        }
         "verify-dual" if tail.len() == 3 || (tail.len() == 4 && tail[0] == "--all") => {
             require_experimental_ssh()?;
             let all = tail.len() == 4;
@@ -4265,6 +4272,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             })
             .map_err(|err| anyhow!("{}", err))?
         }
+        "verify-dual" => Err(anyhow!("expected verify-dual [--all] REV TRUSTED_SSH_SIGNERS TRUSTED_PQ_KEY; see verify-dual --help")),
         "verify-commit" if matches!(tail, [flag, _] if flag == "--mrml-guide-p521") => {
             verify_guide_commit(repository.unwrap_or("."), &tail[1])
         }

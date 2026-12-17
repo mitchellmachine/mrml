@@ -8,7 +8,7 @@ contents, including that SSH signature. GitHub documents verification of the
 SSH signature. MRML independently verifies the detached proof.
 [GitHub commit signature verification](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification)
 
-Version 1 uses pure FIPS 204 ML-DSA-65 with the ASCII context
+The legacy version 1 note uses pure FIPS 204 ML-DSA-65 with the ASCII context
 `mrml.git.ssh-signed-commit.v1`. The signed message is the 32-byte SHA-256
 digest of the concatenation of that context, one zero byte, the unsigned
 64-bit big-endian byte length and the exact signed commit object contents.
@@ -25,7 +25,9 @@ or conflicting ref updates.
 
 Use `mrml-git -C REPO verify-dual REV TRUSTED_SSH_SIGNERS TRUSTED_PQ_KEY`
 with the experimental SSH switch. Select the two public-key files through an
-independently trusted channel. The second file holds exactly 1952 raw bytes.
+independently trusted channel. The second file holds exactly 1952 raw bytes
+of an ML-DSA-65 public key. Run `mrml-git verify-dual --help` to check the
+local CLI profile. The legacy note has no ML-DSA-87 form.
 A successful result requires both signatures. Failure to obtain or verify
 the note is an error. Local verification does not establish GitHub badge state.
 
