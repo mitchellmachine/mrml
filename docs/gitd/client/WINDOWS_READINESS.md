@@ -414,6 +414,9 @@ ID and a tab before the subject. After the format, supply exactly one count
 as `--max-count=N`, `--max-count N`, `-n N`, `-nN`, or `-N`. Repeated count
 options are refused before stdout, regardless of spelling. Add `-z` after the count to
 terminate each record with NUL. Either fixed format accepts that option.
+Use one `--skip=S` or `--skip S` between the format and count to omit the
+first `S` commits. Both numbers are nonnegative decimals, and their sum
+must be at most 20. Skipping past the end succeeds with empty output.
 
 The recovery guide's `mrml-git log --oneline --decorate -20` form
 reads the current checkout's HEAD, including a registered linked checkout.

@@ -2834,7 +2834,18 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "log" if tail.first().is_some_and(|arg| matches!(arg.as_str(), "--format=%s" | "--format=%H%x09%s")) => {
-            let (cap, options) = match &tail[1..] {
+            let (skip, arguments) = match &tail[1..] {
+                [flag, value, count @ ..] if flag == "--skip" => (Some(value.as_str()), count),
+                [flag, count @ ..] if flag.starts_with("--skip=") => (flag.strip_prefix("--skip="), count),
+                count => (None, count),
+            };
+            let skip = skip.map(|value| {
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(anyhow!("expected a decimal --skip"));
+                }
+                value.parse::<usize>().map_err(|_| anyhow!("invalid log skip"))
+            }).transpose()?.unwrap_or(0);
+            let (cap, options) = match arguments {
                 [flag, cap, options @ ..] if matches!(flag.as_str(), "-n" | "--max-count") => (cap.as_str(), options),
                 [cap, options @ ..] => (
                     cap.strip_prefix("--max-count=")
@@ -2862,8 +2873,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     return Err(anyhow!("unsupported short log environment override"));
                 }
             }
-            let rows = Repository::short_subject_log_at(
-                repository.unwrap_or("."), reference, limit, tail[0] == "--format=%H%x09%s", nul,
+            let rows = Repository::short_subject_log_with_skip_at(
+                repository.unwrap_or("."), reference, skip, limit, tail[0] == "--format=%H%x09%s", nul,
             )
                 .map_err(|error| anyhow!("short log refused: {}", error))?;
             if !rows.is_empty() && !mrml_runtime::write_stdout_bytes(rows.as_bytes()) {

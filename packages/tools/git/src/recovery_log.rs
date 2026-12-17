@@ -123,7 +123,20 @@ impl Repository {
         include_id: bool,
         nul: bool,
     ) -> Result<Text, RepositoryError> {
-        if limit > LOG_LIMIT || (reference != "HEAD" && !reference.starts_with("refs/heads/")) {
+        Self::short_subject_log_with_skip_at(start, reference, 0, limit, include_id, nul)
+    }
+
+    /// Read a bounded window of the short subject log.
+    pub fn short_subject_log_with_skip_at(
+        start: &str,
+        reference: &str,
+        skip: usize,
+        limit: usize,
+        include_id: bool,
+        nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        let walk_limit = skip.checked_add(limit).ok_or(RepositoryError::UnsupportedLayout)?;
+        if walk_limit > LOG_LIMIT || (reference != "HEAD" && !reference.starts_with("refs/heads/")) {
             return Err(RepositoryError::UnsupportedLayout);
         }
         let (repo, _) = Self::inspect_worktree_at(start, true)?;
@@ -139,7 +152,7 @@ impl Repository {
             .map(|(_, id)| *id).ok_or(RepositoryError::InvalidReference)?;
         let mut output = Text::new();
         if limit != 0 {
-            for id in repo.log_commit_order_limited(tip, limit)? {
+            for id in repo.log_commit_order_limited(tip, walk_limit)?.into_iter().skip(skip) {
                 let commit = repo.read_commit(id)?;
                 let mut subject = Text::new();
                 decorated_subject(&commit.message, &mut subject)?;
