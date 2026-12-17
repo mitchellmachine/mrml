@@ -4618,6 +4618,11 @@ fn exact_tree_long_fixture(stock: &Path, native: &Path, root: &Path, format: &st
     );
     let nul = text.replace('\n', "\0");
     let child_nul = format!("100644 blob {one}       4\tcaf\u{e9}\0");
+    let packaging = format!("100644 blob {one}       4\ta file\0\
+                             040000 tree {child}       -\tdir\0\
+                             100755 blob {exec}       7\texec\0");
+    let sizes = format!("100644 blob {binary}       3\tbinary\0\
+                         100644 blob {empty_blob}       0\tempty\0");
     let before = ref_inventory_snapshot(&scope);
     for (cwd, args, expected) in [
         (&primary, &["ls-tree", "--long", &tree][..], text.as_bytes()),
@@ -4627,6 +4632,11 @@ fn exact_tree_long_fixture(stock: &Path, native: &Path, root: &Path, format: &st
         (&primary, &["ls-tree", "-z", "--long", &child][..], child_nul.as_bytes()),
         (&primary, &["ls-tree", "--long", empty][..], &b""[..]),
         (&primary, &["ls-tree", "--long", "-z", empty][..], &b""[..]),
+        (&scope, &["-C", "primary", "ls-tree", "--long", "-z", &tree, "--", "exec", "dir", "a file", "dir"][..],
+            packaging.as_bytes()),
+        (&primary, &["ls-tree", "-l", "-z", &tree, "--", "empty", "binary"][..], sizes.as_bytes()),
+        (&primary, &["ls-tree", "-z", "-l", &tree, "--", "binary", "empty"][..], sizes.as_bytes()),
+        (&primary, &["ls-tree", "--long", "-z", &tree, "--", "absent"][..], b"".as_slice()),
     ] {
         for exe in [stock, native] {
             let result = run(exe, cwd, &scope, args);
@@ -4635,8 +4645,19 @@ fn exact_tree_long_fixture(stock: &Path, native: &Path, root: &Path, format: &st
             assert!(result.stderr.is_empty(), "{result:?}");
         }
     }
+    for args in [
+        &["ls-tree", "--long", "-z", &tree, "--"][..],
+        &["ls-tree", "-l", "-z", &tree, "binary"][..],
+        &["ls-tree", "--long", "-z", &tree, "--", "binary", "dir/child"][..],
+        &["ls-tree", "-l", "-z", &tree, "--", "binary", "*.txt"][..],
+        &["ls-tree", "--long", &tree, "--", "binary"][..],
+    ] {
+        let result = run(native, &primary, &scope, args);
+        assert_eq!(result.status.code(), Some(1), "{format}: {args:?}: {result:?}");
+        assert!(result.stdout.is_empty());
+    }
     assert_eq!(ref_inventory_snapshot(&scope), before);
-    println!("{format}: 7 long ls-tree stock comparisons; metadata unchanged");
+    println!("{format}: 11 long ls-tree stock comparisons; 5 empty-output refusals; metadata unchanged");
 }
 
 fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {

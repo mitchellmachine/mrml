@@ -661,7 +661,8 @@ fn help() {
         "[-C PATH] ls-tree --name-only -z <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --object-only <full-tree-id>",
         "[-C PATH] ls-tree --object-only -z <full-tree-id> [-- NAME...]",
-        "[-C PATH] ls-tree {--long|-l} [-z] <full-tree-id>",
+        "[-C PATH] ls-tree {--long|-l} <full-tree-id>",
+        "[-C PATH] ls-tree {--long|-l} -z <full-tree-id> [-- NAME...]",
         "[-C PATH] cat-file -e <full-object-id>",
         #[cfg(any(windows, target_os = "linux"))]
         "[-C PATH] cat-file --batch-check [-Z]  (full local object IDs on stdin)",
@@ -4717,15 +4718,18 @@ fn dispatch(cli: &Cli) -> Result<()> {
             };
             list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::NamesNul, selected)
         }
-        "ls-tree" if matches!(tail,
-            [long, _] | [long, _, _] if matches!(long.as_str(), "--long" | "-l")
-        ) || matches!(tail, [nul, long, _] if nul == "-z" && matches!(long.as_str(), "--long" | "-l")) => {
-            let (id, nul) = match tail {
-                [_, id] => (id, false),
-                [first, second, id] if first == "-z" || second == "-z" => (id, true),
-                _ => return Err(anyhow!("expected ls-tree --long [-z] FULL_TREE_ID")),
+        "ls-tree" if matches!(tail, [long, ..] if matches!(long.as_str(), "--long" | "-l"))
+            || matches!(tail, [flag, long, ..] if flag == "-z" && matches!(long.as_str(), "--long" | "-l")) =>
+        {
+            let (id, nul, selected) = match tail {
+                [long, id] if matches!(long.as_str(), "--long" | "-l") => (id, false, &[][..]),
+                [first, second, id] if first == "-z" || second == "-z" => (id, true, &[][..]),
+                [first, second, id, separator, names @ ..]
+                    if (first == "-z" || second == "-z") && separator == "--" && !names.is_empty() =>
+                    (id, true, names),
+                _ => return Err(anyhow!("expected ls-tree --long FULL_TREE_ID or --long -z FULL_TREE_ID [-- NAME...]")),
             };
-            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Long { nul }, &[])
+            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Long { nul }, selected)
         }
         "ls-tree" if tail.first().is_some_and(|flag| flag == "--object-only") => {
             let (id, nul, selected) = match tail {
