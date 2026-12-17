@@ -72,6 +72,34 @@ fn selected_child_identity<const D: usize, const N: usize>(
 }
 
 #[cfg(any(unix, windows))]
+fn ancestry_ids<const D: usize, const N: usize>(
+    model: &GigaFsNestedModel<D, N>,
+    object: StorageObjectId,
+    output: &mut [StorageObjectId],
+) -> Result<usize, GigaFsModelError> {
+    let root = model.root();
+    let mut bindings = [(StorageName::new("unused").unwrap(), root); D];
+    let depth = if object == root {
+        0
+    } else {
+        let (parent, _, _) = model
+            .locate_binding_in_view(root, object)?
+            .ok_or(DirectoryError::NotFound)?;
+        model.ancestry_path(root, parent, &mut bindings)? + 1
+    };
+    let output = output.get_mut(..=depth).ok_or(DirectoryError::Capacity)?;
+    output[0] = root;
+    if depth != 0 {
+        for (slot, (_, id)) in output[1..depth].iter_mut().zip(bindings) {
+            *slot = id;
+        }
+        output[depth] = object;
+    }
+    Ok(output.len())
+}
+
+
+#[cfg(any(unix, windows))]
 extern crate std;
 
 #[cfg(any(unix, windows))]
@@ -81,7 +109,7 @@ fn main() -> std::process::ExitCode {
 
     let mut args = std::env::args().skip(1);
     let selection = args.next();
-    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
+    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\n       gigafs_child_inventory --ancestry OBJECT_ID CAPACITY\n       gigafs_child_inventory --ancestry-after-move OBJECT_ID CAPACITY\nAncestry lists root through object, with capacity 0 through 4. The after-move mode relocates reports/alpha within the fixture.\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
     if selection.as_deref() == Some("--help") && args.next().is_none() {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -95,8 +123,13 @@ fn main() -> std::process::ExitCode {
     };
     let selected = parse_id();
     let mut requested_name = None;
+    let mut capacity = None;
     let (mode, child) = match selection.as_deref() {
         Some("--select") => (true, None),
+        Some("--ancestry" | "--ancestry-after-move") => {
+            capacity = args.next().and_then(|value| value.parse::<usize>().ok());
+            (capacity.is_some(), None)
+        }
         Some("--lookup-name") => {
             requested_name = args.next().and_then(|value| StorageName::new(&value).ok());
             (requested_name.is_some(), None)
@@ -111,7 +144,7 @@ fn main() -> std::process::ExitCode {
         eprintln!("{HELP}");
         return ExitCode::FAILURE;
     };
-    let mut model = GigaFsNestedModel::<3, 3>::new(volume).unwrap();
+    let mut model = GigaFsNestedModel::<4, 3>::new(volume).unwrap();
     let root = model.root();
     let name = |text| StorageName::new(text).unwrap();
     let directory = StorageObjectKind::Directory;
@@ -122,6 +155,35 @@ fn main() -> std::process::ExitCode {
     model.create(reports, name("zeta"), file).unwrap();
     let alpha = model.create(reports, name("alpha"), file).unwrap();
     model.create(sibling, name("alpha"), file).unwrap();
+
+    if matches!(selection.as_deref(), Some("--ancestry" | "--ancestry-after-move")) {
+        let Some(capacity) = capacity.filter(|capacity| *capacity <= 4) else {
+            eprintln!("{HELP}");
+            return ExitCode::FAILURE;
+        };
+        if selection.as_deref() == Some("--ancestry-after-move") {
+            let archive = model.create(sibling, name("archive"), directory).unwrap();
+            model.move_empty_file(reports, name("alpha"), alpha, archive, name("revised")).unwrap();
+        }
+        let mut ids = [root; 4];
+        return match ancestry_ids(&model, selected, &mut ids[..capacity]) {
+            Ok(count) => {
+                for (depth, id) in ids[..count].iter().enumerate() {
+                    println!("depth={depth} object={}", id.local());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(GigaFsModelError::Directory(DirectoryError::Capacity)) => {
+                eprintln!("gigafs_child_inventory: ancestry buffer too short");
+                ExitCode::FAILURE
+            }
+            Err(_) => {
+                eprintln!("gigafs_child_inventory: ancestry unavailable");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
 
     let identity = match (selection.as_deref(), child, requested_name) {
         (Some("--lookup"), Some(child), _) => Some(selected_child_identity(&model, selected, child)),
