@@ -1762,6 +1762,9 @@ fn decode_hex(value: &[u8]) -> Result<u8, AcmedConfigError> {
 }
 
 #[cfg(test)]
+mod http01_provisioning_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mrml_certificate::{
@@ -1810,7 +1813,7 @@ mod tests {
         }
     }
 
-    fn local_http01_config() -> AcmedConfig {
+    pub(super) fn local_http01_config() -> AcmedConfig {
         let local = STAGING
             .replace(
                 "https://acme-staging-v02.api.letsencrypt.org/directory",
@@ -1825,7 +1828,7 @@ mod tests {
         parse_acmed_config(&local).unwrap()
     }
 
-    fn local_http01_lifecycle(config: &AcmedConfig) -> mrml_acme::ChallengeLifecycle {
+    pub(super) fn local_http01_lifecycle(config: &AcmedConfig) -> mrml_acme::ChallengeLifecycle {
         mrml_acme::ChallengeLifecycle::new(
             3,
             &AcmeUrl::parse(mrml_acme::LOCAL_ORDER_URL, false).unwrap(),
