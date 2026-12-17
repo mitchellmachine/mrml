@@ -3395,10 +3395,12 @@ fn primary_unicode_location_fixture(stock: &Path, native: &Path, root: &Path, fo
     let top = format!("{}\n", repo.to_str().unwrap().replace('\\', "/"));
     for (directory, prefix) in [(&repo, "\n"), (&nested, "café/child/\n")] {
         let paired = format!("{top}{prefix}");
+        let reversed = format!("{prefix}{top}");
         for (flags, expected) in [
             (&["--show-toplevel"][..], top.as_bytes()),
             (&["--show-prefix"][..], prefix.as_bytes()),
             (&["--show-toplevel", "--show-prefix"][..], paired.as_bytes()),
+            (&["--show-prefix", "--show-toplevel"][..], reversed.as_bytes()),
         ] {
             for exe in [stock, native] {
                 let out = command(exe, &scope, &scope, &[
@@ -3411,7 +3413,7 @@ fn primary_unicode_location_fixture(stock: &Path, native: &Path, root: &Path, fo
             }
         }
     }
-    println!("{format}: six exact primary unicode location comparisons; fixture unchanged");
+    println!("{format}: eight exact primary unicode location comparisons; fixture unchanged");
 }
 
 enum WorktreeLocationScope {
