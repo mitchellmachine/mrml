@@ -522,6 +522,42 @@ mod tests {
     }
 
     #[test]
+    fn discovery_preserves_empty_success_and_name_not_found() {
+        let origin = Url::parse("https://origin.example/").unwrap();
+        let name = DnsName::parse("origin.example").unwrap();
+        for missing_name in [false, true] {
+            let mut discovery = DnsDiscovery::start_with(&origin, None, move |question| {
+                let mut packet = crate::dns::tests::wire_reply_from_answers(question, &[]);
+                if missing_name {
+                    packet[3] = 0x83;
+                }
+                DnsReply::parse(question, packet)
+            })
+            .unwrap();
+
+            let mut seen = [false; QUESTION_COUNT];
+            while let Some(DnsObservation { question, answer }) = discovery.next_answer().unwrap() {
+                assert_eq!(question.name(), &name);
+                let index = match question.record_type() {
+                    RecordType::Https => 0,
+                    RecordType::Aaaa => 1,
+                    RecordType::A => 2,
+                };
+                assert!(!seen[index]);
+                seen[index] = true;
+                let DiscoveryAnswer::Reply(reply) = answer.unwrap() else {
+                    panic!("a negative result must remain an ordinary DNS reply");
+                };
+                assert_eq!(reply.is_nxdomain(), missing_name);
+                assert!(reply.records().next().is_none());
+            }
+            assert_eq!(seen, [true; QUESTION_COUNT]);
+            assert_eq!(discovery.status(), DnsDiscoveryStatus::Exhausted);
+            discovery.stop_and_join().unwrap();
+        }
+    }
+
+    #[test]
     fn discovery_reports_terminal_https_alias_alongside_address_answers() {
         use core::net::Ipv4Addr;
 
