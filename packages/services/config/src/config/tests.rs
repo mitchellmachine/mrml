@@ -3161,6 +3161,43 @@ mod tests {
     }
 
     #[test]
+    fn configuration_response_round_trips_absent_empty_and_present_bytes() {
+        let response = ConfigurationResponse {
+            request_id: 7,
+            status: ResponseStatus::Ok,
+            revision: 3,
+            setting: Some(SettingId::new(2).unwrap()),
+            value: None,
+        };
+
+        let mut absent = [0; 112];
+        absent[..10].copy_from_slice(b"MRCP\x01\x00\x00\x00\x70\x00");
+        absent[16] = 7;
+        absent[24] = 3;
+        absent[32] = 2;
+
+        // A zero-length byte value still carries the byte-kind tag.
+        let mut empty = absent;
+        empty[36] = 3;
+        let mut present = empty;
+        present[37] = 3;
+        present[40..43].copy_from_slice(b"A\0B");
+
+        for (wire, value) in [
+            (absent, None),
+            (empty, Some(ConfigValue::bytes(b"").unwrap())),
+            (present, Some(ConfigValue::bytes(b"A\0B").unwrap())),
+        ] {
+            let decoded = ConfigurationResponse::decode(&wire).unwrap();
+            assert_eq!(decoded, ConfigurationResponse { value, ..response });
+
+            let mut encoded = [0xa5; CONFIG_RESPONSE_BYTES];
+            decoded.encode(&mut encoded).unwrap();
+            assert_eq!(encoded, wire);
+        }
+    }
+
+    #[test]
     fn schema_and_identifiers_reject_ambiguous_inputs() {
         assert_eq!(SettingId::new(0), Err(ConfigError::InvalidSetting));
         assert!(SettingSchema::unsigned(SettingId::new(1).unwrap(), ObjectId(1), 2, 1).is_err());
