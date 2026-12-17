@@ -110,7 +110,58 @@ fn check_early_reader_drop_releases_only_its_capture() {
     verify(peer_capture.into_summary(), 4, Some(1), 259);
 }
 
+fn check_post_exit_drain_while_peer_writes() {
+    let mut out = [b'.'; 4];
+    let mut err = [b'.'; 3];
+    let mut peer_out = [b'.'; 4];
+    let mut peer_err = [b'.'; 2];
+    let mut first = start(&mut out, &mut err);
+    let mut peer = start(&mut peer_out, &mut peer_err);
+    assert_eq!(first.write_stdout_prefix(b"abc"), Ok(3));
+    assert_eq!(first.write_stderr_prefix(b"!?"), Ok(2));
+    assert_eq!(peer.write_stdout_prefix(b"x"), Ok(1));
+
+    first.exit_process(0x8000_0103).unwrap();
+    assert_eq!(first.observe_exit(), ExitObservation::Exited(0x8000_0103));
+    let capture = first.retire_capture().unwrap();
+    let mut stdout = capture.stdout();
+    let mut stderr = capture.stderr().unwrap();
+    let mut received_out = [b'.'; 4];
+    let mut received_err = [b'.'; 3];
+    assert_eq!(stdout.read(&mut received_out[..1]).unwrap(), 1);
+    assert_eq!(stderr.read(&mut received_err[..1]).unwrap(), 1);
+    assert_eq!(received_out, *b"a...");
+    assert_eq!(received_err, *b"!..");
+
+    assert_eq!(peer.observe_exit(), ExitObservation::Pending);
+    assert_eq!(peer.write_stdout_prefix(b"y"), Ok(1));
+    assert_eq!(peer.write_stderr_prefix(b"~"), Ok(1));
+    assert_eq!(first.observe_exit(), ExitObservation::AlreadyObserved);
+    assert!(matches!(
+        first.retire_capture(),
+        Err(CaptureRetirementError::AlreadyRetired)
+    ));
+
+    assert_eq!(stderr.read(&mut received_err[1..]).unwrap(), 1);
+    assert_eq!(stderr.read(&mut received_err[2..]).unwrap(), 0);
+    assert_eq!(stdout.read(&mut received_out[1..]).unwrap(), 2);
+    assert_eq!(stdout.read(&mut received_out[3..]).unwrap(), 0);
+    assert_eq!(received_out, *b"abc.");
+    assert_eq!(received_err, *b"!?.");
+    verify(capture.into_summary(), 3, Some(2), 0x8000_0103);
+
+    assert_eq!(peer.observe_exit(), ExitObservation::Pending);
+    assert_eq!(peer.write_stdout_prefix(b"z"), Ok(1));
+    peer.exit_process(19).unwrap();
+    let peer_capture = peer.retire_capture().unwrap();
+    assert_eq!(peer_capture.stdout(), b"xyz");
+    assert_eq!(peer_capture.stderr(), Some(b"~".as_slice()));
+    assert_eq!(peer.observe_exit(), ExitObservation::Exited(19));
+    verify(peer_capture.into_summary(), 3, Some(1), 19);
+}
+
 fn main() {
+    check_post_exit_drain_while_peer_writes();
     check_split_bytes_in_retired_streams();
     check_early_reader_drop_releases_only_its_capture();
     let mut out = [0xa5; 6];
