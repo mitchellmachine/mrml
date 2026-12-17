@@ -4238,6 +4238,49 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_missing_named_enum_variant_field_comma() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, byte_start) in [("\n", 62), ("\r\n", 65)] {
+            let source = std::format!(
+                "#[repr(u8)]{newline}enum Sample {{ Pair {{{newline}\tfirst: u8{newline}\t/* caf\u{e9} \u{1f980} */ r#type: bool,{newline}}}, Idle }}{newline}",
+            );
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "r#type",
+                (4, 15),
+                byte_start..byte_start + 6,
+                "expected a comma between enum variant fields",
+            );
+            let valid = source.replace("first: u8", "first: u8,");
+            assert_eq!(parse_inspected_source::<1, 1>(&request, &valid), Ok(1));
+        }
+
+        let source = concat!(
+            "type Word = u8;\n",
+            "#[repr(C)]\n",
+            "enum Sample { Pair {\n",
+            "\tfirst: crate::Word\n",
+            "\t/* caf\u{e9} \u{1f980} */ r#type: bool,\n",
+            "}, Other(u8, bool), Idle }\n",
+        );
+        assert_source_inspection_span(
+            &request,
+            source,
+            "r#type",
+            (5, 15),
+            86..92,
+            "expected a comma between enum variant fields",
+        );
+        let valid = source.replace("first: crate::Word", "first: crate::Word,");
+        assert_eq!(parse_inspected_source::<2, 1>(&request, &valid), Ok(2));
+    }
+
+    #[test]
     fn source_inspection_reports_missing_named_struct_field_comma() {
         let request = SourceInspection {
             input: "library.rs",

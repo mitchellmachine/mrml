@@ -568,6 +568,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructFieldSeparator) => {
                 "expected a comma between struct fields"
             }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedEnumVariantFieldSeparator) => {
+                "expected a comma between enum variant fields"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructRepresentation) => {
                 "expected Rust, C, transparent, align(N), packed, packed(N), or an integer representation"
             }

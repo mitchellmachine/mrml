@@ -4265,6 +4265,7 @@ pub enum ParseErrorKind {
     ExpectedStructBody,
     ExpectedStructFieldColon,
     ExpectedStructFieldSeparator,
+    ExpectedEnumVariantFieldSeparator,
     ExpectedStructRepresentation,
     InvalidRepresentationAlignment,
     ConflictingPackedRepresentation,
@@ -6711,13 +6712,13 @@ impl<'source> Parser<'source> {
     }
 
     fn type_until(&mut self, terminators: &[TokenKind]) -> Result<TypeRef<'source>, ParseError> {
-        self.scan_delimited_type(terminators, false)
+        self.scan_delimited_type(terminators, None)
     }
 
     fn scan_delimited_type(
         &mut self,
         terminators: &[TokenKind],
-        named_struct_field: bool,
+        field_separator_error: Option<ParseErrorKind>,
     ) -> Result<TypeRef<'source>, ParseError> {
         let Some(first) = self.peek()? else {
             return Err(self.error(ParseErrorKind::ExpectedType, None));
@@ -6739,7 +6740,7 @@ impl<'source> Parser<'source> {
                     break;
                 }
                 // A name followed by a single colon starts another named field at this level.
-                if named_struct_field
+                if let Some(error) = field_separator_error
                     && brace_depth == 0
                     && end != start
                     && token.value_identifier().is_some_and(|name| name.text != "_")
@@ -6750,7 +6751,7 @@ impl<'source> Parser<'source> {
                         .map_err(Self::lexical)?
                         .is_some_and(|next| next.kind == TokenKind::Colon)
                 {
-                    return Err(self.error(ParseErrorKind::ExpectedStructFieldSeparator, Some(token)));
+                    return Err(self.error(error, Some(token)));
                 }
             }
             match token.text {
@@ -6760,7 +6761,7 @@ impl<'source> Parser<'source> {
                 _ => {}
             }
             match token.kind {
-                TokenKind::OpenBrace if named_struct_field => brace_depth += 1,
+                TokenKind::OpenBrace if field_separator_error.is_some() => brace_depth += 1,
                 TokenKind::CloseBrace if brace_depth != 0 => brace_depth -= 1,
                 TokenKind::OpenParen | TokenKind::OpenBracket => {
                     delimiter_depth = delimiter_depth.saturating_add(1);
@@ -9824,7 +9825,10 @@ impl<'source> Parser<'source> {
             } else {
                 None
             };
-            let ty = self.scan_delimited_type(&[TokenKind::Comma, closing_kind], named)?;
+            let ty = self.scan_delimited_type(
+                &[TokenKind::Comma, closing_kind],
+                named.then_some(ParseErrorKind::ExpectedStructFieldSeparator),
+            )?;
             if enabled {
                 declaration.fields[declaration.field_count] = Some(StructField {
                     public,
@@ -9981,6 +9985,11 @@ impl<'source> Parser<'source> {
             size: tag_size,
             alignment: tag_size.max(1),
         };
+        let separator_error = if named {
+            ParseErrorKind::ExpectedEnumVariantFieldSeparator
+        } else {
+            ParseErrorKind::ExpectedStructFieldSeparator
+        };
         let mut payload = ParsedEnumPayload {
             layout,
             needs_type_resolution: false,
@@ -10008,7 +10017,10 @@ impl<'source> Parser<'source> {
                     names[count] = Some(name.text);
                 }
             }
-            let ty = self.type_until(&[TokenKind::Comma, closing_kind])?;
+            let ty = self.scan_delimited_type(
+                &[TokenKind::Comma, closing_kind],
+                named.then_some(separator_error),
+            )?;
             if enabled {
                 if matches!(representation, EnumPayloadLayout::Fieldless) {
                     return Err(ParseError {
@@ -10074,10 +10086,7 @@ impl<'source> Parser<'source> {
             if self.take_text(closing_text)?.is_some() {
                 break;
             }
-            self.expect_kind(
-                TokenKind::Comma,
-                ParseErrorKind::ExpectedStructFieldSeparator,
-            )?;
+            self.expect_kind(TokenKind::Comma, separator_error)?;
         }
         Ok((count != 0).then_some(payload))
     }
