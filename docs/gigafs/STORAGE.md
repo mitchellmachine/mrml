@@ -685,6 +685,23 @@ gigafs_child_inventory --navigate-directory
 gigafs_child_inventory --navigate-directory --collision
 ~~~
 
+Run the multi-step inventory example in one process:
+
+~~~sh
+gigafs_child_inventory --navigate-directory --walkthrough
+~~~
+
+Each stage lists the directory-local generation and immediate entries in
+native-name order. Object 11 starts at design/reports, moves to ops/archive,
+and returns as design/relocated. Object 12 stays at ops/reports, where it
+blocks the final move. The design and ops generations go from 4 to 5 to 6.
+The support generation stays at 3. The refused stage repeats the second
+stage's rows and generations and ends with the record refusal=AlreadyExists.
+
+The example uses empty synthetic directories and fixture-local IDs. Its
+relative paths and generations describe this invocation's in-memory model.
+
+
 The first command selects the fixture directory by its parent-relative
 name, retains its stable ID, then checks the destination binding by both
 name and ID. It prints fresh breadcrumbs and two one-entry pages in

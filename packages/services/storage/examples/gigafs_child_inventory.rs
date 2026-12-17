@@ -109,14 +109,24 @@ fn main() -> std::process::ExitCode {
 
     let mut args = std::env::args().skip(1);
     let selection = args.next();
-    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --navigate-directory [--collision]\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\n       gigafs_child_inventory --ancestry OBJECT_ID CAPACITY\n       gigafs_child_inventory --ancestry-after-move OBJECT_ID CAPACITY\n       gigafs_child_inventory --bindings-after-move VIEW_ID OBJECT_ID [OBJECT_ID ...]\n       gigafs_child_inventory --compare-bindings VIEW_ID OBJECT_ID [OBJECT_ID ...]\nCompare reports parent changes for IDs visible both before and after the fixture move.\nBindings accepts one to four IDs and reports results in request order.\nAncestry lists root through object, with capacity 0 through 4. The after-move mode relocates reports/alpha within the fixture.\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
+    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --navigate-directory [--collision|--walkthrough]\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\n       gigafs_child_inventory --ancestry OBJECT_ID CAPACITY\n       gigafs_child_inventory --ancestry-after-move OBJECT_ID CAPACITY\n       gigafs_child_inventory --bindings-after-move VIEW_ID OBJECT_ID [OBJECT_ID ...]\n       gigafs_child_inventory --compare-bindings VIEW_ID OBJECT_ID [OBJECT_ID ...]\nCompare reports parent changes for IDs visible both before and after the fixture move.\nBindings accepts one to four IDs and reports results in request order.\nAncestry lists root through object, with capacity 0 through 4. The after-move mode relocates reports/alpha within the fixture.\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
     if selection.as_deref() == Some("--help") && args.next().is_none() {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
 
     if selection.as_deref() == Some("--navigate-directory") {
-        let collision = match args.next().as_deref() {
+        let mode = args.next();
+        if mode.as_deref() == Some("--walkthrough") && args.next().is_none() {
+            return match inventory_walkthrough() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("gigafs_child_inventory: walkthrough refused: {error:?}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        let collision = match mode.as_deref() {
             None => false,
             Some("--collision") if args.next().is_none() => true,
             _ => {
@@ -806,5 +816,65 @@ fn navigate_directory(collision: bool) -> Result<(), GigaFsModelError> {
     for (index, (name, object, kind)) in [first, page[0]].into_iter().enumerate() {
         println!("page={index} name={} object={} kind={kind:?}", name.as_str(), object.local());
     }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn inventory_walkthrough() -> Result<(), GigaFsModelError> {
+    use mrml_storage::VolumeId;
+    use std::println;
+
+    let mut model = GigaFsNestedModel::<6, 4>::new(VolumeId::new([42; 16]).unwrap())?;
+    let root = model.root();
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let parents = ["design", "ops", "support"];
+    let design = model.create(root, name(parents[0]), dir)?;
+    let ops = model.create(root, name(parents[1]), dir)?;
+    let support = model.create(root, name(parents[2]), dir)?;
+    for parent in [design, ops, support] {
+        model.create(parent, name("index"), file)?;
+        model.create(parent, name("notes"), file)?;
+    }
+    let reports = name("reports");
+    let archive = name("archive");
+    let relocated = name("relocated");
+    let moved = model.create(design, reports, dir)?;
+    let occupied = model.create(ops, reports, dir)?;
+
+    let snapshot = |model: &GigaFsNestedModel<6, 4>| {
+        let mut views = [(0, 0, [(reports, root, dir); 4]); 3];
+        for (view, parent) in views.iter_mut().zip([design, ops, support]) {
+            let (_, cursor) = model.enumerate_page_typed(parent, None, &mut view.2[..1])?;
+            view.0 = cursor.ok_or(DirectoryError::InvalidState)?.directory_generation();
+            view.1 = model.enumerate_typed(parent, &mut view.2)?;
+        }
+        Ok::<_, GigaFsModelError>(views)
+    };
+    let before = snapshot(&model)?;
+    model.move_directory(design, reports, moved, ops, archive)?;
+    let first = snapshot(&model)?;
+    model.move_directory(ops, archive, moved, design, relocated)?;
+    let second = snapshot(&model)?;
+    let refused = model.move_directory(design, relocated, moved, ops, reports);
+    let after = snapshot(&model)?;
+    if refused != Err(DirectoryError::AlreadyExists.into())
+        || after != second
+        || model.inspect(design, relocated, Some(moved))?.2 != moved
+        || model.inspect(ops, reports, Some(occupied))?.2 != occupied
+    {
+        return Err(DirectoryError::InvalidState.into());
+    }
+
+    for (stage, views) in [("before", before), ("first", first), ("second", second), ("refused", after)] {
+        for (parent, (generation, count, rows)) in parents.into_iter().zip(views) {
+            println!("stage={stage} parent={parent} generation={generation}");
+            for (name, id, kind) in &rows[..count] {
+                println!("path={parent}/{} object={} kind={kind:?}", name.as_str(), id.local());
+            }
+        }
+    }
+    println!("refusal=AlreadyExists");
     Ok(())
 }
