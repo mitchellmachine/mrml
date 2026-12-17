@@ -1243,20 +1243,33 @@ pub struct NativeThread(Option<usize>);
 unsafe impl Send for NativeThread {}
 
 #[cfg(unix)]
+enum NativeJoinState {
+    Confirmed,
+    Unresolved,
+}
+
+#[cfg(unix)]
+impl NativeJoinState {
+    fn confirmed(&self) -> bool {
+        matches!(self, Self::Confirmed)
+    }
+}
+
+#[cfg(unix)]
 impl NativeThread {
     pub fn join(mut self) -> bool {
-        self.join_inner()
+        self.join_inner().confirmed()
     }
 
-    fn join_inner(&mut self) -> bool {
+    fn join_inner(&mut self) -> NativeJoinState {
         let Some(thread) = self.0 else {
-            return true;
+            return NativeJoinState::Confirmed;
         };
         if unsafe { pthread_join(thread, core::ptr::null_mut()) } != 0 {
-            return false;
+            return NativeJoinState::Unresolved;
         }
         self.0 = None;
-        true
+        NativeJoinState::Confirmed
     }
 }
 
@@ -1265,7 +1278,7 @@ impl Drop for NativeThread {
     fn drop(&mut self) {
         // An unconfirmed worker may still be using resources borrowed by its
         // closure. Fail-stop here instead of allowing those resources to drop.
-        while !self.join_inner() {
+        while !self.join_inner().confirmed() {
             yield_now();
         }
     }
