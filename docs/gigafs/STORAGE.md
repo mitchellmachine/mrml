@@ -220,9 +220,86 @@ The subprocess tests require an explicitly selected hosted executable.
 
 The existing freestanding and EFI extent probes exercise logical extent
 reporting. The isolated picker probes exercise the separate ordering
-library. To qualify the full namespace query contract on either compiler
-target, a compile-only consumer would need to call the Storage namespace
-APIs with that target's retained Storage and provider artifacts.
+library.
+
+### Compile the Storage namespace probe for UEFI
+
+The hosted examples manifest registers Windows and Linux executables.
+The namespace probe uses the UEFI-projected Storage library directly
+and does not require a new executable target in that manifest.
+
+The compile receipt used source commit
+`81392531bdfe9573a24a545965c24af8ca9f5f57` and pinned Oracle 6 r2
+(rustc `725c06fe9f32c87125361fadd06faa19be82ee0a`). Use the same target
+and toolchain for all eight archives. Compile each manifest's Rust
+library root with `--edition 2024 --target x86_64-unknown-uefi
+--crate-type rlib -C panic=abort -D warnings`. Use no feature flags.
+Write the archives into one directory and pass that directory with
+`-L dependency=<dir>`. Supply the archives in this order:
+
+| Archive crate | Direct externs |
+| --- | --- |
+| `mrml_crypto` (core profile) | None |
+| `mrml_gigafs_namespace_order` | None |
+| `mrml_interface_gui_surface_v1` | None |
+| `mrml_interface_storage_block_provider_v1` | None |
+| `mrml_interface_storage_filesystem_v3` | None |
+| `mrml_package_format` | Crypto core |
+| `mrml_kernel` | Crypto core, package format, GUI surface v1 |
+| `mrml_storage` | Crypto core, namespace ordering, Kernel, block-provider v1, filesystem v3 |
+
+Save the following as `namespace_probe.rs` inside the archive directory.
+It calls both queries through a borrowed model and caller-owned slices.
+
+~~~rust
+#![no_std]
+use mrml_storage::{GigaFsModelError, GigaFsNestedModel, StorageName, StorageObjectId, StorageObjectKind, VolumeId};
+
+pub fn query(
+    model: &GigaFsNestedModel<2, 2>,
+    view: StorageObjectId,
+    directory: StorageObjectId,
+    targets: &[StorageObjectId],
+    ancestry: &mut [(StorageName, StorageObjectId)],
+    bindings: &mut [Option<(StorageObjectId, StorageName, StorageObjectKind)>],
+) -> Result<usize, GigaFsModelError> {
+    let depth = model.ancestry_path(view, directory, ancestry)?;
+    model.locate_bindings_in_view(view, targets, bindings)?;
+    Ok(depth)
+}
+
+pub fn run_fixture() {
+    let mut model = GigaFsNestedModel::<2, 2>::new(VolumeId::new([1; 16]).unwrap()).unwrap();
+    let root = model.root();
+    let directory_name = StorageName::new("reports").unwrap();
+    let file_name = StorageName::new("alpha").unwrap();
+    let directory = model.create(root, directory_name, StorageObjectKind::Directory).unwrap();
+    let file = model.create(directory, file_name, StorageObjectKind::File).unwrap();
+    let mut ancestry = [(file_name, root); 1];
+    let mut bindings = [None; 2];
+    assert_eq!(query(&model, root, directory, &[file, file], &mut ancestry, &mut bindings), Ok(1));
+    assert_eq!(ancestry, [(directory_name, directory)]);
+    assert_eq!(bindings, [Some((directory, file_name, StorageObjectKind::File)); 2]);
+}
+
+#[test]
+fn namespace_query() {
+    run_fixture();
+}
+~~~
+
+From that directory, compile and inspect just the object:
+
+~~~sh
+rustc --edition 2024 --target x86_64-unknown-uefi --crate-type lib --emit obj -C panic=abort -D warnings -L dependency=. --extern mrml_storage=libmrml_storage.rlib namespace_probe.rs -o namespace_probe.obj
+llvm-readobj --file-headers namespace_probe.obj
+~~~
+
+The recorded result was an AMD64 COFF relocatable with SHA-256
+`b5ca7bce9c5e152b926bf6d004e08e416480f2661ff97d75751b443319c58112`.
+This was object compilation only. The object was never linked into
+an EFI image, booted, or run. Separately, the source's `namespace_query`
+hosted test passed 1/1 on pinned Windows.
 
 The remaining adapter step for Gigakernel or EFI is an owner-supplied
 [`GigaFsReadAt`](../../packages/services/storage/src/gigafs_image_reader.rs)
