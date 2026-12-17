@@ -428,6 +428,38 @@ mod tests {
 
     #[test]
     fn account_rollover_plan_digest_tracks_canonical_request_across_inspections() {
+        // This data is local to the test and models no receipt encoding or producer.
+        #[derive(Clone, Copy)]
+        struct UnverifiedBinding {
+            request_generation: u64,
+            policy_generation: u64,
+            request_sha256: [u8; 32],
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum ByteBinding {
+            MissingEvidence,
+            GenerationMismatch,
+            DifferentRequest,
+            MatchingBytesProducerUnverified,
+        }
+
+        fn observe(plan: &AccountRolloverPlan, binding: Option<UnverifiedBinding>) -> ByteBinding {
+            let Some(binding) = binding else {
+                return ByteBinding::MissingEvidence;
+            };
+            if binding.request_generation != plan.request_generation()
+                || binding.policy_generation != plan.policy_generation()
+            {
+                return ByteBinding::GenerationMismatch;
+            }
+            if plan.matches_request_sha256(&binding.request_sha256) {
+                ByteBinding::MatchingBytesProducerUnverified
+            } else {
+                ByteBinding::DifferentRequest
+            }
+        }
+
         let original = request(
             AdministrationClass::Account,
             abi::ACCOUNT_ROLLOVER,
@@ -437,8 +469,24 @@ mod tests {
         let written = encode_administration_request(original, &mut first).unwrap();
         let input = &first[..written];
         let reviewed = inspect_account_rollover_plan(input).unwrap();
-        let expected = Sha256::digest(input);
-        assert!(reviewed.matches_request_sha256(&expected));
+        let binding = UnverifiedBinding {
+            request_generation: original.request_generation,
+            policy_generation: original.policy_generation,
+            request_sha256: Sha256::digest(input),
+        };
+        assert_eq!(observe(&reviewed, None), ByteBinding::MissingEvidence);
+        assert_eq!(
+            observe(&reviewed, Some(binding)),
+            ByteBinding::MatchingBytesProducerUnverified,
+        );
+        let other_policy = UnverifiedBinding {
+            policy_generation: binding.policy_generation + 1,
+            ..binding
+        };
+        assert_eq!(
+            observe(&reviewed, Some(other_policy)),
+            ByteBinding::GenerationMismatch,
+        );
 
         let mut next = [0u8; 256];
         let decoded = decode_administration_request(input).unwrap();
@@ -460,7 +508,10 @@ mod tests {
             let inspected = inspect_account_rollover_plan(&next[..written]).unwrap();
             assert_eq!(inspected.request_generation, reviewed.request_generation);
             assert_eq!(inspected.policy_generation, reviewed.policy_generation);
-            assert!(!inspected.matches_request_sha256(&expected));
+            assert_eq!(
+                observe(&inspected, Some(binding)),
+                ByteBinding::DifferentRequest,
+            );
         }
     }
 
