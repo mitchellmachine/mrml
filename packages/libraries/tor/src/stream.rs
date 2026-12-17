@@ -766,6 +766,52 @@ mod opening_tests {
     }
 
     #[test]
+    fn relay_dns_failure_preserves_the_selected_family_policy() {
+        let host = "unavailable.example";
+        let port = NonZeroU16::new(443).unwrap();
+        let default = Destination::new(host, port).unwrap();
+        let destination = default
+            .with_exit_address_family(ExitAddressFamily::Ipv6Only)
+            .unwrap();
+        let isolation = Isolation(NonZeroU64::MIN);
+        let request = Connect {
+            destination,
+            isolation,
+            deadline: DEADLINE,
+        };
+        let slot = ConsumerSlot::new(destination, isolation);
+        // RELAY_END with one reason byte, REASON_RESOLVEFAILED (2).
+        let resolve_failed = [END, 0, 0, 0, 7, 0, 0, 0, 0, 0, 1, 2];
+        let mut stream = slot
+            .connect(request, |selected| {
+                assert!(selected == request);
+                Ok(OpeningOwner {
+                    admitted: selected,
+                    begin: b"unavailable.example:443\0\x00\x00\x00\x03",
+                    reply: &resolve_failed,
+                    sent: false,
+                })
+            })
+            .unwrap();
+
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert!(stream.observation().awaiting_connected);
+        assert_eq!(stream.poll_open(), Err(Error::RemoteClosed));
+        assert_eq!(stream.status(), StreamStatus::Draining);
+        assert!(!stream.observation().awaiting_connected);
+        assert!(!stream.observation().peer_eof);
+        assert!(stream.matches_destination(destination));
+        assert!(!stream.matches_destination(default));
+        for host in ["192.0.2.27", "2001:db8:1::7"] {
+            assert!(!stream.matches_destination(Destination::new(host, port).unwrap()));
+        }
+        assert_eq!(stream.poll_open(), Err(Error::Cancelled));
+        let mut output = [0xa5; 4];
+        assert_eq!(stream.poll_read(&mut output), Err(Error::Cancelled));
+        assert_eq!(output, [0xa5; 4]);
+    }
+
+    #[test]
     fn relay_begin_encodes_opt_in_dns_flags_after_the_terminator() {
         let destination = Destination::new("Mixed.Example", NonZeroU16::new(443).unwrap()).unwrap();
         for (policy, wire) in [
