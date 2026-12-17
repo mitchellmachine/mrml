@@ -42,6 +42,14 @@ impl BoundedSink {
         self.occupied = end;
         Some(count)
     }
+
+    fn read_into(&mut self, destination: &mut [u8]) -> usize {
+        let count = destination.len().min(self.occupied);
+        destination[..count].copy_from_slice(&self.bytes[..count]);
+        self.bytes.copy_within(count..self.occupied, 0);
+        self.occupied -= count;
+        count
+    }
 }
 
 struct HostedCaller<'session, 'input> {
@@ -137,4 +145,41 @@ fn saturated_session_preserves_peer_progress_and_independent_waits() {
     assert_eq!(left.wait, left_wait);
     assert_eq!(&left.sink.bytes, b"abcdef");
     assert_eq!(&right.sink.bytes, b"XYZ!?.");
+}
+
+#[test]
+fn fixed_capacity_sink_resumes_after_consumer_reads() {
+    let mut input = FiniteInput::new(b"abcd");
+    let mut scratch = [0; 4];
+    let mut caller = HostedCaller {
+        session: ConsoleSession::new(&mut input, &mut scratch).unwrap(),
+        sink: BoundedSink::new(2),
+        wait: None,
+    };
+    let mut drained = *b"....";
+
+    assert_eq!(caller.drive(Some(b"abcd"), unexpected_wait), progress(2));
+    assert_eq!(
+        caller.drive(Some(b"cd"), unexpected_wait),
+        ConsoleDrive::WouldBlock
+    );
+    assert_eq!(&caller.sink.bytes[..caller.sink.occupied], b"ab");
+
+    assert_eq!(caller.sink.read_into(&mut drained[..1]), 1);
+    assert_eq!(&drained, b"a...");
+    assert_eq!(&caller.sink.bytes[..caller.sink.occupied], b"b");
+    assert_eq!(caller.drive(Some(b"cd"), unexpected_wait), progress(1));
+    assert_eq!(
+        caller.drive(Some(b"d"), unexpected_wait),
+        ConsoleDrive::WouldBlock
+    );
+    assert_eq!(&caller.sink.bytes[..caller.sink.occupied], b"bc");
+
+    assert_eq!(caller.sink.read_into(&mut drained[1..3]), 2);
+    assert_eq!(&drained, b"abc.");
+    assert_eq!(caller.drive(Some(b"d"), unexpected_wait), progress(1));
+    assert_eq!(caller.sink.read_into(&mut drained[3..]), 1);
+    assert_eq!(&drained, b"abcd");
+    assert_eq!(caller.sink.occupied, 0);
+    assert_eq!(caller.wait, None);
 }
