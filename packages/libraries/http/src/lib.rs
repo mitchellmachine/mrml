@@ -944,6 +944,28 @@ mod tests {
     }
 
     #[test]
+    fn relative_locations_preserve_an_explicit_empty_query() {
+        let original = Url::parse("https://origin.example:8443/a/current?old=one").unwrap();
+        let query_only = original.resolve("?#details").unwrap();
+        let path_relative = query_only.resolve("next?").unwrap();
+        let inherited = path_relative.resolve("#section").unwrap();
+        let without_query = inherited.resolve("next").unwrap();
+
+        for (resolved, target) in [
+            (&query_only, "/a/current?"),
+            (&path_relative, "/a/next?"),
+            (&inherited, "/a/next?"),
+            (&without_query, "/a/next"),
+        ] {
+            assert_eq!(resolved.host, original.host);
+            assert_eq!(resolved.port, original.port);
+            assert_eq!(resolved.authority(), "origin.example:8443");
+            assert_eq!(resolved.target, target);
+        }
+        assert_eq!(original.target, "/a/current?old=one");
+    }
+
+    #[test]
     fn https_redirects_resolve_paths_queries_and_authorities() {
         let base = Url::parse("https://example.com:8443/a/b?q=old").unwrap();
         for (reference, expected) in [
