@@ -4254,6 +4254,60 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_separator_after_nested_field_type_argument() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, argument_start, close_end) in [("\n", 60, 69), ("\r\n", 62, 73)] {
+            let source = std::format!(
+                "struct Sample {{{newline}\tfield: Result<Option<u8>{newline}\t/* caf\u{e9} \u{1f980} */ bool>,{newline}}}{newline}",
+            );
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "bool",
+                (3, 15),
+                argument_start..argument_start + 4,
+                "expected `,` after the nested field type argument",
+            );
+
+            let valid = source.replace("Option<u8>", "Option<u8>,");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &valid), Ok(1));
+            let higher_ranked = valid.replace("Option<u8>", "dyn for<'a> Iterator<Item = &'a u8>");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &higher_ranked), Ok(1));
+
+            let deeper = source.replace("Option<u8>", "Option<Option<u8>>");
+            let deeper_start = argument_start + "Option<>".len();
+            assert_source_inspection_span(
+                &request,
+                &deeper,
+                "bool",
+                (3, 15),
+                deeper_start..deeper_start + 4,
+                "expected `,` after the nested field type argument",
+            );
+            let deeper_valid = deeper.replace("Option<Option<u8>>", "Option<Option<u8>>,");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &deeper_valid), Ok(1));
+
+            for (unclosed, eof) in [
+                (valid.replace("bool>", "bool"), close_end),
+                (source.replace("bool>", "next: bool"), close_end + "next:".len()),
+            ] {
+                assert_source_inspection_span(
+                    &request,
+                    &unclosed,
+                    "",
+                    (5, 1),
+                    eof..eof,
+                    "missing closing delimiter",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn source_inspection_reports_named_field_separator_after_path_types() {
         const QUALIFIED: &str = concat!(
             "type Word = u8;\r\n",

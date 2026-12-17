@@ -4298,6 +4298,7 @@ pub enum ParseErrorKind {
     ExpectedStructFieldColon,
     ExpectedStructFieldSeparator,
     ExpectedEnumVariantFieldSeparator,
+    ExpectedNestedFieldTypeArgumentSeparator,
     ExpectedStructRepresentation,
     InvalidRepresentationAlignment,
     ConflictingPackedRepresentation,
@@ -4480,6 +4481,9 @@ impl ParseErrorKind {
             Self::ExpectedTupleAliasSeparator => Some("expected `,` after the tuple type element"),
             Self::ExpectedNestedTraitArgumentSeparator => {
                 Some("expected `,` after the nested trait argument")
+            }
+            Self::ExpectedNestedFieldTypeArgumentSeparator => {
+                Some("expected `,` after the nested field type argument")
             }
             Self::ExpectedLocalInitializer => {
                 Some("expected an initializer after `=` in the local binding")
@@ -6794,6 +6798,9 @@ impl<'source> Parser<'source> {
         let diagnose_tuple_alias_close =
             diagnose_tuple_alias_close && first.kind == TokenKind::OpenParen;
         let mut tuple_element_start = false;
+        let mut check_field_type_arguments = field_separator_error.is_some();
+        let mut previous_is_type_name = false;
+        let mut nested_named_type = false;
         loop {
             let tuple_open = diagnose_tuple_alias_close
                 && delimiter_depth != 0
@@ -6852,14 +6859,38 @@ impl<'source> Parser<'source> {
                     return Err(self.error(error, Some(token)));
                 }
             }
+            if check_field_type_arguments
+                && delimiter_depth == 0
+                && nested_named_type
+                && matches!((token.text, angle_depth), (">", 2) | (">>", 3))
+            {
+                let mut lexer = self.lexer.clone();
+                if let Some(next) = lexer.next_token().map_err(Self::lexical)?
+                    && next.value_identifier().is_some()
+                    && !lexer.next_token().map_err(Self::lexical)?
+                        .is_some_and(|after| after.kind == TokenKind::Colon)
+                {
+                    return Err(self.error(ParseErrorKind::ExpectedNestedFieldTypeArgumentSeparator, Some(next)));
+                }
+            }
             match token.text {
-                "<" => angle_depth = angle_depth.saturating_add(1),
+                "<" => {
+                    if angle_depth == 1 {
+                        // A named type can end here. A binder such as for<'a> cannot.
+                        nested_named_type = delimiter_depth == 0 && previous_is_type_name;
+                    }
+                    angle_depth = angle_depth.saturating_add(1);
+                }
                 ">" if angle_depth != 0 => angle_depth -= 1,
                 ">>" if angle_depth != 0 => angle_depth = angle_depth.saturating_sub(2),
                 _ => {}
             }
             match token.kind {
-                TokenKind::OpenBrace if field_separator_error.is_some() => brace_depth += 1,
+                TokenKind::OpenBrace if field_separator_error.is_some() => {
+                    brace_depth += 1;
+                    // Braced const arguments may contain comparison operators.
+                    check_field_type_arguments = false;
+                }
                 TokenKind::CloseBrace if brace_depth != 0 => brace_depth -= 1,
                 TokenKind::OpenBracket if diagnose_tuple_alias_close => {
                     bracket_depth += 1;
@@ -6877,6 +6908,8 @@ impl<'source> Parser<'source> {
                 }
                 _ => {}
             }
+            previous_is_type_name = check_field_type_arguments
+                && token.value_identifier().is_some_and(|name| name.text != "_");
             end = token.span.end;
             self.take()?;
         }

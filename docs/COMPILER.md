@@ -270,7 +270,9 @@ second spelling, including the `r#` prefix if present. These spans use
 the original bytes even in a source file that mixes LF and CRLF.
 When a field type is followed by another named field without a comma,
 the diagnostic highlights the next field name. This includes qualified
-and generic field types.
+and generic field types. Within a named field type such as
+`Result<Option<u8> bool>`, the missing-comma diagnostic highlights `bool`.
+An unclosed argument list still reports a missing closing delimiter.
 
 In an impl such as `impl Marker<Option<u8> bool> for Host {}`,
 the missing-comma diagnostic highlights `bool`. An unclosed list still reports
