@@ -580,6 +580,49 @@ mod tests {
     }
 
     #[test]
+    fn signed_candidate_requires_both_batches_before_exposing_closure() {
+        let fixture = Fixture::new();
+        let records = [fixture.first.record(), fixture.second.record()];
+        let candidate = fixture.candidate(&records);
+        let expected = ExpectedSelection {
+            repository: FIXTURE_REPOSITORY,
+            format: FORMAT,
+            generation: 2,
+            refs: fixture.refs.as_bytes(),
+            head: HEAD,
+        };
+        let signed = SignedFixture::sign(candidate_statement(&candidate).unwrap()).unwrap();
+
+        let mut received = Vec::with_capacity(records.len());
+        received.push(fixture.first.bytes());
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &candidate,
+                &received,
+                &signed.proof()
+            )
+            .unwrap_err(),
+            Refusal::MissingPair
+        );
+
+        received.push(fixture.second.bytes());
+        let admitted = admit(
+            &expected,
+            FIXTURE_PUBLIC_KEY_PIN,
+            &candidate,
+            &received,
+            &signed.proof(),
+        )
+        .unwrap();
+        assert_eq!(admitted.report().statement, signed.statement);
+        assert_eq!(admitted.report().objects, 3);
+        assert_eq!(admitted.report().reachable, 3);
+        assert_eq!(admitted.export().paths().count(), 7);
+    }
+
+    #[test]
     fn signed_admission_refuses_foreign_statements_and_missing_closure() {
         let fixture = Fixture::new();
         let records = [fixture.first.record(), fixture.second.record()];
