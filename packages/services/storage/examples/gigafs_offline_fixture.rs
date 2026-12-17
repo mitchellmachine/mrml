@@ -1,3 +1,4 @@
+use mrml_crypto::Sha3_256;
 use mrml_storage::{
     AllocationImage, AllocationKind, AllocationRecord, DIRECTORY_METADATA_BYTES, DirectoryEntry,
     DirectoryImage, DirectoryMetadata, ExtentImage, ExtentRecord, FILE_METADATA_BYTES, FileMetadata,
@@ -25,18 +26,34 @@ pub(super) fn range_cap_image() -> Vec<u8> {
     build_image(Layout::RangeCap)
 }
 
-enum Layout {
+pub(super) fn single_file_image(payload: &[u8]) -> Vec<u8> {
+    assert!(!payload.is_empty() && payload.len() <= BLOCK);
+    build_image(Layout::SingleFile(payload))
+}
+
+enum Layout<'a> {
+    SingleFile(&'a [u8]),
     RangeCap,
     InteriorHole,
     TrailingHole,
     AdjacentData,
 }
 
-fn build_image(layout: Layout) -> Vec<u8> {
+fn build_image(layout: Layout<'_>) -> Vec<u8> {
     let trailing_hole = matches!(layout, Layout::TrailingHole | Layout::RangeCap);
     let range_cap = matches!(layout, Layout::RangeCap);
-    let blocks_count = if range_cap { 17 } else { 11 };
-    let logical_eof = if range_cap { 17 * BLOCK as u64 } else { LOGICAL_EOF };
+    let single_file = match layout {
+        Layout::SingleFile(payload) => Some(payload),
+        _ => None,
+    };
+    let blocks_count = if range_cap { 17 } else if single_file.is_some() { 10 } else { 11 };
+    let logical_eof = if let Some(payload) = single_file {
+        payload.len() as u64
+    } else if range_cap {
+        17 * BLOCK as u64
+    } else {
+        LOGICAL_EOF
+    };
     let volume = VolumeId::new([7; 16]).unwrap();
     let header = VolumeHeader::new(volume, BLOCK as u32, blocks_count, 1, 2).unwrap();
     let root = StorageObjectId::new(volume, 1).unwrap();
@@ -53,11 +70,19 @@ fn build_image(layout: Layout) -> Vec<u8> {
         .unwrap()
         .encode(blocks.next().unwrap()[..DIRECTORY_METADATA_BYTES].as_mut().try_into().unwrap());
     let entry = DirectoryEntry::new(
-        StorageName::new("sparse").unwrap(), file, StorageObjectKind::File, 3,
+        StorageName::new(if single_file.is_some() { "candidate.bin" } else { "sparse" }).unwrap(), file, StorageObjectKind::File, 3,
     ).unwrap();
     DirectoryImage::<1>::build(header, root, 2, pointer(4), &[entry])
         .unwrap().encode(blocks.next().unwrap()).unwrap();
-    let first = ExtentRecord::data(file, 3, 0, 1, 9, hex(FIRST_DIGEST)).unwrap();
+    let mut single_block = [0; BLOCK];
+    let first_digest = if let Some(payload) = single_file {
+        single_block[..payload.len()].copy_from_slice(payload);
+        digest(&single_block)
+    } else {
+        hex(FIRST_DIGEST)
+    };
+    let first = ExtentRecord::data(file, 3, 0, 1, 9, first_digest).unwrap();
+    let single_extent = [first];
     let interior_hole = [
         first,
         ExtentRecord::hole(file, 3, 1, 1).unwrap(),
@@ -70,14 +95,15 @@ fn build_image(layout: Layout) -> Vec<u8> {
         ExtentRecord::hole(file, 3, 2, 1).unwrap(),
     ];
     let long_hole = [first, ExtentRecord::hole(file, 3, 1, 16).unwrap()];
-    let (extents, logical_digest): (&[ExtentRecord], &str) = match layout {
-        Layout::RangeCap => (&long_hole, RANGE_CAP_DIGEST),
-        Layout::InteriorHole => (&interior_hole, LOGICAL_DIGEST),
-        Layout::TrailingHole => (&final_hole, TRAILING_HOLE_DIGEST),
-        Layout::AdjacentData => (&adjacent_data, ADJACENT_DATA_DIGEST),
+    let (extents, logical_digest): (&[ExtentRecord], [u8; 32]) = match layout {
+        Layout::SingleFile(payload) => (&single_extent, digest(payload)),
+        Layout::RangeCap => (&long_hole, hex(RANGE_CAP_DIGEST)),
+        Layout::InteriorHole => (&interior_hole, hex(LOGICAL_DIGEST)),
+        Layout::TrailingHole => (&final_hole, hex(TRAILING_HOLE_DIGEST)),
+        Layout::AdjacentData => (&adjacent_data, hex(ADJACENT_DATA_DIGEST)),
     };
     FileMetadata::new(
-        header, file, 3, logical_eof, extents.len() as u32, pointer(6), hex(logical_digest),
+        header, file, 3, logical_eof, extents.len() as u32, pointer(6), logical_digest,
     )
         .unwrap()
         .encode(blocks.next().unwrap()[..FILE_METADATA_BYTES].as_mut().try_into().unwrap());
@@ -95,16 +121,26 @@ fn build_image(layout: Layout) -> Vec<u8> {
     ].map(|(id, generation, block, kind)| {
         AllocationRecord::new(id, generation, block, 1, kind).unwrap()
     });
-    let record_count = if trailing_hole { 7 } else { 8 };
+    let record_count = if trailing_hole || single_file.is_some() { 7 } else { 8 };
     AllocationImage::<8>::build(header, 5, pointer(7), &records[..record_count])
         .unwrap().encode(blocks.next().unwrap()).unwrap();
     ObjectIdAllocatorImage::build(header, 5, Some(8), pointer(8))
         .unwrap().encode(blocks.next().unwrap()).unwrap();
-    blocks.next().unwrap().fill(b'A');
-    if !trailing_hole {
-        blocks.next().unwrap().fill(b'B');
+    if single_file.is_some() {
+        blocks.next().unwrap().copy_from_slice(&single_block);
+    } else {
+        blocks.next().unwrap().fill(b'A');
+        if !trailing_hole {
+            blocks.next().unwrap().fill(b'B');
+        }
     }
     image
+}
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    let mut sha3 = Sha3_256::new();
+    sha3.update(bytes);
+    sha3.finalize()
 }
 
 pub(super) fn hex(text: &str) -> [u8; 32] {

@@ -1081,3 +1081,25 @@ fn offline_read_parser_enforces_cap_on_a_long_enough_file() {
     assert!(offline_inspection(&operands("65537")).is_none());
     println!("fixture={}", path.display());
 }
+
+#[test]
+#[ignore = "explicit disposable image writer: provide target/gigafs-single-file/payload.bin"]
+fn write_single_file_offline_image() {
+    let root = env::current_dir().unwrap().canonicalize().unwrap();
+    let directory = root.join("target").join("gigafs-single-file");
+    assert_eq!(directory.canonicalize().unwrap(), directory);
+    let input = directory.join("payload.bin");
+    assert!(fs::symlink_metadata(&input).unwrap().is_file());
+    let file = fs::File::open(input).unwrap();
+    assert!(file.metadata().unwrap().is_file());
+    let mut payload = Vec::new();
+    file.take((offline_fixture::BLOCK + 1) as u64).read_to_end(&mut payload).unwrap();
+    assert!(!payload.is_empty() && payload.len() <= offline_fixture::BLOCK);
+
+    let image = offline_fixture::single_file_image(&payload);
+    let output = directory.join("candidate.img");
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&output).unwrap();
+    file.write_all(&image).unwrap();
+    file.sync_all().unwrap();
+    println!("{}", output.display());
+}
