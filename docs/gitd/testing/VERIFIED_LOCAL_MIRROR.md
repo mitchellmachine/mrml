@@ -271,6 +271,32 @@ Supply only stdout to the summary. The fixture rechecks the original capture
 bytes after the reads. Object availability stays unchecked, backing unverified,
 and admission unassessed.
 
+#### Check a saved inventory after its HEAD branch disappears
+
+For the offline fixture, use a fresh disposable stock Git repository with
+one commit on `main` for each object format. Create `topic` at the same tip,
+capture both rows as `previous.refs`, and save the raw and canonical symbolic
+HEAD as `stock.HEAD` and `symbolic.HEAD`. In that disposable repository only,
+delete `refs/heads/main` without changing HEAD, then capture the remaining
+`topic` row as `remaining.refs`. Keep the four files in each of the `sha1`
+and `sha256` capture directories. Use the same compiled tools as the
+[first-ref workflow](#check-a-fresh-repository-through-its-first-ref-move):
+
+    target/mrml-native/linux/release/mrml-gitd-ref-counts-fixture \
+      "$PWD/target/mrml-native/linux/release/mrml-gitd" \
+      --lost-head-smoke "$PWD/target/mirror-readout-summary" /absolute/scratch/captures
+
+The inspector reports `symbolic-no-ref-row` (exit 0) for the inventory
+with the surviving topic row. Comparing it to the previous inventory
+reports `invalid-candidate` (exit 2), and the summary reports
+`inventory_input=unavailable`. With a missing refs file, the inspector
+reports `invalid-input` (exit 2). Re-inspecting the saved previous
+inventory still reports the original declared tip. Comparing that capture
+with itself reports two unchanged rows, and the summary reports
+`inventory_input=reported`. The fixture checks that all supplied files and
+their directory entries stay intact. Object availability stays unchecked,
+backing unverified, and admission unassessed.
+
 ### Record metadata from a verified selection
 
 Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the

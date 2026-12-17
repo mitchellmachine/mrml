@@ -220,12 +220,78 @@ fn first_ref_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn lost_head_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
+    if !root.is_absolute() {
+        return Err("expected an absolute stock fixture directory".into());
+    }
+    for (format, width) in [("sha1", 40), ("sha256", 64)] {
+        let dir = root.join(format);
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err("expected a local stock fixture subdirectory".into());
+        }
+        let previous = read_capture(&dir, "previous.refs")?;
+        let remaining = read_capture(&dir, "remaining.refs")?;
+        let stock_head = read_capture(&dir, "stock.HEAD")?;
+        let symbolic_head = read_capture(&dir, "symbolic.HEAD")?;
+        let (main, other) = previous.split_once('\n').ok_or("expected two previous ref rows")?;
+        let tip = main.strip_prefix("refs/heads/main ")
+            .filter(|id| id.len() == width && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .ok_or("expected a stock main ref row in the selected object format")?;
+        if other != remaining
+            || remaining != format!("refs/heads/topic {tip}\n")
+            || stock_head != "ref: refs/heads/main\n"
+            || symbolic_head != stock::PREVIOUS_HEAD
+        {
+            return Err("expected only the main ref row to disappear while symbolic HEAD stays on main".into());
+        }
+        let files = [
+            ("previous.refs", previous.as_str()),
+            ("remaining.refs", remaining.as_str()),
+            ("stock.HEAD", stock_head.as_str()),
+            ("symbolic.HEAD", symbolic_head.as_str()),
+        ];
+        assert_inventory_inputs(&dir, &files)?;
+        let head_record = format!("{HEAD_COMMAND} result=ok input=unverified object=unchecked");
+        assert_case(cli, &dir, &format!("{format}-lost-head"),
+            &[HEAD_COMMAND, format, "remaining.refs", "stock.HEAD"], 0,
+            &format!("{head_record} head_state=symbolic-no-ref-row head=refs/heads/main"))?;
+        assert_case(cli, &dir, &format!("{format}-missing-head-input"),
+            &[HEAD_COMMAND, format, "missing.refs", "stock.HEAD"], 2,
+            &format!("{HEAD_COMMAND} result=invalid-input input=unverified object=unchecked"))?;
+
+        let counts_args = |candidate| [
+            COMMAND, "owner/fixture", format, "7", "9",
+            "previous.refs", "symbolic.HEAD", candidate, "symbolic.HEAD",
+        ];
+        let refused = assert_case(cli, &dir, &format!("{format}-lost-head-counts"),
+            &counts_args("remaining.refs"), 2,
+            &format!("{COMMAND} result=invalid-candidate input=unverified"))?;
+        assert_summary(summary, &dir, &format!("{format}-lost-head-counts"), &refused, SUMMARY_UNAVAILABLE)?;
+
+        assert_case(cli, &dir, &format!("{format}-previous-head"),
+            &[HEAD_COMMAND, format, "previous.refs", "stock.HEAD"], 0,
+            &format!("{head_record} head_state=symbolic-declared head=refs/heads/main tip={tip}"))?;
+        let unchanged = assert_case(cli, &dir, &format!("{format}-previous-counts"),
+            &counts_args("previous.refs"), 0, &format!(
+                "{COMMAND} result=ok format={format} previous=7 candidate=9 previous_refs=2 \
+                 candidate_refs=2 added=0 moved=0 removed=0 unchanged=2 head_changed=false input=unverified"
+            ))?;
+        assert_summary(summary, &dir, &format!("{format}-previous-counts"), &unchanged, &format!(
+            "inventory_input=reported inventory_refs=unchanged inventory_head=unchanged \
+             inventory_format={format} previous_generation=7 candidate_generation=9 previous_refs=2 candidate_refs=2"
+        ))?;
+        assert_inventory_inputs(&dir, &files)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (cli, selector, smoke) = match args.as_slice() {
         [cli] => (cli, None, None),
         [cli, selector, summary, root]
-            if selector == "--summary-smoke" || selector == "--first-ref-smoke" =>
+            if selector == "--summary-smoke" || selector == "--first-ref-smoke"
+                || selector == "--lost-head-smoke" =>
         {
             (cli, selector.to_str(), Some((summary, root)))
         }
@@ -244,7 +310,9 @@ fn main() -> Result<()> {
                 "\n       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
                 "--summary-smoke ABSOLUTE_SUMMARY EMPTY_ABSOLUTE_DIR\n",
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
-                "--first-ref-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
+                "--first-ref-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
+                "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
+                "--lost-head-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
             ).into(),
         ),
     };
@@ -261,10 +329,10 @@ fn main() -> Result<()> {
         if !summary.is_absolute() || !summary.is_file() {
             return Err("expected the absolute path to the standalone summary binary".into());
         }
-        return if selector == Some("--first-ref-smoke") {
-            first_ref_to_summary(&cli, summary, Path::new(root))
-        } else {
-            counts_to_summary(&cli, summary, Path::new(root))
+        return match selector {
+            Some("--first-ref-smoke") => first_ref_to_summary(&cli, summary, Path::new(root)),
+            Some("--lost-head-smoke") => lost_head_to_summary(&cli, summary, Path::new(root)),
+            _ => counts_to_summary(&cli, summary, Path::new(root)),
         };
     }
     let path = env::temp_dir()

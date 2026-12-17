@@ -88,7 +88,7 @@ id = "external-command.offline-ref-counts-local-cli"
 kind = "external-command"
 line = 52
 path = "packages/tests/gitd-offline-intake/src/ref_counts_cli.rs"
-reason = "Run the caller-selected native Gitd executable on the shared stock-derived records or the five bounded synthetic capture files per format."
+reason = "Run the caller-selected native Gitd executable on the shared stock-derived records or bounded local synthetic captures."
 
 [[build_input]]
 fingerprint = "fnv1a64:08e06e6b6c5aa48b"
