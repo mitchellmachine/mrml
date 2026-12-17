@@ -608,3 +608,29 @@ fn fresh_parent_pages_match_both_listings_after_cross_directory_move() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn same_name_child_lookup_and_listing_keep_parent_identity() {
+    let volume = mrml_storage::VolumeId::new([42; 16]).unwrap();
+    let mut model = GigaFsNestedModel::<3, 2>::new(volume).unwrap();
+    let root = model.root();
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let left = model.create(root, name("left"), dir).unwrap();
+    let right = model.create(root, name("right"), dir).unwrap();
+    let shared = name("alpha");
+    let left_file = model.create(left, shared, file).unwrap();
+    let right_file = model.create(right, shared, file).unwrap();
+    assert_ne!(left_file, right_file);
+
+    for (parent, expected, other) in [(left, left_file, right_file), (right, right_file, left_file)] {
+        assert_eq!(model.inspect(parent, shared, None), Ok((shared, file, expected)));
+        assert_eq!(selected_child_identity(&model, parent, expected), Ok((expected, file)));
+        assert!(selected_child_identity(&model, parent, other).is_err());
+        let mut page = [(name("unused"), root, dir)];
+        assert_eq!(selected_children_page(&model, root, parent, None, &mut page).unwrap(), (1, None));
+        assert_eq!(page, [(shared, expected, file)]);
+    }
+}
