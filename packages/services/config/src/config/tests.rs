@@ -267,7 +267,7 @@ mod tests {
 
         let statement = configuration_online_statement(release);
         let signature = mrml_crypto::ed25519_sign(&seed, &statement);
-        let verify = |revision, key, bytes: &[u8], sig| service.verify_online_statement(
+        let verify = |revision, key, bytes: &[u8], sig: &[u8; 64]| service.verify_online_statement(
             &caps, control, read, setting, revision, roles(), key, release, bytes, sig,
         );
         let evidence = verify(rev, &public, &statement, &signature).unwrap();
@@ -284,7 +284,46 @@ mod tests {
         let mut switched = statement.clone();
         switched[mrml_package_format::ONLINE_STATEMENT_PREFIX.len() + 7 + 8] ^= 1;
         let switched_signature = mrml_crypto::ed25519_sign(&seed, &switched);
+        #[cfg(not(any(windows, target_os = "linux")))]
         assert!(verify(rev, &public, &switched, &switched_signature).is_err());
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            use mrml_package_format::{StatementError, UnverifiedUpdateStatement};
+            use mrml_tor_metadata::TorMetadataService;
+
+            let endpoint = ObjectId(802);
+            let intake = TorMetadataService::new(endpoint);
+            let mut intake_caps = CapabilitySpace::<1>::new();
+            let endpoint_read = intake_caps.insert(endpoint, Rights::READ).unwrap();
+            let check_frame = |bytes: &[u8], signature: &[u8; 64]| {
+                let mut frame = std::format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    signature.len() + bytes.len(),
+                ).into_bytes();
+                frame.extend_from_slice(signature);
+                frame.extend_from_slice(bytes);
+                let body = intake
+                    .parse_release_response(&intake_caps, endpoint_read, &frame)
+                    .unwrap();
+                let (wire_signature, wire_statement) = body.split_first_chunk::<64>().unwrap();
+                assert_eq!(wire_signature, signature);
+                assert_eq!(wire_statement, bytes);
+                let digest = UnverifiedUpdateStatement::parse(
+                    wire_statement, b"stable", release, &signer,
+                ).map(|parsed| Sha3_512::digest(parsed.signed_bytes()));
+                (digest, verify(rev, &public, wire_statement, wire_signature))
+            };
+            let (wrong_digest, refused) = check_frame(&switched, &switched_signature);
+            assert_eq!(wrong_digest, Err(StatementError::Release));
+            assert!(matches!(refused, Err(ConfigError::InvalidValue)));
+
+            let (digest, checked) = check_frame(&statement, &signature);
+            assert_eq!(digest, Ok(*evidence.statement_digest()));
+            let checked = checked.unwrap();
+            assert_eq!(checked.statement_digest(), evidence.statement_digest());
+            assert_eq!(checked.release_digest(), evidence.release_digest());
+            assert_eq!(checked.setting_revision(), rev);
+        }
         assert!(service.recheck_statement_policy(&caps, control, read, &evidence).is_ok());
         let mut tx = ConfigTransaction::<1>::new(rev);
         tx.push(ConfigUpdate::new(setting, write, ConfigValue::bytes(&[]).unwrap())).unwrap();
