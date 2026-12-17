@@ -372,6 +372,7 @@ mod tests {
 
         // Fixed bytes for this in-process test reader: version, integrity,
         // freshness, then the eight-byte big-endian policy setting revision.
+        #[derive(Clone)]
         pub(crate) struct ReportBytes([u8; 11]);
 
         impl ReportBytes {

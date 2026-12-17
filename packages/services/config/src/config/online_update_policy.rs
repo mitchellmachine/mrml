@@ -203,6 +203,28 @@ mod hosted_statement_retention {
     use super::*;
     use crate::tests::offline_metadata_diagnostic::ReportBytes;
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct HostedPolicyIdentity {
+        root: ObjectId,
+        object: ObjectId,
+        setting: SettingId,
+        policy_value: ConfigValue,
+    }
+
+    // This in-memory snapshot stays with the hosted owner and survives only
+    // a reader restart. The v1 report remains the display payload.
+    struct HostedHistoricalReport {
+        policy: HostedPolicyIdentity,
+        revision: u64,
+        report: ReportBytes,
+    }
+
+    impl HostedHistoricalReport {
+        fn restart_reader(&self) -> RestartedReportConsumer {
+            RestartedReportConsumer::from_history(self.report.clone())
+        }
+    }
+
     // One owner-local slot. Its populated state can only come from this
     // Config instance's verifier, and observing it only returns status.
     struct HostedStatementOwner<'a, C, const S: usize, const A: usize> {
@@ -256,6 +278,51 @@ mod hosted_statement_retention {
             )?;
             self.retained = Some(checked);
             Ok(())
+        }
+
+        fn save_history(
+            &self,
+            read: Capability,
+        ) -> Result<Option<HostedHistoricalReport>, ConfigError> {
+            let observed = self.observe(read)?;
+            let Some(checked) = &self.retained else {
+                return Ok(None);
+            };
+            let policy = HostedPolicyIdentity {
+                root: checked.root,
+                object: checked.object,
+                setting: checked.setting,
+                policy_value: checked.roles.policy_value()?,
+            };
+            Ok(Some(HostedHistoricalReport {
+                policy,
+                revision: checked.setting_revision(),
+                report: ReportBytes::from_observation(observed),
+            }))
+        }
+
+        fn read_history<'h, const N: usize>(
+            &self,
+            read: Capability,
+            policy: HostedPolicyIdentity,
+            revision: u64,
+            history: &'h [HostedHistoricalReport; N],
+        ) -> Result<Option<&'h HostedHistoricalReport>, ConfigError> {
+            self.config.observe_offline_statement(
+                self.caps,
+                self.control,
+                read,
+                OfflineStatementInput::Absent(self.setting),
+            )?;
+            if policy.root != self.config.root
+                || policy.setting != self.setting
+                || policy.object != self.config.entry(self.setting)?.schema.object
+            {
+                return Err(ConfigError::WrongObject);
+            }
+            Ok(history
+                .iter()
+                .find(|entry| entry.policy == policy && entry.revision == revision))
         }
 
         fn observe(&self, read: Capability) -> Result<OfflineStatementStatus, ConfigError> {
@@ -605,6 +672,162 @@ mod hosted_statement_retention {
         assert_eq!(right_view.historical.read(interval), verified_display(1));
         assert_eq!(left_view.historical.as_bytes(), &left_saved);
         assert_eq!(right_view.historical.as_bytes(), &right_saved);
+    }
+
+    #[test]
+    fn hosted_history_selects_exact_policy_and_revision() {
+        let setting = SettingId::new(1).unwrap();
+        let mut caps = CapabilitySpace::<6>::new();
+        let mut setup = |root, object| {
+            let schemas = [SettingSchema::bytes(setting, object, 64).unwrap()];
+            let config = ConfigurationService::<1, 8>::new(root, &schemas).unwrap();
+            let control = caps.insert(root, Rights::CONTROL).unwrap();
+            let read = caps.insert(object, Rights::READ).unwrap();
+            let write = caps.insert(object, Rights::WRITE).unwrap();
+            (config, control, read, write)
+        };
+        let (mut left, left_control, left_read, left_write) = setup(ObjectId(700), ObjectId(701));
+        let (mut right, right_control, right_read, right_write) =
+            setup(ObjectId(710), ObjectId(711));
+
+        let (encoded, length, signer, _) = crate::tests::configuration_release_records();
+        let release = &encoded[..length];
+        let statement = crate::tests::configuration_online_statement(release);
+        let verify = |config: &mut ConfigurationService<1, 8>,
+                      (control, read, write),
+                      prior_revision: u64,
+                      seed: [u8; 32]| {
+            let key = mrml_crypto::ed25519_public(&seed);
+            let roles = OnlineUpdateKeyRoles::new(signer, Sha3_512::digest(&key)).unwrap();
+            let mut initial = ConfigTransaction::<1>::new(prior_revision);
+            initial
+                .push(ConfigUpdate::new(
+                    setting,
+                    write,
+                    roles.policy_value().unwrap(),
+                ))
+                .unwrap();
+            assert_eq!(
+                config.commit(&caps, control, &initial),
+                Ok(prior_revision + 1)
+            );
+            let mut owner =
+                HostedStatementOwner::new(config, &caps, control, read, setting).unwrap();
+            assert!(owner.save_history(read).unwrap().is_none());
+            let signature = mrml_crypto::ed25519_sign(&seed, &statement);
+            owner
+                .verify_and_retain(roles, &key, release, &statement, &signature)
+                .unwrap();
+            owner.save_history(read).unwrap().unwrap()
+        };
+        let history = [
+            verify(
+                &mut left,
+                (left_control, left_read, left_write),
+                0,
+                [0x42; 32],
+            ),
+            verify(
+                &mut right,
+                (right_control, right_read, right_write),
+                0,
+                [0x43; 32],
+            ),
+            verify(
+                &mut left,
+                (left_control, left_read, left_write),
+                1,
+                [0x43; 32],
+            ),
+        ];
+        assert_eq!(history[0].report.as_bytes(), history[1].report.as_bytes());
+        assert_ne!(history[0].policy, history[1].policy);
+        let first_policy = history[0].policy;
+        let replacement_policy = history[2].policy;
+        assert_eq!(first_policy.root, replacement_policy.root);
+        assert_eq!(first_policy.object, replacement_policy.object);
+        assert_eq!(first_policy.setting, replacement_policy.setting);
+        assert_ne!(first_policy.policy_value, replacement_policy.policy_value);
+
+        // Rebuild the reader-facing owner adapter without a retained statement.
+        let mut left_owner =
+            HostedStatementOwner::new(&mut left, &caps, left_control, left_read, setting).unwrap();
+        let right_owner =
+            HostedStatementOwner::new(&mut right, &caps, right_control, right_read, setting)
+                .unwrap();
+        assert!(left_owner.save_history(left_read).unwrap().is_none());
+        let left_saved = left_owner
+            .read_history(left_read, history[0].policy, 1, &history)
+            .unwrap()
+            .unwrap();
+        let right_saved = right_owner
+            .read_history(right_read, history[1].policy, 1, &history)
+            .unwrap()
+            .unwrap();
+        assert!(core::ptr::eq(left_saved, &history[0]));
+        assert!(core::ptr::eq(right_saved, &history[1]));
+        let replacement_saved = left_owner
+            .read_history(left_read, replacement_policy, 2, &history)
+            .unwrap()
+            .unwrap();
+        assert!(core::ptr::eq(replacement_saved, &history[2]));
+        assert!(
+            left_owner
+                .read_history(left_read, replacement_policy, 1, &history)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            left_owner
+                .read_history(left_read, first_policy, 2, &history)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            left_owner.read_history(left_read, history[1].policy, 1, &history),
+            Err(ConfigError::WrongObject)
+        ));
+        assert!(matches!(
+            left_owner.read_history(right_read, history[0].policy, 1, &history),
+            Err(ConfigError::WrongObject)
+        ));
+
+        let mut left_reader = left_saved.restart_reader();
+        let right_reader = right_saved.restart_reader();
+        assert!(left_reader.current.is_none());
+        assert!(right_reader.current.is_none());
+        let interval = Some((10, 20));
+        let display = (
+            "Integrity: verified",
+            "Freshness: statement interval not evaluated",
+            Some(1),
+        );
+        assert_eq!(left_reader.historical.read(interval), Ok(display));
+        assert_eq!(right_reader.historical.read(interval), Ok(display));
+
+        let seed = [0x43; 32];
+        let key = mrml_crypto::ed25519_public(&seed);
+        let roles = OnlineUpdateKeyRoles::new(signer, Sha3_512::digest(&key)).unwrap();
+        let signature = mrml_crypto::ed25519_sign(&seed, &statement);
+        left_owner
+            .verify_and_retain(roles, &key, release, &statement, &signature)
+            .unwrap();
+        left_reader
+            .apply_observation(left_owner.observe(left_read))
+            .unwrap();
+        assert_eq!(
+            left_reader.current.as_ref().unwrap().read(interval),
+            Ok((display.0, display.1, Some(2)))
+        );
+        assert!(right_reader.current.is_none());
+        assert_eq!(
+            left_reader.historical.as_bytes(),
+            history[0].report.as_bytes()
+        );
+        assert_eq!(
+            right_reader.historical.as_bytes(),
+            history[1].report.as_bytes()
+        );
     }
 
     #[test]
