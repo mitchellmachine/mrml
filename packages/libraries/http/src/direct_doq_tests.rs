@@ -8,7 +8,7 @@ use mrml_runtime::{
 };
 use mrml_tls::{QuicAlpn, TlsServerConfig};
 
-use crate::dns::{DnsQuestion, DoqResolver, EncryptedResolver, RecordType};
+use crate::dns::{DnsQuestion, DoqAaaaProgress, DoqResolver, EncryptedResolver, RecordType};
 use crate::happy_eyeballs::{
     DirectNetworkOwner, DirectNetworkSnapshot, DirectResponse, DirectRoutePolicy,
     DirectSocketProvider, DirectSocketPurpose, DirectTransport, HappyEyeballsError, Nat64Prefix,
@@ -30,6 +30,7 @@ enum SessionEvent {
 
 #[derive(Default)]
 struct RoutedDoqProgress {
+    dns_initials: AtomicUsize,
     dns_sessions: AtomicUsize,
     dns_replies: [AtomicUsize; SESSION_COUNT],
     resolver_finished: AtomicBool,
@@ -61,10 +62,18 @@ impl RoutedDoqProgress {
             [self.h3.load(Ordering::Acquire)]
     }
 
-    fn failure_message(&self, error: &HappyEyeballsError, approvals: usize) -> mrml_runtime::Text {
+    fn failure_message(
+        &self,
+        error: &HappyEyeballsError,
+        approvals: usize,
+        aaaa: &DoqAaaaProgress,
+    ) -> mrml_runtime::Text {
+        let aaaa_client = aaaa.label();
         mrml_runtime::mrml_format!(
-            "routed DoQ fixture: {error:?}; resolver ready; authenticated DNS sessions {}/{}; \
+            "routed DoQ fixture: {error:?}; resolver ready; AAAA client: {aaaa_client}; \
+             registered DNS Initials: {}; authenticated DNS sessions {}/{}; \
              A: {}; AAAA: {}; HTTPS: {}; H3: {}; route approvals: {approvals}; resolver finished: {}",
+            self.dns_initials.load(Ordering::Acquire),
             self.dns_sessions.load(Ordering::Acquire),
             SESSION_COUNT,
             self.dns_stage(RecordType::A),
@@ -80,26 +89,50 @@ impl RoutedDoqProgress {
 fn routed_doq_failure_report_distinguishes_milestones_before_cleanup() {
     let progress = RoutedDoqProgress::default();
     let error = HappyEyeballsError::Deadline;
-    let ready = progress.failure_message(&error, 0);
+    let aaaa = DoqAaaaProgress::default();
+    let ready = progress.failure_message(&error, 0, &aaaa);
     assert_eq!(
         ready.as_str(),
         concat!(
-            "routed DoQ fixture: Deadline; resolver ready; authenticated DNS sessions 0/3; ",
+            "routed DoQ fixture: Deadline; resolver ready; AAAA client: not entered; ",
+            "registered DNS Initials: 0; authenticated DNS sessions 0/3; ",
             "A: query not received; AAAA: query not received; HTTPS: query not received; ",
             "H3: accept not entered; route approvals: 0; resolver finished: false",
         )
     );
 
+    // The server knows two sessions here. It cannot associate an Initial
+    // with a particular question until it receives the DNS stream.
+    aaaa.connecting();
+    progress.dns_initials.store(2, Ordering::Release);
+    progress.dns_sessions.store(2, Ordering::Release);
+    progress.dns(RecordType::A).store(3, Ordering::Release);
+    progress.dns(RecordType::Https).store(1, Ordering::Release);
+    let connecting = progress.failure_message(&error, 0, &aaaa);
+    assert!(connecting.as_str().contains(
+        "AAAA client: connecting; registered DNS Initials: 2; authenticated DNS sessions 2/3; "
+    ));
+    assert!(connecting.as_str().contains("AAAA: query not received;"));
+    aaaa.connect_result(false);
+    let failed = progress.failure_message(&error, 0, &aaaa);
+    assert!(failed.as_str().contains("AAAA client: connect failed;"));
+    assert!(failed.as_str().contains("AAAA: query not received;"));
+
+    let aaaa = DoqAaaaProgress::default();
+    aaaa.connecting();
+    aaaa.connect_result(true);
+    progress.dns_initials.store(3, Ordering::Release);
     progress.dns_sessions.store(3, Ordering::Release);
     progress.dns(RecordType::A).store(3, Ordering::Release);
     progress.dns(RecordType::Aaaa).store(2, Ordering::Release);
     progress.dns(RecordType::Https).store(1, Ordering::Release);
     progress.h3.store(1, Ordering::Release);
-    let dns = progress.failure_message(&error, 0);
+    let dns = progress.failure_message(&error, 0, &aaaa);
     assert_eq!(
         dns.as_str(),
         concat!(
-            "routed DoQ fixture: Deadline; resolver ready; authenticated DNS sessions 3/3; ",
+            "routed DoQ fixture: Deadline; resolver ready; AAAA client: connected; ",
+            "registered DNS Initials: 3; authenticated DNS sessions 3/3; ",
             "A: reply acknowledged; AAAA: reply sent; HTTPS: query checked; ",
             "H3: accept entered; route approvals: 0; resolver finished: false",
         )
@@ -108,16 +141,17 @@ fn routed_doq_failure_report_distinguishes_milestones_before_cleanup() {
     progress.dns(RecordType::Aaaa).store(3, Ordering::Release);
     progress.dns(RecordType::Https).store(3, Ordering::Release);
     progress.h3.store(4, Ordering::Release);
-    let response = progress.failure_message(&error, 2);
+    let response = progress.failure_message(&error, 2, &aaaa);
     assert_eq!(
         response.as_str(),
         concat!(
-            "routed DoQ fixture: Deadline; resolver ready; authenticated DNS sessions 3/3; ",
+            "routed DoQ fixture: Deadline; resolver ready; AAAA client: connected; ",
+            "registered DNS Initials: 3; authenticated DNS sessions 3/3; ",
             "A: reply acknowledged; AAAA: reply acknowledged; HTTPS: reply acknowledged; ",
             "H3: response sent; route approvals: 2; resolver finished: false",
         )
     );
-    for report in [ready, dns, response] {
+    for report in [ready, connecting, failed, dns, response] {
         assert!(report.len() <= 320);
         assert!(!report.as_str().contains('\n'));
     }
@@ -308,6 +342,7 @@ fn serve_doq(
             let listener = endpoint
                 .begin_routed_handshake(datagram, original_destination_id, handle, 16)
                 .unwrap();
+            resolver.progress.dns_initials.fetch_add(1, Ordering::Release);
             let config = config.clone();
             let resolver = resolver.clone();
             let events = events.clone();
@@ -597,7 +632,10 @@ fn exercise_routed_doq_with(owned: bool, listeners: RoutedDoqListeners, body: &'
 
     let resolver_endpoint = SocketAddr::from((LOOPBACK, resolver_port));
     let service_endpoint = SocketAddr::from((LOOPBACK, service_port));
-    let doq = DoqResolver::new("localhost", resolver_endpoint).unwrap();
+    let aaaa = Shared::new(DoqAaaaProgress::default());
+    let doq = DoqResolver::new("localhost", resolver_endpoint)
+        .unwrap()
+        .with_aaaa_progress(aaaa.clone());
     let mut route = ExactServiceRoute {
         origin_port,
         service: service_endpoint,
@@ -620,7 +658,7 @@ fn exercise_routed_doq_with(owned: bool, listeners: RoutedDoqListeners, body: &'
     };
     if let Err(error) = &response {
         resolver.stop.store(true, Ordering::Release);
-        panic!("{}", resolver.progress.failure_message(error, route.approved));
+        panic!("{}", resolver.progress.failure_message(error, route.approved, &aaaa));
     }
     let DirectResponse::Http3(response) = response.unwrap() else {
         panic!("expected HTTP/3");
@@ -633,6 +671,8 @@ fn exercise_routed_doq_with(owned: bool, listeners: RoutedDoqListeners, body: &'
     }
     assert!(resolver_job.join());
     assert!(service_job.join());
+    assert_eq!(aaaa.label(), "connected");
+    assert_eq!(resolver.progress.dns_initials.load(Ordering::Acquire), SESSION_COUNT);
     assert!(resolver.progress.resolver_finished.load(Ordering::Acquire));
     assert_eq!(resolver.progress.h3_stage(), "response sent");
     drop(origin_guard);

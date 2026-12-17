@@ -14,12 +14,34 @@ const PROTOCOL_ERROR: u64 = 2;
 const UNSPECIFIED_ERROR: u64 = 5;
 const LENGTH_LEN: usize = 2;
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct DoqAaaaProgress(core::sync::atomic::AtomicU8);
+
+#[cfg(test)]
+impl DoqAaaaProgress {
+    pub(crate) fn connecting(&self) {
+        self.0.store(1, core::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn connect_result(&self, connected: bool) {
+        self.0.store(if connected { 2 } else { 3 }, core::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        ["not entered", "connecting", "connected", "connect failed"]
+            [usize::from(self.0.load(core::sync::atomic::Ordering::Acquire))]
+    }
+}
+
 /// An explicit resolver identity and exact IPv4 or IPv6 endpoint.
 /// No bootstrap lookup, migration, 0-RTT, or fallback is attempted.
 pub struct DoqResolver {
     host: Text,
     endpoint: SocketAddr,
     version: QuicVersion,
+    #[cfg(test)]
+    aaaa_progress: Option<mrml_runtime::Shared<DoqAaaaProgress>>,
 }
 
 impl DoqResolver {
@@ -55,7 +77,18 @@ impl DoqResolver {
                 .to_ascii_lowercase(),
             endpoint,
             version: QuicVersion::V1,
+            #[cfg(test)]
+            aaaa_progress: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_aaaa_progress(
+        mut self,
+        progress: mrml_runtime::Shared<DoqAaaaProgress>,
+    ) -> Self {
+        self.aaaa_progress = Some(progress);
+        self
     }
 
     /// Select a QUIC version explicitly instead of retrying another version.
@@ -85,7 +118,17 @@ impl DoqResolver {
         question: &DnsQuestion,
         budget: Option<(mrml_runtime::IoBudget, &crate::direct_socket::SocketRoute)>,
     ) -> Result<DnsReply, DnsError> {
-        let mut connection = match budget {
+        #[cfg(test)]
+        let aaaa_progress = self
+            .aaaa_progress
+            .as_deref()
+            .filter(|_| question.record_type() == super::RecordType::Aaaa);
+        #[cfg(test)]
+        if let Some(progress) = aaaa_progress {
+            progress.connecting();
+        }
+
+        let connection = match budget {
             Some((budget, sockets)) => sockets.quic(
                 crate::direct_socket::DirectSocketPurpose::Resolver,
                 &self.host,
@@ -100,8 +143,12 @@ impl DoqResolver {
             self.version,
             QuicAlpn::Dns,
             ),
+        };
+        #[cfg(test)]
+        if let Some(progress) = aaaa_progress {
+            progress.connect_result(connection.is_ok());
         }
-        .map_err(DnsError::Quic)?;
+        let mut connection = connection.map_err(DnsError::Quic)?;
         let result = exchange(&mut connection, question);
         let code = match &result {
             Ok(_) | Err(DnsError::DnsFailure(_)) => NO_ERROR,
