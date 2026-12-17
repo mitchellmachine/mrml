@@ -160,6 +160,38 @@ For a record of one inspection, save the full-request `request_sha256` from
 human output alongside the review. Both checks describe local bytes.
 Execution still requires separately verified owner authorization.
 
+### Check a candidate against a saved review
+
+Start with two synthetic canonical account-rollover files. Inspect
+`reviewed.request` with `--request` and save its request generation, policy
+generation, and `request_sha256` alongside the review. Use that independent
+record for the following comparison. Substitute your saved values for the
+example generations and `SAVED_SHA256`. Use a separate copy of the reviewed
+file as the matching candidate. Repeat with `payload-edited.request` from
+the preceding example to check a change with the same generations.
+
+~~~text
+mrml cert account-rollover-plan --request ./reviewed.request --output human
+./cert-account-plan-consumer ./target/mrml-native/linux/release/mrml --review ./reviewed.request ./candidate.request 11 7 SAVED_SHA256
+~~~
+
+The consumer runs a digest-pinned structured preflight on the reviewed file,
+checks the comparison for `canonical_bytes_identical=true`, then runs the
+same pinned preflight on the candidate. It requires a complete version 1
+account-only summary with the saved generations from each preflight.
+The candidate preflight checks its digest and generations together on the
+same read. Windows callers use the corresponding hosted `.exe` paths.
+
+- A matching candidate exits 0 and prints `offline account plan matches saved review`.
+- A valid changed candidate exits 2 with empty stdout. Inspect the change
+  flags separately if you need to locate the difference.
+- A child refusal preserves its exit code when representable. Missing or
+  invalid output also fails with empty stdout. Diagnostics omit request
+  contents and raw child output.
+
+Stop on any nonzero exit. The outcome applies to the bytes read by these
+checks. A later file read needs its own byte check. Freshness, producer
+identity, and execution consent require separate evidence.
 
 The offline inspector uses the canonical administration format. The separate
 account-only review tool built on the migration predecessor uses authenticated

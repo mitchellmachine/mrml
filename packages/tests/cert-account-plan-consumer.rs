@@ -16,13 +16,9 @@ const COMPARISON_FIELDS: [&str; 5] = [
     "owner_authorization_digest_changed=",
     "payload_changed=",
 ];
-const MAX_COMPARISON_BYTES: u64 = 256;
+const MAX_REPORT_BYTES: u64 = 256;
 
-fn read_summary(success: bool, stdout: &[u8]) -> Result<(u64, u64), &'static str> {
-    if !success {
-        return Err("account plan inspection failed");
-    }
-
+fn read_summary(stdout: &[u8]) -> Result<(u64, u64), &'static str> {
     let malformed = "expected one version 1 account-only plan summary";
     let line = std::str::from_utf8(stdout)
         .map_err(|_| malformed)?
@@ -44,19 +40,20 @@ fn generation(value: &str) -> Result<u64, &'static str> {
     value.parse().map_err(|_| invalid)
 }
 
-fn inspect(mrml: &OsStr, request: &OsStr) -> Result<ExitCode, &'static str> {
-    let output = Command::new(mrml)
-        .args(["cert", "account-rollover-plan", "--request"])
-        .arg(request)
-        .args(["--output", "structured"])
-        .output()
-        .map_err(|_| "could not run account plan inspector")?;
-    let (request, policy) = read_summary(output.status.success(), &output.stdout)?;
+fn inspect(mrml: &OsStr, request: &OsStr) -> Result<(), Failure> {
+    let report = run_plan(
+        plan_command(mrml)
+            .arg("--request")
+            .arg(request)
+            .args(["--output", "structured"]),
+        "account plan inspection failed",
+    )?;
+    let (request, policy) = read_summary(&report)?;
     println!("account-only plan inspected request_generation={request} policy_generation={policy}");
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
-fn read_comparison(stdout: &[u8]) -> Result<&str, &'static str> {
+fn read_comparison(stdout: &[u8]) -> Result<(&str, bool), &'static str> {
     let malformed = "expected one account-rollover comparison record";
     let line = std::str::from_utf8(stdout)
         .map_err(|_| malformed)?
@@ -80,14 +77,31 @@ fn read_comparison(stdout: &[u8]) -> Result<&str, &'static str> {
     if fields.next().is_some() || identical == any_change {
         return Err(malformed);
     }
-    Ok(line)
+    Ok((line, identical))
 }
 
-fn compare(mrml: &OsStr, reviewed: &OsStr, candidate: &OsStr) -> Result<ExitCode, &'static str> {
-    let failed = "could not run account plan comparator";
-    let mut child = Command::new(mrml)
-        .args(["cert", "account-rollover-plan", "--compare"])
-        .args([reviewed, candidate])
+struct Failure {
+    message: &'static str,
+    code: ExitCode,
+}
+
+impl From<&'static str> for Failure {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message,
+            code: ExitCode::FAILURE,
+        }
+    }
+}
+
+fn plan_command(mrml: &OsStr) -> Command {
+    let mut command = Command::new(mrml);
+    command.args(["cert", "account-rollover-plan"]);
+    command
+}
+
+fn run_plan(command: &mut Command, failed: &'static str) -> Result<Vec<u8>, Failure> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -95,40 +109,138 @@ fn compare(mrml: &OsStr, reviewed: &OsStr, candidate: &OsStr) -> Result<ExitCode
         .map_err(|_| failed)?;
     let mut stdout = Vec::new();
     let read = child.stdout.take().ok_or(failed).and_then(|pipe| {
-        pipe.take(MAX_COMPARISON_BYTES + 1)
+        pipe.take(MAX_REPORT_BYTES + 1)
             .read_to_end(&mut stdout)
-            .map_err(|_| "could not read account plan comparison")
+            .map_err(|_| "could not read account plan report")
     });
     let status = child.wait().map_err(|_| failed)?;
     if !status.success() {
-        eprintln!("account plan comparison failed");
         let code = status.code().and_then(|code| u8::try_from(code).ok());
-        return Ok(code.map_or(ExitCode::FAILURE, ExitCode::from));
+        return Err(Failure {
+            message: failed,
+            code: code.map_or(ExitCode::FAILURE, ExitCode::from),
+        });
     }
-    if read? as u64 > MAX_COMPARISON_BYTES {
-        return Err("account plan comparison record is too long");
+    if read? as u64 > MAX_REPORT_BYTES {
+        return Err("account plan report is too long".into());
     }
-    println!("{}", read_comparison(&stdout)?);
-    Ok(ExitCode::SUCCESS)
+    Ok(stdout)
 }
 
-fn run() -> Result<ExitCode, &'static str> {
+fn compare(mrml: &OsStr, reviewed: &OsStr, candidate: &OsStr) -> Result<Vec<u8>, Failure> {
+    run_plan(
+        plan_command(mrml).arg("--compare").args([reviewed, candidate]),
+        "account plan comparison failed",
+    )
+}
+
+struct Pin<'a> {
+    request: &'a str,
+    policy: &'a str,
+    digest: &'a OsStr,
+}
+
+impl<'a> Pin<'a> {
+    fn parse(request: &'a OsStr, policy: &'a OsStr, digest: &'a OsStr) -> Result<Self, &'static str> {
+        let request = request.to_str().ok_or("invalid saved request generation")?;
+        let policy = policy.to_str().ok_or("invalid saved policy generation")?;
+        generation(request)?;
+        generation(policy)?;
+        let digest_text = digest.to_str().ok_or("invalid saved SHA-256")?;
+        if digest_text.len() != 64
+            || !digest_text
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("invalid saved SHA-256");
+        }
+        Ok(Self {
+            request,
+            policy,
+            digest,
+        })
+    }
+
+    fn check_report(&self, stdout: &[u8]) -> Result<(), &'static str> {
+        let expected = (generation(self.request)?, generation(self.policy)?);
+        if read_summary(stdout)? != expected {
+            return Err("preflight report generations differ from the saved review");
+        }
+        Ok(())
+    }
+}
+
+fn pinned_preflight(
+    mrml: &OsStr,
+    path: &OsStr,
+    pin: &Pin<'_>,
+    failed: &'static str,
+) -> Result<(), Failure> {
+    let report = run_plan(
+        plan_command(mrml)
+            .arg("--preflight")
+            .arg(path)
+            .args(["--expected-request-generation", pin.request])
+            .args(["--expected-policy-generation", pin.policy])
+            .arg("--expected-digest")
+            .arg(pin.digest)
+            .args(["--output", "structured"]),
+        failed,
+    )?;
+    pin.check_report(&report)?;
+    Ok(())
+}
+
+fn review(mrml: &OsStr, reviewed: &OsStr, candidate: &OsStr, pin: Pin<'_>) -> Result<(), Failure> {
+    pinned_preflight(
+        mrml,
+        reviewed,
+        &pin,
+        "reviewed account plan preflight failed",
+    )?;
+    let report = compare(mrml, reviewed, candidate)?;
+    let (_, identical) = read_comparison(&report)?;
+    if !identical {
+        return Err(Failure {
+            message: "candidate differs from the reviewed account plan",
+            code: ExitCode::from(2),
+        });
+    }
+    pinned_preflight(
+        mrml,
+        candidate,
+        &pin,
+        "candidate account plan preflight failed",
+    )?;
+    println!("offline account plan matches saved review");
+    Ok(())
+}
+
+fn run() -> Result<(), Failure> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [mrml, mode, reviewed, candidate] if mode == "--compare" => {
-            compare(mrml, reviewed, candidate)
+            let report = compare(mrml, reviewed, candidate)?;
+            println!("{}", read_comparison(&report)?.0);
+            Ok(())
+        }
+        [mrml, mode, reviewed, candidate, request, policy, digest] if mode == "--review" => {
+            review(mrml, reviewed, candidate, Pin::parse(request, policy, digest)?)
         }
         [mrml, request] => inspect(mrml, request),
-        _ => Err("usage: cert-account-plan-consumer MRML (REQUEST | --compare REVIEWED CANDIDATE)"),
+        _ => Err(concat!(
+            "usage: cert-account-plan-consumer MRML (REQUEST | --compare REVIEWED CANDIDATE",
+            " | --review REVIEWED CANDIDATE REQUEST_GENERATION POLICY_GENERATION SHA256)",
+        ).into()),
     }
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(code) => code,
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
+            eprintln!("{}", error.message);
+            error.code
         }
     }
 }
@@ -144,17 +256,9 @@ mod tests {
     #[test]
     fn accepts_version_one_account_plan() {
         let summary = sample();
-        assert_eq!(read_summary(true, summary.as_bytes()), Ok((11, 7)));
+        assert_eq!(read_summary(summary.as_bytes()), Ok((11, 7)));
         let windows = summary.replace('\n', "\r\n");
-        assert_eq!(read_summary(true, windows.as_bytes()), Ok((11, 7)));
-    }
-
-    #[test]
-    fn refuses_failed_command_even_with_a_valid_record() {
-        assert_eq!(
-            read_summary(false, sample().as_bytes()),
-            Err("account plan inspection failed")
-        );
+        assert_eq!(read_summary(windows.as_bytes()), Ok((11, 7)));
     }
 
     #[test]
@@ -176,9 +280,9 @@ mod tests {
             format!("{summary}{summary}"),
         ];
         for record in rejected {
-            assert!(read_summary(true, record.as_bytes()).is_err());
+            assert!(read_summary(record.as_bytes()).is_err());
         }
-        assert!(read_summary(true, &[255]).is_err());
+        assert!(read_summary(&[255]).is_err());
     }
 
     const IDENTICAL: &str = concat!(
@@ -191,7 +295,7 @@ mod tests {
     fn reads_identical_and_changed_comparisons() {
         assert_eq!(
             read_comparison(IDENTICAL.as_bytes()),
-            Ok(IDENTICAL.trim_end())
+            Ok((IDENTICAL.trim_end(), true))
         );
         let changed = IDENTICAL
             .replace(
@@ -200,7 +304,10 @@ mod tests {
             )
             .replace("payload_changed=false", "payload_changed=true")
             .replace('\n', "\r\n");
-        assert_eq!(read_comparison(changed.as_bytes()), Ok(changed.trim_end()));
+        assert_eq!(
+            read_comparison(changed.as_bytes()),
+            Ok((changed.trim_end(), false))
+        );
     }
 
     #[test]
@@ -223,5 +330,19 @@ mod tests {
             assert!(read_comparison(record.as_bytes()).is_err());
         }
         assert!(read_comparison(&[255]).is_err());
+    }
+
+    #[test]
+    fn pinned_review_checks_report_generations_and_pin_spelling() {
+        let digest = "1a".repeat(32);
+        let pin = Pin::parse(OsStr::new("11"), OsStr::new("7"), OsStr::new(&digest)).unwrap();
+        assert_eq!(pin.check_report(sample().as_bytes()), Ok(()));
+        let wrong = sample().replace("policy_generation=7", "policy_generation=8");
+        assert_eq!(
+            pin.check_report(wrong.as_bytes()),
+            Err("preflight report generations differ from the saved review")
+        );
+        assert!(Pin::parse(OsStr::new("11"), OsStr::new("7"), OsStr::new("")).is_err());
+        assert!(Pin::parse(OsStr::new("011"), OsStr::new("7"), OsStr::new(&digest)).is_err());
     }
 }
