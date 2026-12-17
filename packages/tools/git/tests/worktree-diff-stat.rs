@@ -5121,6 +5121,37 @@ fn short_history_count_fixture(stock: &Path, native: &Path, root: &Path, format:
 
     let before = ref_inventory_snapshot(&scope);
     let framed = format!("{last}\tSecond path\0{empty}\tEmpty commit\0{first}\tFirst path\0");
+    if mode == "--short-history-numeric" {
+        for (args, expected) in [
+            (&["log", "--format=%s", "-3"][..], b"Second path\nEmpty commit\nFirst path\n".as_slice()),
+            (&["log", "--format=%H%x09%s", "-20", "-z", "refs/heads/main"][..], framed.as_bytes()),
+            (&["log", "--format=%s", "-0"][..], b"".as_slice()),
+        ] {
+            for exe in [stock, native] {
+                let out = run(exe, &repo, &scope, args);
+                assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?} {out:?}");
+                assert!(out.stderr.is_empty());
+                assert_eq!(out.stdout, expected, "{format}: {exe:?} {args:?}");
+                assert_eq!(ref_inventory_snapshot(&scope), before);
+            }
+        }
+        for args in [
+            &["log", "--format=%s", "-21"][..],
+            &["log", "--format=%s", "-999999999999999999999999999999"][..],
+            &["log", "--format=%s", "-2", "-1"][..],
+            &["log", "--format=%s", "-2", "--max-count=1"][..],
+            &["log", "--format=%s", "--max-count", "2", "-1"][..],
+            &["log", "--format=%s", "-"][..],
+            &["log", "--format=%s", "-2z"][..],
+        ] {
+            let out = run(native, &repo, &scope, args);
+            assert_eq!(out.status.code(), Some(1), "{format}: {args:?} {out:?}");
+            assert!(out.stdout.is_empty(), "{format}: {args:?} {out:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        }
+        println!("{format}: three numeric count matches and seven empty-output refusals; fixture unchanged");
+        return;
+    }
     if mode == "--short-history-long-n" {
         let all = b"Second path\nEmpty commit\nFirst path\n";
         for (args, expected) in [
@@ -5866,7 +5897,7 @@ fn ordered_directory_pair_fixture(
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--short-history-dash-n" | "--short-history-compact-n" | "--short-history-long-n"))
+        && matches!(mode.to_str(), Some("--short-history-dash-n" | "--short-history-compact-n" | "--short-history-long-n" | "--short-history-numeric"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

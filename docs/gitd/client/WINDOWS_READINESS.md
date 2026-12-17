@@ -411,8 +411,8 @@ before writing stdout.
 
 Use `--format=%H%x09%s` in place of `--format=%s` to put the full commit
 ID and a tab before the subject. After the format, supply exactly one count
-as `--max-count=N`, `--max-count N`, `-n N`, or `-nN`. Repeated count options are
-refused before stdout, regardless of spelling. Add `-z` after the count to
+as `--max-count=N`, `--max-count N`, `-n N`, `-nN`, or `-N`. Repeated count
+options are refused before stdout, regardless of spelling. Add `-z` after the count to
 terminate each record with NUL. Either fixed format accepts that option.
 
 The recovery guide's `mrml-git log --oneline --decorate -20` form
