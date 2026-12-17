@@ -1064,4 +1064,59 @@ mod publisher_lifetime {
         owner.withdraw();
         assert!(owner.review_preview().is_none());
     }
+
+    impl Owner {
+        fn paint_preview(&self, pixels: &mut Vec<u8>) {
+            let cells = match self.review_preview() {
+                Some(Ok(preview)) => crate::braille::preview_cells(&preview.label()),
+                Some(Err(_)) | None => [0; 80],
+            };
+            crate::ui::paint_preview_strip(&cells, pixels);
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in retained virtual review strip"]
+    fn retained_preview_clears_on_missing_review_and_withdrawal() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let (mut owner, mut source) = Owner::attach(terminals(&status, &help));
+        let b = source.desktop.panes[1].instance;
+        let mut pixels = Vec::new();
+        let mut expected = Vec::new();
+        let mut blank = Vec::new();
+        crate::ui::paint_preview_strip(&[0; 80], &mut blank);
+
+        owner.receive(&source.capture()).unwrap();
+        owner.paint_preview(&mut pixels);
+        let b_cells =
+            crate::braille::preview_cells("CLISHELL terminal Commands: status, help, echo");
+        crate::ui::paint_preview_strip(&b_cells, &mut expected);
+        assert!(pixels == expected && pixels != blank);
+
+        source.desktop.close(b);
+        owner.receive(&source.capture()).unwrap();
+        assert_eq!(
+            owner.review_preview(),
+            Some(Err(MissingReview((Control::Terminal, b.get()))))
+        );
+        owner.paint_preview(&mut pixels);
+        assert!(
+            pixels == blank,
+            "missing review must erase the entire previous strip"
+        );
+
+        let recovered = owner.review_focus().unwrap().expect_terminals();
+        assert_eq!(recovered.reviewed.unwrap().1, "Shell ready");
+        assert!(recovered.announcements.is_empty());
+        owner.paint_preview(&mut pixels);
+        let a_cells = crate::braille::preview_cells("CLISHELL terminal focused Shell ready");
+        crate::ui::paint_preview_strip(&a_cells, &mut expected);
+        assert!(pixels == expected && pixels != blank);
+
+        owner.withdraw();
+        assert!(owner.review_preview().is_none());
+        owner.paint_preview(&mut pixels);
+        assert!(pixels == blank, "withdrawal must erase the recovered strip");
+    }
 }

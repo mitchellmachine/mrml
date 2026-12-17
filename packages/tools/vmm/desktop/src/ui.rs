@@ -373,6 +373,12 @@ fn render_cells(cells: &[u8], strip: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn paint_preview_strip(cells: &[u8; 80], pixels: &mut Vec<u8>) {
+    pixels.resize(WIDTH * STRIP_HEIGHT * 4, 0);
+    render_cells(cells, pixels).unwrap();
+}
+
 // Decode strip samples at the dot origins for these two exact hosted widths.
 #[cfg(test)]
 pub(super) fn sampled_strip_cells(cells: &[u8]) -> Vec<u8> {
