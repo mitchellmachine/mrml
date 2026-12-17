@@ -247,6 +247,12 @@ includes the start and excludes the end. Both CRLF bytes count toward the
 offsets. A missing token at end of input can have an empty span at the
 input's byte length.
 
+A leading UTF-8 byte order mark (BOM) adds three bytes to later byte offsets.
+It also counts as one Unicode scalar value in first-line columns. For
+`struct Ready =`, the `=` is at bytes `[13, 14)` and column 14 without a
+BOM, or bytes `[16, 17)` and column 15 with one. Both ranges select `=`
+in the original input.
+
 For incomplete declarations, the message identifies the token expected
 at the reported location. These example fragments end at EOF.
 
