@@ -2846,7 +2846,7 @@ fn show_ref_quiet_listing_fixture(stock: &Path, native: &Path, root: &Path, form
 }
 
 fn ref_inventory_type_fixture(
-    stock: &Path, native: &Path, scope: &Path, format: &str, tag_formats: bool,
+    stock: &Path, native: &Path, scope: &Path, format: &str, mode: &str,
 ) {
     let repo = scope.join(format);
     fs::create_dir(&repo).unwrap();
@@ -2864,8 +2864,15 @@ fn ref_inventory_type_fixture(
     git(&["update-ref", "refs/heads/main", &tip]);
     git(&["tag", "-a", "-m", "Fixture tag", "annotated", &tip]);
     let tag = git(&["rev-parse", "refs/tags/annotated"]);
+    if mode == "--ref-inventory-tag-prefix" {
+        git(&["tag", "train/v1", &tip]);
+    }
     git(&["pack-refs", "--all", "--prune"]);
     git(&["tag", "lightweight", &tip]);
+    if mode == "--ref-inventory-tag-prefix" {
+        git(&["tag", "train/v2", &tip]);
+        git(&["tag", "training/v3", &tip]);
+    }
 
     let typed = "--format=%(refname) %(objectname) %(objecttype)";
     let branch = format!("refs/heads/main {tip} commit\n");
@@ -2877,7 +2884,26 @@ fn ref_inventory_type_fixture(
         assert_eq!(ref_inventory_snapshot(&repo), before);
         out
     };
-    if tag_formats {
+    if mode == "--ref-inventory-tag-prefix" {
+        const NAMES: &str = "--format=%(refname)";
+        let train = b"refs/tags/train/v1\nrefs/tags/train/v2\n";
+        for (args, expected) in [
+            (&[NAMES, "refs/tags/train"][..], train.as_slice()),
+            (&[NAMES, "refs/tags/train/"][..], train.as_slice()),
+            (&[NAMES, "refs/tags/train/v2", "refs/tags/train"][..], train.as_slice()),
+            (&[NAMES, "refs/tags/training"][..], b"refs/tags/training/v3\n".as_slice()),
+        ] {
+            for exe in [stock, native] {
+                let out = invoke(exe, args);
+                assert_eq!(out.status.code(), Some(0), "{format}: {exe:?}: {args:?}: {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {exe:?}: {args:?}");
+                assert!(out.stderr.is_empty(), "{out:?}");
+            }
+        }
+        println!("{format}: four nested tag-prefix comparisons; metadata unchanged");
+        return;
+    }
+    if mode == "--ref-inventory-tag-formats" {
         let direct = format!("refs/tags/annotated {tag}\nrefs/tags/lightweight {tip}\n");
         let typed_tags = format!("refs/tags/annotated {tag} tag\nrefs/tags/lightweight {tip} commit\n");
         for (projection, expected) in [
@@ -7036,13 +7062,13 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ref-inventory-type" | "--ref-inventory-tag-formats"))
+        && matches!(mode.to_str(), Some("--ref-inventory-type" | "--ref-inventory-tag-formats" | "--ref-inventory-tag-prefix"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            ref_inventory_type_fixture(stock, native, root, format, mode == "--ref-inventory-tag-formats");
+            ref_inventory_type_fixture(stock, native, root, format, mode.to_str().unwrap());
         }
         return;
     }
