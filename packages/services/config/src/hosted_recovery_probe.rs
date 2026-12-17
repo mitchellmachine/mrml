@@ -2700,12 +2700,26 @@ pub(crate) mod tests {
         header().encode(&mut encoded_header);
         assert_eq!(&boot_sector[..encoded_header.len()], &encoded_header);
         assert_eq!(boot_block, [0; BLOCK_BYTES]);
-        let opened = bootstrap.into_volume_owner();
+        let mut opened = bootstrap.into_volume_owner();
         let (observed_header, selected, file_count) = opened.status().unwrap();
         assert_eq!(observed_header, header());
         assert_eq!(selected.block(), header().primary_superblock());
         assert_eq!(selected.superblock().generation(), 14);
         assert_eq!(file_count, 6);
+        let mut selected_file = opened.borrow_file(object(13)).unwrap();
+        assert_eq!(selected_file.identity().0, object(13));
+        let mut refused = [0xa5; 1];
+        assert_eq!(
+            selected_file.copy_bounded(&mut refused),
+            Err(mrml_storage::SessionFileBorrowError::ImmutableBackingUnavailable)
+        );
+        assert_eq!(refused, [0]);
+        drop(selected_file);
+        assert_eq!(opened.status().unwrap().2, file_count);
+        assert!(matches!(
+            opened.borrow_file(object(99)),
+            Err(mrml_storage::SessionFileBorrowError::MissingFile)
+        ));
         drop(opened);
 
         backend.fail_block = Some(0);

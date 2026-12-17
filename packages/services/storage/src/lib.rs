@@ -220,7 +220,8 @@ pub use recovery_journal::{
     RecoveryJournalError,
 };
 pub use session_volume_open::{
-    SessionVolumeOpenError, SessionVolumeOpenScratch, SessionVolumeOwner, SessionVolumeReadError,
+    SessionFileBorrow, SessionFileBorrowError, SessionVolumeOpenError, SessionVolumeOpenScratch,
+    SessionVolumeOwner, SessionVolumeReadError,
 };
 pub use release_journal::{
     AuthenticatedReleaseStateJournal, RELEASE_STATE_JOURNAL_SLOT_BYTES, ReleaseStateJournalBackend,

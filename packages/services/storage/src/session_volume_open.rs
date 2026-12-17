@@ -6,7 +6,7 @@
 use crate::{
     BlockService, BlockServiceBackend, BlockServiceError, BlockSessionHandle, BlockVolume,
     BlockVolumeError, MetadataError, RecoveredReachableState, RecoveredSuperblock, RecoveryError,
-    SUPERBLOCK_BYTES, ServicedBlockDevice, StorageBlockDevice, StoragePrincipal,
+    SUPERBLOCK_BYTES, ServicedBlockDevice, StorageBlockDevice, StorageObjectId, StoragePrincipal,
     VOLUME_HEADER_BYTES, VolumeHeader, recover_reachable_state,
 };
 
@@ -35,6 +35,53 @@ pub enum SessionVolumeReadError<E> {
     HeaderChanged,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionFileBorrowError {
+    Session(BlockServiceError<core::convert::Infallible>),
+    MissingFile,
+    ImmutableBackingUnavailable,
+}
+
+/// One borrowed selection from the original recovered volume owner. This
+/// retains the session and graph, but cannot issue a mounted byte lease.
+pub struct SessionFileBorrow<
+    's,
+    'a,
+    B: BlockServiceBackend,
+    const D: usize,
+    const S: usize,
+    const E: usize,
+    const O: usize,
+> {
+    owner: &'s mut SessionVolumeOwner<'a, B, D, S, E, O>,
+    object: StorageObjectId,
+}
+
+impl<B: BlockServiceBackend, const D: usize, const S: usize, const E: usize, const O: usize>
+    SessionFileBorrow<'_, '_, B, D, S, E, O>
+{
+    /// Descriptive identity from this owner's selected root, not a READ grant.
+    pub fn identity(&self) -> (StorageObjectId, u64, u64) {
+        let selected = self
+            .owner
+            .recovered
+            .select_file(self.object)
+            .expect("borrowed file remains in owner");
+        (
+            selected.object(),
+            selected.generation(),
+            selected.root_generation(),
+        )
+    }
+
+    /// No installed backend currently pins an immutable generation. Clear the
+    /// destination and refuse rather than verify one read and copy another.
+    pub fn copy_bounded(&mut self, output: &mut [u8]) -> Result<(), SessionFileBorrowError> {
+        output.fill(0);
+        Err(SessionFileBorrowError::ImmutableBackingUnavailable)
+    }
+}
+
 /// The selected root and original session-backed device stay in one
 /// non-copyable Storage owner. No mounted-file operation is exposed.
 pub struct SessionVolumeOwner<
@@ -59,6 +106,24 @@ impl<
     const OBJECTS: usize,
 > SessionVolumeOwner<'a, B, DEVICES, SESSIONS, EXTENTS, OBJECTS>
 {
+    pub fn borrow_file(
+        &mut self,
+        object: StorageObjectId,
+    ) -> Result<
+        SessionFileBorrow<'_, 'a, B, DEVICES, SESSIONS, EXTENTS, OBJECTS>,
+        SessionFileBorrowError,
+    > {
+        self.device
+            .validate_live()
+            .map_err(SessionFileBorrowError::Session)?;
+        self.recovered
+            .select_file(object)
+            .ok_or(SessionFileBorrowError::MissingFile)?;
+        Ok(SessionFileBorrow {
+            owner: self,
+            object,
+        })
+    }
     /// Reads block zero and both redundant roots through the same live
     /// session. Reachable metadata validation uses that device as well.
     /// The caller retains responsibility for the original session grant;
