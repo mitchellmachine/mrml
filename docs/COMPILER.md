@@ -287,6 +287,9 @@ it points to `bool`.
 In a reference alias such as `pub type Handle = &'static Result<Option<u8> bool>;`,
 a missing comma similarly highlights `bool`.
 
+The same check applies to method return signatures in trait declarations and
+implementations.
+
 ### Check direct scalar returns
 
 Source inspection checks an active, safe, non-const, non-generic Rust

@@ -4817,6 +4817,47 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_separator_after_nested_method_return_type_argument() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, argument_start, close_end) in [("\n", 220, 238), ("\r\n", 224, 244)] {
+            let source = std::format!(concat!(
+                "pub trait Convert {{ fn convert(value: Result<Option<u8>, bool>) -> Result<Option<u8>, bool>; }}{newline}",
+                "pub struct Host;{newline}",
+                "impl Convert for Host {{{newline}",
+                "\tfn convert(value: Result<Option<u8>, bool>) -> Result<Option<u8>{newline}",
+                "\t/* caf\u{e9} \u{1f980} */ bool> {{ value }}{newline}",
+                "}}{newline}",
+            ), newline = newline);
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "bool",
+                (5, 15),
+                argument_start..argument_start + 4,
+                "expected `,` after the nested method return type argument",
+            );
+            let valid = source.replace(
+                &std::format!("Option<u8>{newline}"),
+                &std::format!("Option<u8>,{newline}"),
+            );
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &valid), Ok(3));
+            let unclosed = valid.replace("bool> { value }", "bool { value }");
+            assert_source_inspection_span(
+                &request,
+                &unclosed,
+                "",
+                (7, 1),
+                close_end..close_end,
+                "missing closing delimiter",
+            );
+        }
+    }
+
+    #[test]
     fn source_inspection_reports_the_missing_tuple_alias_close() {
         let request = SourceInspection {
             input: "library.rs",

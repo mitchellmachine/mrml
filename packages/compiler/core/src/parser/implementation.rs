@@ -4302,6 +4302,7 @@ pub enum ParseErrorKind {
     ExpectedNestedParameterTypeArgumentSeparator,
     ExpectedNestedReferenceAliasTypeArgumentSeparator,
     ExpectedNestedReturnTypeArgumentSeparator,
+    ExpectedNestedMethodReturnTypeArgumentSeparator,
     ExpectedStructRepresentation,
     InvalidRepresentationAlignment,
     ConflictingPackedRepresentation,
@@ -4496,6 +4497,9 @@ impl ParseErrorKind {
             }
             Self::ExpectedNestedReturnTypeArgumentSeparator => {
                 Some("expected `,` after the nested return type argument")
+            }
+            Self::ExpectedNestedMethodReturnTypeArgumentSeparator => {
+                Some("expected `,` after the nested method return type argument")
             }
             Self::ExpectedLocalInitializer => {
                 Some("expected an initializer after `=` in the local binding")
@@ -4755,6 +4759,7 @@ enum TypeScanMode<'a> {
     NamedField(ParseErrorKind),
     Parameter,
     Return,
+    MethodReturn,
 }
 
 pub struct Parser<'source> {
@@ -6806,7 +6811,7 @@ impl<'source> Parser<'source> {
     ) -> Result<TypeRef<'source>, ParseError> {
         let terminator_text = match mode {
             TypeScanMode::UntilText(text) => Some(text),
-            TypeScanMode::Return => Some("where"),
+            TypeScanMode::Return | TypeScanMode::MethodReturn => Some("where"),
             _ => None,
         };
         let is_terminator = |token: Token<'source>| {
@@ -6838,6 +6843,7 @@ impl<'source> Parser<'source> {
                 Some(ParseErrorKind::ExpectedNestedReferenceAliasTypeArgumentSeparator)
             }
             TypeScanMode::Return => Some(ParseErrorKind::ExpectedNestedReturnTypeArgumentSeparator),
+            TypeScanMode::MethodReturn => Some(ParseErrorKind::ExpectedNestedMethodReturnTypeArgumentSeparator),
             _ => None,
         };
         let mut previous_is_type_name = false;
@@ -9230,9 +9236,9 @@ impl<'source> Parser<'source> {
         )?;
         let return_type =
             if self.take_text("->")?.is_some() {
-                Some(self.type_until_kinds_or_text(
+                Some(self.scan_delimited_type(
                     &[TokenKind::Semicolon, TokenKind::OpenBrace],
-                    "where",
+                    TypeScanMode::MethodReturn,
                 )?)
             } else {
                 None
