@@ -149,11 +149,18 @@ struct ViewRegistration {
     generation: u64,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum DispatchTurn {
+    Discarded(ViewRegistration),
+    Read(ViewRegistration, ReadyRead),
+}
+
 /// A fixture view owns the two queues and the lifetime of their registrations.
 /// Notices are local to this owner and contain no snapshot of bytes or EOF.
 struct HostedOutputView<'a> {
     sinks: [ReadyOutput<'a>; 2],
     active: [Option<ViewRegistration>; 2],
+    pending: [Option<ViewRegistration>; 2],
     generation: u64,
 }
 
@@ -162,6 +169,7 @@ impl<'a> HostedOutputView<'a> {
         Self {
             sinks,
             active: [None; 2],
+            pending: [None; 2],
             generation: 0,
         }
     }
@@ -188,6 +196,39 @@ impl<'a> HostedOutputView<'a> {
             self.active[stream]
         } else {
             None
+        }
+    }
+
+    fn queue_ready(&mut self, stream: usize) {
+        let Some(notice) = self.ready_notice(stream) else {
+            return;
+        };
+        if self
+            .pending
+            .iter()
+            .flatten()
+            .any(|queued| queued.stream == stream)
+        {
+            return;
+        }
+        let slot = self
+            .pending
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("view keeps at most one notice per stream");
+        *slot = Some(notice);
+    }
+
+    fn dispatch_turn(&mut self, destinations: &mut [&mut [u8]; 2]) -> Option<DispatchTurn> {
+        let notice = self.pending[0].take()?;
+        self.pending[0] = self.pending[1].take();
+        let stream = notice.stream;
+        if let Some(read) = self.dispatch(notice, destinations[stream]) {
+            Some(DispatchTurn::Read(notice, read))
+        } else {
+            // A replacement can already be ready. Queue it behind the peer.
+            self.queue_ready(stream);
+            Some(DispatchTurn::Discarded(notice))
         }
     }
 
@@ -1307,6 +1348,7 @@ fn print_fair_view() -> Result<(), &'static str> {
     for round in 1..=6 {
         for stream in 0..view.sinks.len() {
             view.arm(stream);
+            view.queue_ready(stream);
         }
         let leading = usize::from(round == 2);
         let mut blocked = "none";
@@ -1344,6 +1386,7 @@ fn print_fair_view() -> Result<(), &'static str> {
                     finished[channel] = true;
                 }
             }
+            view.queue_ready(channel);
         }
         assert_eq!(
             blocked,
@@ -1371,16 +1414,21 @@ fn print_fair_view() -> Result<(), &'static str> {
         };
 
         let mut read = [0; 2];
-        for (index, read_count) in read.iter_mut().enumerate() {
-            let offset = totals[index];
-            if let Some(notice) = view.ready_notice(index) {
-                if let Some(ReadyRead::Bytes(count)) =
-                    view.dispatch(notice, &mut received[index][offset..offset + 1])
-                {
-                    *read_count = count;
+        for _ in 0..received.len() {
+            let [stdout, stderr] = &mut received;
+            let [out_offset, err_offset] = totals;
+            let turn = view.dispatch_turn(&mut [
+                &mut stdout[out_offset..out_offset + 1],
+                &mut stderr[err_offset..err_offset + 1],
+            ]);
+            match turn {
+                Some(DispatchTurn::Read(notice, ReadyRead::Bytes(count))) => {
+                    read[notice.stream] += count;
+                    totals[notice.stream] += count;
                 }
+                None => break,
+                _ => {}
             }
-            totals[index] += *read_count;
         }
         assert_eq!(read, [1, usize::from(round < 6)]);
         let [stdout_read, stderr_read] = read;
@@ -1394,12 +1442,19 @@ fn print_fair_view() -> Result<(), &'static str> {
     for stream in 0..view.sinks.len() {
         if view.sinks[stream].interest != ReadInterest::Eof {
             view.arm(stream);
-            let notice = view
-                .ready_notice(stream)
-                .ok_or("finished stream was not ready")?;
-            assert_eq!(view.dispatch(notice, &mut [0]), Some(ReadyRead::Eof));
+            view.queue_ready(stream);
         }
     }
+    while let Some(turn) = view.dispatch_turn(&mut [&mut [0], &mut [0]]) {
+        if !matches!(turn, DispatchTurn::Read(_, ReadyRead::Eof)) {
+            return Err("expected only EOF after the last view refresh");
+        }
+    }
+    assert!(
+        view.sinks
+            .iter()
+            .all(|sink| sink.interest == ReadInterest::Eof)
+    );
     assert_eq!(received, [*b"abcdef.", *b"12345.."]);
     assert_eq!(totals, [6, 5]);
     job.observe_terminal(|| LinuxWaitStatus::from_raw(7 << 8))
@@ -1632,6 +1687,100 @@ mod tests {
             job.terminal_status(),
             ConsoleTerminalState::Completed(LinuxTermination::Exited(19))
         );
+    }
+
+    #[test]
+    fn view_queue_discards_disconnected_eof_before_dispatching_peer() {
+        let [mut first_input, mut peer_input] = [FiniteInput::new(b""), FiniteInput::new(b"")];
+        let mut first_output = FiniteInput::new(b"a");
+        let mut peer_output = FiniteInput::new(b"xy");
+        let mut first_scratch = [0; 1];
+        let mut peer_scratch = [0; 2];
+        let mut first = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut first_input),
+            ConsoleSession::new(&mut first_output, &mut first_scratch).unwrap(),
+        );
+        let mut peer = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut peer_input),
+            ConsoleSession::new(&mut peer_output, &mut peer_scratch).unwrap(),
+        );
+        assert_eq!(first.close_read(), ConsoleReadClose::Closed);
+        assert_eq!(peer.close_read(), ConsoleReadClose::Closed);
+        let [mut first_storage, mut peer_storage] = [[0; 2]; 2];
+        let mut view = HostedOutputView::new([
+            ReadyOutput::new(&mut first_storage),
+            ReadyOutput::new(&mut peer_storage),
+        ]);
+        let mut first_visible = *b"..";
+        let mut peer_visible = *b"...";
+
+        view.arm(0);
+        assert!(matches!(
+            first.drive_write(|bytes| view.sinks[0].offer_available(bytes)),
+            Ok(ConsoleDrive::Progress(count)) if count.get() == 1
+        ));
+        view.queue_ready(0);
+        let first_notice = view.ready_notice(0).unwrap();
+        assert_eq!(
+            view.dispatch_turn(&mut [&mut first_visible[..1], &mut peer_visible[..1]]),
+            Some(DispatchTurn::Read(first_notice, ReadyRead::Bytes(1)))
+        );
+
+        view.arm(0);
+        assert_eq!(first.drive_write(|_| None), Ok(ConsoleDrive::Eof));
+        assert_eq!(
+            view.sinks[0].finish_with(|| first.finish_write()),
+            ConsoleWriteFinish::Finished
+        );
+        view.queue_ready(0);
+        let stale_eof = view.ready_notice(0).unwrap();
+        view.disconnect(0);
+        view.arm(0);
+        view.queue_ready(0);
+        let current_eof = view.ready_notice(0).unwrap();
+        assert_ne!(stale_eof, current_eof);
+
+        view.arm(1);
+        assert!(matches!(
+            peer.drive_write(|bytes| view.sinks[1].offer_available(bytes)),
+            Ok(ConsoleDrive::Progress(count)) if count.get() == 2
+        ));
+        view.queue_ready(1);
+        view.queue_ready(1);
+        let peer_notice = view.ready_notice(1).unwrap();
+
+        assert_eq!(
+            view.dispatch_turn(&mut [&mut first_visible[1..], &mut peer_visible[..1]]),
+            Some(DispatchTurn::Discarded(stale_eof))
+        );
+        assert_eq!((first_visible, peer_visible), (*b"a.", *b"..."));
+        assert_eq!(
+            view.dispatch_turn(&mut [&mut first_visible[1..], &mut peer_visible[..1]]),
+            Some(DispatchTurn::Read(peer_notice, ReadyRead::Bytes(1)))
+        );
+        assert_eq!((first_visible, peer_visible), (*b"a.", *b"x.."));
+        assert_eq!(
+            view.dispatch_turn(&mut [&mut first_visible[1..], &mut peer_visible[1..2]]),
+            Some(DispatchTurn::Read(current_eof, ReadyRead::Eof))
+        );
+
+        view.arm(1);
+        view.queue_ready(1);
+        let peer_tail = view.ready_notice(1).unwrap();
+        assert_eq!(
+            view.dispatch_turn(&mut [&mut first_visible[1..], &mut peer_visible[1..2]]),
+            Some(DispatchTurn::Read(peer_tail, ReadyRead::Bytes(1)))
+        );
+        assert_eq!(
+            view.dispatch_turn(&mut [&mut first_visible, &mut peer_visible]),
+            None
+        );
+        assert_eq!((first_visible, peer_visible), (*b"a.", *b"xy."));
+        assert_eq!(
+            first.terminal_status(),
+            ConsoleTerminalState::AwaitingObservation
+        );
+        assert_eq!(peer.terminal_status(), ConsoleTerminalState::PendingDrain);
     }
 
     #[test]
