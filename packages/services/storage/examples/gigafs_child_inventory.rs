@@ -792,12 +792,14 @@ fn navigate_directory(collision: bool) -> Result<(), GigaFsModelError> {
     let mut page = [(reports, root, dir)];
     let (first_count, next) = model.enumerate_page_typed(id, None, &mut page)?;
     let first = page[0];
-    let (last_count, end) = model.enumerate_page_typed(id, Some(next.ok_or(DirectoryError::InvalidState)?), &mut page)?;
+    let next = next.ok_or(DirectoryError::InvalidState)?;
+    let (last_count, end) = model.enumerate_page_typed(id, Some(next), &mut page)?;
     if first_count != 1 || last_count != 1 || end.is_some() {
         return Err(DirectoryError::Capacity.into());
     }
 
     println!("selected_parent={} object={} kind={kind:?}", left.local(), id.local());
+    println!("view_directory={} directory_generation={}", id.local(), next.directory_generation());
     for (index, (_, object)) in breadcrumbs[..depth].iter().enumerate() {
         println!("breadcrumb={} object={}", index + 1, object.local());
     }

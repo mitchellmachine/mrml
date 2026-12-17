@@ -23,6 +23,13 @@ pub struct GigaFsPageCursor {
     last_name: StorageName,
 }
 
+impl GigaFsPageCursor {
+    /// Generation of the selected directory within this model lifetime.
+    pub const fn directory_generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 /// A single-root, fixed-capacity namespace that owns only its private memory.
 ///
 /// One owner supplies a distinct volume ID for each model lifetime. IDs

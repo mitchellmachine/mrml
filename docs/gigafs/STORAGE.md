@@ -688,7 +688,11 @@ gigafs_child_inventory --navigate-directory --collision
 The first command selects the fixture directory by its parent-relative
 name, retains its stable ID, then checks the destination binding by both
 name and ID. It prints fresh breadcrumbs and two one-entry pages in
-native-name order. The collision command places a directory at the
+native-name order. The `view_directory` and `directory_generation` fields
+identify the selected directory and the revision used by its page cursor.
+The breadcrumbs and pages come from the same unchanged in-memory model.
+These fields are scoped to that invocation's synthetic namespace.
+The collision command places a directory at the
 destination first, then exits with status 1 and an AlreadyExists
 diagnostic. It emits no stdout. Both invocations use only synthetic
 in-memory namespace state.
