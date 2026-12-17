@@ -40,11 +40,19 @@ fn main() -> ExitCode {
         return usage();
     };
     let candidate = fixture.candidate.as_str();
+    let mixed_refs;
     let (before_refs, after_refs, after_head) = match change {
         "same" => (candidate, candidate, stock::PREVIOUS_HEAD),
         "refs-changed" => {
             let (_, without_early) = candidate.split_once('\n').expect("stock inventory has an early branch");
             (fixture.previous.as_str(), without_early, stock::PREVIOUS_HEAD)
+        }
+        "refs-and-head-changed" => {
+            mixed_refs = candidate
+                .split_inclusive('\n')
+                .filter(|row| !row.starts_with("refs/tags/new "))
+                .collect::<String>();
+            (fixture.previous.as_str(), mixed_refs.as_str(), stock::CANDIDATE_HEAD)
         }
         "head-changed" => (candidate, candidate, stock::CANDIDATE_HEAD),
         "head-same-tip" => {
@@ -68,6 +76,6 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: mirror-capture-binding-fixture sha1|sha256 same|refs-changed|head-changed|head-same-tip [--transition]");
+    eprintln!("usage: mirror-capture-binding-fixture sha1|sha256 same|refs-changed|head-changed|head-same-tip|refs-and-head-changed [--transition]");
     ExitCode::from(64)
 }

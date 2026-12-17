@@ -748,9 +748,9 @@ The versioned counts and preview records cannot be used as binding records.
 
 The opt-in developer fixture in
 `packages/services/gitd/tests/mirror_capture_binding_fixture.rs` accepts only an
-object format and one of `same`, `refs-changed`, `head-changed`, or
-`head-same-tip`. It uses the shared stock-derived ref rows and symbolic HEAD
-lines in memory.
+object format and one of `same`, `refs-changed`, `head-changed`,
+`head-same-tip`, or `refs-and-head-changed`. It uses the shared stock-derived
+ref rows and symbolic HEAD lines in memory.
 SHA-256 is calculated over each exact byte slice, including its terminal
 LF, using the existing Crypto Core archive. The fixture emits two
 `mirror-candidate-binding-v1` records. It takes no path or supplied digest.
@@ -763,9 +763,9 @@ For example, pipe its output to the standalone checker:
 By default, the records share the synthetic label, object format, and
 generation 7. The optional `--transition` argument labels the second record
 generation 9 and leaves both digest inputs unchanged.
-`same` yields a match. In the other cases only the selected refs or HEAD
-digest differs, and the checker reports that specific mismatch. This
-demonstrates that the declarations track the fixture bytes. The
+`same` yields a match. The checker reports the refs and HEAD digest
+comparisons independently. The `refs-and-head-changed` case differs in both
+digests. This demonstrates that the declarations track the fixture bytes. The
 `head-same-tip` case changes HEAD from `refs/heads/main` to `refs/heads/old`
 with both branches resolving to the same object in the same inventory.
 The checker exits 1 with `head_check=mismatch` and the other four fields match.
@@ -805,7 +805,13 @@ with the two binding records in this order:
       mirror-readout-summary --compare-inventory
 
 Use `same --transition` for the no-change counts, and select the matching
-object format for each producer.
+object format for each producer. To combine mixed ref changes and a symbolic
+HEAD change, keep the same earlier inventory and main HEAD. Omit
+`refs/tags/new` from the full candidate inventory and set its HEAD to
+`refs/heads/early`. Capture counts from that pair and use
+`refs-and-head-changed --transition` for the binding records. Each side has
+three refs, with one each added, moved, removed and unchanged. The consistent
+report also shows `head=changed` and `head_digest=mismatch`.
 
 The counts record carries no repository label or digest. A consistent result
 leaves the relationship between counts and the declared inventories unchecked.
