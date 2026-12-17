@@ -714,6 +714,36 @@ The result keeps
 The check opens no files or repository. This is a developer-only output
 without a versioned service contract.
 
+### Compare declared candidate bindings
+
+The standalone developer caller accepts `--check-capture-binding`. Supply up
+to two `mirror-candidate-binding-v1` declarations on stdin. Each record has
+these space-separated fields in order:
+
+```text
+mirror-candidate-binding-v1 repository=OWNER/REPO object_format=FORMAT generation=N refs_sha256=DIGEST head_sha256=DIGEST
+```
+
+Use a literal repository label, `sha1` or `sha256`, a positive canonical
+decimal generation, and two 64-character lowercase SHA-256 digests. The
+proposed producers would hash the exact canonical sorted refs rows and
+canonical symbolic branch-name line, including their final LF. This checker
+takes only declared digest text. It does not read or hash refs or HEAD.
+Use `unknown` for an unavailable field. An absent record leaves every
+comparison missing. The input limit is 4096 bytes.
+
+The result reports separate repository, format, generation, refs and HEAD
+checks without repeating the supplied labels or digests. Exit 0 means all
+five supplied declarations match. Exit 1 means at least one known field
+disagrees, even if other fields are missing. Exit 2 means there is missing
+evidence and no known disagreement. Invalid records or more than two records
+exit 64 with a diagnostic and no result line.
+
+A match refers only to the supplied declarations. The report retains
+`association=unchecked`, `backing=unverified`,
+`admission=not-assessed` and `durability=unknown`.
+The versioned counts and preview records cannot be used as binding records.
+
 ### Measure an owned fixture before sizing backing
 
 `mirror-intake-inventory-example` constructs two tiny, in-memory repository

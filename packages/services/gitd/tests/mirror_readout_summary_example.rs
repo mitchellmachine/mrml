@@ -5,16 +5,20 @@ mod mirror_readout_summary;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use mirror_readout_summary::{MAX_TRANSCRIPT_BYTES, ParseError, SummaryV1, verify_intake_pair};
+use mirror_readout_summary::{
+    MAX_TRANSCRIPT_BYTES, ParseError, SummaryV1, verify_capture_binding, verify_intake_pair,
+};
 
 const HELP: &str = concat!(
-    "usage: mirror-readout-summary [--help|--check-intake-pair]\n",
+    "usage: mirror-readout-summary [--help|--check-intake-pair|--check-capture-binding]\n",
     "Read up to 4096 bytes of captured mirror-status, mirror-ref-counts-v1, and ",
     "mirror-intake-preview-compare-v1 records from stdin.\n",
     "Supply at most one record of each kind. Use counts-only inventory records.\n",
     "The summary reports supplied data with unchecked association and unverified backing.\n",
     "--check-intake-pair checks the declared format and generations in counts and a candidate preview.\n",
-    "Different repositories can report the same values. association=unchecked means repository identity was not checked.",
+    "Different repositories can report the same values. association=unchecked means repository identity was not checked.\n",
+    "--check-capture-binding compares up to two mirror-candidate-binding-v1 declarations from stdin. ",
+    "Exit 0 for agreement, 1 for disagreement, 2 for missing evidence, and 64 for invalid input.",
 );
 
 fn read_transcript(input: impl Read) -> Result<String, &'static str> {
@@ -38,23 +42,27 @@ fn read_summary(input: impl Read) -> Result<SummaryV1, &'static str> {
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let result = match args.next() {
-        None => read_summary(io::stdin().lock()).map(|summary| summary.to_string()),
+        None => read_summary(io::stdin().lock()).map(|summary| (summary.to_string(), 0)),
         Some(option) if option == "--help" && args.next().is_none() => {
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
         Some(option) if option == "--check-intake-pair" && args.next().is_none() => {
             read_transcript(io::stdin().lock()).and_then(|input| verify_intake_pair(&input))
+                .map(|summary| (summary, 0))
+        }
+        Some(option) if option == "--check-capture-binding" && args.next().is_none() => {
+            read_transcript(io::stdin().lock()).and_then(|input| verify_capture_binding(&input))
         }
         _ => {
-            eprintln!("usage: mirror-readout-summary [--help|--check-intake-pair]");
+            eprintln!("usage: mirror-readout-summary [--help|--check-intake-pair|--check-capture-binding]");
             return ExitCode::from(64);
         }
     };
     match result {
-        Ok(summary) => {
+        Ok((summary, status)) => {
             println!("{summary}");
-            ExitCode::SUCCESS
+            ExitCode::from(status)
         }
         Err(reason) => {
             eprintln!("mirror-readout-summary-v1 error={reason}");
@@ -151,6 +159,35 @@ mod tests {
             .replace("scratch_bytes_margin=remaining:6", "exceeded=scratch-bytes required=42 limit=41 scratch_bytes_margin=short:1");
         assert!(run(&short).unwrap().contains("capacity_result=over-limit scratch_bytes_margin=short:1"));
         assert_eq!(verify_intake_pair(counts), Err("expected-counts-and-preview"));
+    }
+
+    #[test]
+    fn capture_binding_distinguishes_incomplete_conflicting_and_matching_declarations() {
+        const ORIGINAL: &str = "mirror-candidate-binding-v1 repository=fixture/project object_format=sha1 \
+                                generation=7 refs_sha256=b4e8d9f0d6c86fd8ba251313b09c58d0669ec7333cae7b711d59975fcde97a6d \
+                                head_sha256=599bbcd7b7f94b50d9b83318ba0dd4b8e1ba9e39d1d3ee73d1fbbd70496d0f93";
+        const SCOPE: &str = "input=declared association=unchecked backing=unverified admission=not-assessed durability=unknown";
+        let compare = |other: &str| verify_capture_binding(&format!("{ORIGINAL}\n{other}\n")).unwrap();
+        assert_eq!(
+            compare(ORIGINAL),
+            (format!("capture_binding=match repository_check=match format_check=match generation_check=match refs_check=match head_check=match {SCOPE}"), 0),
+        );
+        assert_eq!(
+            compare(&ORIGINAL.replace("repository=fixture/project", "repository=unknown")),
+            (format!("capture_binding=missing repository_check=missing format_check=match generation_check=match refs_check=match head_check=match {SCOPE}"), 2),
+        );
+        let mixed = ORIGINAL.replace("repository=fixture/project", "repository=fixture/other")
+            .replace("generation=7", "generation=unknown");
+        assert_eq!(
+            compare(&mixed),
+            (format!("capture_binding=mismatch repository_check=mismatch format_check=match generation_check=missing refs_check=match head_check=match {SCOPE}"), 1),
+        );
+        assert_eq!(verify_capture_binding(ORIGINAL).unwrap().1, 2);
+        let invalid = ORIGINAL.replace("generation=7", "generation=07");
+        assert_eq!(
+            verify_capture_binding(&format!("{ORIGINAL}\n{invalid}\n")),
+            Err("invalid-capture-binding"),
+        );
     }
 
     #[test]

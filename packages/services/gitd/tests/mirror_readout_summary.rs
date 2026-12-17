@@ -364,6 +364,139 @@ fn matches_margin(text: &str, required: u64, limit: Option<u64>) -> bool {
     }
 }
 
+#[derive(Default)]
+struct CaptureBinding<'a> {
+    repository: Option<&'a str>,
+    format: Option<Format>,
+    generation: Option<NonZeroU64>,
+    refs: Option<[u8; 32]>,
+    head: Option<[u8; 32]>,
+}
+
+fn declared<'a, T>(
+    fields: &mut Split<'a, char>,
+    key: &str,
+    parse: impl FnOnce(&'a str) -> Option<T>,
+) -> Option<Option<T>> {
+    match value(fields, key)? {
+        "unknown" => Some(None),
+        value => parse(value).map(Some),
+    }
+}
+
+fn binding_repository(value: &str) -> Option<&str> {
+    let (owner, name) = value.split_once('/')?;
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    };
+    (value.len() <= 257 && valid_part(owner) && valid_part(name)).then_some(value)
+}
+
+fn binding_digest(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn parse_capture_binding(line: &str) -> Option<CaptureBinding<'_>> {
+    let mut fields = line.split(' ');
+    if fields.next()? != "mirror-candidate-binding-v1" {
+        return None;
+    }
+    let binding = CaptureBinding {
+        repository: declared(&mut fields, "repository=", binding_repository)?,
+        format: declared(&mut fields, "object_format=", Format::parse)?,
+        generation: declared(&mut fields, "generation=", |value| NonZeroU64::new(decimal(value)?))?,
+        refs: declared(&mut fields, "refs_sha256=", binding_digest)?,
+        head: declared(&mut fields, "head_sha256=", binding_digest)?,
+    };
+    fields.next().is_none().then_some(binding)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Agreement {
+    Missing,
+    Mismatch,
+    Match,
+}
+
+impl Agreement {
+    fn compare<T: Eq>(left: Option<T>, right: Option<T>) -> Self {
+        match left.zip(right) {
+            None => Self::Missing,
+            Some((left, right)) if left == right => Self::Match,
+            Some(_) => Self::Mismatch,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Mismatch => "mismatch",
+            Self::Match => "match",
+        }
+    }
+
+    fn status(self) -> u8 {
+        match self {
+            Self::Match => 0,
+            Self::Mismatch => 1,
+            Self::Missing => 2,
+        }
+    }
+}
+
+/// Compares bounded caller declarations. A match carries no repository authority.
+pub fn verify_capture_binding(input: &str) -> Result<(String, u8), &'static str> {
+    if input.len() > MAX_TRANSCRIPT_BYTES {
+        return Err("input-too-large");
+    }
+    let mut lines = input.lines();
+    let mut captures = [CaptureBinding::default(), CaptureBinding::default()];
+    for capture in &mut captures {
+        if let Some(line) = lines.next() {
+            *capture = parse_capture_binding(line).ok_or("invalid-capture-binding")?;
+        }
+    }
+    if lines.next().is_some() {
+        return Err("expected-at-most-two-capture-bindings");
+    }
+
+    let [left, right] = captures;
+    let checks = [
+        Agreement::compare(left.repository, right.repository),
+        Agreement::compare(left.format, right.format),
+        Agreement::compare(left.generation, right.generation),
+        Agreement::compare(left.refs, right.refs),
+        Agreement::compare(left.head, right.head),
+    ];
+    let result = if checks.contains(&Agreement::Mismatch) {
+        Agreement::Mismatch
+    } else if checks.contains(&Agreement::Missing) {
+        Agreement::Missing
+    } else {
+        Agreement::Match
+    };
+    let [repository, format, generation, refs, head] = checks.map(Agreement::label);
+    Ok((
+        format!(
+            "capture_binding={} repository_check={repository} format_check={format} \
+             generation_check={generation} refs_check={refs} head_check={head} \
+             input=declared association=unchecked backing=unverified admission=not-assessed durability=unknown",
+            result.label(),
+        ),
+        result.status(),
+    ))
+}
+
 fn valid_preview_changes(changed: &str) -> bool {
     let mut allowed = [
         "expected_active_generation", "proposed_generation", "inventory_side", "format", "refs",
