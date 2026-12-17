@@ -361,13 +361,70 @@ fn detached_head_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<(
     Ok(())
 }
 
+fn branch_changes_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
+    if !root.is_absolute() {
+        return Err("expected an absolute stock fixture directory".into());
+    }
+    for (format, width) in [("sha1", 40), ("sha256", 64)] {
+        let dir = root.join(format);
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err("expected a local stock fixture subdirectory".into());
+        }
+        let previous = read_capture(&dir, "previous.refs")?;
+        let created = read_capture(&dir, "created.refs")?;
+        let deleted = read_capture(&dir, "deleted.refs")?;
+        let head = read_capture(&dir, "symbolic.HEAD")?;
+        let main = previous.split_inclusive('\n').next().ok_or("missing main ref row")?;
+        let tip = main_ref_tip(main, width)?;
+        let old = format!("refs/heads/old {tip}\n");
+        let new = format!("refs/heads/new {tip}\n");
+        if head != stock::PREVIOUS_HEAD
+            || previous != format!("{main}{old}")
+            || created != format!("{main}{new}{old}")
+            || deleted != format!("{main}{new}")
+        {
+            return Err("expected new to appear and old to disappear without a tip or HEAD change".into());
+        }
+        let files = [
+            ("previous.refs", previous.as_str()),
+            ("created.refs", created.as_str()),
+            ("deleted.refs", deleted.as_str()),
+            ("symbolic.HEAD", head.as_str()),
+        ];
+        assert_inventory_inputs(&dir, &files)?;
+        for (label, before, after, previous_refs, candidate_refs, added, removed, unchanged) in [
+            ("branch-created", "previous.refs", "created.refs", 2, 3, 1, 0, 2),
+            ("branch-deleted", "created.refs", "deleted.refs", 3, 2, 0, 1, 2),
+            ("branch-replaced", "previous.refs", "deleted.refs", 2, 2, 1, 1, 1),
+        ] {
+            let label = format!("{format}-{label}");
+            let raw = assert_case(cli, &dir, &label,
+                &[COMMAND, "owner/fixture", format, "7", "9",
+                  before, "symbolic.HEAD", after, "symbolic.HEAD"],
+                0, &format!(
+                    "{COMMAND} result=ok format={format} previous=7 candidate=9 previous_refs={previous_refs} \
+                     candidate_refs={candidate_refs} added={added} moved=0 removed={removed} unchanged={unchanged} \
+                     head_changed=false input=unverified"
+                ))?;
+            assert_summary(summary, &dir, &label, &raw, &format!(
+                "inventory_input=reported inventory_refs=changed inventory_head=unchanged \
+                 inventory_format={format} previous_generation=7 candidate_generation=9 \
+                 previous_refs={previous_refs} candidate_refs={candidate_refs}"
+            ))?;
+        }
+        assert_inventory_inputs(&dir, &files)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (cli, selector, smoke) = match args.as_slice() {
         [cli] => (cli, None, None),
         [cli, selector, summary, root]
             if selector == "--summary-smoke" || selector == "--first-ref-smoke"
-                || selector == "--lost-head-smoke" || selector == "--detached-head-smoke" =>
+                || selector == "--lost-head-smoke" || selector == "--detached-head-smoke"
+                || selector == "--branch-changes-smoke" =>
         {
             (cli, selector.to_str(), Some((summary, root)))
         }
@@ -390,7 +447,9 @@ fn main() -> Result<()> {
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
                 "--lost-head-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
-                "--detached-head-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
+                "--detached-head-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
+                "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
+                "--branch-changes-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
             ).into(),
         ),
     };
@@ -411,6 +470,7 @@ fn main() -> Result<()> {
             Some("--first-ref-smoke") => first_ref_to_summary(&cli, summary, Path::new(root)),
             Some("--lost-head-smoke") => lost_head_to_summary(&cli, summary, Path::new(root)),
             Some("--detached-head-smoke") => detached_head_to_summary(&cli, summary, Path::new(root)),
+            Some("--branch-changes-smoke") => branch_changes_to_summary(&cli, summary, Path::new(root)),
             _ => counts_to_summary(&cli, summary, Path::new(root)),
         };
     }

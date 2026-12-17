@@ -327,6 +327,30 @@ and unchanged symbolic HEAD (exit 0). The fixture preserves both captures.
 The inspector leaves object availability unchecked, and the summary
 leaves backing unverified and admission unassessed.
 
+#### Count non-HEAD branch creation and deletion
+
+Use an isolated stock Git repository with one commit on `main` per object
+format. With HEAD still on `main`, create `old` at its tip. Save the sorted
+stock ref inventory as `previous.refs` and the `git symbolic-ref HEAD` output
+as `symbolic.HEAD`. Create `new` at the same tip and save `created.refs`.
+Delete `old` in the disposable repository and save `deleted.refs`. Keep each
+set of four captures in its `sha1` or `sha256` directory.
+
+Use the Linux fixture and portable summary from the
+[first-ref workflow](#check-a-fresh-repository-through-its-first-ref-move).
+
+    target/mrml-native/linux/release/mrml-gitd-ref-counts-fixture \
+      "$PWD/target/mrml-native/linux/release/mrml-gitd" \
+      --branch-changes-smoke "$PWD/target/mirror-readout-summary" /absolute/scratch/captures
+
+The fixture checks the creation and deletion independently, then compares the
+first and last inventories. Every comparison exits 0 and reports
+`moved=0` and `head_changed=false`. The endpoint comparison has two rows
+on both sides, with one added and one removed. The summary reports changed
+refs and unchanged HEAD. The fixture verifies that the saved captures stay
+byte-identical. These are local inventory declarations, with backing
+unverified and admission unassessed.
+
 ### Record metadata from a verified selection
 
 Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the
