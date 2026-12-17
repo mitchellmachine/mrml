@@ -42,6 +42,19 @@ fn main() -> ExitCode {
             (fixture.previous.as_str(), without_early, stock::PREVIOUS_HEAD)
         }
         "head-changed" => (candidate, candidate, stock::CANDIDATE_HEAD),
+        "head-same-tip" => {
+            let refs = fixture.previous.as_str();
+            let alternate_head = "refs/heads/old\n";
+            let tip = |head: &str| {
+                let branch = head.strip_suffix('\n').expect("fixture HEAD has a final LF");
+                refs.lines().find_map(|row| {
+                    let (name, object) = row.split_once(' ')?;
+                    (name == branch).then_some(object)
+                }).expect("fixture HEAD names an existing branch")
+            };
+            assert_eq!(tip(stock::PREVIOUS_HEAD), tip(alternate_head));
+            (refs, refs, alternate_head)
+        }
         _ => return usage(),
     };
     emit_binding(fixture.format, before_refs, stock::PREVIOUS_HEAD);
@@ -50,6 +63,6 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: mirror-capture-binding-fixture sha1|sha256 same|refs-changed|head-changed");
+    eprintln!("usage: mirror-capture-binding-fixture sha1|sha256 same|refs-changed|head-changed|head-same-tip");
     ExitCode::from(64)
 }

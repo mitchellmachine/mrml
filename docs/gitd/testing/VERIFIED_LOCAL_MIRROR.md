@@ -748,8 +748,9 @@ The versioned counts and preview records cannot be used as binding records.
 
 The opt-in developer fixture in
 `packages/services/gitd/tests/mirror_capture_binding_fixture.rs` accepts only an
-object format and one of `same`, `refs-changed`, or `head-changed`. It uses
-the shared stock-derived ref rows and symbolic HEAD lines in memory.
+object format and one of `same`, `refs-changed`, `head-changed`, or
+`head-same-tip`. It uses the shared stock-derived ref rows and symbolic HEAD
+lines in memory.
 SHA-256 is calculated over each exact byte slice, including its terminal
 LF, using the existing Crypto Core archive. The fixture emits two
 `mirror-candidate-binding-v1` records. It takes no path or supplied digest.
@@ -762,8 +763,11 @@ For example, pipe its output to the standalone checker:
 The records share the synthetic label, object format, and generation.
 `same` yields a match. In the other cases only the selected refs or HEAD
 digest differs, and the checker reports that specific mismatch. This
-demonstrates that the declarations track the fixture bytes. The checker
-still leaves association unchecked, backing unverified, admission
+demonstrates that the declarations track the fixture bytes. The
+`head-same-tip` case changes HEAD from `refs/heads/main` to `refs/heads/old`
+with both branches resolving to the same object in the same inventory.
+The checker exits 1 with `head_check=mismatch` and the other four fields match.
+The checker still leaves association unchecked, backing unverified, admission
 unassessed, and durability unknown.
 
 ### Measure an owned fixture before sizing backing
