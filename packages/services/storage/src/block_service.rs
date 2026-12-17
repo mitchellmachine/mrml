@@ -1643,6 +1643,10 @@ pub enum BlockServiceError<E> {
 }
 
 #[cfg(test)]
+#[path = "block_service/hosted_immutable_generation.rs"]
+mod hosted_immutable_generation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
