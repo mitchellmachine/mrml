@@ -3,7 +3,7 @@
 use mrml_git::FullRefName;
 use mrml_git_core::{ObjectFormat, ObjectId};
 
-const MAX_INVENTORY_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_INVENTORY_BYTES: usize = 1024 * 1024;
 const MAX_HEAD_RECORD_BYTES: usize = 1024;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

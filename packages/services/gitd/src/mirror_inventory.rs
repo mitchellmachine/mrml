@@ -427,7 +427,7 @@ mod tests {
             let refs = format!("refs/heads/main {main}\n");
             let duplicate = format!("{refs}{refs}");
             let foreign = format!("refs/heads/main {foreign}\n");
-            let oversized = " ".repeat(MAX_INVENTORY_BYTES + 1);
+            let oversized = " ".repeat(mirror_head_inventory::MAX_INVENTORY_BYTES + 1);
             let previous = inventory(transition, 7, &refs, MAIN);
             let candidate = inventory(transition, 9, &refs, MAIN);
             for invalid in ["", duplicate.as_str(), foreign.as_str(), oversized.as_str()] {
