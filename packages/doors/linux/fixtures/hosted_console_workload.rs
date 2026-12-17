@@ -1020,6 +1020,34 @@ mod tests {
     }
 
     #[test]
+    fn startup_summary_withholds_contents_at_equal_shape() {
+        let window = [0x5a; 48];
+        let cases = [
+            ([b"one".as_slice(), b""], [b"MODE=".as_slice()], b"/one"),
+            (
+                [b"two".as_slice(), b"other argument"],
+                [b"PEER=value".as_slice()],
+                b"/two",
+            ),
+        ];
+        let expected = StartupSummary {
+            arguments: 2,
+            environment: 1,
+            directory_bytes: 4,
+            table_bytes: 48,
+        };
+
+        for (arguments, environment, directory) in cases {
+            let request = HostedStartupRequest::new(&arguments, &environment, directory).unwrap();
+            assert_eq!(
+                read_startup_summary(&request, &arguments, &environment, directory, &window)
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn startup_metadata_copies_round_trip_separate_local_windows() {
         assert_eq!(run_startup_metadata_copy().unwrap(), [(48, 32), (24, 16)]);
     }
