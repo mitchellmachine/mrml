@@ -530,6 +530,27 @@ firmware boot path from a raw GigaFS partition. A later post-ExitBootServices
 consumer would need explicitly retained rows with a valid lifetime and
 separate admission.
 
+## Caller-owned directory export
+
+For a whole-directory export from an already selected in-memory parent,
+call `enumerate_typed` once into caller-owned rows and retain only the
+returned prefix. The operation checks capacity before writing and sorts
+that prefix in place by exact UTF-8 name bytes. Rows carry stable IDs and
+kinds separately from presentation labels. Two readers can independently
+iterate over chunks of the same borrowed prefix without copying rows.
+
+Budget `capacity * size_of::<(StorageName, StorageObjectId,
+StorageObjectKind)>()` bytes for the output array, plus iterator state per
+reader. The whole export uses no second row array and performs no heap
+allocation. This accounts for row storage, excluding the existing model
+and the sort's temporary stack use.
+
+A retained prefix describes the contents when copied. For current
+results, reread the live parent. If it changed after a live page read,
+discard its stale continuation and restart. Stale continuation refusal
+leaves caller output intact.
+
+
 ## Reusable in-memory picker read vector
 
 Reuse the namespace setup from
