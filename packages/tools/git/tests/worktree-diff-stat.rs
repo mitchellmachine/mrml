@@ -5094,6 +5094,9 @@ fn exact_tree_nul_fixture(
             (&primary, &["ls-tree", "--object-only", "-z", repeated][..], expected_nul.as_bytes()),
             (&primary, &["ls-tree", "--object-only", "-z", &child][..], child_nul.as_bytes()),
             (&primary, &["ls-tree", "--object-only", "-z", empty][..], b"".as_slice()),
+            (&primary, &["ls-tree", "--object-only", "-z", repeated, "--", "c-dir", "b.txt", "a.txt", "b.txt"][..], expected_nul.as_bytes()),
+            (&primary, &["ls-tree", "--object-only", "-z", repeated, "--", "b.txt", "b.txt"][..], &expected_nul.as_bytes()[..blob.len() + 1]),
+            (&primary, &["ls-tree", "--object-only", "-z", repeated, "--", "absent"][..], b"".as_slice()),
             (&scope, &["-C", "primary", "ls-tree", "--object-only", repeated][..], expected_ids.as_bytes()),
         ] {
             for (client, exe) in [("stock", stock), ("native", native)] {
@@ -5113,13 +5116,16 @@ fn exact_tree_nul_fixture(
             (&primary, &["ls-tree", "-r", "--object-only", &tree][..]),
             (&primary, &["ls-tree", "--object-only", "--abbrev=8", &tree][..]),
             (&primary, &["ls-tree", "--object-only", "-z", &tree[..12]][..]),
+            (&primary, &["ls-tree", "--object-only", "-z", &tree, "--"][..]),
+            (&primary, &["ls-tree", "--object-only", "-z", &tree, "dir"][..]),
+            (&primary, &["ls-tree", "--object-only", "-z", &tree, "--", "dir", "dir/*"][..]),
             (&nested, &["ls-tree", "--object-only", &tree][..]),
         ] {
             let result = run(native, cwd, &scope, args);
             assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
         }
         assert_eq!(ref_inventory_snapshot(&scope), before);
-        println!("{format}: 7 LF/NUL object-only stock comparisons; 10 empty-output refusals; metadata unchanged");
+        println!("{format}: 10 LF/NUL object-only stock comparisons; 13 empty-output refusals; metadata unchanged");
         return;
     }
 
