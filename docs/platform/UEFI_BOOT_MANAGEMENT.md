@@ -625,6 +625,11 @@ copy RAM contents, descriptor padding, credentials, or random bytes. It
 never creates the file on other media and does not write without the reserved
 slot. The normal non-diagnostic loader does not use this report.
 
+The `entries` value counts every descriptor in the returned snapshot, even
+when only the first 192 rows are shown. Unknown raw descriptor types remain
+listed; an empty returned map or one with invalid geometry is reported
+unavailable. Neither case establishes a validated final map.
+
 For failures after `ExitBootServices`, send both the last screen label and
 `MRMLBOOT.TXT`. That file is a snapshot, not a record of the final map or a
 claim that the kernel started. Firmware file I/O has already ended, and the
