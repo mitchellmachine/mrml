@@ -853,6 +853,94 @@ fn offline_account_and_status_reports_keep_schedule_scope_independent() {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn offline_account_plan_keeps_snapshot_identity_separate() {
+    use mrml_certificate::{
+        TlsIdentityId, decode_administration_request, encode_managed_identity_status,
+    };
+
+    let request_bytes = synthetic_account_rollover_request();
+    let declaration = decode_administration_request(&request_bytes).unwrap();
+    assert_eq!(declaration.identity, [0; 16]);
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "mrml-cert-report-identity-{}-{suffix}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let request = directory.join("account-only.request");
+    fs::write(&request, request_bytes).unwrap();
+    let plan = inspect_account_rollover_plan_file(request.to_str().unwrap()).unwrap();
+    let account_report = concat!(
+        "cert-account-rollover-plan|version=1|operation=account-rollover|scope=account-only",
+        "|certificate_renewal=out-of-scope|request_generation=11|policy_generation=7",
+    );
+    assert_eq!(
+        render_account_rollover_plan(plan, OutputMode::Structured),
+        account_report,
+    );
+
+    let source = certificate_status_with_staged_replacement();
+    for (name, byte, expected_identity) in [
+        ("expected.snapshot", 0x2a, "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"),
+        ("other.snapshot", 0x3b, "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b"),
+    ] {
+        let snapshot = directory.join(name);
+        let identity = TlsIdentityId([byte; 16]);
+        let mut renewal = source.renewal.unwrap();
+        renewal.identity = identity;
+        let status = ManagedIdentityStatus {
+            identity,
+            policy_generation: declaration.policy_generation,
+            active: None,
+            renewal: Some(renewal),
+            renewal_lease: None,
+            replacement: None,
+        };
+        let mut bytes = [0u8; MAX_MANAGED_STATUS_BYTES];
+        let length = encode_managed_identity_status(status, &mut bytes).unwrap();
+        fs::write(&snapshot, &bytes[..length]).unwrap();
+        let decoded = read_certificate_status_snapshot(snapshot.to_str().unwrap()).unwrap();
+        fs::remove_file(&snapshot).unwrap();
+        assert_eq!(
+            render_certificate_status(decoded, OutputMode::Structured),
+            format!(
+                concat!(
+                    "cert-status|status=PASS|identity={}|policy_generation=7|generation=0|",
+                    "identifiers=-|health=warning|renewal_source=ari|renew_at=80|",
+                    "ari_requery_at=60|expires=100|failures=0|renewal_in_progress=false\n",
+                ),
+                expected_identity,
+            ),
+        );
+    }
+    let missing_snapshot = directory.join("missing.snapshot");
+    let missing = cert_command(&[
+        "status".into(),
+        "--snapshot".into(),
+        missing_snapshot.to_str().unwrap().into(),
+        "--output".into(),
+        "structured".into(),
+    ]);
+    assert!(
+        missing
+            .unwrap_err()
+            .starts_with("CertificateStatusSnapshotUnreadable {")
+    );
+    assert_eq!(fs::read(&request).unwrap(), request_bytes);
+    let plan = inspect_account_rollover_plan_file(request.to_str().unwrap()).unwrap();
+    assert_eq!(
+        render_account_rollover_plan(plan, OutputMode::Structured),
+        account_report,
+    );
+    fs::remove_file(&request).unwrap();
+    fs::remove_dir(&directory).unwrap();
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn certificate_status_human_separates_staged_replacement_generation() {
     let status = certificate_status_with_staged_replacement();
     let active = status.active.unwrap();
