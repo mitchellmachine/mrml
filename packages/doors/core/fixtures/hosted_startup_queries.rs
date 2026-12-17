@@ -61,7 +61,38 @@ fn check_value(session: &StartupSession<'_>, value: &[u16]) {
     assert_eq!(destination[required..], [UNTOUCHED; 8][required..]);
 }
 
+fn check_case_insensitive_lookup_with_shared_prefixes() {
+    let original = wide("Mode=one\0MODE2=two\0Mode_Alt=\0\0");
+    let session = StartupSession::start(&[65, 0], &original, &[81, 58, 92, 0], None).unwrap();
+    let environment = session.environment();
+    let mut value = [UNTOUCHED; 5];
+
+    assert_eq!(environment.value("mOdE"), Some(wide("one").as_slice()));
+    assert_eq!(environment.value("mode2"), Some(wide("two").as_slice()));
+    assert_eq!(
+        environment.read_value_into("MoDe2", &mut value),
+        EnvironmentValueRead::Written(3)
+    );
+    assert_eq!(value[..4], wide("two\0"));
+    assert_eq!(value[4], UNTOUCHED);
+    let previous = value;
+
+    assert_eq!(
+        environment.read_value_into("moDE1", &mut value),
+        EnvironmentValueRead::Missing
+    );
+    assert_eq!(value, previous);
+    assert_eq!(
+        environment.read_value_into("mOdE_aLt", &mut value[..1]),
+        EnvironmentValueRead::Written(0)
+    );
+    assert_eq!(value[0], 0);
+    assert_eq!(value[1..], previous[1..]);
+    assert_eq!(environment.as_units(), original);
+}
+
 fn main() {
+    check_case_insensitive_lookup_with_shared_prefixes();
     const FIRST_COMMAND: &str = "first \"\"\0";
     const FIRST_ENV: &str = "EMPTY=\0Mode=\u{1f642}=\0\0";
     const PEER_COMMAND: &str = "peer z\0";
