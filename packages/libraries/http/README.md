@@ -269,6 +269,15 @@ succeed. A missing observation or one for a different question is
 contained records. The report carries no addresses, route decision, or
 readiness claim.
 
+When displaying both families, show the caller's preference alongside two
+independent outcomes. An IPv6 preference still preserves a returned A answer
+when AAAA is empty or times out.
+
+```text
+dns-address-report|preferred-family=ipv6|a=records-present|aaaa=no-records
+dns-address-report|preferred-family=ipv6|a=records-present|aaaa=transport-timeout
+```
+
 ## HTTPS ServiceMode compatibility checkpoint
 
 `service_binding::ServiceBinding::https_service_protocols` checks one parsed
