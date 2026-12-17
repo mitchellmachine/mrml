@@ -2869,6 +2869,27 @@ fn show_ref_quiet_listing_fixture(
         return;
     }
 
+    if mode == "--show-ref-missing-middle" {
+        let packed_row = format!("{packed} refs/tags/packed\n");
+        let loose_row = format!("{loose} refs/heads/topic/loose\n");
+        let before = ref_inventory_snapshot(&repo);
+        for (first, last, prefix) in [
+            ("refs/tags/packed", "refs/heads/topic/loose", packed_row.as_bytes()),
+            ("refs/heads/topic/loose", "refs/tags/packed", loose_row.as_bytes()),
+        ] {
+            let args = ["show-ref", "--verify", first, "refs/heads/absent", last];
+            for exe in [stock, native] {
+                let out = run(exe, &repo, &repo, &args);
+                assert_eq!(out.status.code(), Some(128), "{format}: {exe:?} {args:?}: {out:?}");
+                assert_eq!(out.stdout, prefix, "{format}: {exe:?} {args:?}");
+                assert_eq!(out.stderr, b"fatal: 'refs/heads/absent' - not a valid ref\n", "{format}: {exe:?} {args:?}");
+                assert_eq!(ref_inventory_snapshot(&repo), before);
+            }
+        }
+        println!("{format}: two non-quiet missing-middle comparisons; metadata unchanged");
+        return;
+    }
+
     let branches = format!("{packed} refs/heads/main\n{loose} refs/heads/topic/loose\n");
     let tags = format!("{loose} refs/tags/loose\n{packed} refs/tags/packed\n");
     let before = ref_inventory_snapshot(&repo);
@@ -7132,7 +7153,7 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--show-ref-quiet-listing" | "--show-ref-same-name" | "--show-ref-quiet-multi"))
+        && matches!(mode.to_str(), Some("--show-ref-quiet-listing" | "--show-ref-same-name" | "--show-ref-quiet-multi" | "--show-ref-missing-middle"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
