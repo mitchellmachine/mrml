@@ -658,6 +658,192 @@ fn exact_owner_checkpoint_binds_roster_and_retained_head() {
 }
 
 #[test]
+fn retained_reader_keeps_its_history_after_owner_checkpoint_advances() {
+    use core::num::NonZeroU64;
+    use mrml_crypto::{ed25519_public, ed25519_sign};
+
+    let root = ObjectId(800);
+    let ids = [1, 2, 3].map(|id| SettingId::new(id).unwrap());
+    let objects = [801, 802, 803].map(ObjectId);
+    let schemas =
+        core::array::from_fn::<_, 3, _>(|i| SettingSchema::bytes(ids[i], objects[i], 64).unwrap());
+    let mut config = ConfigurationService::<3, 8>::new(root, &schemas).unwrap();
+    let mut caps = CapabilitySpace::<8>::new();
+    let control = caps.insert(root, Rights::CONTROL).unwrap();
+    let root_read = caps.insert(root, Rights::READ).unwrap();
+    let reads = objects.map(|object| caps.insert(object, Rights::READ).unwrap());
+    let writes = objects.map(|object| caps.insert(object, Rights::WRITE).unwrap());
+
+    let (encoded, length, signer, _) = crate::tests::configuration_release_records();
+    let release = &encoded[..length];
+    let statement = crate::tests::configuration_online_statement(release);
+    let statement_seed = [0x42; 32];
+    let key = ed25519_public(&statement_seed);
+    let signature = ed25519_sign(&statement_seed, &statement);
+    let roles = || OnlineUpdateKeyRoles::new(signer, Sha3_512::digest(&key)).unwrap();
+    let mut initial = ConfigTransaction::<1>::new(config.revision());
+    initial
+        .push(ConfigUpdate::new(
+            ids[0],
+            writes[0],
+            roles().policy_value().unwrap(),
+        ))
+        .unwrap();
+    let signer_revision = config.commit(&caps, control, &initial).unwrap();
+    let setting = |index: usize, revision| CommittedSetting {
+        id: ids[index],
+        read: reads[index],
+        revision,
+    };
+
+    let mut first_seeds = [[0x31; 32], [0x32; 32]];
+    first_seeds.sort_unstable_by_key(ed25519_public);
+    let mut second_seeds = [[0x31; 32], [0x34; 32]];
+    second_seeds.sort_unstable_by_key(ed25519_public);
+    let first_roster =
+        Roster::new(first_seeds.map(|seed| ed25519_public(&seed)), &roles()).unwrap();
+    let second_roster =
+        Roster::new(second_seeds.map(|seed| ed25519_public(&seed)), &roles()).unwrap();
+    assert_ne!(first_roster, second_roster);
+
+    let commit_checkpoint =
+        |config: &mut ConfigurationService<3, 8>, roster: &Roster, head: Head| {
+            let next_revision = config.revision().checked_add(1).unwrap();
+            let settings = Settings {
+                signers: setting(0, signer_revision),
+                roster: setting(1, next_revision),
+                head: setting(2, next_revision),
+            };
+            let mut transaction = ConfigTransaction::<2>::new(config.revision());
+            transaction
+                .push(ConfigUpdate::new(
+                    ids[1],
+                    writes[1],
+                    roster.value(&roles()).unwrap(),
+                ))
+                .unwrap();
+            let value = head_commitment(root, settings, &roles(), roster, head).unwrap();
+            transaction
+                .push(ConfigUpdate::new(ids[2], writes[2], value))
+                .unwrap();
+            assert_eq!(
+                config.commit(&caps, control, &transaction),
+                Ok(next_revision)
+            );
+            let mut bytes = [0; 1024];
+            let checkpoint = config
+                .export_checkpoint(&caps, root_read, &mut bytes)
+                .unwrap();
+            let recovered = RecoveredFixture::read(
+                &caps,
+                control,
+                &bytes[..checkpoint.length],
+                Some(checkpoint),
+                NonZeroU64::new(head.index),
+            )
+            .unwrap();
+            (recovered, settings)
+        };
+
+    let first_head = Head {
+        index: 19,
+        digest: Sha3_512::digest(b"retained fixture history"),
+    };
+    let (first, first_settings) = commit_checkpoint(&mut config, &first_roster, first_head);
+    let owner = RecoveryOwner::new(&first, control, reads[0]);
+    let (first_incarnation, snapshot) = owner.current().unwrap();
+    let receipt = snapshot
+        .bind(
+            &caps,
+            control,
+            first_settings,
+            &roles(),
+            &first_roster,
+            first_head,
+        )
+        .unwrap();
+    let earlier = WitnessReceiver::new(
+        receipt,
+        &caps,
+        control,
+        roles(),
+        &key,
+        release,
+        &statement,
+        &signature,
+    )
+    .unwrap();
+
+    let suffix = [*earlier.checked.statement_digest()];
+    let second_head =
+        witnessed_history_fixture::append(&earlier.policy.scope, first_head, &suffix).unwrap();
+    let message = witnessed_history_fixture::witness_message(&earlier.policy.scope, second_head);
+    let signatures = first_seeds.map(|seed| ed25519_sign(&seed, &message));
+    assert_eq!(
+        earlier.receive(&earlier.association, &suffix, &signatures),
+        Ok(second_head)
+    );
+
+    let (second, second_settings) = commit_checkpoint(&mut config, &second_roster, second_head);
+    owner.reload(&second).unwrap();
+    let (incarnation, snapshot) = owner.current().unwrap();
+    assert!(incarnation > first_incarnation);
+    let receipt = snapshot
+        .bind(
+            &caps,
+            control,
+            second_settings,
+            &roles(),
+            &second_roster,
+            second_head,
+        )
+        .unwrap();
+    let fresh = WitnessReceiver::new(
+        receipt,
+        &caps,
+        control,
+        roles(),
+        &key,
+        release,
+        &statement,
+        &signature,
+    )
+    .unwrap();
+
+    let historical = earlier.retained.recovered.checkpoint_identity();
+    let current = snapshot.checkpoint_identity();
+    assert!(current.generation > historical.generation);
+    assert_ne!(current.digest, historical.digest);
+    assert_eq!(earlier.retained.head, first_head);
+    assert_eq!(earlier.policy.witness_keys, first_roster.0);
+    assert_eq!(fresh.retained.head, second_head);
+    assert_eq!(fresh.policy.witness_keys, second_roster.0);
+    assert_ne!(earlier.association, fresh.association);
+    assert!(matches!(
+        snapshot.bind(
+            &caps,
+            control,
+            second_settings,
+            &roles(),
+            &second_roster,
+            first_head
+        ),
+        Err(Refusal::StaleHead)
+    ));
+    assert!(matches!(
+        snapshot.bind(
+            &caps,
+            control,
+            second_settings,
+            &roles(),
+            &first_roster,
+            second_head
+        ),
+        Err(Refusal::Config(ConfigError::InvalidValue))
+    ));
+}
+
+#[test]
 #[ignore = "requires the pinned independently built unsigned time-service pair"]
 fn witnessed_time_service_binds_the_exact_independent_rebuild() {
     extern crate std;
