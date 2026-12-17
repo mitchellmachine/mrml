@@ -335,6 +335,119 @@ impl<'a> HostedConsole<'a> {
 mod tests {
     use super::*;
 
+    struct ExitRecord {
+        instance_id: u64,
+        status: u32,
+    }
+
+    /// Borrows one caller-owned slot independently of the console and its streams.
+    struct ExitReceipt<'slot> {
+        slot: &'slot mut Option<ExitRecord>,
+    }
+
+    impl ExitReceipt<'_> {
+        fn observe(&self, instance_id: u64) -> Option<u32> {
+            self.slot
+                .as_ref()
+                .filter(|record| record.instance_id == instance_id)
+                .map(|record| record.status)
+        }
+    }
+
+    impl Drop for ExitReceipt<'_> {
+        fn drop(&mut self) {
+            *self.slot = None;
+        }
+    }
+
+    impl HostedConsole<'_> {
+        // Bind only a successful exit of this live fixture to the caller's slot.
+        fn exit_with_receipt<'slot>(
+            &mut self,
+            status: u32,
+            slot: &'slot mut Option<ExitRecord>,
+        ) -> Result<ExitReceipt<'slot>, FixtureError> {
+            self.exit_process(status)?;
+            *slot = Some(ExitRecord {
+                instance_id: self.console.instance_id,
+                status,
+            });
+            Ok(ExitReceipt { slot })
+        }
+    }
+
+    #[test]
+    fn exit_receipt_outlives_console_and_clears_its_slot() {
+        let mut slot = None;
+        let mut stdout = [b'.'; 2];
+        let mut byte = [b'.'];
+        let mut input = *b"ab";
+
+        let (old_identity, receipt) = {
+            let mut original = HostedConsole::with_stdin(&input, Some(&mut stdout), None).unwrap();
+            let identity = original.console.instance_id;
+            let stdin = original.stdin_handle().unwrap();
+            let output = original.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+            assert_eq!(
+                original.read_stdin(stdin, &mut byte),
+                Ok(StdinRead::Bytes(1))
+            );
+            assert_eq!(byte, *b"a");
+            assert_eq!(original.write_prefix(output, &byte), Ok(1));
+
+            let receipt = original.exit_with_receipt(259, &mut slot).unwrap();
+            assert_eq!(original.stdin_state(stdin), Err(FixtureError::Exited));
+            assert_eq!(
+                original.write_prefix(output, b"x"),
+                Err(FixtureError::Exited)
+            );
+            assert_eq!(original.stdout(), b"a");
+            (identity, receipt)
+        };
+
+        input.copy_from_slice(b"xy");
+        let mut replacement = HostedConsole::with_stdin(&input, Some(&mut stdout), None).unwrap();
+        let replacement_identity = replacement.console.instance_id;
+        let stdin = replacement.stdin_handle().unwrap();
+        let output = replacement.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+        assert_eq!(replacement.exit_status(), None);
+        assert!(replacement.stdout().is_empty());
+
+        assert_eq!(receipt.observe(0), None);
+        assert_eq!(receipt.observe(replacement_identity), None);
+        assert_eq!(receipt.observe(old_identity), Some(259));
+        assert_eq!(
+            replacement.read_stdin(stdin, &mut byte),
+            Ok(StdinRead::Bytes(1))
+        );
+        assert_eq!(byte, *b"x");
+        assert_eq!(replacement.write_prefix(output, &byte), Ok(1));
+        assert_eq!(replacement.stdout(), b"x");
+        assert_eq!(receipt.observe(old_identity), Some(259));
+
+        drop(receipt);
+        assert!(slot.is_none());
+        {
+            let replacement_receipt = replacement.exit_with_receipt(0, &mut slot).unwrap();
+            assert_eq!(replacement_receipt.observe(old_identity), None);
+            assert_eq!(replacement_receipt.observe(replacement_identity), Some(0));
+        }
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn exit_receipt_cannot_be_issued_after_the_fixture_exits() {
+        let mut console = HostedConsole::new(None, None).unwrap();
+        let mut slot = None;
+        assert_eq!(console.exit_process(37), Ok(()));
+        assert!(matches!(
+            console.exit_with_receipt(0, &mut slot),
+            Err(FixtureError::Exited)
+        ));
+        assert_eq!(console.exit_status(), Some(37));
+        assert!(slot.is_none());
+    }
+
     #[test]
     fn hosted_stdin_state_tracks_short_reads_without_consuming() {
         let mut console = HostedConsole::with_stdin(b"abc", None, None).unwrap();
