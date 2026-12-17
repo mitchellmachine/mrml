@@ -915,6 +915,52 @@ mod tests {
     }
 
     #[test]
+    fn retained_directory_rows_survive_a_live_rename() {
+        let mut model = GigaFsNestedModel::<1, 3>::new(VolumeId::new([128; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        let original = ["a", "b", "c"].map(|label| {
+            let label = name(label);
+            (label, model.create(root, label, file).unwrap(), file)
+        });
+        let sentinel = (name("unused"), root, StorageObjectKind::Directory);
+
+        let mut short = [sentinel; 2];
+        assert_eq!(model.enumerate_typed(root, &mut short), Err(mrml_storage::DirectoryError::Capacity.into()));
+        assert_eq!(short, [sentinel; 2]);
+        // The retained view owns only the bounded typed rows copied here.
+        let mut captured = [sentinel; 3];
+        let written = model.enumerate_typed(root, &mut captured).unwrap();
+        let retained = &captured[..written];
+        assert_eq!(retained, original);
+        let mut first = retained.chunks(1);
+        let mut second = retained.chunks(2);
+        assert_eq!(first.next(), Some(&original[..1]));
+        assert_eq!(second.next(), Some(&original[..2]));
+
+        let mut live = [sentinel];
+        let (_, cursor) = model.enumerate_page_typed(root, None, &mut live).unwrap();
+        let renamed = name("aa");
+        model.rename(root, original[0].0, original[0].1, renamed).unwrap();
+
+        assert_eq!(first.next(), Some(&original[1..2]));
+        assert_eq!(second.next(), Some(&original[2..]));
+        assert_eq!(second.next(), None);
+        assert_eq!(first.next(), Some(&original[2..]));
+        assert_eq!(first.next(), None);
+        live.fill(sentinel);
+        assert_eq!(
+            model.enumerate_page_typed(root, Some(cursor.unwrap()), &mut live),
+            Err(GigaFsModelError::StaleCursor),
+        );
+        assert_eq!(live, [sentinel]);
+        let (count, _) = model.enumerate_page_typed(root, None, &mut live).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(live, [(renamed, original[0].1, file)]);
+        assert_eq!(retained, original);
+    }
+
+    #[test]
     fn inventory_walk_budget_is_independent_of_row_capacity() {
         let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([152; 16]).unwrap()).unwrap();
         let root = model.root();
