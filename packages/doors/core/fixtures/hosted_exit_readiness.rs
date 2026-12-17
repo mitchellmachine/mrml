@@ -2,12 +2,54 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::Read;
+
 use mrml_windows_compat::{
     FixtureError,
     startup_session::{ExitObservation, StartupSession},
 };
 
+fn check_exit_observation_leaves_both_readers_in_place() {
+    let mut out = [0; 3];
+    let mut err = [0; 3];
+    let mut session = StartupSession::start_with_stderr(
+        &[65, 0],
+        &[0, 0],
+        &[81, 58, 92, 0],
+        Some(&mut out),
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(session.write_stdout_prefix(b"out"), Ok(3));
+    assert_eq!(session.write_stderr_prefix(b"err"), Ok(3));
+
+    let status = 0x8000_0103;
+    assert_eq!(session.exit_process(status), Ok(()));
+    assert_eq!(session.exit_process(0), Err(FixtureError::Exited));
+    let capture = session.retire_capture().unwrap();
+    let mut stdout = capture.stdout();
+    let mut stderr = capture.stderr().unwrap();
+    let mut byte = [0];
+    stdout.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"o");
+    stderr.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"e");
+
+    assert_eq!(session.observe_exit(), ExitObservation::Exited(status));
+    let mut tail = [0; 2];
+    stderr.read_exact(&mut tail).unwrap();
+    assert_eq!(tail, *b"rr");
+    stdout.read_exact(&mut tail).unwrap();
+    assert_eq!(tail, *b"ut");
+    assert!(stdout.is_empty() && stderr.is_empty());
+
+    assert_eq!(session.observe_exit(), ExitObservation::AlreadyObserved);
+    assert_eq!(session.process().exit_status(), Some(status));
+    assert_eq!(capture.exit_status(), status);
+}
+
 fn main() {
+    check_exit_observation_leaves_both_readers_in_place();
     let command_line = "example.exe\0".encode_utf16().collect::<Vec<_>>();
     let directory = "Q:\\Fixture\0".encode_utf16().collect::<Vec<_>>();
     let mut first_output = [0; 32];
