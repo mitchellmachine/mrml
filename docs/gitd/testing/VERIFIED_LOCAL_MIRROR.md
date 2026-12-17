@@ -884,7 +884,25 @@ An empty stream represents no captures. A successful capture prints one
 supported formats or size, with a diagnostic on standard error and no summary.
 
 Use the standalone build on pinned Windows or Debian. The hosted producer
-commands remain Debian service entry points.
+commands remain Debian service entry points. To interpret one inventory
+comparison, feed its saved counts-only stdout to the summary:
+
+    ./mirror-readout-summary < counts.txt
+
+Check `inventory_input` before interpreting the ref and HEAD fields.
+Read the two dispositions together when `inventory_input=reported`.
+
+| Fields | Interpretation |
+| --- | --- |
+| `inventory_refs=changed inventory_head=unchanged` | A ref was added, moved, or removed while symbolic HEAD kept the same target. |
+| `inventory_refs=unchanged inventory_head=changed` | The ref rows agree and symbolic HEAD selected a different target. |
+| `inventory_refs=changed inventory_head=changed` | Both the ref rows and the symbolic HEAD target changed. |
+| `inventory_refs=unchanged inventory_head=unchanged` | Both declarations agree, including when a separate stock check shows a loose-to-packed conversion. |
+
+An absent counts record is `inventory_input=missing`. A supplied failure
+or usage record is `inventory_input=unavailable`. Both leave the ref and HEAD
+comparison unknown. Use [the declaration comparison](#summarize-inventory-counts-alongside-declared-digests)
+when you also have the previous and candidate binding records.
 
 ```sh
 rustc --edition 2024 -D warnings packages/services/gitd/tests/mirror_readout_summary_example.rs -o mirror-readout-summary
@@ -896,8 +914,6 @@ printf '%s\n' 'repository=fixture/project object_format=sha256 generation=none' 
 | --- | --- |
 | `pointer=unknown` | The capture has no usable status record. |
 | `pointer=empty pointer_generation=none` | Status reported an empty selection pointer. |
-| `inventory_input=unavailable inventory_refs=unknown` | A supplied counts record reported a failure or usage. A missing record uses `inventory_input=missing`. |
-| `inventory_refs=unchanged inventory_head=changed` | The captured counts record shows equal ref rows and a different symbolic HEAD. |
 | `preview=unchanged` | The preview comparison reported equal declarations. |
 | `preview=unknown` | The preview comparison was missing or unavailable. |
 
@@ -1005,6 +1021,14 @@ record, the previous `mirror-candidate-binding-v1` declaration, and the
 candidate declaration. Both declarations must have the exact object format
 and respective generations from the counts record. Use captures from the
 same local comparison and retain their provenance separately.
+
+    cat counts.txt previous.binding candidate.binding | ./mirror-readout-summary --compare-inventory
+
+Keep the three records LF-terminated and use stdout only. Omit the command's
+stderr diagnostics from the transcript. A missing record or a format or
+generation mismatch exits 64 with empty stdout. For a supplied binding
+whose digest is unknown, use the format's `unknown` value to preserve that
+distinction in the result.
 
 The output includes added, moved, removed and unchanged counts and the two
 declared digest comparisons. Different refs digests can be consistent with

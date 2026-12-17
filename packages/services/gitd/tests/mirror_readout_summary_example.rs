@@ -14,12 +14,19 @@ const HELP: &str = concat!(
     "Read up to 4096 bytes of captured mirror-status, mirror-ref-counts-v1, and ",
     "mirror-intake-preview-compare-v1 records from stdin.\n",
     "Supply at most one record of each kind. Use counts-only inventory records.\n",
-    "The summary reports supplied data with unchecked association and unverified backing.\n",
+    "\nReading an inventory summary:\n",
+    "  With inventory_input=reported, inventory_refs=changed means at least one ref was added, moved, or removed.\n",
+    "  inventory_refs=unchanged inventory_head=changed means only the symbolic HEAD target changed.\n",
+    "  Both fields can be unchanged across a loose-to-packed ref conversion. The report does not inspect layout.\n",
+    "  inventory_input=missing means no counts record. Unavailable means a supplied counts record reported failure or usage.\n",
+    "  Both leave the ref and HEAD comparison unknown.\n",
+    "  association=unchecked object=unchecked backing=unverified admission=not-assessed.\n\n",
     "--check-intake-pair checks the declared format and generations in counts and a candidate preview.\n",
     "Different repositories can report the same values. association=unchecked means repository identity was not checked.\n",
     "--check-capture-binding compares up to two mirror-candidate-binding-v1 declarations from stdin. ",
     "Exit 0 for agreement, 1 for disagreement, 2 for missing evidence, and 64 for invalid input.\n",
-    "--compare-inventory combines one successful counts record and two ordered binding declarations.",
+    "--compare-inventory expects successful counts, then previous and candidate binding declarations.\n",
+    "Exit 0 for consistent declarations, 1 for a conflict, 2 for missing values without a conflict, and 64 for invalid input.",
 );
 
 fn read_transcript(input: impl Read) -> Result<String, &'static str> {
