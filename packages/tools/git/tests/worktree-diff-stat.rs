@@ -3382,6 +3382,38 @@ fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     println!("{format}: 40 index-listing stock comparisons; 20 empty-output refusals; metadata unchanged");
 }
 
+fn primary_unicode_location_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let repo = scope.join("étude checkout");
+    let nested = repo.join("café").join("child");
+    fs::create_dir_all(&nested).unwrap();
+    checked(command(stock, &scope, &scope, &[
+        "-C", repo.to_str().unwrap(), "init", "-qb", "main", &format!("--object-format={format}"),
+    ]).stdin(std::process::Stdio::null()).output().unwrap());
+
+    let before = ref_inventory_snapshot(&scope);
+    let top = format!("{}\n", repo.to_str().unwrap().replace('\\', "/"));
+    for (directory, prefix) in [(&repo, "\n"), (&nested, "café/child/\n")] {
+        let paired = format!("{top}{prefix}");
+        for (flags, expected) in [
+            (&["--show-toplevel"][..], top.as_bytes()),
+            (&["--show-prefix"][..], prefix.as_bytes()),
+            (&["--show-toplevel", "--show-prefix"][..], paired.as_bytes()),
+        ] {
+            for exe in [stock, native] {
+                let out = command(exe, &scope, &scope, &[
+                    "-C", directory.to_str().unwrap(), "rev-parse",
+                ]).args(flags).output().unwrap();
+                assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {flags:?}: {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {exe:?} {flags:?}");
+                assert!(out.stderr.is_empty(), "{format}: {exe:?} {flags:?}: {out:?}");
+                assert_eq!(ref_inventory_snapshot(&scope), before);
+            }
+        }
+    }
+    println!("{format}: six exact primary unicode location comparisons; fixture unchanged");
+}
+
 enum WorktreeLocationScope {
     All,
     RootPrefix,
@@ -6487,6 +6519,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             git_common_dir_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--rev-parse-primary-unicode-location" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            primary_unicode_location_fixture(stock, native, root, format);
         }
         return;
     }
