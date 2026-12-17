@@ -2,6 +2,7 @@
 basis	4caedbb1c76d3433261cb0ea31e807fc260928b3
 folder	+	tools/security-map
 folder	+	tools/review
+folder	+	tools/ci
 folder	+	packages/tools/keygen/src
 folder	+	packages/tools/chatgpt-plan/src
 folder	+	packages/libraries/crypto/src/hqc256_round4
@@ -223,6 +224,7 @@ path	packages/services/gitd/tests/mirror_intake_resources.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_readout_summary.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_readout_summary_example.rs	Test fixtures
 path	deploy/compose/tests	Test fixtures
+path	tools/ci/hosted-result-receiver.rs	Test fixtures
 path	docs/compiler/probes	Test fixtures
 path	docs/gitd/operations	Test fixtures
 path	packages/apps/gui-probe	Test fixtures
