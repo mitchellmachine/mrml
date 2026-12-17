@@ -319,6 +319,25 @@ quit
 
 The runner exited 0 with empty stderr. The capture covers guest keyboard focus and emulated cells. Native teardown, physical Braille and GPU output were outside the check.
 
+#### Activate the routed Close terminal button with Enter
+
+In a separate run of the same disposable, non-strict WHP guest, the 40-cell input above continued with three additional lines immediately before `quit`.
+
+```text
+enter
+status
+tree
+```
+
+Immediately before `enter`, the tree still contained **CLISHELL** (`7.1`) and showed **Close terminal** (`8.1`) focused. Enter activated that button. The guest announced **Open terminal** once, status reported it as the keyboard target, and the final tree showed **Open terminal** (`4.0`) as the sole focused control. Both terminal-specific nodes were absent.
+
+| Activation capture | SHA-256 |
+| --- | --- |
+| Raw stdin (LF) | `2cd64d14d7f8a8f68e62bda7db9073f6cc4ca11c41306efa9c9c580679219750` |
+| Raw stdout | `1e9e487400a100d8b78e30b6e7f832849a32e424a9231d1f924840e2f15ad3a7` |
+
+The runner exited 0 with empty stderr. This check covers keyboard activation after emulated cell routing. Native teardown and physical Braille or GPU output remain unverified.
+
 ### Recorded development run, 2026-12-01
 
 The base was GitHub main `fc8f8115af3c01939284a44edb7a0197cd783531`. Oracle 5 built the guest against the CPU Graphics API. Its SHA-256 was `3359bca919f53b98196085fc2144536c8e7e8e8c08235260ee919de553e08f1f`. Both native backends loaded the same independently verified development envelope, SHA-256 `7eca60f9103cb33a9ee7d4f192e3c130cea2d850ddcba3499b4a082f629b7673`.
