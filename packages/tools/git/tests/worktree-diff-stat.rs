@@ -2845,6 +2845,64 @@ fn show_ref_quiet_listing_fixture(stock: &Path, native: &Path, root: &Path, form
     println!("{format}: eight stock matches for quiet listing, namespace filters and exact existence; fixture unchanged");
 }
 
+fn ref_inventory_count_fixture(stock: &Path, native: &Path, scope: &Path, format: &str) {
+    let repo = scope.join(format);
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let result = command(stock, scope, scope, &["-C", repo.to_str().unwrap()])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .stdin(std::process::Stdio::null())
+            .output().unwrap();
+        String::from_utf8(checked(result)).unwrap().trim_end().to_owned()
+    };
+    git(&["init", "-qb", "main", &format!("--object-format={format}")]);
+    let tree = git(&["write-tree"]);
+    let tip = git(&["commit-tree", &tree, "-m", "Fixture"]);
+    for name in ["refs/heads/topic/z", "refs/heads/topic/aa", "refs/tags/outside"] {
+        git(&["update-ref", name, &tip]);
+    }
+    git(&["pack-refs", "--all", "--prune"]);
+    git(&["update-ref", "refs/heads/topic/b", &tip]);
+
+    let before = ref_inventory_snapshot(&repo);
+    let full = "--format=%(refname) %(objectname)";
+    let names = "--format=%(refname)";
+    let prefix = "refs/heads/topic";
+    let first = format!("refs/heads/topic/aa {tip}\n");
+    let invoke = |exe: &Path, args: &[&str]| {
+        let out = command(exe, scope, scope, &["-C", repo.to_str().unwrap(), "for-each-ref"])
+            .args(args).output().unwrap();
+        assert_eq!(ref_inventory_snapshot(&repo), before);
+        out
+    };
+    for (args, expected) in [
+        (&[full, "--count=1", prefix][..], first.as_bytes()),
+        (&[names, "--count=2", prefix, "refs/heads/topic/aa"][..], b"refs/heads/topic/aa\nrefs/heads/topic/b\n".as_slice()),
+        (&[names, "--count=0", prefix][..], b"refs/heads/topic/aa\nrefs/heads/topic/b\nrefs/heads/topic/z\n".as_slice()),
+        (&[names, "--count=2", "refs/heads/absent"][..], b"".as_slice()),
+    ] {
+        for exe in [stock, native] {
+            let out = invoke(exe, args);
+            assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?}: {out:?}");
+            assert_eq!(out.stdout, expected, "{format}: {exe:?} {args:?}");
+            assert!(out.stderr.is_empty(), "{format}: {exe:?} {args:?}: {out:?}");
+        }
+    }
+    for args in [
+        &[full, "--count=-1", prefix][..],
+        &[full, "--count=", prefix][..],
+        &[full, "--count=999999999999999999999999", prefix][..],
+        &[full, "--count=1", "--count=2", prefix][..],
+    ] {
+        let out = invoke(native, args);
+        assert_eq!(out.status.code(), Some(1), "{format}: {args:?} {out:?}");
+        assert!(out.stdout.is_empty());
+    }
+    println!("{format}: four sorted ref count comparisons and four empty-output refusals; fixture unchanged");
+}
+
 fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let repo = scope.join("repo");
@@ -6532,6 +6590,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             show_ref_quiet_listing_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--ref-inventory-count" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            ref_inventory_count_fixture(stock, native, root, format);
         }
         return;
     }

@@ -650,8 +650,8 @@ fn help() {
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
         "[-C PATH] ls-files [--cached] [--stage] [-z]",
         "[-C PATH] ls-files --stage -z -- PATH",
-        "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
-        "[-C PATH] for-each-ref --format=%(refname) [refs/PREFIX ...]",
+        "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [--count=N] [refs/PREFIX ...]",
+        "[-C PATH] for-each-ref --format=%(refname) [--count=N] [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
@@ -4873,17 +4873,32 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 [format, patterns @ ..] if format == "--format=%(refname) %(objectname)" => (false, patterns),
                 _ => return Err(anyhow!("for-each-ref requires a supported ref inventory format")),
             };
+            let (count, patterns) = match patterns {
+                [option, rest @ ..] if option.starts_with("--count=") => {
+                    let decimal = &option["--count=".len()..];
+                    if decimal.is_empty() || !decimal.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(anyhow!("for-each-ref --count requires a nonnegative decimal"));
+                    }
+                    let count = decimal.parse::<usize>()
+                        .map_err(|_| anyhow!("for-each-ref --count is too large"))?;
+                    ((count != 0).then_some(count), rest)
+                }
+                _ => (None, patterns),
+            };
             let inventory = Repository::ref_inventory_at(repository.unwrap_or("."), patterns)
                 .map_err(|error| anyhow!("{}", error))?;
-            let output = if names_only {
-                let mut names = Text::new();
-                // The checked inventory frames each verified ref as "name id\n".
-                for row in inventory.lines() {
-                    let (name, _) = row.split_once(' ').ok_or_else(|| anyhow!("invalid ref inventory row"))?;
-                    names.try_push_str(name).and_then(|_| names.try_push('\n'))
+            let output = if names_only || count.is_some() {
+                let mut output = Text::new();
+                for row in inventory.lines().take(count.unwrap_or(usize::MAX)) {
+                    let displayed = if names_only {
+                        row.split_once(' ').ok_or_else(|| anyhow!("invalid ref inventory row"))?.0
+                    } else {
+                        row
+                    };
+                    output.try_push_str(displayed).and_then(|_| output.try_push('\n'))
                         .map_err(|_| anyhow!("ref inventory output exceeds available memory"))?;
                 }
-                names
+                output
             } else {
                 inventory
             };
