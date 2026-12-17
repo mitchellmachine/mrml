@@ -4300,6 +4300,7 @@ pub enum ParseErrorKind {
     ExpectedEnumVariantFieldSeparator,
     ExpectedNestedFieldTypeArgumentSeparator,
     ExpectedNestedParameterTypeArgumentSeparator,
+    ExpectedNestedReturnTypeArgumentSeparator,
     ExpectedStructRepresentation,
     InvalidRepresentationAlignment,
     ConflictingPackedRepresentation,
@@ -4488,6 +4489,9 @@ impl ParseErrorKind {
             }
             Self::ExpectedNestedParameterTypeArgumentSeparator => {
                 Some("expected `,` after the nested parameter type argument")
+            }
+            Self::ExpectedNestedReturnTypeArgumentSeparator => {
+                Some("expected `,` after the nested return type argument")
             }
             Self::ExpectedLocalInitializer => {
                 Some("expected an initializer after `=` in the local binding")
@@ -4737,6 +4741,15 @@ impl<'source> SourceFeatures<'source> {
                 .any(|(candidate, name)| candidate && name.len() == decoded_bytes),
         )
     }
+}
+
+enum TypeScanMode<'a> {
+    Plain,
+    UntilText(&'a str),
+    TupleAlias,
+    NamedField(ParseErrorKind),
+    Parameter,
+    Return,
 }
 
 pub struct Parser<'source> {
@@ -6778,20 +6791,26 @@ impl<'source> Parser<'source> {
     }
 
     fn type_until(&mut self, terminators: &[TokenKind]) -> Result<TypeRef<'source>, ParseError> {
-        self.scan_delimited_type(terminators, None, false, None)
+        self.scan_delimited_type(terminators, TypeScanMode::Plain)
     }
 
     fn scan_delimited_type(
         &mut self,
         terminators: &[TokenKind],
-        field_separator_error: Option<ParseErrorKind>,
-        diagnose_tuple_alias_close: bool,
-        nested_argument_separator_error: Option<ParseErrorKind>,
+        mode: TypeScanMode<'_>,
     ) -> Result<TypeRef<'source>, ParseError> {
+        let terminator_text = match mode {
+            TypeScanMode::UntilText(text) => Some(text),
+            TypeScanMode::Return => Some("where"),
+            _ => None,
+        };
+        let is_terminator = |token: Token<'source>| {
+            terminators.contains(&token.kind) || terminator_text == Some(token.text)
+        };
         let Some(first) = self.peek()? else {
             return Err(self.error(ParseErrorKind::ExpectedType, None));
         };
-        if terminators.contains(&first.kind) {
+        if is_terminator(first) {
             return Err(self.error(ParseErrorKind::ExpectedType, Some(first)));
         }
         let start = first.span.start;
@@ -6801,11 +6820,18 @@ impl<'source> Parser<'source> {
         let mut brace_depth = 0usize;
         let mut bracket_depth = 0usize;
         let diagnose_tuple_alias_close =
-            diagnose_tuple_alias_close && first.kind == TokenKind::OpenParen;
+            matches!(mode, TypeScanMode::TupleAlias) && first.kind == TokenKind::OpenParen;
         let mut tuple_element_start = false;
-        let mut nested_argument_separator_error = nested_argument_separator_error.or(
-            field_separator_error.map(|_| ParseErrorKind::ExpectedNestedFieldTypeArgumentSeparator),
-        );
+        let field_separator_error = match mode {
+            TypeScanMode::NamedField(error) => Some(error),
+            _ => None,
+        };
+        let mut nested_argument_separator_error = match mode {
+            TypeScanMode::NamedField(_) => Some(ParseErrorKind::ExpectedNestedFieldTypeArgumentSeparator),
+            TypeScanMode::Parameter => Some(ParseErrorKind::ExpectedNestedParameterTypeArgumentSeparator),
+            TypeScanMode::Return => Some(ParseErrorKind::ExpectedNestedReturnTypeArgumentSeparator),
+            _ => None,
+        };
         let mut previous_is_type_name = false;
         let mut nested_named_type = false;
         loop {
@@ -6814,6 +6840,9 @@ impl<'source> Parser<'source> {
                 && angle_depth == 0
                 && bracket_depth == 0;
             let Some(token) = self.peek()? else {
+                if matches!(mode, TypeScanMode::Return) && angle_depth == 0 && delimiter_depth == 0 {
+                    break;
+                }
                 let kind = if tuple_open {
                     ParseErrorKind::ExpectedTupleAliasClose
                 } else {
@@ -6848,7 +6877,7 @@ impl<'source> Parser<'source> {
                 || (outer_tuple && token.kind == TokenKind::Comma);
 
             if angle_depth == 0 && delimiter_depth == 0 {
-                if terminators.contains(&token.kind) {
+                if is_terminator(token) {
                     break;
                 }
                 // A name followed by a single colon starts another named field at this level.
@@ -6945,64 +6974,7 @@ impl<'source> Parser<'source> {
         terminator_kinds: &[TokenKind],
         terminator_text: &str,
     ) -> Result<TypeRef<'source>, ParseError> {
-        self.scan_type_until(terminator_kinds, terminator_text, false)
-    }
-
-    fn scan_type_until(
-        &mut self,
-        terminator_kinds: &[TokenKind],
-        terminator_text: &str,
-        allow_eof: bool,
-    ) -> Result<TypeRef<'source>, ParseError> {
-        let Some(first) = self.peek()? else {
-            return Err(self.error(ParseErrorKind::ExpectedType, None));
-        };
-        if terminator_kinds.contains(&first.kind) || first.text == terminator_text {
-            return Err(self.error(ParseErrorKind::ExpectedType, Some(first)));
-        }
-        let start = first.span.start;
-        let mut end = start;
-        let mut angle_depth = 0usize;
-        let mut delimiter_depth = 0usize;
-        loop {
-            let Some(token) = self.peek()? else {
-                if allow_eof && angle_depth == 0 && delimiter_depth == 0 {
-                    break;
-                }
-                return Err(self.error(ParseErrorKind::UnterminatedDelimiter, None));
-            };
-            if angle_depth == 0
-                && delimiter_depth == 0
-                && (terminator_kinds.contains(&token.kind) || token.text == terminator_text)
-            {
-                break;
-            }
-            match token.text {
-                "<" => angle_depth = angle_depth.saturating_add(1),
-                ">" if angle_depth != 0 => angle_depth -= 1,
-                ">>" if angle_depth != 0 => angle_depth = angle_depth.saturating_sub(2),
-                _ => {}
-            }
-            match token.kind {
-                TokenKind::OpenParen | TokenKind::OpenBracket => {
-                    delimiter_depth = delimiter_depth.saturating_add(1);
-                }
-                TokenKind::CloseParen | TokenKind::CloseBracket if delimiter_depth != 0 => {
-                    delimiter_depth -= 1;
-                }
-                _ => {}
-            }
-            end = token.span.end;
-            self.take()?;
-        }
-        let text = self.source[start..end].trim_end();
-        Ok(TypeRef {
-            text,
-            span: Span {
-                start,
-                end: start + text.len(),
-            },
-        })
+        self.scan_delimited_type(terminator_kinds, TypeScanMode::UntilText(terminator_text))
     }
 
     fn type_until_text(&mut self, terminator: &str) -> Result<TypeRef<'source>, ParseError> {
@@ -7351,9 +7323,7 @@ impl<'source> Parser<'source> {
         self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedParameterSeparator)?;
         let ty = self.scan_delimited_type(
             &[TokenKind::Comma, TokenKind::CloseParen],
-            None,
-            false,
-            Some(ParseErrorKind::ExpectedNestedParameterTypeArgumentSeparator),
+            TypeScanMode::Parameter,
         )?;
         Ok(Parameter {
             name: name.text,
@@ -7506,7 +7476,7 @@ impl<'source> Parser<'source> {
         )?;
         let return_type = if self.take_text("->")?.is_some() {
             Some(
-                self.scan_type_until(&[TokenKind::OpenBrace], "where", true)
+                self.scan_delimited_type(&[TokenKind::OpenBrace], TypeScanMode::Return)
                     .map_err(|mut error| {
                         if error.kind == ParseErrorKind::ExpectedType {
                             error.kind = ParseErrorKind::ExpectedFunctionReturnType;
@@ -8161,7 +8131,7 @@ impl<'source> Parser<'source> {
             });
         }
         let target = self
-            .scan_delimited_type(&[TokenKind::Semicolon], None, true, None)
+            .scan_delimited_type(&[TokenKind::Semicolon], TypeScanMode::TupleAlias)
             .map_err(|mut error| {
                 if error.kind == ParseErrorKind::ExpectedType {
                     error.kind = ParseErrorKind::ExpectedTypeAliasTarget;
@@ -10044,9 +10014,8 @@ impl<'source> Parser<'source> {
             };
             let ty = self.scan_delimited_type(
                 &[TokenKind::Comma, closing_kind],
-                named.then_some(ParseErrorKind::ExpectedStructFieldSeparator),
-                false,
-                None,
+                named.then_some(ParseErrorKind::ExpectedStructFieldSeparator)
+                    .map_or(TypeScanMode::Plain, TypeScanMode::NamedField),
             )?;
             if enabled {
                 declaration.fields[declaration.field_count] = Some(StructField {
@@ -10238,9 +10207,8 @@ impl<'source> Parser<'source> {
             }
             let ty = self.scan_delimited_type(
                 &[TokenKind::Comma, closing_kind],
-                named.then_some(separator_error),
-                false,
-                None,
+                named.then_some(separator_error)
+                    .map_or(TypeScanMode::Plain, TypeScanMode::NamedField),
             )?;
             if enabled {
                 if matches!(representation, EnumPayloadLayout::Fieldless) {

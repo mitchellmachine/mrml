@@ -4343,6 +4343,49 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_separator_after_nested_return_type_argument() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, argument_start, close_end) in [("\n", 51, 69), ("\r\n", 52, 71)] {
+            let source = std::format!(
+                "fn sample() -> Result<Option<u8>{newline}\t/* caf\u{e9} \u{1f980} */ bool> {{ loop {{}} }}{newline}",
+            );
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "bool",
+                (2, 15),
+                argument_start..argument_start + 4,
+                "expected `,` after the nested return type argument",
+            );
+            let valid = source.replace("Option<u8>", "Option<u8>,");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &valid), Ok(1));
+            let with_where = valid.replace("bool> {", "bool> where u8: Copy {");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &with_where), Ok(1));
+            let unclosed = valid.replace("bool>", "bool");
+            assert_source_inspection_span(
+                &request,
+                &unclosed,
+                "",
+                (3, 1),
+                close_end..close_end,
+                "missing closing delimiter",
+            );
+        }
+        assert_source_inspection_span(
+            &request,
+            "fn sample() -> Result<Option<u8>, bool>",
+            "",
+            (1, 40),
+            39..39,
+            "expected `{` to start the function body",
+        );
+    }
+
+    #[test]
     fn source_inspection_reports_named_field_separator_after_path_types() {
         const QUALIFIED: &str = concat!(
             "type Word = u8;\r\n",

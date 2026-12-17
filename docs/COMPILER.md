@@ -281,6 +281,9 @@ a missing closing delimiter.
 The same missing comma in a function parameter type also highlights the next
 type argument. In `fn sample(value: Result<Option<u8> bool>) {}`, it points to `bool`.
 
+A return type has the same diagnostic. In `fn sample() -> Result<Option<u8> bool> { loop {} }`,
+it points to `bool`.
+
 ### Check direct scalar returns
 
 Source inspection checks an active, safe, non-const, non-generic Rust
