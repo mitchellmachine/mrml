@@ -2834,17 +2834,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "log" if tail.first().is_some_and(|arg| matches!(arg.as_str(), "--format=%s" | "--format=%H%x09%s")) => {
-            let (skip, arguments) = match &tail[1..] {
-                [flag, value, count @ ..] if flag == "--skip" => (Some(value.as_str()), count),
-                [flag, count @ ..] if flag.starts_with("--skip=") => (flag.strip_prefix("--skip="), count),
-                count => (None, count),
-            };
-            let skip = skip.map(|value| {
-                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(anyhow!("expected a decimal --skip"));
+            fn split_skip(args: &[Text]) -> (Option<&str>, &[Text]) {
+                match args {
+                    [flag, value, rest @ ..] if flag == "--skip" => (Some(value.as_str()), rest),
+                    [flag, rest @ ..] if flag.starts_with("--skip=") => (flag.strip_prefix("--skip="), rest),
+                    _ => (None, args),
                 }
-                value.parse::<usize>().map_err(|_| anyhow!("invalid log skip"))
-            }).transpose()?.unwrap_or(0);
+            }
+            let (before_count, arguments) = split_skip(&tail[1..]);
             let (cap, options) = match arguments {
                 [flag, cap, options @ ..] if matches!(flag.as_str(), "-n" | "--max-count") => (cap.as_str(), options),
                 [cap, options @ ..] => (
@@ -2856,6 +2853,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 ),
                 [] => return Err(anyhow!("expected --max-count=N, --max-count N, -n N, -nN, or -N")),
             };
+            let (after_count, options) = split_skip(options);
+            if before_count.is_some() && after_count.is_some() {
+                return Err(anyhow!("short log accepts at most one --skip"));
+            }
+            let skip = before_count.or(after_count).map(|value| {
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(anyhow!("expected a decimal --skip"));
+                }
+                value.parse::<usize>().map_err(|_| anyhow!("invalid log skip"))
+            }).transpose()?.unwrap_or(0);
             let (reference, nul) = match options {
                 [] => ("HEAD", false),
                 [flag] if flag == "-z" => ("HEAD", true),

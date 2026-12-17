@@ -5153,6 +5153,41 @@ fn short_history_count_fixture(stock: &Path, native: &Path, root: &Path, format:
 
     let before = ref_inventory_snapshot(&scope);
     let framed = format!("{last}\tSecond path\0{empty}\tEmpty commit\0{first}\tFirst path\0");
+    if mode == "--short-history-skip-after" {
+        let skipped = format!("{empty}\tEmpty commit\0{first}\tFirst path\0");
+        for (args, expected) in [
+            (&["log", "--format=%s", "-2", "--skip=1"][..], b"Empty commit\nFirst path\n".as_slice()),
+            (&["log", "--format=%H%x09%s", "-2", "--skip", "1", "-z", "refs/heads/main"][..], skipped.as_bytes()),
+            (&["log", "--format=%s", "-0", "--skip=1", "-z"][..], b"".as_slice()),
+            (&["log", "--format=%s", "-2", "--skip=3"][..], b"".as_slice()),
+            (&["log", "--format=%s", "-2", "--skip", "2"][..], b"First path\n".as_slice()),
+        ] {
+            for exe in [stock, native] {
+                let out = run(exe, &repo, &scope, args);
+                assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?} {out:?}");
+                assert!(out.stderr.is_empty(), "{format}: {exe:?} {args:?} {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {exe:?} {args:?}");
+                assert_eq!(ref_inventory_snapshot(&scope), before);
+            }
+        }
+        for args in [
+            &["log", "--format=%s", "-2", "--skip"][..],
+            &["log", "--format=%s", "-2", "--skip="][..],
+            &["log", "--format=%s", "-2", "--skip", "-1"][..],
+            &["log", "--format=%s", "-2", "--skip=999999999999999999999999999999"][..],
+            &["log", "--format=%s", "-2", "--skip=19"][..],
+            &["log", "--format=%s", "--skip=1", "-2", "--skip", "1"][..],
+            &["log", "--format=%s", "-2", "--skip=1", "--skip=1"][..],
+            &["log", "--format=%s", "-2", "--skip=1", "-n1"][..],
+        ] {
+            let out = run(native, &repo, &scope, args);
+            assert_eq!(out.status.code(), Some(1), "{format}: {args:?} {out:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        }
+        println!("{format}: five count-before-skip comparisons and eight empty-output refusals; fixture unchanged");
+        return;
+    }
     if mode == "--short-history-skip" {
         let skipped = format!("{empty}\tEmpty commit\0{first}\tFirst path\0");
         for (args, expected) in [
@@ -5971,7 +6006,7 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--short-history-dash-n" | "--short-history-compact-n" | "--short-history-long-n" | "--short-history-numeric" | "--short-history-skip"))
+        && matches!(mode.to_str(), Some("--short-history-dash-n" | "--short-history-compact-n" | "--short-history-long-n" | "--short-history-numeric" | "--short-history-skip" | "--short-history-skip-after"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
