@@ -3013,6 +3013,13 @@ impl Repository {
 
     /// Emit the fixed refname/objectname inventory used by local fixture tooling.
     pub fn ref_inventory_at(start: &str, patterns: &[Text]) -> Result<Text, RepositoryError> {
+        Self::ref_inventory_with_kind_at(start, patterns, false)
+    }
+
+    /// Emit the same verified inventory with an optional direct object type.
+    pub fn ref_inventory_with_kind_at(
+        start: &str, patterns: &[Text], include_kind: bool,
+    ) -> Result<Text, RepositoryError> {
         if patterns.len() > 64 || patterns.iter().any(|pattern| pattern.len() > 4096) {
             return Err(RepositoryError::TooManyFiles);
         }
@@ -3039,16 +3046,30 @@ impl Repository {
         let mut output = Text::new();
         for (name, id) in &refs {
             let hex = id.to_hex();
-            if output.len() + name.len() + hex.len() + 2 > 1024 * 1024 {
+            let row_len = name.len() + hex.len() + 2;
+            let remaining = (1024 * 1024usize).saturating_sub(output.len());
+            if row_len > remaining {
                 return Err(RepositoryError::FileTooLarge);
             }
-            if !verified.contains(id) {
-                repo.read_object(*id)?;
-                verified.push(*id);
+            let kind = match verified.iter().find(|(known, _)| known == id) {
+                Some((_, kind)) => *kind,
+                None => {
+                    let kind = repo.read_object(*id)?.kind;
+                    verified.push((*id, kind));
+                    kind
+                }
+            };
+            let extra = if include_kind { 1 + kind.name().len() } else { 0 };
+            if extra > remaining - row_len {
+                return Err(RepositoryError::FileTooLarge);
             }
             output.push_str(name);
             output.push(' ');
             output.push_str(&hex);
+            if include_kind {
+                output.push(' ');
+                output.push_str(kind.name());
+            }
             output.push('\n');
         }
         if repo.sorted_ref_listing(false, selected)? != refs {

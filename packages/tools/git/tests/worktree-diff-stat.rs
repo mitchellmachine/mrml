@@ -2845,6 +2845,59 @@ fn show_ref_quiet_listing_fixture(stock: &Path, native: &Path, root: &Path, form
     println!("{format}: eight stock matches for quiet listing, namespace filters and exact existence; fixture unchanged");
 }
 
+fn ref_inventory_type_fixture(stock: &Path, native: &Path, scope: &Path, format: &str) {
+    let repo = scope.join(format);
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let result = command(stock, scope, scope, &["-C", repo.to_str().unwrap()])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .stdin(std::process::Stdio::null()).output().unwrap();
+        String::from_utf8(checked(result)).unwrap().trim_end().to_owned()
+    };
+    git(&["init", "-qb", "main", &format!("--object-format={format}")]);
+    let tree = git(&["write-tree"]);
+    let tip = git(&["commit-tree", &tree, "-m", "Fixture"]);
+    git(&["update-ref", "refs/heads/main", &tip]);
+    git(&["tag", "-a", "-m", "Fixture tag", "annotated", &tip]);
+    let tag = git(&["rev-parse", "refs/tags/annotated"]);
+    git(&["pack-refs", "--all", "--prune"]);
+    git(&["tag", "lightweight", &tip]);
+
+    let typed = "--format=%(refname) %(objectname) %(objecttype)";
+    let branch = format!("refs/heads/main {tip} commit\n");
+    let all = format!("{branch}refs/tags/annotated {tag} tag\nrefs/tags/lightweight {tip} commit\n");
+    let before = ref_inventory_snapshot(&repo);
+    let invoke = |exe: &Path, args: &[&str]| {
+        let out = command(exe, scope, scope, &["-C", repo.to_str().unwrap(), "for-each-ref"])
+            .args(args).output().unwrap();
+        assert_eq!(ref_inventory_snapshot(&repo), before);
+        out
+    };
+    for (args, expected) in [
+        (&[typed, "refs/tags/", "refs/heads/"][..], all.as_bytes()),
+        (&[typed, "--count", "1", "refs/tags/", "refs/heads/"][..], branch.as_bytes()),
+        (&[typed, "refs/tags/absent"][..], b"".as_slice()),
+    ] {
+        for exe in [stock, native] {
+            let out = invoke(exe, args);
+            assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?}: {out:?}");
+            assert_eq!(out.stdout, expected);
+            assert!(out.stderr.is_empty());
+        }
+    }
+    for args in [
+        &[typed, "refs/heads/", "refs/tags/*"][..],
+        &["--format=%(refname) %(objectname) %(*objecttype)", "refs/tags/"][..],
+    ] {
+        let out = invoke(native, args);
+        assert_eq!(out.status.code(), Some(1), "{format}: {args:?}: {out:?}");
+        assert!(out.stdout.is_empty());
+    }
+    println!("{format}: three direct-object inventory comparisons and two empty-output refusals");
+}
+
 fn ref_inventory_count_fixture(stock: &Path, native: &Path, scope: &Path, format: &str, split: bool) {
     let repo = scope.join(format);
     fs::create_dir(&repo).unwrap();
@@ -6629,6 +6682,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             show_ref_quiet_listing_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--ref-inventory-type" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            ref_inventory_type_fixture(stock, native, root, format);
         }
         return;
     }

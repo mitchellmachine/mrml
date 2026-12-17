@@ -531,6 +531,9 @@ It emits one full ref name per line and applies the same selectors and
 object validation. Put one `--count=N` or `--count N` immediately after either format
 to emit at most the first N selected rows. Zero keeps all rows. The full
 selection is still checked against the same validation and resource limits.
+Use `--format=%(refname) %(objectname) %(objecttype)` as one argument
+to append the verified direct object type. An annotated tag reports
+`tag`, while a lightweight tag reports the type of its target.
 
 This read-only profile uses the existing ref and object checks for ordinary
 primary and registered linked checkouts. It accepts up to 64 selectors,

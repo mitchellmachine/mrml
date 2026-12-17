@@ -652,6 +652,7 @@ fn help() {
         "[-C PATH] ls-files --stage -z -- PATH",
         "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [--count=N|--count N] [refs/PREFIX ...]",
         "[-C PATH] for-each-ref --format=%(refname) [--count=N|--count N] [refs/PREFIX ...]",
+        "[-C PATH] for-each-ref \"--format=%(refname) %(objectname) %(objecttype)\" [--count=N|--count N] [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
@@ -4868,9 +4869,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
         "show-ref" if is_show_ref_verification(tail) => show_ref_verify(repository, tail),
         "show-ref" => show_ref_listing(repository, tail),
         "for-each-ref" => {
-            let (names_only, patterns) = match tail {
-                [format, patterns @ ..] if format == "--format=%(refname)" => (true, patterns),
-                [format, patterns @ ..] if format == "--format=%(refname) %(objectname)" => (false, patterns),
+            let (names_only, include_kind, patterns) = match tail {
+                [format, patterns @ ..] if format == "--format=%(refname)" => (true, false, patterns),
+                [format, patterns @ ..] if format == "--format=%(refname) %(objectname)" => (false, false, patterns),
+                [format, patterns @ ..] if format == "--format=%(refname) %(objectname) %(objecttype)" =>
+                    (false, true, patterns),
                 _ => return Err(anyhow!("for-each-ref requires a supported ref inventory format")),
             };
             let (decimal, patterns) = match patterns {
@@ -4888,7 +4891,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 None
             };
-            let inventory = Repository::ref_inventory_at(repository.unwrap_or("."), patterns)
+            let inventory = Repository::ref_inventory_with_kind_at(repository.unwrap_or("."), patterns, include_kind)
                 .map_err(|error| anyhow!("{}", error))?;
             let output = if names_only || count.is_some() {
                 let mut output = Text::new();
