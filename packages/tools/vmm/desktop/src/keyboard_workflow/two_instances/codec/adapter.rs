@@ -936,7 +936,7 @@ mod publisher_lifetime {
     }
 
     impl Owner {
-        fn review_preview(&self) -> Option<ReviewPreview<'_>> {
+        fn review_preview(&self) -> Option<std::result::Result<ReviewPreview<'_>, MissingReview>> {
             let Self::Subscribed {
                 reader, revisions, ..
             } = self
@@ -944,12 +944,16 @@ mod publisher_lifetime {
                 return None;
             };
             let view = revisions.current()?;
-            Some(ReviewPreview {
-                revision: view.revision,
-                focused: view.focus,
-                reviewed: reader.review,
-                lines: view.terminal_lines(reader.review)?,
-            })
+            Some(
+                view.terminal_lines(reader.review)
+                    .ok_or(MissingReview(reader.review))
+                    .map(|lines| ReviewPreview {
+                        revision: view.revision,
+                        focused: view.focus,
+                        reviewed: reader.review,
+                        lines,
+                    }),
+            )
         }
     }
 
@@ -974,7 +978,7 @@ mod publisher_lifetime {
         );
         assert_eq!(source.desktop.public_frame(1).unwrap(), first.frame);
         owner.receive(&source.capture()).unwrap();
-        let preview = owner.review_preview().unwrap();
+        let preview = owner.review_preview().unwrap().unwrap();
         assert_eq!(
             (preview.revision, preview.focused, preview.reviewed),
             (2, a, b)
@@ -992,7 +996,7 @@ mod publisher_lifetime {
         assert!(owner.review_strip_slice().is_none());
 
         owner.review_focus().unwrap();
-        let focused = owner.review_preview().unwrap();
+        let focused = owner.review_preview().unwrap().unwrap();
         assert_eq!(
             (focused.revision, focused.focused, focused.reviewed),
             (2, a, a)
@@ -1007,10 +1011,57 @@ mod publisher_lifetime {
             }
         }
         owner.receive(&source.capture()).unwrap();
-        let long = owner.review_preview().unwrap().label();
+        let long = owner.review_preview().unwrap().unwrap().label();
         assert!(long.len() > 80);
         let bounded = crate::braille::preview_cells(&long);
         assert_eq!(bounded, crate::braille::preview_cells(&long[..80]));
         assert_eq!(crate::ui::sampled_strip_cells(&bounded), bounded);
+    }
+
+    #[test]
+    #[ignore = "opt-in typed preview across delayed delivery and terminal removal"]
+    fn preview_follows_one_accepted_revision_through_removal() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (mut owner, mut source) = Owner::attach(terminals(&status, &[]));
+        let a = source.desktop.panes[0].instance;
+        let b = source.desktop.panes[1].instance;
+        let reviewed = (Control::Terminal, b.get());
+        let delayed = source.capture();
+        owner.receive(&delayed).unwrap();
+        let initial = owner.review_preview().unwrap().unwrap();
+        assert_eq!(
+            (initial.revision, initial.focused, initial.reviewed),
+            (1, (Control::Terminal, a.get()), reviewed)
+        );
+        assert!(initial.lines.is_empty());
+
+        source.desktop.focus = (Control::Terminal, b);
+        for key in help {
+            source.desktop.focused().press(key);
+        }
+        let latest = source.capture();
+        owner.receive(&latest).unwrap();
+        assert!(owner.receive(&delayed).is_none());
+        let current = owner.review_preview().unwrap().unwrap();
+        assert_eq!(
+            (current.revision, current.focused, current.reviewed),
+            (2, reviewed, reviewed)
+        );
+        assert_eq!(current.lines, &[PublicLine::Help]);
+        assert_eq!(
+            current.label(),
+            "CLISHELL terminal focused Commands: status, help, echo"
+        );
+
+        source.desktop.close(b);
+        let reading = owner.receive(&source.capture()).unwrap().expect_terminals();
+        assert_eq!(reading.focused.1, "Shell ready");
+        assert_eq!(reading.reviewed, Err(MissingReview(reviewed)));
+        assert!(owner.receive(&latest).is_none());
+        assert_eq!(owner.current_view().unwrap().revision, 3);
+        assert_eq!(owner.review_preview(), Some(Err(MissingReview(reviewed))));
+        owner.withdraw();
+        assert!(owner.review_preview().is_none());
     }
 }
