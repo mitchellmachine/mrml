@@ -760,7 +760,9 @@ For example, pipe its output to the standalone checker:
     mirror-capture-binding-fixture sha1 head-changed |
       mirror-readout-summary --check-capture-binding
 
-The records share the synthetic label, object format, and generation.
+By default, the records share the synthetic label, object format, and
+generation 7. The optional `--transition` argument labels the second record
+generation 9 and leaves both digest inputs unchanged.
 `same` yields a match. In the other cases only the selected refs or HEAD
 digest differs, and the checker reports that specific mismatch. This
 demonstrates that the declarations track the fixture bytes. The
@@ -787,6 +789,23 @@ A counts/digest contradiction or conflicting repository labels yields
 known conflict yield `result=incomplete` and exit 2. A consistent report
 exits 0. Unsupported counts, invalid input or a format or generation
 conflict exits 64 with no summary. The same 4096-byte input limit applies.
+
+The previous total must equal unchanged + moved + removed. The candidate
+total must equal unchanged + moved + added. Totals that disagree with
+these sums, including arithmetic overflow, exit 64.
+
+For the stock-derived developer workflow, capture counts for generations
+7 and 9. For the no-change control, use the full inventory and main HEAD on
+both sides. For a mixed change, use the earlier inventory and the
+candidate inventory with its first row for `refs/heads/early` omitted,
+with main HEAD on both sides. Concatenate the corresponding counts record
+with the two binding records in this order:
+
+    { cat counts.txt; mirror-capture-binding-fixture sha1 refs-changed --transition; } |
+      mirror-readout-summary --compare-inventory
+
+Use `same --transition` for the no-change counts, and select the matching
+object format for each producer.
 
 The counts record carries no repository label or digest. A consistent result
 leaves the relationship between counts and the declared inventories unchecked.

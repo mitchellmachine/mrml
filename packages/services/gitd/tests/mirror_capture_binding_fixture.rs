@@ -9,13 +9,13 @@ use std::process::ExitCode;
 const REFS_LIMIT: usize = 4096;
 const HEAD_LIMIT: usize = 1024;
 
-fn emit_binding(format: &str, refs: &str, head: &str) {
+fn emit_binding(format: &str, generation: u8, refs: &str, head: &str) {
     assert!(refs.len() <= REFS_LIMIT && head.len() <= HEAD_LIMIT, "synthetic inventory exceeds its bounds");
     let hex_digest = |bytes: &[u8]| -> String {
         Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
     };
     println!(
-        "mirror-candidate-binding-v1 repository=owner/fixture object_format={format} generation=7 \
+        "mirror-candidate-binding-v1 repository=owner/fixture object_format={format} generation={generation} \
          refs_sha256={} head_sha256={}",
         hex_digest(refs.as_bytes()),
         hex_digest(head.as_bytes()),
@@ -26,6 +26,11 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let selected = args.next();
     let change = args.next();
+    let candidate_generation = match args.next() {
+        None => 7,
+        Some(option) if option == "--transition" => 9,
+        Some(_) => return usage(),
+    };
     let fixture = stock::inventories().into_iter().find(|fixture| {
         selected.as_deref().and_then(std::ffi::OsStr::to_str) == Some(fixture.format)
     });
@@ -57,12 +62,12 @@ fn main() -> ExitCode {
         }
         _ => return usage(),
     };
-    emit_binding(fixture.format, before_refs, stock::PREVIOUS_HEAD);
-    emit_binding(fixture.format, after_refs, after_head);
+    emit_binding(fixture.format, 7, before_refs, stock::PREVIOUS_HEAD);
+    emit_binding(fixture.format, candidate_generation, after_refs, after_head);
     ExitCode::SUCCESS
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: mirror-capture-binding-fixture sha1|sha256 same|refs-changed|head-changed|head-same-tip");
+    eprintln!("usage: mirror-capture-binding-fixture sha1|sha256 same|refs-changed|head-changed|head-same-tip [--transition]");
     ExitCode::from(64)
 }
