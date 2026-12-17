@@ -570,6 +570,26 @@ This qualifies read-only inspection of a digest-pinned synthetic image
 on Windows. Windows mounting, safe writes, conversion, and boot remain
 outside the verified scope.
 
+#### Canonical Windows release build receipt
+
+On signed source `4165d45759f988c56626a760bf1491999100e86c`,
+`mrml build org.mrml.tool.gigafs-inspect --target windows --release`
+completed with Oracle 6 r2 and the default Windows feature set. The
+unsigned executable SHA-256 was
+`7017887e87562c292aa751364b4cb24d661cfca9d49c47d7b6da35f769cb654a`,
+distinct from the directly linked inspector above
+(`4487c8844eb3b3aad71d7a216aa13ac6d22823f60597f8423f84500a4fcef8e0`).
+
+Separate processes using the canonical executable and the same pinned
+fixture listed exactly one primary root entry (`entry=0 object=7 kind=File`,
+`next=none`) and read 4,103 bytes from object 7 at offset 4,094. The
+readback was two `A` bytes, 4,096 zero bytes, and five `B` bytes with
+SHA-256 `76fa24f38cd737121ae38926ab262bf9cacef8c65e6cc8206ea56daf4630cda2`.
+Both processes exited zero with empty stderr. The executable and image
+hashes were unchanged. Authenticode and independent byte-for-byte build
+reproducibility remain unverified. The receipt covers offline read-only
+inspection. Windows mounting and boot remain outside its scope.
+
 ### Run the joined diagnostic workflow
 
 Build `org.mrml.tool.gigafs-inspect` and run the resulting executable's
