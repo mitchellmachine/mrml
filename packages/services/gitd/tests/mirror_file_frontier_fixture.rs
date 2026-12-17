@@ -2,7 +2,7 @@
 
 use super::{
     FORMAT, Limits, OFFLINE_LIMITS, PairBytes, Refusal, Repository, RepositoryError, check,
-    check_bounded, parse_snapshot_inventory,
+    candidate_statement, check_bounded, parse_snapshot_inventory,
 };
 use crate::{BlobPlacement, Fixture, HEAD};
 use mrml_git::{FullRefName, RetainedFixturePack};
@@ -179,10 +179,16 @@ fn file_frontier_matches_memory_and_refuses_short_caps() {
     println!("visited_limit=3 result=refused selected_generation=2");
 }
 
+fn write_fixture_pack(path: &Path, bytes: &[u8]) -> mrml_runtime::File {
+    let mut pack = mrml_runtime::File::create_new_read_write(path.to_str().unwrap()).unwrap();
+    pack.write_all(bytes).unwrap();
+    pack
+}
+
 fn retained_pair(pack_path: &Path, extent_path: &Path, bytes: PairBytes<'_>) -> RetainedFixturePack {
-    let mut pack = mrml_runtime::File::create_new_read_write(pack_path.to_str().unwrap()).unwrap();
-    pack.write_all(bytes.pack).unwrap();
-    RetainedFixturePack::verify(pack, bytes.index, extent_path).unwrap()
+    RetainedFixturePack::verify(
+        write_fixture_pack(pack_path, bytes.pack), bytes.index, extent_path,
+    ).unwrap()
 }
 
 #[test]
@@ -307,4 +313,74 @@ fn two_packs_share_exact_decoded_byte_budget() {
     );
     assert_eq!(fs::read(&selected).unwrap(), before.as_bytes());
     println!("decoded_limit={short_bytes} result=refused selected_generation=2");
+}
+
+#[test]
+#[ignore = "run with an absolute nonexistent disposable frontier directory"]
+fn retained_pairs_share_exact_decoded_byte_budget() {
+    let root = PathBuf::from(std::env::var_os("MRML_GITD_FRONTIER_ROOT").unwrap());
+    assert!(root.is_absolute());
+    fs::create_dir(&root).unwrap();
+
+    let active = Fixture::new();
+    let before = candidate_statement(
+        &active.candidate(&[active.first.record(), active.second.record()]),
+    ).unwrap();
+    let selected = root.join("selected.statement");
+    fs::write(&selected, before.as_bytes()).unwrap();
+
+    let pending = Fixture::at_generation(BlobPlacement::CommitPack, true);
+    let (head, roots) = parse_snapshot_inventory(
+        FORMAT, &pending.refs, std::str::from_utf8(HEAD).unwrap(),
+    ).unwrap();
+    assert_eq!(head.as_str(), "refs/heads/main");
+
+    // Debits from the previously qualified resident comparator. The
+    // second includes 76 bytes of delta program and 382 bytes of bodies.
+    const FIRST: u64 = 34;
+    const SECOND: u64 = 458;
+    const EXACT: u64 = FIRST + SECOND;
+    for limit in [EXACT, EXACT - 1] {
+        let mut remaining = limit;
+        let scratch = root.join(limit.to_string());
+        fs::create_dir(&scratch).unwrap();
+
+        let first = pending.first.bytes();
+        let first_pack = write_fixture_pack(&scratch.join("first.pack"), first.pack);
+        let first = RetainedFixturePack::verify_with_decode_budget(
+            first_pack, first.index, &scratch.join("first.extents"), &mut remaining,
+        ).unwrap();
+        assert_eq!(limit - remaining, FIRST);
+
+        let second = pending.second.bytes();
+        let second_pack = write_fixture_pack(&scratch.join("second.pack"), second.pack);
+        let second = RetainedFixturePack::verify_with_decode_budget(
+            second_pack, second.index, &scratch.join("second.extents"), &mut remaining,
+        );
+
+        if limit == EXACT {
+            let mut retained = [first, second.unwrap()];
+            assert_eq!(remaining, 0);
+            let mut frontier = Slots::create(&scratch.join("frontier"), 3).unwrap();
+            let mut visited = Slots::create(&scratch.join("visited"), 4).unwrap();
+            let mut reads = 6;
+            let mut work = 16 * 1024;
+            traverse(&roots, &mut frontier, &mut visited, |id| {
+                for pack in &mut retained {
+                    if let Some(body) = pack.read(id, &mut reads, &mut work)? {
+                        return Ok(body);
+                    }
+                }
+                Err(RepositoryError::ReferenceMissing)
+            }).unwrap();
+            assert_eq!(visited.len, 4);
+            println!("retained_limit={limit} debits={FIRST},{SECOND} reachable={}", visited.len);
+        } else {
+            assert!(matches!(second, Err(PackError::TooLarge)));
+            // The remaining 208 bytes cannot fund the 209-byte delta body.
+            assert_eq!(remaining, 208);
+            println!("retained_limit={limit} remaining={remaining} result=refused");
+        }
+        assert_eq!(fs::read(&selected).unwrap(), before.as_bytes());
+    }
 }

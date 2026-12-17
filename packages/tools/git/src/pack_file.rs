@@ -352,7 +352,7 @@ where
 {
     validate_open_pack_file_with_metered_bases(
         file, format, max_pack_bytes, max_objects, max_expanded_bytes,
-        max_individual_bytes, max_work_units, sink, |id, limit, _| load_base(id, limit),
+        max_individual_bytes, max_work_units, None, sink, |id, limit, _| load_base(id, limit),
     )
 }
 
@@ -367,6 +367,7 @@ pub(crate) fn validate_open_pack_file_with_metered_bases<F, B>(
     max_expanded_bytes: u64,
     max_individual_bytes: u64,
     max_work_units: u64,
+    decode_remaining: Option<&mut u64>,
     sink: &mut F,
     load_base: B,
 ) -> Result<ValidatedDirectPack, PackError>
@@ -383,9 +384,9 @@ where
         max_work_units,
     )?;
     let data_end = checked_replay_end(&scan, format, max_work_units)?;
-    replay_pack(
+    replay_pack_with_decode_budget(
         file, scan, data_end, format, max_expanded_bytes, max_individual_bytes, max_work_units,
-        sink, load_base, inflate_at,
+        decode_remaining, sink, load_base, inflate_at,
     )
 }
 
@@ -410,6 +411,30 @@ fn replay_pack<F, B, D>(
     max_expanded_bytes: u64,
     max_individual_bytes: u64,
     max_work_units: u64,
+    sink: &mut F,
+    load_base: B,
+    inflate_delta: D,
+) -> Result<ValidatedDirectPack, PackError>
+where
+    F: FnMut(ObjectId, ObjectKind, &[u8]) -> Result<(), PackError>,
+    B: FnMut(ObjectId, u64, &mut u64) -> Result<Option<(ObjectKind, mrml_runtime::Vector<u8>)>, PackError>,
+    D: FnMut(&mut File, u64, u64, u64, &mut u64) -> Result<mrml_runtime::Vector<u8>, PackError>,
+{
+    replay_pack_with_decode_budget(
+        file, scan, data_end, format, max_expanded_bytes, max_individual_bytes, max_work_units,
+        None, sink, load_base, inflate_delta,
+    )
+}
+
+fn replay_pack_with_decode_budget<F, B, D>(
+    file: &mut File,
+    scan: PackFileScan,
+    data_end: u64,
+    format: ObjectFormat,
+    max_expanded_bytes: u64,
+    max_individual_bytes: u64,
+    max_work_units: u64,
+    mut decode_remaining: Option<&mut u64>,
     sink: &mut F,
     mut load_base: B,
     mut inflate_delta: D,
@@ -495,10 +520,18 @@ where
         if size > max_individual_bytes {
             return Err(PackError::TooLarge);
         }
+        // Charge each representation once. A delta's resolution reread
+        // still consumes the separate decoder work allowance.
+        let inflate_limit = if let Some(remaining) = decode_remaining.as_deref_mut() {
+            debit_decode_bytes(remaining, size)?;
+            size
+        } else {
+            max_individual_bytes
+        };
         let payload_offset = cursor.position;
         let contents = inflate_zlib_reader(
             &mut cursor,
-            usize::try_from(max_individual_bytes).map_err(|_| PackError::TooLarge)?,
+            usize::try_from(inflate_limit).map_err(|_| PackError::TooLarge)?,
         )
         .map_err(|_| PackError::Compression)?;
         if contents.len() as u64 != size {
@@ -640,12 +673,17 @@ where
         if program.len() as u64 != delta.declared_size {
             return Err(PackError::TooLarge);
         }
+        let output_limit = decode_remaining.as_deref()
+            .map_or(max_individual_bytes, |remaining| max_individual_bytes.min(*remaining));
         let (contents, _instructions) = apply_delta_bounded(
             &base_contents,
             &program,
-            max_individual_bytes,
+            output_limit,
             &mut work_remaining,
         )?;
+        if let Some(remaining) = decode_remaining.as_deref_mut() {
+            debit_decode_bytes(remaining, contents.len() as u64)?;
+        }
         #[cfg(any(test, feature = "gitd_intake_fixture"))]
         {
             accounting.delta_instructions = accounting.delta_instructions
@@ -731,6 +769,11 @@ fn enqueue_waiting<K: Ord>(
         charge_work(work_remaining, 1)?;
         ready.push(*index);
     }
+    Ok(())
+}
+
+fn debit_decode_bytes(remaining: &mut u64, amount: u64) -> Result<(), PackError> {
+    *remaining = remaining.checked_sub(amount).ok_or(PackError::TooLarge)?;
     Ok(())
 }
 

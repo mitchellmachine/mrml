@@ -344,10 +344,20 @@ impl<'a> ScratchExtents<'a> {
         ).map(Some)
     }
 
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
     pub(crate) fn validate_pack(
         &mut self,
         pack: &mut File,
         limits: FetchPackLimits,
+    ) -> Result<ValidatedDirectPack, PackError> {
+        self.validate_pack_with_decode_budget(pack, limits, None)
+    }
+
+    fn validate_pack_with_decode_budget(
+        &mut self,
+        pack: &mut File,
+        limits: FetchPackLimits,
+        decode_remaining: Option<&mut u64>,
     ) -> Result<ValidatedDirectPack, PackError> {
         let format = self.catalog.format;
         let scratch = RefCell::new(self);
@@ -359,6 +369,7 @@ impl<'a> ScratchExtents<'a> {
             limits.max_expanded_bytes,
             limits.max_individual_bytes,
             limits.max_work_units,
+            decode_remaining,
             &mut |id, kind, body| scratch.borrow_mut().append(id, kind, body),
             |id, limit, work| scratch.borrow_mut().read(id, limit, work),
         )?;
@@ -426,9 +437,29 @@ pub struct RetainedFixturePack {
 #[cfg(feature = "gitd_offline_graph_fixture")]
 impl RetainedFixturePack {
     pub fn verify(
+        pack: File,
+        index: &[u8],
+        scratch_path: &Path,
+    ) -> Result<Self, PackError> {
+        Self::verify_inner(pack, index, scratch_path, None)
+    }
+
+    /// Charge the inflated representations and reconstructed delta bodies
+    /// against the caller's fixture budget. Discard the budget on refusal.
+    pub fn verify_with_decode_budget(
+        pack: File,
+        index: &[u8],
+        scratch_path: &Path,
+        remaining: &mut u64,
+    ) -> Result<Self, PackError> {
+        Self::verify_inner(pack, index, scratch_path, Some(remaining))
+    }
+
+    fn verify_inner(
         mut pack: File,
         index: &[u8],
         scratch_path: &Path,
+        decode_remaining: Option<&mut u64>,
     ) -> Result<Self, PackError> {
         let limits = FetchPackLimits {
             max_pack_bytes: GRAPH_FIXTURE_EXTENT_BYTES,
@@ -444,7 +475,7 @@ impl RetainedFixturePack {
         let mut scratch = ScratchExtents::create(
             &[(scratch_path, GRAPH_FIXTURE_EXTENT_BYTES)], &pack, &[], format, limits,
         )?;
-        let verified = scratch.validate_pack(&mut pack, limits)?;
+        let verified = scratch.validate_pack_with_decode_budget(&mut pack, limits, decode_remaining)?;
         let rebuilt = crate::build_pack_index_v2(format, &verified.entries, verified.checksum)
             .map_err(|_| PackError::ObjectId)?;
         if rebuilt.as_ref() != index {
