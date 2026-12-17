@@ -240,6 +240,45 @@ fn duplex_io_and_acknowledged_revocation_stay_with_the_issuing_owner() {
 }
 
 #[test]
+fn cancelling_before_issuance_waits_for_the_selected_transport_to_drain() {
+    let inert = Inert::default();
+    let mut key = OwnerKey::new(TWO);
+    let (mut provider, admission) =
+        Provider::bind(&mut key, UPDATER, DEADLINE, &inert, || inert.time.get());
+    assert!(!provider.has_live_lease());
+    assert_eq!(provider.poll_drain(), Err(Error::NotRevoked));
+
+    provider.revoke();
+    provider.revoke();
+    assert_eq!(
+        provider.issue(Some(&admission), UPDATER, REQUEST).err(),
+        Some(Error::Revoked)
+    );
+    assert_eq!(provider.poll_drain(), Ok(Poll::Pending));
+    assert!(!provider.is_drained());
+
+    inert.ack.set(true);
+    assert_eq!(provider.poll_drain(), Ok(Poll::Ready(())));
+    assert!(provider.is_drained());
+    assert_eq!(provider.poll_drain(), Ok(Poll::Ready(())));
+    assert_eq!(
+        provider.issue(Some(&admission), UPDATER, REQUEST).err(),
+        Some(Error::Revoked)
+    );
+    assert!(!provider.has_live_lease());
+    drop(provider);
+    assert_eq!(
+        (
+            inert.reads.get(),
+            inert.writes.get(),
+            inert.fences.get(),
+            inert.drains.get()
+        ),
+        (0, 0, 1, 2)
+    );
+}
+
+#[test]
 fn the_original_deadline_fences_idle_and_active_leases() {
     for phase in 0..3 {
         let inert = Inert::default();

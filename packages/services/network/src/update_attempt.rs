@@ -120,6 +120,69 @@ mod tests {
         }
     }
     #[test]
+    fn observing_a_completed_attempt_does_not_consume_a_successor_generation() {
+        use std::io::Write;
+
+        let id = NonZeroU64::MIN;
+        let binding = Binding { provider_generation: id, consumer_instance: id };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let finish = |owner: &mut HostedUpdateAttempts,
+                      operation: &Operation,
+                      mut peer: PipeWriter,
+                      value| {
+            for stage in [Stage::Entry, Stage::Middle, Stage::Exit, Stage::Origin] {
+                assert_eq!(owner.enter(operation, stage).unwrap(), deadline);
+            }
+            peer.write_all(&[value; super::super::BUFFER_BYTES]).unwrap();
+            drop(peer);
+            loop {
+                if let Some(result) = owner.retire(operation) {
+                    break result;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+
+        let mut original = HostedUpdateAttempts::private(binding, deadline);
+        let (old, peer) = original.begin(id).unwrap();
+        let historical = finish(&mut original, &old, peer, 7);
+        assert!(original.retire(&old).is_none());
+
+        let next_binding = Binding {
+            provider_generation: NonZeroU64::new(2).unwrap(),
+            ..binding
+        };
+        let mut successor = HostedUpdateAttempts::private(next_binding, deadline);
+        let (current, peer) = successor.begin(id).unwrap();
+        assert_eq!(current.binding(), next_binding);
+        assert_eq!(
+            (old.attempt, old.stream, old.buffer),
+            (current.attempt, current.stream, current.buffer)
+        );
+        for _ in 0..2 {
+            assert!(historical.outcome.is_ok());
+            assert_eq!(historical.bytes, [7; super::super::BUFFER_BYTES]);
+            assert_eq!(
+                successor.begin(id).err().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        assert_eq!(
+            successor.enter(&old, Stage::Entry).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!successor.cancel(&old));
+        assert!(successor.retire(&old).is_none());
+
+        let result = finish(&mut successor, &current, peer, 9);
+        assert!(result.outcome.is_ok());
+        assert_eq!(result.bytes, [9; super::super::BUFFER_BYTES]);
+        assert!(successor.retire(&current).is_none());
+        assert_eq!(historical.bytes, [7; super::super::BUFFER_BYTES]);
+    }
+
+    #[test]
     fn retry_has_one_budget_and_waits_for_the_exact_previous_worker() {
         let id = NonZeroU64::MIN;
         let binding = Binding { provider_generation: id, consumer_instance: id };
