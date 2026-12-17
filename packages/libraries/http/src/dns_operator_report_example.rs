@@ -1,5 +1,7 @@
 //! Socket-free example of an operator report from one caller-owned DNS batch.
 
+use core::time::Duration;
+
 use crate::QuicError;
 use crate::dns::{DiscoveryAnswer, DnsError, DnsName, DnsObservation, RecordType};
 use mrml_runtime::{Text, mrml_format};
@@ -69,14 +71,23 @@ struct AddressFamilyStatus {
     prefer_ipv6: bool,
     a: AddressOutcome,
     aaaa: AddressOutcome,
+    closed_at: Option<Duration>,
 }
 
 impl AddressFamilyStatus {
     fn new(prefer_ipv6: bool) -> Self {
-        Self { prefer_ipv6, a: AddressOutcome::NotObserved, aaaa: AddressOutcome::NotObserved }
+        Self {
+            prefer_ipv6,
+            a: AddressOutcome::NotObserved,
+            aaaa: AddressOutcome::NotObserved,
+            closed_at: None,
+        }
     }
 
     fn observe(&mut self, expected_name: &DnsName, observation: &DnsObservation) {
+        if self.closed_at.is_some() {
+            return;
+        }
         let record_type = observation.question.record_type();
         let slot = match record_type {
             RecordType::A => &mut self.a,
@@ -86,6 +97,27 @@ impl AddressFamilyStatus {
         let outcome = address_outcome(expected_name, record_type, Some(observation));
         if outcome != AddressOutcome::NotObserved {
             *slot = outcome;
+        }
+    }
+
+    /// Close on a caller-observed Finished poll. Duplicate closure leaves
+    /// the first elapsed time and both family outcomes intact.
+    fn close(&mut self, elapsed: Duration) {
+        if self.closed_at.is_none() {
+            self.closed_at = Some(elapsed);
+        }
+    }
+
+    fn walkthrough_line(&self) -> Text {
+        let families = self.line();
+        match self.closed_at {
+            None => mrml_format!("{families}|request=open|route-diagnostics=unavailable"),
+            Some(elapsed) => {
+                let millis = elapsed.as_millis();
+                mrml_format!(
+                    "{families}|request=closed|closed-at-ms={millis}|route-diagnostics=unavailable"
+                )
+            }
         }
     }
 
@@ -107,6 +139,7 @@ pub(super) fn address_family_report(
         prefer_ipv6,
         a: address_outcome(expected_name, RecordType::A, a),
         aaaa: address_outcome(expected_name, RecordType::Aaaa, aaaa),
+        closed_at: None,
     }
     .line()
 }
@@ -296,7 +329,7 @@ fn operator_family_report_preserves_aaaa_alongside_a_servfail() {
 }
 
 #[test]
-fn operator_status_advances_from_pending_to_final_in_either_reply_order() {
+fn operator_walkthrough_freezes_closed_summary_in_either_reply_order() {
     use super::{
         DnsDiscovery, DnsDiscoveryPoll, DnsDiscoveryStatus, DnsQuestion, reply_from_answers,
         tests::authoritative_example_nxdomain,
@@ -324,8 +357,11 @@ fn operator_status_advances_from_pending_to_final_in_either_reply_order() {
         let mut report = AddressFamilyStatus::new(true);
         assert!(matches!(batch.poll_answer().unwrap(), DnsDiscoveryPoll::Pending));
         assert_eq!(
-            report.line().as_str(),
-            "dns-address-report|preferred-family=ipv6|a=not-observed|aaaa=not-observed"
+            report.walkthrough_line().as_str(),
+            concat!(
+                "dns-address-report|preferred-family=ipv6|a=not-observed|aaaa=not-observed",
+                "|request=open|route-diagnostics=unavailable",
+            )
         );
 
         let expected_partial = if aaaa_first {
@@ -336,20 +372,49 @@ fn operator_status_advances_from_pending_to_final_in_either_reply_order() {
         let (first, second) = if aaaa_first { (aaaa_reply, a_reply) } else { (a_reply, aaaa_reply) };
         let expected_final =
             "dns-address-report|preferred-family=ipv6|a=records-present|aaaa=name-not-found";
-        for (observation, expected) in [
-            (first, expected_partial),
-            (https_reply, expected_partial),
-            (second, expected_final),
-        ] {
+        let mut deliver = |observation, expected| {
             assert!(send.try_send(observation).is_ok());
             let DnsDiscoveryPoll::Answer(observed) = batch.poll_answer().unwrap() else {
                 panic!("expected a queued observation");
             };
             report.observe(a.name(), &observed);
-            assert_eq!(report.line().as_str(), expected);
-        }
+            assert_eq!(
+                report.walkthrough_line(),
+                mrml_format!("{expected}|request=open|route-diagnostics=unavailable")
+            );
+            observed
+        };
+        deliver(first, expected_partial);
+        deliver(https_reply, expected_partial);
+        let duplicate = deliver(second, expected_final);
+
         assert!(matches!(batch.poll_answer().unwrap(), DnsDiscoveryPoll::Finished));
         assert_eq!(batch.status(), DnsDiscoveryStatus::Exhausted);
+        report.close(Duration::from_millis(25));
+        let closed = report.walkthrough_line();
+        assert_eq!(
+            closed.as_str(),
+            concat!(
+                "dns-address-report|preferred-family=ipv6|a=records-present|aaaa=name-not-found",
+                "|request=closed|closed-at-ms=25|route-diagnostics=unavailable",
+            )
+        );
+
+        // Model callbacks already queued at the caller, outside the finished
+        // discovery batch. A repeated completion and a late timeout both
+        // leave the displayed summary and the original closing time alone.
+        report.observe(a.name(), &duplicate);
+        assert_eq!(report.walkthrough_line(), closed);
+        report.observe(
+            a.name(),
+            &DnsObservation {
+                question: a.clone(),
+                answer: Err(DnsError::Quic(QuicError::SocketTimeout)),
+            },
+        );
+        assert_eq!(report.walkthrough_line(), closed);
+        report.close(Duration::from_millis(40));
+        assert_eq!(report.walkthrough_line(), closed);
         assert_eq!(
             (report.a, report.aaaa),
             (AddressOutcome::RecordsPresent, AddressOutcome::NameNotFound)

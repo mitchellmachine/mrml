@@ -298,6 +298,18 @@ dns-address-report|preferred-family=ipv6|a=records-present|aaaa=not-observed
 dns-address-report|preferred-family=ipv6|a=records-present|aaaa=name-not-found
 ```
 
+The walkthrough renders the open report while polling. On `Finished`, call
+`close` once with the caller's elapsed time and keep the closed summary.
+The example injects 25 ms as a model time. Duplicate or late callbacks that
+reach the caller after closure leave both family outcomes and the original
+closing time intact. The route diagnostics field stays `unavailable` in
+this walkthrough because it has only DNS observations.
+
+```text
+dns-address-report|preferred-family=ipv6|a=records-present|aaaa=not-observed|request=open|route-diagnostics=unavailable
+dns-address-report|preferred-family=ipv6|a=records-present|aaaa=name-not-found|request=closed|closed-at-ms=25|route-diagnostics=unavailable
+```
+
 ## HTTPS ServiceMode compatibility checkpoint
 
 `service_binding::ServiceBinding::https_service_protocols` checks one parsed
