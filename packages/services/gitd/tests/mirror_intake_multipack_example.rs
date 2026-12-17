@@ -69,16 +69,20 @@ struct Fixture {
     generation: u64,
 }
 
+enum BlobPlacement {
+    #[cfg(test)]
+    Missing,
+    CommitPack,
+    #[cfg(test)]
+    BothPacks,
+}
+
 impl Fixture {
     fn new() -> Self {
-        Self::with_blob(true)
+        Self::at_generation(BlobPlacement::CommitPack, false)
     }
 
-    fn with_blob(include_blob: bool) -> Self {
-        Self::at_generation(include_blob, false)
-    }
-
-    fn at_generation(include_blob: bool, advanced: bool) -> Self {
+    fn at_generation(blob_placement: BlobPlacement, advanced: bool) -> Self {
         let object = |kind, contents: &[u8]| PackObject {
             id: hash_object(FORMAT, kind, contents),
             kind,
@@ -113,11 +117,21 @@ impl Fixture {
             main_tip.to_hex(),
             previous_tip.to_hex(),
         );
-        if include_blob {
-            commit_pack.push(blob);
-        }
+        let tree_pack = match blob_placement {
+            #[cfg(test)]
+            BlobPlacement::Missing => vec![tree],
+            BlobPlacement::CommitPack => {
+                commit_pack.push(blob);
+                vec![tree]
+            }
+            #[cfg(test)]
+            BlobPlacement::BothPacks => {
+                commit_pack.push(blob.clone());
+                vec![tree, blob]
+            }
+        };
         Self {
-            first: FixturePair::new(&[tree]),
+            first: FixturePair::new(&tree_pack),
             second: FixturePair::new(&commit_pack),
             refs,
             generation: if advanced { 3 } else { 2 },
@@ -243,7 +257,7 @@ fn write_export(root: &Path, view: &ExportView<'_>) -> io::Result<()> {
 
 fn write_stock_fixture(root: &Path) -> io::Result<()> {
     let previous = Fixture::new();
-    let candidate = Fixture::at_generation(true, true);
+    let candidate = Fixture::at_generation(BlobPlacement::CommitPack, true);
     let previous_records = [previous.first.record(), previous.second.record()];
     let candidate_records = [candidate.first.record(), candidate.second.record()];
     let previous = admit_fixture(
@@ -435,7 +449,7 @@ mod tests {
     #[test]
     fn every_pair_can_verify_while_a_referenced_blob_is_missing() {
         let full = Fixture::new();
-        let missing = Fixture::with_blob(false);
+        let missing = Fixture::at_generation(BlobPlacement::Missing, false);
         assert_eq!(missing.refs, full.refs);
         let files = [missing.first.bytes(), missing.second.bytes()];
         let records = [missing.first.record(), missing.second.record()];
@@ -623,6 +637,48 @@ mod tests {
     }
 
     #[test]
+    fn signed_duplicate_blob_counts_pack_entries_separately_from_reachable_objects() {
+        let fixture = Fixture::at_generation(BlobPlacement::BothPacks, false);
+        let records = [fixture.first.record(), fixture.second.record()];
+        assert_eq!(records.map(|record| record.objects), [2, 2]);
+        let files = [fixture.first.bytes(), fixture.second.bytes()];
+        let candidate = fixture.candidate(&records);
+        let expected = ExpectedSelection {
+            repository: FIXTURE_REPOSITORY,
+            format: FORMAT,
+            generation: 2,
+            refs: fixture.refs.as_bytes(),
+            head: HEAD,
+        };
+        let signed = SignedFixture::sign(candidate_statement(&candidate).unwrap()).unwrap();
+
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &candidate,
+                &files[..1],
+                &signed.proof(),
+            )
+            .unwrap_err(),
+            Refusal::MissingPair
+        );
+
+        let admitted = admit(
+            &expected,
+            FIXTURE_PUBLIC_KEY_PIN,
+            &candidate,
+            &files,
+            &signed.proof(),
+        )
+        .unwrap();
+        assert_eq!(admitted.report().statement, signed.statement);
+        assert_eq!(admitted.report().objects, 4);
+        assert_eq!(admitted.report().reachable, 3);
+        assert_eq!(admitted.export().paths().count(), 7);
+    }
+
+    #[test]
     fn signed_admission_refuses_foreign_statements_and_missing_closure() {
         let fixture = Fixture::new();
         let records = [fixture.first.record(), fixture.second.record()];
@@ -685,7 +741,7 @@ mod tests {
             Refusal::Statement,
         );
 
-        let incomplete = Fixture::with_blob(false);
+        let incomplete = Fixture::at_generation(BlobPlacement::Missing, false);
         let records = [incomplete.first.record(), incomplete.second.record()];
         let files = [incomplete.first.bytes(), incomplete.second.bytes()];
         let candidate = incomplete.candidate(&records);
