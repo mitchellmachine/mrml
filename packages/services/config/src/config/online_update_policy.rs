@@ -489,6 +489,125 @@ mod hosted_statement_retention {
     }
 
     #[test]
+    fn independent_offline_views_keep_history_in_their_owner_scope() {
+        let setting = SettingId::new(1).unwrap();
+        let mut caps = CapabilitySpace::<6>::new();
+        let mut setup = |root, object| {
+            let schemas = [SettingSchema::bytes(setting, object, 64).unwrap()];
+            let config = ConfigurationService::<1, 8>::new(root, &schemas).unwrap();
+            let control = caps.insert(root, Rights::CONTROL).unwrap();
+            let read = caps.insert(object, Rights::READ).unwrap();
+            let write = caps.insert(object, Rights::WRITE).unwrap();
+            (config, control, read, write)
+        };
+        let (mut left, left_control, left_read, left_write) = setup(ObjectId(700), ObjectId(701));
+        let (mut right, right_control, right_read, right_write) =
+            setup(ObjectId(710), ObjectId(711));
+        let left_grant = (left_control, left_write);
+        let right_grant = (right_control, right_write);
+        let commit_policy =
+            |config: &mut ConfigurationService<1, 8>, (control, write), expected, policy| {
+                let mut transaction = ConfigTransaction::<1>::new(expected);
+                transaction
+                    .push(ConfigUpdate::new(setting, write, policy))
+                    .unwrap();
+                config.commit(&caps, control, &transaction)
+            };
+
+        let (encoded, length, signer, _) = crate::tests::configuration_release_records();
+        let release = &encoded[..length];
+        let statement = crate::tests::configuration_online_statement(release);
+        let signed_fixture = |seed: [u8; 32]| {
+            let key = mrml_crypto::ed25519_public(&seed);
+            let key_id = Sha3_512::digest(&key);
+            let signature = mrml_crypto::ed25519_sign(&seed, &statement);
+            (key_id, key, signature)
+        };
+        let first = signed_fixture([0x42; 32]);
+        let second = signed_fixture([0x43; 32]);
+        let roles = |key_id| OnlineUpdateKeyRoles::new(signer, key_id).unwrap();
+        let first_policy = roles(first.0).policy_value().unwrap();
+        let second_policy = roles(second.0).policy_value().unwrap();
+        assert_ne!(first_policy, second_policy);
+        // Distinct local revisions make any mix-up visible in the displayed values.
+        assert_eq!(commit_policy(&mut left, left_grant, 0, first_policy), Ok(1));
+        assert_eq!(commit_policy(&mut left, left_grant, 1, first_policy), Ok(2));
+        assert_eq!(
+            commit_policy(&mut right, right_grant, 0, second_policy),
+            Ok(1)
+        );
+
+        let mut left_owner =
+            HostedStatementOwner::new(&mut left, &caps, left_control, left_read, setting).unwrap();
+        let mut right_owner =
+            HostedStatementOwner::new(&mut right, &caps, right_control, right_read, setting)
+                .unwrap();
+        let verify =
+            |owner: &mut HostedStatementOwner<'_, _, 1, 8>,
+             (key_id, key, signature): &([u8; 64], [u8; 32], [u8; 64])| {
+                owner
+                    .verify_and_retain(roles(*key_id), key, release, &statement, signature)
+                    .unwrap();
+            };
+        verify(&mut left_owner, &first);
+        verify(&mut right_owner, &second);
+
+        let left_observation = left_owner.observe(left_read).unwrap();
+        let right_observation = right_owner.observe(right_read).unwrap();
+        let mut left_view =
+            RestartedReportConsumer::from_history(ReportBytes::from_observation(left_observation));
+        let mut right_view =
+            RestartedReportConsumer::from_history(ReportBytes::from_observation(right_observation));
+        let left_saved = *left_view.historical.as_bytes();
+        let right_saved = *right_view.historical.as_bytes();
+        assert!(left_view.current.is_none());
+        assert!(right_view.current.is_none());
+        left_view.apply_observation(Ok(left_observation)).unwrap();
+        right_view.apply_observation(Ok(right_observation)).unwrap();
+
+        let interval = Some((10, 20)); // Declared by the synthetic statement.
+        let verified_display = |revision| {
+            Ok((
+                "Integrity: verified",
+                "Freshness: statement interval not evaluated",
+                Some(revision),
+            ))
+        };
+        let current =
+            |view: &RestartedReportConsumer| view.current.as_ref().unwrap().read(interval);
+        assert_eq!(current(&left_view), verified_display(2));
+        assert_eq!(current(&right_view), verified_display(1));
+
+        assert_eq!(
+            commit_policy(left_owner.config, left_grant, 2, second_policy),
+            Ok(3)
+        );
+        assert_eq!(
+            left_view.apply_observation(left_owner.observe(left_read)),
+            Err(ConfigError::RevisionConflict { current: 3 })
+        );
+        assert!(left_view.current.is_none());
+        right_view
+            .apply_observation(right_owner.observe(right_read))
+            .unwrap();
+        assert_eq!(current(&right_view), verified_display(1));
+
+        let mut left_view = RestartedReportConsumer::from_history(left_view.historical);
+        assert!(left_view.current.is_none());
+        verify(&mut left_owner, &second);
+        left_view
+            .apply_observation(left_owner.observe(left_read))
+            .unwrap();
+
+        assert_eq!(current(&left_view), verified_display(3));
+        assert_eq!(current(&right_view), verified_display(1));
+        assert_eq!(left_view.historical.read(interval), verified_display(2));
+        assert_eq!(right_view.historical.read(interval), verified_display(1));
+        assert_eq!(left_view.historical.as_bytes(), &left_saved);
+        assert_eq!(right_view.historical.as_bytes(), &right_saved);
+    }
+
+    #[test]
     fn hosted_owner_observes_only_its_retained_verified_statement() {
         let setting = SettingId::new(1).unwrap();
         let unrelated = SettingId::new(2).unwrap();
