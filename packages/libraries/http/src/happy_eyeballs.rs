@@ -2419,6 +2419,134 @@ mod tests {
         }
 
         #[test]
+        fn client_rechecks_the_original_owner_socket_provider_at_final_approval() {
+            #[derive(Default)]
+            struct TestSocketProvider {
+                retired: AtomicBool,
+                checks: AtomicUsize,
+            }
+
+            impl DirectSocketProvider for TestSocketProvider {
+                fn is_current(&self) -> bool {
+                    self.checks.fetch_add(1, Ordering::Relaxed);
+                    !self.retired.load(Ordering::Acquire)
+                }
+
+                fn connect_tcp(
+                    &self,
+                    _: DirectSocketPurpose,
+                    _: SocketAddr,
+                    _: IoBudget,
+                ) -> Result<mrml_runtime::TcpStream, mrml_runtime::NetError> {
+                    panic!("the injected transport never opens a TCP socket");
+                }
+
+                fn bind_udp(
+                    &self,
+                    _: DirectSocketPurpose,
+                    _: SocketAddr,
+                    _: &IoBudget,
+                ) -> Result<mrml_runtime::UdpSocket, mrml_runtime::NetError> {
+                    panic!("the injected transport never opens a UDP socket");
+                }
+            }
+
+            struct Route<'a> {
+                events: &'a Events,
+                provider: &'a TestSocketProvider,
+                retire_before_approval: bool,
+                checks_at_approval: Option<usize>,
+            }
+
+            impl DirectRoutePolicy for Route<'_> {
+                fn network_is_current(&mut self) -> bool {
+                    true
+                }
+
+                fn permits_endpoint(
+                    &mut self,
+                    origin: &Url,
+                    endpoint: SocketAddr,
+                    transport: DirectTransport,
+                ) -> bool {
+                    assert_eq!(origin.authority(), Text::from("origin.example:8443"));
+                    assert_eq!(endpoint, SocketAddr::from(([192, 0, 2, 42], 9443)));
+                    assert_eq!(transport, DirectTransport::Tcp);
+                    if self.events.aaaa_joined.load(Ordering::Acquire) {
+                        let checks = self.provider.checks.load(Ordering::Relaxed);
+                        assert!(self.checks_at_approval.replace(checks).is_none());
+                        if self.retire_before_approval {
+                            self.provider.retired.store(true, Ordering::Release);
+                        }
+                    }
+                    true
+                }
+
+                fn prefer_ipv6(&self) -> bool {
+                    false
+                }
+
+                fn ipv4_route_available(&self, _: Ipv4Addr) -> bool {
+                    true
+                }
+
+                fn nat64_prefix(&self) -> Option<Nat64Prefix> {
+                    None
+                }
+            }
+
+            let original = Shared::new(TestSocketProvider::default());
+            let unrelated = Shared::new(TestSocketProvider::default());
+            // A second provider stays available, but belongs to a separate selection.
+            for (provider, unselected, retire_before_approval) in [
+                (&original, &unrelated, false),
+                (&original, &unrelated, true),
+                (&unrelated, &original, false),
+            ] {
+                let events = Shared::new(Events::default());
+                let mut route = Route {
+                    events: &events,
+                    provider,
+                    retire_before_approval,
+                    checks_at_approval: None,
+                };
+                let other_checks = unselected.checks.load(Ordering::Relaxed);
+                let outcome = Client::new().get_happy_eyeballs_with_io(
+                    "https://origin.example:8443/",
+                    &[],
+                    InMemoryIo { scenario: Scenario::Ready, events: events.clone() },
+                    &mut route,
+                    Duration::from_secs(10),
+                    SocketRoute::Owner(provider.clone()),
+                );
+
+                assert_eq!(events.attempts.load(Ordering::Relaxed), 1);
+                assert!(events.aaaa_joined.load(Ordering::Acquire));
+                assert_eq!(
+                    provider.checks.load(Ordering::Relaxed),
+                    route.checks_at_approval.expect("endpoint reached final approval") + 1
+                );
+                assert_eq!(unselected.checks.load(Ordering::Relaxed), other_checks);
+                if retire_before_approval {
+                    assert_eq!(outcome, Err(HappyEyeballsError::NetworkChanged));
+                    assert_eq!(events.dispatches.load(Ordering::Relaxed), 0);
+                } else {
+                    assert_eq!(
+                        outcome,
+                        Ok((
+                            (
+                                SocketAddr::from(([192, 0, 2, 42], 9443)),
+                                Text::from("origin.example:8443"),
+                            ),
+                            DirectAddressSource::AddressRecord,
+                        ))
+                    );
+                    assert_eq!(events.dispatches.load(Ordering::Relaxed), 1);
+                }
+            }
+        }
+
+        #[test]
         fn client_interleaves_and_refreshes_while_the_preferred_service_is_unresolved() {
             use crate::dns::reply_from_answers_with_ttl;
             use mrml_runtime::SpinMutex;
