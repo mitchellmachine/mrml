@@ -1393,6 +1393,91 @@ mod tests {
     }
 
     #[test]
+    fn hosted_utf8_output_resumes_after_a_full_sink_mid_character() {
+        let expected = b"\xe7\x8c\xab\n";
+        let mut stdin = FiniteInput::new(b"");
+        let mut output = FiniteInput::new(expected);
+        let mut scratch = [0; 4];
+        let mut console = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut stdin),
+            ConsoleSession::new(&mut output, &mut scratch).unwrap(),
+        );
+        assert_eq!(console.close_read(), ConsoleReadClose::Closed);
+        let wait_calls = Cell::new(0);
+        let observe_wait = || {
+            wait_calls.set(wait_calls.get() + 1);
+            LinuxWaitStatus::from_raw(7 << 8)
+        };
+
+        let mut sink_storage = [0; 1];
+        let mut sink = BufferedOutput {
+            storage: &mut sink_storage,
+            occupied: 0,
+        };
+        let mut reconstructed = [b'.'; 6];
+        let one = ConsoleDrive::Progress(WriteByteCount::new(1).unwrap());
+        assert_eq!(
+            console.drive_write(|pending| {
+                assert_eq!(pending, expected);
+                sink.offer_available(pending)
+            }),
+            Ok(one)
+        );
+        assert_eq!(sink.bytes(), b"\xe7");
+        assert_eq!(
+            console.drive_write(|pending| {
+                assert_eq!(pending, &expected[1..]);
+                sink.offer_available(pending)
+            }),
+            Ok(ConsoleDrive::WouldBlock)
+        );
+        assert_eq!(sink.bytes(), b"\xe7");
+        assert_eq!(console.write_status().pending_bytes, 3);
+        assert_eq!(
+            console.observe_terminal(&observe_wait),
+            Err(ConsoleTerminalError::PendingDrain)
+        );
+        assert_eq!(wait_calls.get(), 0);
+
+        for offset in 0..expected.len() {
+            if offset != 0 {
+                assert_eq!(
+                    console.drive_write(|pending| {
+                        assert_eq!(pending, &expected[offset..]);
+                        sink.offer_available(pending)
+                    }),
+                    Ok(one)
+                );
+            }
+            assert_eq!(
+                sink.drain_into(&mut reconstructed[1 + offset..2 + offset]),
+                1
+            );
+        }
+        assert_eq!(&reconstructed, b".\xe7\x8c\xab\n.");
+        assert_eq!(core::str::from_utf8(&reconstructed[1..5]), Ok("\u{732b}\n"));
+        assert!(sink.bytes().is_empty());
+        assert_eq!(console.write_status().pending_bytes, 0);
+        assert_eq!(
+            console.drive_write(|_| panic!("drained output must not be offered twice")),
+            Ok(ConsoleDrive::Eof)
+        );
+        assert_eq!(console.finish_write(), ConsoleWriteFinish::Finished);
+        assert_eq!(console.observe_terminal(&observe_wait), Ok(()));
+        assert_eq!(
+            console.observe_terminal(observe_wait),
+            Err(ConsoleTerminalError::AlreadyRecorded)
+        );
+        assert_eq!(wait_calls.get(), 1);
+        assert_eq!(
+            console
+                .into_completion()
+                .unwrap_or_else(|_| panic!("hosted exit was not delivered")),
+            LinuxTermination::Exited(7)
+        );
+    }
+
+    #[test]
     fn startup_to_result_completes_after_retry_and_cancels_only_its_peer() {
         assert_eq!(
             run_startup_to_result().unwrap(),
