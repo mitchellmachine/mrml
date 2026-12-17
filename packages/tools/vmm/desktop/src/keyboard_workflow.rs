@@ -745,3 +745,63 @@ fn review_wrap_keeps_terminal_draft_unsent() {
 }
 
 mod two_instances;
+
+#[test]
+#[ignore = "child of keyboard_workflow::text_history_rollover_retains_terminal_identity"]
+fn text_history_rollover_session() {
+    with_console(|console| {
+        console.refresh().unwrap();
+        console.command("open").unwrap();
+        for command in ["help", "status", "help", "status", "help", "echo ambernote"] {
+            console.command(&format!("type {command}")).unwrap();
+            console.command("enter").unwrap();
+        }
+        // The sixth result is private. Observe it and the next public result through
+        // both ordinary text commands, on the same terminal in the same session.
+        println!("BEGIN HOSTED TRANSCRIPT");
+        console.command("tree").unwrap();
+        console.command("history").unwrap();
+        console.command("type status").unwrap();
+        console.command("enter").unwrap();
+        console.command("tree").unwrap();
+        console.command("history").unwrap();
+        println!("END HOSTED TRANSCRIPT");
+    });
+}
+
+#[test]
+#[ignore = "opt-in public text history rollover on a focused terminal"]
+fn text_history_rollover_retains_terminal_identity() {
+    let output = captured_session("keyboard_workflow::text_history_rollover_session");
+    // Keep the terminal line from each tree and all history and announcement lines.
+    let terminal_history: Vec<_> = output
+        .lines()
+        .filter_map(|line| match line.split_once(" parent=workspace ") {
+            Some((_, node)) => node.contains(" role=terminal ").then_some(node),
+            None => Some(line),
+        })
+        .collect();
+    assert_eq!(
+        terminal_history,
+        [
+            "id=7.1 role=terminal name=CLISHELL focused=true selected=false value=Private output",
+            "1 Commands: status, help, echo",
+            "2 Shell ready",
+            "3 Commands: status, help, echo",
+            "4 Shell ready",
+            "5 Commands: status, help, echo",
+            "6 Private output",
+            "No public output cursor",
+            "Shell ready",
+            "id=7.1 role=terminal name=CLISHELL focused=true selected=false value=Shell ready",
+            "2 Shell ready",
+            "3 Commands: status, help, echo",
+            "4 Shell ready",
+            "5 Commands: status, help, echo",
+            "6 Private output",
+            "7 Shell ready",
+            "output cursor 7 column 11",
+        ]
+    );
+    print!("{output}");
+}
