@@ -4204,6 +4204,34 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_missing_named_struct_field_comma() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, byte_start) in [("\n", 45), ("\r\n", 47)] {
+            let source = std::format!(
+                "struct Sample {{{newline}\tfirst: u8{newline}\t/* caf\u{e9} \u{1f980} */ r#type: bool,{newline}}}{newline}",
+            );
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "r#type",
+                (3, 15),
+                byte_start..byte_start + 6,
+                "expected a comma between struct fields",
+            );
+
+            let valid = source.replace("first: u8", "first: u8,");
+            assert_eq!(parse_inspected_source::<1, 1>(&request, &valid), Ok(1));
+        }
+
+        let compound = "type Word = u8;\nstruct Sample { callback: fn(arg: u8), value: crate::Word }\n";
+        assert_eq!(parse_inspected_source::<2, 1>(&request, compound), Ok(2));
+    }
+
+    #[test]
     fn source_inspection_checks_struct_field_spans_across_line_endings() {
         let request = SourceInspection {
             input: "library.rs",

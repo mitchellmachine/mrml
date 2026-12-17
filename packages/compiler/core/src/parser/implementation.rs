@@ -9761,6 +9761,27 @@ impl<'source> Parser<'source> {
         Ok(enabled)
     }
 
+    fn named_struct_field_type(&mut self) -> Result<TypeRef<'source>, ParseError> {
+        // A bare type name followed by another field name and a colon needs a comma.
+        if self.peek()?.and_then(Token::value_identifier).is_some() {
+            let mut probe = self.lexer.clone();
+            let next_field = probe.next_token().map_err(Self::lexical)?.and_then(Token::value_identifier);
+            if let Some(next_field) = next_field
+                && next_field.text != "_"
+                && probe
+                    .next_token()
+                    .map_err(Self::lexical)?
+                    .is_some_and(|token| token.kind == TokenKind::Colon)
+            {
+                return Err(self.error(
+                    ParseErrorKind::ExpectedStructFieldSeparator,
+                    Some(next_field),
+                ));
+            }
+        }
+        self.type_until(&[TokenKind::Comma, TokenKind::CloseBrace])
+    }
+
     fn struct_fields(
         &mut self,
         declaration: &mut StructDeclaration<'source>,
@@ -9797,7 +9818,11 @@ impl<'source> Parser<'source> {
             } else {
                 None
             };
-            let ty = self.type_until(&[TokenKind::Comma, closing_kind])?;
+            let ty = if named {
+                self.named_struct_field_type()?
+            } else {
+                self.type_until(&[TokenKind::Comma, closing_kind])?
+            };
             if enabled {
                 declaration.fields[declaration.field_count] = Some(StructField {
                     public,
