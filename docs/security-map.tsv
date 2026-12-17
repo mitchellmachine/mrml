@@ -1,5 +1,5 @@
 # MRML Rust impact map. See SECURITY_MAP_USAGE.md for format and maintenance.
-basis	2db41a5e8c44deac97654d8b810fc4168431b824
+basis	4caedbb1c76d3433261cb0ea31e807fc260928b3
 folder	+	tools/security-map
 folder	+	packages/tools/keygen/src
 folder	+	packages/tools/chatgpt-plan/src
