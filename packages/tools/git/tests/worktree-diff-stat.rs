@@ -5114,6 +5114,46 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
     }
 }
 
+fn recursive_tree_paths_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    use std::process::Stdio;
+
+    let repo = root.join(format);
+    fs::create_dir_all(repo.join("docs/nested")).unwrap();
+    fs::create_dir(repo.join("docs-old")).unwrap();
+    for path in ["docs/intro.txt", "docs/nested/guide notes.txt", "docs-old/archive.txt"] {
+        fs::write(repo.join(path), b"fixture\n").unwrap();
+    }
+    let git = |args: &[&str]| {
+        checked(command(stock, &repo, &repo, args)
+            .stdin(Stdio::null()).output().unwrap())
+    };
+    git(&["init", "-q", &format!("--object-format={format}")]);
+    git(&["add", "--", "."]);
+    let tree = String::from_utf8(git(&["write-tree"])).unwrap();
+    let tree = tree.trim_end();
+
+    let before = ref_inventory_snapshot(&repo);
+    for (paths, expected) in [
+        (&[][..], b"docs-old/archive.txt\ndocs/intro.txt\ndocs/nested/guide notes.txt\n".as_slice()),
+        (&["--", "docs/nested", "docs", "docs/intro.txt"][..],
+         b"docs/intro.txt\ndocs/nested/guide notes.txt\n".as_slice()),
+        (&["--", "docs/nested/guide notes.txt"][..], b"docs/nested/guide notes.txt\n".as_slice()),
+        (&["--", "doc"][..], b"".as_slice()),
+    ] {
+        let mut args = vec!["ls-tree", "-r", "--name-only", tree];
+        args.extend_from_slice(paths);
+        for exe in [stock, native] {
+            let result = command(exe, &repo, &repo, &args)
+                .stdin(Stdio::null()).output().unwrap();
+            assert_eq!(result.status.code(), Some(0), "{format} {exe:?} {args:?}: {result:?}");
+            assert!(result.stderr.is_empty(), "{format} {exe:?} {args:?}: {result:?}");
+            assert_eq!(result.stdout, expected, "{format} {exe:?} {args:?}");
+            assert_eq!(ref_inventory_snapshot(&repo), before, "{format} {exe:?} {args:?}");
+        }
+    }
+    println!("{format}: four recursive LF tree path comparisons matched stock; fixture unchanged");
+}
+
 fn exact_tree_nul_fixture(
     stock: &Path, native: &Path, root: &Path, format: &str, mode: &str,
 ) {
@@ -6833,6 +6873,18 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             staged_blob_bytes_fixture(stock, native, root, format);
+        }
+        return;
+    }
+
+    if let [stock, native, root, mode] = args.as_slice()
+        && mode == "--ls-tree-recursive-paths"
+    {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            recursive_tree_paths_fixture(stock, native, root, format);
         }
         return;
     }
