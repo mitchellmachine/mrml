@@ -567,3 +567,22 @@ The existing [batch lookup model check](../../packages/services/storage/examples
 counts 11 visited rows for three individual lookups and four rows for the
 shared walk on its synthetic fixture. These are row visits, not timings
 or a count of ID comparisons.
+
+To refresh saved selections after the same fixture move:
+
+~~~sh
+gigafs_child_inventory --compare-bindings 1 6 7 6 99
+~~~
+
+The command captures bindings for the requested IDs in the selected view
+before and after the local move. Object `6` is `relocated` from parent `2`
+to parent `8`; object `7` is `unchanged` under parent `3`. Duplicate IDs
+retain their request positions. Parent equality measures relocation and
+does not report a rename within the same parent.
+
+A binding absent from either capture produces only the requested ID
+and `status=unavailable`. This covers missing objects and objects that
+enter or leave the view. Both parents appear only for objects visible
+in both captures. An invalid view exits with status `1` and empty stdout.
+Use `--ignored --exact hosted_binding_refresh_recipe` with the same
+hosted executable setting to check this workflow.

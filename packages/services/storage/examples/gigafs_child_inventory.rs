@@ -109,7 +109,7 @@ fn main() -> std::process::ExitCode {
 
     let mut args = std::env::args().skip(1);
     let selection = args.next();
-    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\n       gigafs_child_inventory --ancestry OBJECT_ID CAPACITY\n       gigafs_child_inventory --ancestry-after-move OBJECT_ID CAPACITY\n       gigafs_child_inventory --bindings-after-move VIEW_ID OBJECT_ID [OBJECT_ID ...]\nBindings accepts one to four IDs and reports results in request order.\nAncestry lists root through object, with capacity 0 through 4. The after-move mode relocates reports/alpha within the fixture.\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
+    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\n       gigafs_child_inventory --ancestry OBJECT_ID CAPACITY\n       gigafs_child_inventory --ancestry-after-move OBJECT_ID CAPACITY\n       gigafs_child_inventory --bindings-after-move VIEW_ID OBJECT_ID [OBJECT_ID ...]\n       gigafs_child_inventory --compare-bindings VIEW_ID OBJECT_ID [OBJECT_ID ...]\nCompare reports parent changes for IDs visible both before and after the fixture move.\nBindings accepts one to four IDs and reports results in request order.\nAncestry lists root through object, with capacity 0 through 4. The after-move mode relocates reports/alpha within the fixture.\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
     if selection.as_deref() == Some("--help") && args.next().is_none() {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -129,7 +129,7 @@ fn main() -> std::process::ExitCode {
     let mut target_count = 0;
     let (mode, child) = match selection.as_deref() {
         Some("--select") => (true, None),
-        Some("--bindings-after-move") => {
+        Some("--bindings-after-move" | "--compare-bindings") => {
             for arg in args.by_ref() {
                 let (Some(slot), Some(id)) = (targets.get_mut(target_count), parse_id(Some(arg))) else {
                     eprintln!("{HELP}");
@@ -170,18 +170,42 @@ fn main() -> std::process::ExitCode {
     let alpha = model.create(reports, name("alpha"), file).unwrap();
     model.create(sibling, name("alpha"), file).unwrap();
 
-    if matches!(selection.as_deref(), Some("--ancestry-after-move" | "--bindings-after-move")) {
+    let compare = selection.as_deref() == Some("--compare-bindings");
+    let mut before = [None; MAX_BINDINGS];
+    if compare && model.locate_bindings_in_view(
+        selected, &targets[..target_count], &mut before[..target_count]
+    ).is_err() {
+        eprintln!("gigafs_child_inventory: binding view unavailable");
+        return ExitCode::FAILURE;
+    }
+
+
+    if matches!(selection.as_deref(), Some("--ancestry-after-move" | "--bindings-after-move" | "--compare-bindings")) {
         let archive = model.create(sibling, name("archive"), directory).unwrap();
         model.move_empty_file(reports, name("alpha"), alpha, archive, name("revised")).unwrap();
     }
 
-    if matches!(selection.as_deref(), Some("--bindings-after-move")) {
+    if matches!(selection.as_deref(), Some("--bindings-after-move" | "--compare-bindings")) {
         let mut results = [None; MAX_BINDINGS];
         if model.locate_bindings_in_view(selected, &targets[..target_count], &mut results[..target_count]).is_err() {
             eprintln!("gigafs_child_inventory: binding view unavailable");
             return ExitCode::FAILURE;
         }
         for (index, (target, result)) in targets[..target_count].iter().zip(results).enumerate() {
+            if compare {
+                match (before[index], result) {
+                    (Some((old_parent, _, _)), Some((parent, _, _))) => {
+                        let status = if old_parent == parent { "unchanged" } else { "relocated" };
+                        println!(
+                            "request={index} object={} status={status} before_parent={} after_parent={}",
+                            target.local(), old_parent.local(), parent.local()
+                        );
+                    }
+                    _ => println!("request={index} object={} status=unavailable", target.local()),
+                }
+                continue;
+            }
+
             if let Some((parent, _, kind)) = result {
                 println!("request={index} object={} parent={} kind={kind:?}", target.local(), parent.local());
             } else {
@@ -487,4 +511,32 @@ fn hosted_navigation_recipe() {
             "{args:?}"
         );
     }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+#[ignore = "set GIGAFS_CHILD_INVENTORY_BIN to the hosted example executable"]
+fn hosted_binding_refresh_recipe() {
+    let binary = std::env::var_os("GIGAFS_CHILD_INVENTORY_BIN").expect("set the hosted binary path");
+    let run = |args: &[&str]| std::process::Command::new(&binary).args(args).output().unwrap();
+
+    let all = run(&["--compare-bindings", "1", "6", "7", "6", "99"]);
+    assert!(all.status.success());
+    assert!(all.stderr.is_empty());
+    assert_eq!(
+        all.stdout,
+        b"request=0 object=6 status=relocated before_parent=2 after_parent=8\nrequest=1 object=7 status=unchanged before_parent=3 after_parent=3\nrequest=2 object=6 status=relocated before_parent=2 after_parent=8\nrequest=3 object=99 status=unavailable\n"
+    );
+
+    for view in ["2", "3"] {
+        let scoped = run(&["--compare-bindings", view, "6"]);
+        assert!(scoped.status.success());
+        assert!(scoped.stderr.is_empty());
+        assert_eq!(scoped.stdout, b"request=0 object=6 status=unavailable\n");
+    }
+
+    let refused = run(&["--compare-bindings", "99", "6"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(refused.stderr, b"gigafs_child_inventory: binding view unavailable\n");
 }
