@@ -12,11 +12,8 @@ use mrml_openpgp::{
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc::{Receiver, Sender},
-};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const CHILD_ROOT: &str = "MRML_TEST_MIRROR_RECOVERY_ROOT";
 const STOP_AT: &str = "MRML_TEST_MIRROR_RECOVERY_STOP_AT";
@@ -71,7 +68,7 @@ fn p521_promotion_recovers_at_each_commit_boundary() {
         promote(root, 1);
         let old_receipt = fs::read(export.join("snapshot-1").join(MIRROR_FRONTIER_FILE)).unwrap();
 
-        let stopped = run_child(root, Some(stage));
+        let stopped = run_child(root, Some(stage), None);
         let stderr = String::from_utf8_lossy(&stopped.stderr);
         assert!(matches!(stopped.status.code(), Some(86 | 101)), "{stopped:?}");
         assert!(stderr.contains(&format!("interrupted mirror publication at {stage}")), "{stopped:?}");
@@ -106,18 +103,37 @@ fn p521_promotion_recovers_at_each_commit_boundary() {
     }
 }
 
-fn run_child(root: &Path, stop: Option<&str>) -> Output {
+fn run_child(root: &Path, stop: Option<&str>, reader_timeout: Option<Duration>) -> Output {
     let mut child = Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", "mirror_ingest::recovery_tests::p521_promotion_recovers_at_each_commit_boundary", "--nocapture"])
         .env(CHILD_ROOT, root);
     if let Some(stage) = stop {
         child.env(STOP_AT, stage);
     }
-    child.output().unwrap()
+    let Some(timeout) = reader_timeout else {
+        return child.output().unwrap();
+    };
+    let mut child = child.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + timeout;
+    let state = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().unwrap(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            state => break state,
+        }
+    };
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    panic!("paused reader failed to exit within {timeout:?}: {state:?}; {output:?}");
 }
 
 fn reopened(root: &Path, expected: &str) {
-    let output = run_child(root, None);
+    assert_reopened(run_child(root, None, None), expected);
+}
+
+fn assert_reopened(output: Output, expected: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains(expected), "{expected}: {output:?}");
 }
@@ -253,59 +269,25 @@ fn p521_reader_keeps_last_good_while_verified_publication_is_paused() {
     let last_good_receipt = export.join("snapshot-1").join(MIRROR_FRONTIER_FILE);
     let receipt_bytes = fs::read(&last_good_receipt).unwrap();
 
-    // Prepare the public fixture inputs before the publisher watchdog starts.
-    // Ingest still authenticates those bytes and verifies the transition.
-    let input = root.join("merge");
-    let public_key = prepare_fixture_pack(2, &input);
-    let cutoff = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        use std::sync::mpsc::RecvTimeoutError;
-
-        let (verified, wait_for_verification) = std::sync::mpsc::channel();
-        let (resume, wait_for_resume) = std::sync::mpsc::channel();
-        let (terminal, terminal_report) = std::sync::mpsc::channel();
-        let cutoff = &cutoff;
-        let publisher = scope.spawn(move || {
-            let result = promote_prepared_fixture(&configuration(root), 2, &input, &public_key, move || {
-                await_publisher_resume(verified, wait_for_resume)
-            });
-            let _ = terminal.send(PublisherTerminal::sample(&result, cutoff));
-            result.map_err(|error| error.to_string())
-        });
-        match wait_for_verification.recv_timeout(std::time::Duration::from_secs(20)) {
-            Ok(()) => {}
-            Err(RecvTimeoutError::Disconnected) => match publisher.join() {
-                Ok(Err(error)) => panic!("publisher failed before the verified pause: {error}"),
-                Ok(Ok(())) => panic!("publisher exited without the verified pause"),
-                Err(panic) => std::panic::resume_unwind(panic),
-            },
-            Err(RecvTimeoutError::Timeout) => {
-                cutoff.store(true, Ordering::SeqCst);
-                drop(resume);
-                drop(wait_for_verification);
-                let terminal = terminal_report.try_recv();
-                panic!(
-                    "publisher did not reach the verified pause within 20s after fixture preparation; \
-                     terminal report at cancellation: {terminal:?}"
-                );
-            }
-        }
-        // The verified publisher still holds the lock. The checked candidate
-        // has no receipt and is not yet selected.
+    let mut checked_last_good = false;
+    try_promote_pack_with_verified_hook(root, 2, "merge", || {
+        // The verified hook runs with the publisher lock held, before receipt
+        // creation. Returning from the hook is what resumes publication.
         let candidate = export.join("candidate-2");
         assert!(candidate.join("verified.snapshot").is_file());
         assert!(!candidate.join(MIRROR_FRONTIER_FILE).exists());
         assert!(!export.join("snapshot-2").exists());
         assert_eq!(fs::read(&active).unwrap(), b"1\n");
         assert_eq!(fs::read(&last_good_receipt).unwrap(), receipt_bytes);
-        reopened(root, &format!("checked mirror generation=1 tip={TIP_1}"));
+        assert_reopened(
+            run_child(root, None, Some(Duration::from_secs(20))),
+            &format!("checked mirror generation=1 tip={TIP_1}"),
+        );
+        checked_last_good = true;
         println!("PASS fresh mirror checks authenticated generation 1 while publisher was paused");
+    }).unwrap();
 
-        resume.send(()).expect("verified publisher stopped before resume");
-        publisher.join().expect("publisher panicked after the verified pause")
-            .unwrap_or_else(|error| panic!("publisher failed after resume: {error}"));
-    });
-
+    assert!(checked_last_good, "publisher did not run the verified reader hook");
     assert!(!export.join("candidate-2").exists());
     assert_eq!(fs::read(&active).unwrap(), b"2\n");
     assert_eq!(fs::read(&last_good_receipt).unwrap(), receipt_bytes);
@@ -315,117 +297,6 @@ fn p521_reader_keeps_last_good_while_verified_publication_is_paused() {
     );
     reopened(root, &format!("checked mirror generation=2 tip={TIP_2}"));
     println!("PASS the same publisher resumed and the fresh checks authenticated generation 2");
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PauseCancelled {
-    ObserverClosed,
-    ResumeClosed,
-}
-
-impl std::fmt::Display for PauseCancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ObserverClosed => "verified pause observer disconnected",
-            Self::ResumeClosed => "publisher cancelled before resume",
-        })
-    }
-}
-
-impl std::error::Error for PauseCancelled {}
-
-fn await_publisher_resume(verified: Sender<()>, resume: Receiver<()>) -> super::Result<()> {
-    verified.send(()).map_err(|_| PauseCancelled::ObserverClosed)?;
-    resume.recv().map_err(|_| PauseCancelled::ResumeClosed)?;
-    Ok(())
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum PublisherExit {
-    Returned,
-    PublisherError,
-    Cancelled(PauseCancelled),
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct PublisherTerminal {
-    exit: PublisherExit,
-    cutoff_observed: bool,
-}
-
-impl PublisherTerminal {
-    fn sample(result: &super::Result<()>, cutoff: &AtomicBool) -> Self {
-        let cutoff_observed = cutoff.load(Ordering::SeqCst);
-        let exit = match result {
-            Ok(()) => PublisherExit::Returned,
-            Err(error) => match error.downcast_ref::<PauseCancelled>() {
-                Some(reason) => PublisherExit::Cancelled(*reason),
-                None => PublisherExit::PublisherError,
-            },
-        };
-        Self { exit, cutoff_observed }
-    }
-}
-
-#[test]
-fn publisher_terminal_snapshot_distinguishes_error_return_and_missing_report() {
-    use std::sync::mpsc::{TryRecvError, channel};
-
-    let cutoff = AtomicBool::new(false);
-    let (terminal, report) = channel();
-    assert_eq!(report.try_recv(), Err(TryRecvError::Empty));
-
-    let error: super::Result<()> = Err("synthetic publisher error".into());
-    terminal.send(PublisherTerminal::sample(&error, &cutoff)).unwrap();
-    cutoff.store(true, Ordering::SeqCst);
-    assert_eq!(report.try_recv(), Ok(PublisherTerminal {
-        exit: PublisherExit::PublisherError,
-        cutoff_observed: false,
-    }));
-
-    terminal.send(PublisherTerminal::sample(&Ok(()), &cutoff)).unwrap();
-    assert_eq!(report.try_recv(), Ok(PublisherTerminal {
-        exit: PublisherExit::Returned,
-        cutoff_observed: true,
-    }));
-    drop(terminal);
-    assert_eq!(report.try_recv(), Err(TryRecvError::Disconnected));
-}
-
-#[test]
-fn publisher_cancellation_reports_which_pause_channel_closed() {
-    use std::sync::mpsc::channel;
-
-    let cutoff = AtomicBool::new(true);
-    let (verified, waiting) = channel();
-    let (resume, publisher_resume) = channel();
-    drop(resume);
-    drop(waiting);
-    assert_eq!(
-        PublisherTerminal::sample(&await_publisher_resume(verified, publisher_resume), &cutoff),
-        PublisherTerminal {
-            exit: PublisherExit::Cancelled(PauseCancelled::ObserverClosed),
-            cutoff_observed: true,
-        },
-    );
-
-    let (verified, waiting) = channel();
-    let (resume, publisher_resume) = channel();
-    drop(resume);
-    assert_eq!(
-        PublisherTerminal::sample(&await_publisher_resume(verified, publisher_resume), &cutoff),
-        PublisherTerminal {
-            exit: PublisherExit::Cancelled(PauseCancelled::ResumeClosed),
-            cutoff_observed: true,
-        },
-    );
-    assert_eq!(waiting.try_recv(), Ok(()));
-
-    let (verified, waiting) = channel();
-    let (resume, publisher_resume) = channel();
-    resume.send(()).unwrap();
-    assert!(await_publisher_resume(verified, publisher_resume).is_ok());
-    assert_eq!(waiting.try_recv(), Ok(()));
 }
 
 #[test]
