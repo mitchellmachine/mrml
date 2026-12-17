@@ -312,6 +312,15 @@ capacity between calls. For example, read two rows on the first call,
 then resume with room for one. A sibling-directory edit leaves the
 continuation usable.
 
+To obtain a page and a selected child's binding from the same current model
+state, make both calls under one immutable model borrow. First resolve the
+ID with locate_binding and keep it only if its parent matches the listing.
+Then call enumerate_page_typed and publish the binding only when the page
+succeeds. A stale continuation leaves the page buffer untouched. Restart
+without a continuation after a stale result. A parent cursor guards that
+parent's listing and provides no model-wide revision or snapshot. A binding
+in the parent may be outside the current page.
+
 Renaming a child in the current directory invalidates the old
 continuation. On `StaleCursor`, keep the displayed rows until the caller
 refreshes. Start that refresh with no continuation and use only the newly

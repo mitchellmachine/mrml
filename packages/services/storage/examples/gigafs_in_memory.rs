@@ -1139,6 +1139,62 @@ mod tests {
         assert_eq!(locate_model_file(&model, selected), Err(mrml_storage::DirectoryError::NotFound.into()));
     }
 
+    type ListingRow = (StorageName, StorageObjectId, StorageObjectKind);
+
+    fn page_with_current_binding<const D: usize, const N: usize>(
+        model: &GigaFsNestedModel<D, N>,
+        parent: StorageObjectId,
+        cursor: Option<mrml_storage::GigaFsPageCursor>,
+        selected: StorageObjectId,
+        rows: &mut [ListingRow],
+    ) -> Result<(usize, Option<mrml_storage::GigaFsPageCursor>, Option<ListingRow>), GigaFsModelError> {
+        let binding = match model.locate_binding(selected) {
+            Ok(Some((owner, name, kind))) if owner == parent => Some((name, selected, kind)),
+            Ok(_) | Err(GigaFsModelError::Directory(mrml_storage::DirectoryError::NotFound)) => None,
+            Err(error) => return Err(error),
+        };
+        let (written, continuation) = model.enumerate_page_typed(parent, cursor, rows)?;
+        Ok((written, continuation, binding))
+    }
+
+    #[test]
+    fn hosted_page_and_binding_share_the_parent_view() {
+        let mut model = GigaFsNestedModel::<1, 2>::new(VolumeId::new([122; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        let initial = name("a");
+        let selected = model.create(root, initial, file).unwrap();
+        let tail = model.create(root, name("z"), file).unwrap();
+        let sentinel = (name("unused"), root, StorageObjectKind::Directory);
+        let mut rows = [sentinel];
+        let (_, cursor, binding) =
+            page_with_current_binding(&model, root, None, selected, &mut rows).unwrap();
+        assert_eq!(binding, Some((initial, selected, file)));
+        assert_eq!(rows, [(initial, selected, file)]);
+        assert!(cursor.is_some());
+        assert_eq!(
+            page_with_current_binding(&model, root, cursor, selected, &mut rows),
+            Ok((1, None, binding)),
+        );
+        assert_eq!(rows, [(name("z"), tail, file)]);
+
+        let updated = name("b");
+        model.rename(root, initial, selected, updated).unwrap();
+        rows.fill(sentinel);
+        assert_eq!(
+            page_with_current_binding(&model, root, cursor, selected, &mut rows),
+            Err(GigaFsModelError::StaleCursor),
+        );
+        assert_eq!(rows, [sentinel]);
+
+        let mut fresh = [sentinel; 2];
+        assert_eq!(
+            page_with_current_binding(&model, root, None, selected, &mut fresh),
+            Ok((2, None, Some((updated, selected, file)))),
+        );
+        assert_eq!(fresh, [(updated, selected, file), (name("z"), tail, file)]);
+    }
+
     #[test]
     fn same_display_label_preserves_distinct_native_page_bindings() {
         let mut model = GigaFsNestedModel::<1, 2>::new(VolumeId::new([117; 16]).unwrap()).unwrap();
