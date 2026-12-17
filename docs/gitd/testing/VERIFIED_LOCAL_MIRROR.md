@@ -917,10 +917,12 @@ Read the two dispositions together when `inventory_input=reported`.
 An absent counts record is `inventory_input=missing`. A supplied failure
 or usage record is `inventory_input=unavailable`. Both leave the ref and HEAD
 comparison unknown. Use [the declaration comparison](#summarize-inventory-counts-alongside-declared-digests)
-when you also have the previous and candidate binding records. If a counts
-failure leaves a symbolic HEAD target in doubt, use
-[the HEAD inspector's ref count](#inspect-supplied-head-metadata) on the
-original capture.
+when you also have the previous and candidate binding records. To diagnose a
+saved counts refusal on Linux, run [the HEAD inspector with `--show-ref-count`](#inspect-supplied-head-metadata)
+using the original format and the saved refs and HEAD files from the side
+named by the raw record or stderr. Use the previous pair for `invalid-previous`
+and the candidate pair for `invalid-candidate`. If only the summary was
+saved and the side is unknown, inspect each saved pair separately.
 
 ```sh
 rustc --edition 2024 -D warnings packages/services/gitd/tests/mirror_readout_summary_example.rs -o mirror-readout-summary
