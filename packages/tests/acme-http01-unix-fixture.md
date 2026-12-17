@@ -64,6 +64,7 @@ container=$(docker run -d --rm --pull never --runtime runsc-kvm --network none \
   --mount "type=bind,src=$PWD/$out/probe,dst=/probe,readonly" \
   --tmpfs '/run/mrml/http01-owner-fixture:rw,nosuid,nodev,noexec,size=65536,uid=0,gid=0,mode=0755' \
   --tmpfs '/run/mrml/http01-publisher-fixture:rw,nosuid,nodev,noexec,size=65536,uid=21005,gid=21902,mode=2750' \
+  --tmpfs '/run/mrml/http01-worker-fixture:rw,nosuid,nodev,noexec,size=65536,uid=21003,gid=21003,mode=0700' \
   --tmpfs '/etc/gitlab:ro,nosuid,nodev,noexec,size=65536' \
   --tmpfs '/var/opt/gitlab:ro,nosuid,nodev,noexec,size=65536' \
   --tmpfs '/var/log/gitlab:ro,nosuid,nodev,noexec,size=65536' \
@@ -85,11 +86,31 @@ for attempt in $(seq 1 50); do
   sleep 0.1
 done
 grep -qx 'fixture publisher ready' "$out/publisher.log"
-timeout 20s docker exec --user 21003:21003 "$container" /probe worker
+timeout 20s docker exec --user 21003:21003 "$container" /probe worker-handoff
+timeout 5s docker exec --user 0:0 "$container" /probe withdraw-grant
+if timeout 5s docker exec --user 21003:21003 "$container" /probe lookup     >"$out/missing-lookup.log" 2>&1; then
+  exit 1
+fi
+grep -Fx 'Error: "lookup admission denied: File(ReadFailed)"' "$out/missing-lookup.log"
+timeout 5s docker exec --user 0:0 "$container" /probe provision
+timeout 8s docker exec --user 21003:21003 "$container" /probe lookup
 wait "$publisher_pid"
 cat "$out/publisher.log"
 ~~~
 
-The test grant and publisher state are isolated and disposable. The result
-covers one running session. Acceptance of a real supervisor grant, crash
-recovery, a deployed frontend route and public issuance remain separate gates.
+The first worker saves its exact synthetic receipt in its own tmpfs and exits.
+The owner withdraws the grant to verify that a lookup fails before it connects.
+After the same owner reinstalls the exact grant, a new worker session reads
+the saved receipt from tmpfs. The still-running publisher checks the session
+peer, grant, request binding and generation. It refuses a well-formed receipt
+with a different binding, reports the exact receipt as active, and serves the
+same challenge body to a separate read-only HTTP observation. The lookup
+session has no activation or retirement operation.
+
+The standalone lifecycle control is available by substituting the single
+worker invocation for the handoff, withdrawal, reinstatement and lookup
+sequence. It completes retirement in the original session.
+
+This fixture retains publisher state in memory and uses tmpfs for the saved
+receipt. A production supervisor grant, publisher restart, power-loss recovery,
+deployed frontend ownership and public issuance remain separate gates.

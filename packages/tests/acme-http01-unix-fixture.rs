@@ -20,7 +20,7 @@ use mrml_certificate::{
 };
 use mrml_crypto::Sha256;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -32,6 +32,7 @@ mod test_key;
 const OWNER_DIR: &str = "/run/mrml/http01-owner-fixture";
 const GRANT: &str = "/run/mrml/http01-owner-fixture/grant.bin";
 const SOCKET: &str = "/run/mrml/http01-publisher-fixture/lifecycle.sock";
+const SAVED_RECEIPT: &str = "/run/mrml/http01-worker-fixture/receipt.bin";
 const OWNER_UID: u32 = 0;
 const MODE: u32 = 0o444;
 const GENERATION: u64 = 1;
@@ -198,6 +199,8 @@ enum Step {
     Remove,
     ReadRemoved,
     Finish,
+    Handoff,
+    ReadActive,
 }
 
 impl Step {
@@ -211,6 +214,8 @@ impl Step {
             Self::Remove,
             Self::ReadRemoved,
             Self::Finish,
+            Self::Handoff,
+            Self::ReadActive,
         ]
         .into_iter()
         .find(|step| *step as u8 == byte)
@@ -286,6 +291,62 @@ fn key_authorization(request: ChallengePublicationRequest) -> ([u8; MAX_KEY_AUTH
     (body, length)
 }
 
+fn accept_fixture_session(listener: &UnixCertdListener) -> Result<UnixCertdSession, String> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        match listener.try_accept() {
+            Ok(session) => return Ok(session),
+            Err(UnixCertdChannelError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("accept: {error:?}")),
+        }
+    }
+}
+
+fn serve_lookup(
+    listener: &UnixCertdListener,
+    grant: [u8; GRANT_BYTES],
+    request: ChallengePublicationRequest,
+    state: PublicationState,
+) -> Result<(), String> {
+    let mut session = accept_fixture_session(listener)?;
+    let receipt = receipt_for(request);
+    let (body, body_length) = key_authorization(request);
+    let active = state == PublicationState::Active
+        && (request.not_before_unix..request.expires_unix).contains(&150);
+    for _ in 0..3 {
+        let bytes = recv(&mut session)?;
+        verify_admission(&session, WORKER, grant)?;
+        let step = Step::parse(bytes[GRANT_BYTES])?;
+        let mut reply = [0; FRAME_BYTES];
+        if bytes == frame(grant, step, false, receipt, &[]) {
+            reply = match step {
+                Step::ReadActive if active => {
+                    println!("separate Unix session verified the exact saved receipt");
+                    frame(grant, step, true, receipt, b"active")
+                }
+                Step::Observe if active => {
+                    validate_http01_identifier_request(
+                        REQUEST,
+                        &request.identifier,
+                        &request.token,
+                    )
+                    .map_err(|error| format!("fixture HTTP observation: {error:?}"))?;
+                    frame(grant, step, true, receipt, &body[..body_length])
+                }
+                _ => return Err("operation not supported by fixture lookup session".into()),
+            };
+        } else if step == Step::ReadActive {
+            println!("saved-receipt lookup refused a different receipt");
+        } else {
+            return Err("fixture lookup observation differed from its admitted scope".into());
+        }
+        send(&mut session, &reply)?;
+    }
+    Ok(())
+}
+
 fn publisher() -> Result<(), String> {
     let grant = expected_record(GENERATION, ROUTE);
     read_grant(OWNER_UID, grant)
@@ -304,16 +365,7 @@ fn publisher() -> Result<(), String> {
     )
     .map_err(|error| format!("bind: {error:?}"))?;
     println!("fixture publisher ready");
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let mut session = loop {
-        match listener.try_accept() {
-            Ok(session) => break session,
-            Err(UnixCertdChannelError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(format!("accept: {error:?}")),
-        }
-    };
+    let mut session = accept_fixture_session(&listener)?;
 
     let mut state = None;
     for _ in 0..10 {
@@ -356,6 +408,12 @@ fn publisher() -> Result<(), String> {
                 {
                     served = &body[..body_length];
                 }
+            }
+            (Step::Handoff, Some(PublicationState::Active)) => {
+                send(&mut session, &frame(grant, step, true, receipt, &[]))?;
+                drop(session);
+                println!("first session released with the receipt still active");
+                return serve_lookup(&listener, grant, request, PublicationState::Active);
             }
             (Step::ReadRemoved | Step::Finish, Some(PublicationState::Removed)) => {}
             _ => return Err("fixture lifecycle operation refused in current state".into()),
@@ -454,7 +512,7 @@ impl ChallengePublisher for RemotePublisher {
     }
 }
 
-fn worker() -> Result<(), String> {
+fn worker(handoff: bool) -> Result<(), String> {
     let grant = expected_record(GENERATION, ROUTE);
     read_grant(OWNER_UID, grant).map_err(|error| format!("worker admission denied: {error:?}"))?;
     let session = UnixCertdSession::connect(Path::new(SOCKET))
@@ -468,7 +526,19 @@ fn worker() -> Result<(), String> {
         request,
         receipt,
     };
-    signed_lifecycle(&mut publisher);
+    signed_lifecycle(&mut publisher, handoff);
+    if handoff {
+        let encoded = frame(grant, Step::Handoff, false, receipt, &[]);
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(SAVED_RECEIPT)
+            .and_then(|mut file| file.write_all(&encoded[RECEIPT_OFFSET..BODY_OFFSET - 2]))
+            .map_err(|error| format!("save fixture receipt: {error}"))?;
+        publisher.check(Step::Handoff, receipt, &[])?;
+        return Ok(());
+    }
     publisher.check(Step::Finish, receipt, &[])?;
     println!(
         "publisher peer verified; exact challenge absent, active, wrong host absent, retired and absent"
@@ -476,7 +546,61 @@ fn worker() -> Result<(), String> {
     Ok(())
 }
 
-fn signed_lifecycle(publisher: &mut RemotePublisher) {
+fn lookup() -> Result<(), String> {
+    let grant = expected_record(GENERATION, ROUTE);
+    read_grant(OWNER_UID, grant).map_err(|error| format!("lookup admission denied: {error:?}"))?;
+
+    let mut saved = [0; 48];
+    let mut file =
+        fs::File::open(SAVED_RECEIPT).map_err(|error| format!("saved receipt: {error}"))?;
+    file.read_exact(&mut saved)
+        .map_err(|error| format!("saved receipt: {error}"))?;
+    if file
+        .read(&mut [0])
+        .map_err(|error| format!("saved receipt: {error}"))?
+        != 0
+    {
+        return Err("saved receipt has trailing bytes".into());
+    }
+    let receipt = PublicationReceipt {
+        challenge_generation: u64::from_be_bytes(saved[..8].try_into().unwrap()),
+        publisher_generation: u64::from_be_bytes(saved[8..16].try_into().unwrap()),
+        binding_digest: saved[16..].try_into().unwrap(),
+        kind: ChallengeKind::Http01,
+    };
+    let request = scoped_request(GENERATION);
+    if receipt != receipt_for(request) {
+        return Err("saved receipt differs from independently provisioned scope".into());
+    }
+    let session = UnixCertdSession::connect(Path::new(SOCKET))
+        .map_err(|error| format!("lookup connect: {error:?}"))?;
+    verify_admission(&session, PUBLISHER, grant)?;
+    let mut publisher = RemotePublisher {
+        session,
+        grant,
+        request,
+        receipt,
+    };
+
+    let mut unrelated_receipt = receipt;
+    unrelated_receipt.binding_digest[0] ^= 1;
+    send(
+        &mut publisher.session,
+        &frame(grant, Step::ReadActive, false, unrelated_receipt, &[]),
+    )?;
+    if recv(&mut publisher.session)? != [0; FRAME_BYTES] {
+        return Err("unrelated receipt did not receive the expected refusal".into());
+    }
+    publisher.check(Step::ReadActive, receipt, b"active")?;
+    let (body, length) = key_authorization(request);
+    publisher.check(Step::Observe, receipt, &body[..length])?;
+    println!(
+        "new worker verified unrelated-receipt refusal, saved active receipt and unchanged HTTP challenge"
+    );
+    Ok(())
+}
+
+fn signed_lifecycle(publisher: &mut RemotePublisher, handoff: bool) {
     let config = local_http01_config();
     let hostname = config.identifiers[0].unwrap();
     let key = test_key::fixture_key(0);
@@ -613,6 +737,11 @@ fn signed_lifecycle(publisher: &mut RemotePublisher) {
     )
     .unwrap_or_else(|_| panic!("signed fixture challenge trigger failed"));
     assert_eq!(authority.state(), LocalAuthorityState::AuthorizationValid);
+    println!("signed local account/order/challenge advanced to AuthorizationValid");
+    if handoff {
+        assert!(lifecycle.require_active(150).unwrap() == receipt);
+        return;
+    }
     // Release the worker's publication borrow before retiring through the same Unix session.
     lifecycle.remove(publisher).unwrap();
     assert_eq!(
@@ -624,7 +753,6 @@ fn signed_lifecycle(publisher: &mut RemotePublisher) {
         Some(ChallengeError::InvalidState)
     );
     assert!(receipt == publisher.receipt);
-    println!("signed local account/order/challenge advanced to AuthorizationValid");
 }
 
 fn main() -> Result<(), String> {
@@ -635,7 +763,12 @@ fn main() -> Result<(), String> {
         }
         Some("provision") => provision().map_err(|error| format!("provision: {error}")),
         Some("publisher") => publisher(),
-        Some("worker") => worker(),
+        Some("worker") => worker(false),
+        Some("worker-handoff") => worker(true),
+        Some("lookup") => lookup(),
+        Some("withdraw-grant") => {
+            fs::remove_file(GRANT).map_err(|error| format!("withdraw synthetic grant: {error}"))
+        }
         _ => Err("expected fixture mode".into()),
     }
 }
