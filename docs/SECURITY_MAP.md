@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 781f76d77c1fbfbc0f3e613707b2666bb85f31f0 (committed 2026-12-16T20:43:07-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision b26faf931bd8aae6c7fd5b4ef378aba4ccde529b (committed 2026-12-16T20:52:18-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 239 | 223678 | 8161018 | 8161022 | 1632204–4080509 | 81.610–204.025 | Uncalibrated |
-| High | 711 | 541548 | 20594879 | 20595033 | 4118976–10297440 | 205.949–514.872 | Uncalibrated |
+| High | 711 | 541764 | 20603183 | 20603337 | 4120637–10301592 | 206.032–515.080 | Uncalibrated |
 | Medium | 221 | 111671 | 3987127 | 3987602 | 797426–1993564 | 39.871–99.678 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 246 | 70184 | 2846855 | 2847430 | 569371–1423428 | 28.469–71.171 | Uncalibrated |
+| Very Low | 247 | 70425 | 2855555 | 2856130 | 571111–1427778 | 28.556–71.389 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1423 | 948380 | 35631642 | 35632917 | 7126329–17815821 | 356.316–890.791 | Uncalibrated |
+| **Total** | 1424 | 948837 | 35648646 | 35649921 | 7129730–17824323 | 356.487–891.216 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -44,10 +44,10 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Hypervisor and platform execution | 38 | 38930 | 296253–740631 | 14.813–37.032 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 74 | 96093 | 681362–1703403 | 34.068–85.170 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 95 | 55132 | 401890–1004724 | 20.095–50.236 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
-| High | Compiler and build integrity | 33 | 166232 | 1387557–3468891 | 69.378–173.445 | Uncalibrated | Generated code and build inputs shared by trusted software |
+| High | Compiler and build integrity | 33 | 166321 | 1388283–3470707 | 69.414–173.535 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 40240 | 285516–713789 | 14.276–35.689 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 196 | 126476 | 955890–2389725 | 47.794–119.486 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 156 | 65222 | 464355–1160886 | 23.218–58.044 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Network and repository inputs | 196 | 126588 | 956687–2391718 | 47.834–119.586 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Runtime and host adapters | 156 | 65237 | 464492–1161229 | 23.225–58.061 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38644 | 293428–733569 | 14.671–36.678 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 178 | 104734 | 732233–1830581 | 36.612–91.529 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 16094 | 112399–280997 | 5.620–14.050 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 88 | 69590 | 503424–1258559 | 25.171–62.928 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 243 | 69207 | 562280–1405700 | 28.114–70.285 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 244 | 69448 | 564020–1410050 | 28.201–70.502 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -298,6 +298,7 @@ None.
 - <code>packages/services/gitd/src/mirror_read.rs</code>
 - <code>packages/services/gitd/src/mirror_recovery_tests.rs</code>
 - <code>packages/services/gitd/src/mirror_smart_tests.rs</code>
+- <code>packages/services/gitd/tests/mirror_capture_binding_fixture.rs</code>
 - <code>packages/services/gitd/tests/mirror_intake_arguments.rs</code>
 - <code>packages/services/gitd/tests/mirror_intake_inventory_example.rs</code>
 - <code>packages/services/gitd/tests/mirror_intake_pack_plan_example.rs</code>
