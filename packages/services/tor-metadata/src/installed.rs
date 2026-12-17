@@ -603,15 +603,24 @@ fn fragmented_collection_releases_only_after_close_and_owner_drain() {
         b"pha",
         b"",
     ];
+    let whole = [complete.as_slice(), b""];
+    let empty_eof = [b"".as_slice()];
+    let empty_body = [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"",
+    ];
     let short = [&complete[..complete.len() - 1], b""];
     let without_close = [complete.as_slice()];
     let cases = [
-        (&split[..], None),
-        (&short[..], Some(ReadError::InvalidFrame)),
-        (&without_close[..], Some(ReadError::TlsRejected)),
+        (&whole[..], whole.len(), None),
+        (&split[..], split.len(), None),
+        (&empty_eof[..], empty_eof.len(), Some(ReadError::InvalidFrame)),
+        (&empty_body[..], 1, Some(ReadError::InvalidFrame)),
+        (&short[..], short.len(), Some(ReadError::InvalidFrame)),
+        (&without_close[..], without_close.len(), Some(ReadError::TlsRejected)),
     ];
 
-    for (parts, expected_error) in cases {
+    for (parts, expected_parts_read, expected_error) in cases {
         let id = NonZeroU64::MIN;
         let binding = Binding {
             circuit: id,
@@ -647,7 +656,8 @@ fn fragmented_collection_releases_only_after_close_and_owner_drain() {
 
         // The plain reader supplies the same close indication the TLS reader
         // exposes. Retirement is driven separately by the exact guest lease.
-        let (received, _) = collect_fixture(parts);
+        let (received, parts_read) = collect_fixture(parts);
+        assert_eq!(parts_read, expected_parts_read);
         lease.with_guest_stream(GuestStream::fence);
         let mut pending = PendingRelease {
             request: &mut request,
