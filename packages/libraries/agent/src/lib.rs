@@ -1,6 +1,10 @@
 #![no_std]
 
+// Hosted tools include these modules directly. Keep their alloc-backed code
+// available to the test harness without linking it into the runtime library.
+#[cfg(test)]
 pub mod coordination;
+#[cfg(test)]
 pub mod edit_batch;
 #[path = "worker_policy.rs"]
 pub mod coding_policy;
