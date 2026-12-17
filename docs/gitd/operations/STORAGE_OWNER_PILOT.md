@@ -4,6 +4,8 @@ The first owner-backed pilot uses the existing bounded, single-pack SHA-1
 intake. It needs a dedicated Linux Storage owner that can reserve bytes
 and inodes on a disposable export and recover that reservation after its
 process restarts. This proposal describes the Gitd consumer contract.
+The [streamed generation proposal](STREAMED_GENERATION_VERIFICATION.md)
+covers the separate large-generation verification prerequisite.
 
 ## Current boundary
 
