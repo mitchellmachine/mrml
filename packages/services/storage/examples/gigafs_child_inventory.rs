@@ -570,3 +570,41 @@ fn fresh_child_pages_match_whole_listing_after_rename() {
         cursor = next;
     }
 }
+
+#[cfg(test)]
+#[test]
+fn fresh_parent_pages_match_both_listings_after_cross_directory_move() {
+    let volume = mrml_storage::VolumeId::new([42; 16]).unwrap();
+    let mut model = GigaFsNestedModel::<3, 3>::new(volume).unwrap();
+    let root = model.root();
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let source = model.create(root, name("source"), dir).unwrap();
+    let destination = model.create(root, name("destination"), dir).unwrap();
+    let native = name("\u{00e9}");
+    let moved = model.create(source, native, file).unwrap();
+    let a = model.create(source, name("a"), file).unwrap();
+    let z = model.create(source, name("z"), file).unwrap();
+    let b = model.create(destination, name("b"), file).unwrap();
+    let omega = model.create(destination, name("\u{03c9}"), file).unwrap();
+    model.move_empty_file(source, native, moved, destination, native).unwrap();
+
+    let sentinel = (name("unused"), root, dir);
+    for (parent, expected) in [
+        (source, &[(name("a"), a, file), (name("z"), z, file)][..]),
+        (destination, &[(name("b"), b, file), (native, moved, file), (name("\u{03c9}"), omega, file)][..]),
+    ] {
+        let mut whole = [sentinel; 3];
+        assert_eq!(model.enumerate_typed(parent, &mut whole), Ok(expected.len()));
+        assert_eq!(&whole[..expected.len()], expected);
+        let mut cursor = None;
+        for (index, row) in expected.iter().enumerate() {
+            let mut page = [sentinel];
+            let (written, next) = selected_children_page(&model, root, parent, cursor, &mut page).unwrap();
+            assert_eq!((written, &page[0]), (1, row));
+            assert_eq!(next.is_none(), index + 1 == expected.len());
+            cursor = next;
+        }
+    }
+}
