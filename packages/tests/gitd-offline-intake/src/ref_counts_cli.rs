@@ -417,6 +417,64 @@ fn branch_changes_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<
     Ok(())
 }
 
+fn ref_repack_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
+    const NESTED_HEAD: &str = "refs/heads/topic/review";
+    if !root.is_absolute() {
+        return Err("expected an absolute stock fixture directory".into());
+    }
+    for format in ["sha1", "sha256"] {
+        let dir = root.join(format);
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err("expected a local stock fixture subdirectory".into());
+        }
+        let loose = read_capture(&dir, "loose.refs")?;
+        let packed = read_capture(&dir, "packed.refs")?;
+        let loose_head = read_capture(&dir, "loose.HEAD")?;
+        let packed_head = read_capture(&dir, "packed.HEAD")?;
+        let names = ["refs/heads/main", NESTED_HEAD, "refs/heads/topic/sibling"];
+        let mut rows = loose.lines().filter_map(|row| row.split_once(' '));
+        if loose != packed
+            || loose_head != format!("{NESTED_HEAD}\n")
+            || loose_head != packed_head
+            || !rows.clone().map(|(name, _)| name).eq(names)
+        {
+            return Err("expected identical stock inventories and an unchanged nested symbolic HEAD".into());
+        }
+        let tip = rows.find_map(|(name, tip)| (name == NESTED_HEAD).then_some(tip))
+            .ok_or("missing nested HEAD ref row")?;
+        let files = [
+            ("loose.refs", loose.as_str()),
+            ("packed.refs", packed.as_str()),
+            ("loose.HEAD", loose_head.as_str()),
+            ("packed.HEAD", packed_head.as_str()),
+        ];
+        assert_inventory_inputs(&dir, &files)?;
+        for (layout, refs, head) in [
+            ("loose", "loose.refs", "loose.HEAD"),
+            ("packed", "packed.refs", "packed.HEAD"),
+        ] {
+            assert_case(cli, &dir, &format!("{format}-{layout}-head"),
+                &[HEAD_COMMAND, format, refs, head], 0,
+                &format!("{HEAD_COMMAND} result=ok input=unverified object=unchecked \
+                         head_state=symbolic-declared head={NESTED_HEAD} tip={tip}"))?;
+        }
+        let label = format!("{format}-ref-repack");
+        let raw = assert_case(cli, &dir, &label,
+            &[COMMAND, "owner/fixture", format, "7", "9",
+              "loose.refs", "loose.HEAD", "packed.refs", "packed.HEAD"],
+            0, &format!(
+                "{COMMAND} result=ok format={format} previous=7 candidate=9 previous_refs=3 \
+                 candidate_refs=3 added=0 moved=0 removed=0 unchanged=3 head_changed=false input=unverified"
+            ))?;
+        assert_summary(summary, &dir, &label, &raw, &format!(
+            "inventory_input=reported inventory_refs=unchanged inventory_head=unchanged \
+             inventory_format={format} previous_generation=7 candidate_generation=9 previous_refs=3 candidate_refs=3"
+        ))?;
+        assert_inventory_inputs(&dir, &files)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (cli, selector, smoke) = match args.as_slice() {
@@ -424,7 +482,7 @@ fn main() -> Result<()> {
         [cli, selector, summary, root]
             if selector == "--summary-smoke" || selector == "--first-ref-smoke"
                 || selector == "--lost-head-smoke" || selector == "--detached-head-smoke"
-                || selector == "--branch-changes-smoke" =>
+                || selector == "--branch-changes-smoke" || selector == "--ref-repack-smoke" =>
         {
             (cli, selector.to_str(), Some((summary, root)))
         }
@@ -449,7 +507,9 @@ fn main() -> Result<()> {
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
                 "--detached-head-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
-                "--branch-changes-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
+                "--branch-changes-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
+                "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
+                "--ref-repack-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
             ).into(),
         ),
     };
@@ -471,6 +531,7 @@ fn main() -> Result<()> {
             Some("--lost-head-smoke") => lost_head_to_summary(&cli, summary, Path::new(root)),
             Some("--detached-head-smoke") => detached_head_to_summary(&cli, summary, Path::new(root)),
             Some("--branch-changes-smoke") => branch_changes_to_summary(&cli, summary, Path::new(root)),
+            Some("--ref-repack-smoke") => ref_repack_to_summary(&cli, summary, Path::new(root)),
             _ => counts_to_summary(&cli, summary, Path::new(root)),
         };
     }

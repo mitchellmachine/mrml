@@ -351,6 +351,34 @@ refs and unchanged HEAD. The fixture verifies that the saved captures stay
 byte-identical. These are local inventory declarations, with backing
 unverified and admission unassessed.
 
+#### Compare loose and packed ref captures
+
+In a fresh disposable stock Git repository using the files ref format, create
+three loose branches, `main`, `topic/review` and `topic/sibling`. Set symbolic
+HEAD to `refs/heads/topic/review`. Save the sorted
+`git for-each-ref --sort=refname --format='%(refname) %(objectname)'` output
+as `loose.refs` and the output of `git symbolic-ref HEAD` as `loose.HEAD`.
+Run `git pack-refs --all` in the disposable repository and save the same
+two commands' output as `packed.refs` and `packed.HEAD`. Check that
+`packed-refs` now contains the three names and the loose ref files are gone.
+Keep the four captures in each of the `sha1` and `sha256` directories.
+
+Use the Linux fixture and portable summary from the
+[first-ref workflow](#check-a-fresh-repository-through-its-first-ref-move).
+
+    target/mrml-native/linux/release/mrml-gitd-ref-counts-fixture \
+      "$PWD/target/mrml-native/linux/release/mrml-gitd" \
+      --ref-repack-smoke "$PWD/target/mirror-readout-summary" /absolute/scratch/captures
+
+The nested ref names, their exact declared tips, and the symbolic HEAD
+survive this layout change. The inspector reports the same nested HEAD tip
+for both captures. The counts report exits 0 with zero additions, moves,
+or removals and `unchanged=3 head_changed=false`. The summary also reports
+unchanged refs and HEAD. Use the flattened stock inventories as inputs.
+The counts report describes those declarations. The stock filesystem checks
+establish the fixture's ref layout. Object availability stays unchecked,
+backing unverified, and admission unassessed.
+
 ### Record metadata from a verified selection
 
 Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the
