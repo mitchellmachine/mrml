@@ -358,9 +358,9 @@ The record keeps the path from the command line and contains no source
 excerpt. The span uses the same location rules as text output. A missing
 span, line or column is represented by `null`.
 
-A file-read failure also exits with status 1 and writes a JSON error record.
-The record keeps the requested path and uses `"span":null` because there
-is no source location. Both single-file commands include the quoted path
+A file-read failure also exits with status 1. The JSON output mode writes
+an error record with the requested path and `"span":null` because there is
+no source location. Both single-file commands include the quoted path
 and file error on standard error. A file may contain up to 1,048,576 bytes.
 If it exceeds that limit, the diagnostic reports the limit in bytes.
 Files that cannot be opened or contain invalid UTF-8 have distinct
@@ -398,6 +398,46 @@ request, including an empty input list, exits with status 1 without
 writing records. An empty or overlong path identifies the first invalid
 path by its one-based position after the separator. An output write
 failure stops the batch.
+
+### Read a mixed batch result
+
+Save this as `review tuple.rs`.
+
+```rust
+pub type Pair = (u8, bool);
+pub type Count = u8;
+pub fn selected(_: Pair, value: Count) -> u8 {
+    /* café 🦀 */ value
+}
+```
+
+Save a copy as `review mismatch.rs` with the return annotation changed
+from `-> u8` to `-> bool`. Leave `missing.rs` absent. Run these commands from
+the directory containing the two source files.
+
+```text
+mrml-rustc --inspect-source "review tuple.rs" --target-os linux --features
+mrml-rustc --inspect-source "review mismatch.rs" --target-os linux --features
+mrml-rustc --inspect-sources-json --target-os linux --features -- "review mismatch.rs" missing.rs "review tuple.rs"
+```
+
+The first command exits with status 0 and prints `parsed 3 active source items`.
+The second exits with status 1 and points to `value` at line 4, column 18 on
+standard error. Its byte span is `119..124` with LF and `122..127` with CRLF,
+assuming a final newline and the source bytes shown above.
+
+The batch exits with status 1 and writes one record per path in the
+requested order.
+
+| Path | Record |
+| --- | --- |
+| `review mismatch.rs` | `error` with the return-type message and the span of `value` |
+| `missing.rs` | `error` with `"span":null` |
+| `review tuple.rs` | `ok` with `"active_items":3` |
+
+In automation, read standard output even when the batch exits with status 1.
+It contains individual successes and failures. The batch diagnostic on
+standard error summarizes the overall failure.
 
 ### Check free-function parameter names
 
