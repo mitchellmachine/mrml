@@ -1347,6 +1347,7 @@ mod publisher_lifetime {
     enum SubscriberInput<'a> {
         Reconnect(&'a Rc<()>, &'a Publisher),
         Update(&'a Delivery),
+        FullSnapshot(&'a Delivery),
         Disconnect,
     }
 
@@ -1433,13 +1434,20 @@ mod publisher_lifetime {
                             Owner::subscribed(identity, self.review, clock.subscribe_from_now());
                     }
                 }
-                SubscriberInput::Update(delivery) => {
+                SubscriberInput::Update(delivery) | SubscriberInput::FullSnapshot(delivery) => {
                     let previous = if self.first_cell == 0 {
                         None
                     } else {
                         self.reviewed_label()
                     };
-                    let observation = self.owner.receive(delivery)?;
+                    let mut observation = self.owner.receive(delivery)?;
+                    // A full snapshot restores readable history. Only a changed focus
+                    // is an announcement; historical rows are not new submissions.
+                    if matches!(input, SubscriberInput::FullSnapshot(_))
+                        && let Observation::Terminals(reading) = &mut observation
+                    {
+                        reading.announcements.retain(|event| matches!(event, Announcement::Focus(..)));
+                    }
                     if self.first_cell != 0 && previous != self.reviewed_label() {
                         self.first_cell = 0;
                     }
@@ -1524,6 +1532,112 @@ mod publisher_lifetime {
         let unchanged = narrow.owner.review_preview().unwrap().unwrap();
         assert_eq!((unchanged.reviewed, unchanged.revision), (a, 2));
         assert!(narrow.pixels == a20);
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted subscriber full snapshot after a delivery gap"]
+    fn full_snapshot_after_missed_delivery_resumes_without_replaying_history() {
+        let (_, mut source) = Owner::attach(terminals(&[], &[]));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let mut peer = SubscriberStrip::new(&source.identity, a, 20);
+        let mut lagging = SubscriberStrip::new(&source.identity, a, 80);
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        peer.apply(source.connected());
+        lagging.apply(source.connected());
+        let first = source.capture();
+        for strip in [&mut peer, &mut lagging] {
+            let live = strip
+                .apply(SubscriberInput::Update(&first))
+                .unwrap()
+                .expect_terminals();
+            assert_eq!(
+                live.announcements,
+                [Announcement::Focus(Control::Terminal, false)]
+            );
+        }
+        for key in status {
+            source.desktop.focused().press(key);
+        }
+        let ready = source.capture();
+        for strip in [&mut peer, &mut lagging] {
+            let live = strip
+                .apply(SubscriberInput::Update(&ready))
+                .unwrap()
+                .expect_terminals();
+            assert_eq!(live.announcements, [Announcement::Line(PublicLine::Ready)]);
+            assert_eq!(live.focused.2, "Public output cursor, row 1, column 11");
+        }
+
+        for key in [0x0b, 0x08, 0x0f, 0x13, 0x28] {
+            source.desktop.focused().press(key);
+        }
+        let missed = source.capture();
+        let live = peer
+            .apply(SubscriberInput::Update(&missed))
+            .unwrap()
+            .expect_terminals();
+        assert_eq!(live.announcements, [Announcement::Line(PublicLine::Help)]);
+        source.desktop.focused().press(0x1b); // Unsubmitted x changes no public row.
+        assert_eq!(
+            source
+                .desktop
+                .focused()
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        let full = source.capture();
+        let peer_now = peer
+            .apply(SubscriberInput::Update(&full))
+            .unwrap()
+            .expect_terminals();
+        assert!(peer_now.announcements.is_empty());
+        let peer_pixels = peer.pixels.clone();
+        assert_eq!(lagging.owner.current_view().unwrap().revision, 2);
+
+        let resumed = lagging
+            .apply(SubscriberInput::FullSnapshot(&full))
+            .unwrap()
+            .expect_terminals();
+        assert_eq!(lagging.owner.current_view().unwrap().revision, 4);
+        assert_eq!(resumed.focused, peer_now.focused);
+        assert_eq!(
+            resumed.focused.1,
+            "Shell ready\nCommands: status, help, echo"
+        );
+        assert_eq!(resumed.focused.2, "Public output cursor, row 2, column 28");
+        assert!(resumed.announcements.is_empty());
+        assert_eq!(
+            lagging.pixels,
+            expected_pixels(
+                "CLISHELL terminal focused Shell ready Commands: status, help, echo",
+                80
+            )
+        );
+        assert!(
+            lagging
+                .apply(SubscriberInput::FullSnapshot(&full))
+                .is_none()
+        );
+        assert_eq!(peer.owner.current_view().unwrap().revision, 4);
+        assert_eq!(peer.pixels, peer_pixels);
+
+        source.desktop.focused().press(0x2a); // Remove the draft before submitting status.
+        for key in status {
+            source.desktop.focused().press(key);
+        }
+        let next = source.capture();
+        for strip in [&mut lagging, &mut peer] {
+            let live = strip
+                .apply(SubscriberInput::Update(&next))
+                .unwrap()
+                .expect_terminals();
+            assert_eq!(live.announcements, [Announcement::Line(PublicLine::Ready)]);
+            assert_eq!(live.focused.2, "Public output cursor, row 3, column 11");
+        }
     }
 
     #[test]
