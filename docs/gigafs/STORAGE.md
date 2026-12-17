@@ -210,6 +210,20 @@ owns its `std::io` adapter, and the examples manifest selects Zstandard only
 for `zstdfixture`. These boundaries allow the other profiles to share
 Storage without taking the hosted I/O adapter or codec.
 
+The namespace queries used by the child recipe live in the same `no_std`
+Storage library. `locate_binding_in_view` resolves one stable ID,
+`ancestry_path` writes directory bindings into caller-owned rows, and
+`locate_bindings_in_view` writes one result per requested ID into
+caller-owned slots. The `childfixture` profile builds a Windows/Linux
+example. Its CLI and subprocess tests are hosted consumers of Storage.
+The subprocess tests require an explicitly selected hosted executable.
+
+The existing freestanding and EFI extent probes exercise logical extent
+reporting. The isolated picker probes exercise the separate ordering
+library. To qualify the full namespace query contract on either compiler
+target, a compile-only consumer would need to call the Storage namespace
+APIs with that target's retained Storage and provider artifacts.
+
 The remaining adapter step for Gigakernel or EFI is an owner-supplied
 [`GigaFsReadAt`](../../packages/services/storage/src/gigafs_image_reader.rs)
 source with a stable exact extent and caller-owned scratch. The owner
