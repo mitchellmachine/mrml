@@ -206,30 +206,54 @@ and Certd, and the immediate-renewal preview examines a certificate schedule.
 
 ## Review a saved plan alongside a renewal deadline
 
-From an MRML workspace, read the supplied account request and certificate
-status snapshot independently. This example uses synthetic files.
+Run this offline example from the MRML workspace root with the built hosted
+`mrml` on your path and the pinned Rust compiler. The
+[fixture writer](../packages/tests/cert-offline-renewal-fixture.rs) creates
+one synthetic account-only request and one saved certificate-manager snapshot
+in a new directory. On Windows use the corresponding `.exe` paths.
 
 ~~~text
-mrml cert account-rollover-plan --request ./synthetic-account-only.request --output structured
-mrml cert status --snapshot ./synthetic-active-and-staged.snapshot --output structured
+rustc --edition 2024 -D warnings packages/tests/cert-offline-renewal-fixture.rs -o target/cert-offline-renewal-fixture
+./target/cert-offline-renewal-fixture ./target/cert-offline-renewal-sample
 ~~~
 
-The plan declares `scope=account-only` and
-`certificate_renewal=out-of-scope`. Its request and policy generations
-describe the account request. Read the certificate deadline from the
-snapshot's `renew_at` field and retain the snapshot identity, source and
-capture time with the result. If `renewal_source=none`, the zero deadline
-is a placeholder for an absent schedule.
+Inspect the exact account request and compare it with the values saved during
+review. The fixture has request generation 11, policy generation 7, and the
+first SHA-256 shown in the preflight commands. The second command with a pin
+deliberately changes the first hex digit to exercise refusal.
 
-In the example, `renew_at=80` is the saved renewal deadline in Unix
-seconds, `ari_requery_at=60` is the ARI requery time, and `expires=100`
-is the expiry recorded in the current renewal schedule. The
-`renewal_in_progress=true` field records the presence of a lease.
-`status=PASS` confirms that the CLI rendered the supplied snapshot.
+~~~text
+mrml cert account-rollover-plan --request ./target/cert-offline-renewal-sample/account-only.request --output human
+mrml cert account-rollover-plan --preflight ./target/cert-offline-renewal-sample/account-only.request --expected-request-generation 11 --expected-policy-generation 7 --expected-digest ddaa583ec96861423cb4810e98945f30dfae631adb74da2d27c7b0bf912eec44 --output structured
+mrml cert account-rollover-plan --preflight ./target/cert-offline-renewal-sample/account-only.request --expected-request-generation 11 --expected-policy-generation 7 --expected-digest cdaa583ec96861423cb4810e98945f30dfae631adb74da2d27c7b0bf912eec44 --output structured
+~~~
 
-Verify owner authorization separately against the intended account and
-operation. Use an authenticated receipt bound to that operation to establish
-its observed result.
+The matching preflight exits 0 and emits one record with `scope=account-only`,
+`certificate_renewal=out-of-scope`, and the two expected generations. The
+mismatch exits 1 with `CertificateAccountPlanDigestMismatch` and empty
+stdout. For an actual review, stop when a check fails and return to the saved
+review values. The deliberate failure here is a synthetic control.
+
+Read the snapshot independently of the account plan.
+
+~~~text
+mrml cert status --snapshot ./target/cert-offline-renewal-sample/deferred.snapshot --output human
+mrml cert status --snapshot ./target/cert-offline-renewal-sample/deferred.snapshot --output structured
+~~~
+
+Both reads exit 0. The human view displays the saved expiry health as
+`renewal health: warning`. The structured view shows `health=warning`,
+`renew_at=90`, `ari_requery_at=60`, and `expires=100`. At the invented
+reference time 85, the recorded deadline of 90 is still ahead. The example
+does not read the clock. `renewal_in_progress=false` reflects the absence
+of a recorded lease. `status=PASS` confirms the snapshot was read and rendered.
+
+Keep the snapshot identity, source, and capture time with its readout. The
+account request and certificate snapshot carry separate evidence even when
+their policy generations agree. Current renewal eligibility requires the
+authoritative schedule and a trusted observation time. Verify owner
+authorization and account-to-certificate binding separately, and use an
+authenticated receipt bound to the operation for any claimed outcome.
 
 ## Existing ES256 accounts
 
