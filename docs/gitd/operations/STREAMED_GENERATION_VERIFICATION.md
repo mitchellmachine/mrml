@@ -137,3 +137,44 @@ visited file. Lowering either capacity refuses and preserves the selected
 generation-2 statement. The fixture's decoded object bodies are still
 resident in memory. An owner-bound object index, enforceable reservations,
 and durable activation remain separate integration gates.
+
+### Retained body lookup
+
+The [extent reader](../../../packages/tools/git/src/scratch_extents.rs#L322)
+already debits the kind marker, body and object rehash before it reads.
+It reads through the same writable scratch members used for decoding
+and checks their path identity. The
+[single-pack fixture](../../../packages/tools/git/src/repository.rs#L2064)
+keeps those members private and returns the pack and index, with no
+retained body reader. The
+[pack index](../../../packages/libraries/git-core/src/pack_index.rs#L51)
+finds an entry by ID and gives its encoded offset. The
+[file decoder](../../../packages/tools/git/src/pack_file.rs#L362)
+checks and replays a whole pack. Neither provides a checked body lookup
+at that offset. The
+[selected-arrival reader](../../../packages/tools/git/src/arrival_pack.rs#L877)
+requires an activated arrival snapshot, which is outside this fixture.
+
+A test-only adapter can use the metered decoder to fill one
+fixture-owned extent file per verified pack. Keep a bounded
+ID-to-extent catalog in memory. Complete verification of both ordered
+pairs, including the exact rebuilt indexes and agreement for duplicate
+IDs, before exposing any body to traversal. Pin and check the
+read-only descriptors against the setup writers, then close the
+writers. Extract the extent read and metering logic so traversal
+uses those descriptors with no path lookup, ambient fallback, or
+pack replay. Debit the shared read-and-rehash budget before any
+body I/O. Check extent bounds, object ID and kind, including the
+expected kind of a repeated link. Only one decoded body needs to be
+resident during traversal.
+
+The next test can reuse the existing four reachable IDs and compare
+their kinds as well. Use the same frontier and visited limits for both
+runs, give the first run its exact body-read work budget, and reduce
+that budget by one for the refusal. Check the saved selection bytes
+after both runs. Read-only descriptors in this fixture belong to the
+test. Actual intake needs an authenticated Storage owner to retain
+sealed member and index handles bound to the export, reservation,
+attempt, candidate generation and manifest digest. The owner must
+keep the handles and backing valid until durable settlement or
+reclamation.
