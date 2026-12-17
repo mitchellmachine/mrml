@@ -399,8 +399,15 @@ mod tests {
             }
         }
 
+        #[derive(Debug, PartialEq, Eq)]
+        pub(super) enum ReportReadError {
+            UnsupportedVersion,
+            UnknownStatus,
+            InconsistentRevision,
+        }
+
         // Fixed bytes for this in-process test reader: version, integrity,
-        // freshness, then the eight-byte big-endian Config revision.
+        // freshness, then the eight-byte big-endian policy setting revision.
         pub(super) struct ReportBytes([u8; 11]);
 
         impl ReportBytes {
@@ -426,10 +433,14 @@ mod tests {
             pub(super) fn read(
                 &self,
                 statement_interval: Option<(u64, u64)>,
-            ) -> Option<(&'static str, &'static str, Option<u64>)> {
-                let [REPORT_VERSION, integrity, 0, revision @ ..] = self.0 else {
-                    return None;
-                };
+            ) -> Result<(&'static str, &'static str, Option<u64>), ReportReadError> {
+                let [version, integrity, freshness, revision @ ..] = self.0;
+                if version != REPORT_VERSION {
+                    return Err(ReportReadError::UnsupportedVersion);
+                }
+                if integrity > 1 || freshness != 0 {
+                    return Err(ReportReadError::UnknownStatus);
+                }
                 let config_revision = u64::from_be_bytes(revision);
                 // The caller can supply the statement interval for display context.
                 // The reader has no freshness evaluator.
@@ -438,12 +449,27 @@ mod tests {
                     Some(_) => "Freshness: statement interval not evaluated",
                 };
                 match (integrity, config_revision) {
-                    (0, 0) => Some(("Integrity: unverified", freshness, None)),
+                    (0, 0) => Ok(("Integrity: unverified", freshness, None)),
                     (1, revision) if revision != 0 => {
-                        Some(("Integrity: verified", freshness, Some(revision)))
+                        Ok(("Integrity: verified", freshness, Some(revision)))
                     }
-                    _ => None,
+                    _ => Err(ReportReadError::InconsistentRevision),
                 }
+            }
+        }
+
+        #[test]
+        fn offline_report_distinguishes_unsupported_records() {
+            let base = *ReportBytes::from_observation(None).as_bytes();
+            for (offset, value, expected) in [
+                (0, 2, ReportReadError::UnsupportedVersion),
+                (1, 2, ReportReadError::UnknownStatus),
+                (2, 1, ReportReadError::UnknownStatus),
+                (10, 1, ReportReadError::InconsistentRevision),
+            ] {
+                let mut record = base;
+                record[offset] = value;
+                assert_eq!(ReportBytes(record).read(None), Err(expected));
             }
         }
     }
@@ -529,7 +555,11 @@ mod tests {
             assert_eq!(report.as_bytes(), &[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
             assert_eq!(
                 report.read(interval),
-                Some(("Integrity: verified", "Freshness: statement interval not evaluated", Some(1)))
+                Ok((
+                    "Integrity: verified",
+                    "Freshness: statement interval not evaluated",
+                    Some(1),
+                ))
             );
 
             let mismatched = Identity { release_digest: [0; 64], ..matching };
@@ -539,11 +569,19 @@ mod tests {
             assert_eq!(missing.as_bytes(), refused.as_bytes());
             assert_eq!(
                 refused.read(interval),
-                Some(("Integrity: unverified", "Freshness: statement interval not evaluated", None))
+                Ok((
+                    "Integrity: unverified",
+                    "Freshness: statement interval not evaluated",
+                    None,
+                ))
             );
             assert_eq!(
                 missing.read(None),
-                Some(("Integrity: unverified", "Freshness: statement evidence not supplied", None))
+                Ok((
+                    "Integrity: unverified",
+                    "Freshness: statement evidence not supplied",
+                    None,
+                ))
             );
             assert_eq!(verified().as_bytes(), report.as_bytes());
         });
