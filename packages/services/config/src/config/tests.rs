@@ -354,50 +354,14 @@ mod tests {
         assert!(service.recheck_statement_policy(&caps, control, read, &reported).is_err());
     }
 
+    use crate::online_update_policy::{
+        OfflineStatementIdentity, OfflineStatementInput, OfflineStatementStatus,
+    };
+
     mod offline_metadata_diagnostic {
-        use super::*;
+        use super::OfflineStatementStatus;
 
         const REPORT_VERSION: u8 = 1;
-
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(super) struct Identity {
-            pub statement_digest: [u8; 64],
-            pub release_digest: [u8; 64],
-            pub config_revision: u64,
-        }
-
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(super) enum Freshness {
-            Unavailable,
-        }
-
-        // Private fixture evidence for owner review.
-        pub(super) struct DiagnosticV1 {
-            identity: Identity,
-        }
-
-        impl DiagnosticV1 {
-            pub(super) fn from_checked<const S: usize, const A: usize>(
-                config: &ConfigurationService<S, A>,
-                caps: &impl CapabilityAuthorizer,
-                control: Capability,
-                read: Capability,
-                checked: &CheckedOnlineStatement,
-                expected: Identity,
-            ) -> Option<Self> {
-                config.recheck_statement_policy(caps, control, read, checked).ok()?;
-                let identity = Identity {
-                    statement_digest: *checked.statement_digest(),
-                    release_digest: *checked.release_digest(),
-                    config_revision: checked.setting_revision(),
-                };
-                (identity == expected).then(|| Self { identity })
-            }
-
-            pub(super) fn owner_review(&self) -> (u8, Identity, Freshness) {
-                (REPORT_VERSION, self.identity, Freshness::Unavailable)
-            }
-        }
 
         #[derive(Debug, PartialEq, Eq)]
         pub(super) enum ReportReadError {
@@ -411,17 +375,12 @@ mod tests {
         pub(super) struct ReportBytes([u8; 11]);
 
         impl ReportBytes {
-            pub(super) fn from_observation(observation: Option<DiagnosticV1>) -> Self {
+            pub(super) fn from_observation(observation: OfflineStatementStatus) -> Self {
                 let mut record = [0; 11];
                 record[0] = REPORT_VERSION;
-                if let Some(diagnostic) = observation {
-                    let (version, identity, freshness) = diagnostic.owner_review();
-                    record[0] = version;
+                if let Some(policy_revision) = observation.policy_revision() {
                     record[1] = 1;
-                    record[2] = match freshness {
-                        Freshness::Unavailable => 0,
-                    };
-                    record[3..].copy_from_slice(&identity.config_revision.to_be_bytes());
+                    record[3..].copy_from_slice(&policy_revision.to_be_bytes());
                 }
                 Self(record)
             }
@@ -460,7 +419,7 @@ mod tests {
 
         #[test]
         fn offline_report_distinguishes_unsupported_records() {
-            let base = *ReportBytes::from_observation(None).as_bytes();
+            let base = [REPORT_VERSION, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             for (offset, value, expected) in [
                 (0, 2, ReportReadError::UnsupportedVersion),
                 (1, 2, ReportReadError::UnknownStatus),
@@ -483,16 +442,16 @@ mod tests {
     fn with_offline_metadata_observation(
         after_check: OfflineMetadataCommit,
         check: impl FnOnce(
-            &dyn Fn(Capability, offline_metadata_diagnostic::Identity)
-                -> Option<offline_metadata_diagnostic::DiagnosticV1>,
+            &dyn Fn(
+                Capability,
+                Option<OfflineStatementIdentity>,
+            ) -> Result<OfflineStatementStatus, ConfigError>,
             Capability,
             Capability,
-            offline_metadata_diagnostic::Identity,
+            OfflineStatementIdentity,
             &CheckedOnlineStatement,
         ),
     ) {
-        use offline_metadata_diagnostic::{DiagnosticV1, Identity};
-
         let (encoded, n, signer, _) = configuration_release_records();
         let release = &encoded[..n];
         let seed = [0x42; 32];
@@ -523,7 +482,7 @@ mod tests {
         let checked = config.verify_online_statement(
             &caps, control, read, setting, revision, roles, &public, release, &statement, &signature,
         ).unwrap();
-        let matching = Identity {
+        let matching = OfflineStatementIdentity {
             statement_digest: Sha3_512::digest(&statement),
             release_digest: Sha3_512::digest(release),
             config_revision: revision,
@@ -556,7 +515,11 @@ mod tests {
         );
 
         let observe = |read, expected| {
-            DiagnosticV1::from_checked(&config, &caps, control, read, &checked, expected)
+            let input = match expected {
+                None => OfflineStatementInput::Absent(setting),
+                Some(expected) => OfflineStatementInput::Checked { evidence: &checked, expected },
+            };
+            config.observe_offline_statement(&caps, control, read, input)
         };
         check(&observe, read, write, matching, &checked);
         assert_eq!(config.revision(), service_revision);
@@ -564,91 +527,110 @@ mod tests {
 
     #[test]
     fn offline_metadata_diagnostic_requires_exact_current_integrity() {
-        use offline_metadata_diagnostic::{Freshness, Identity};
-
-        with_offline_metadata_observation(OfflineMetadataCommit::None, |observe, read, write, matching, _| {
-            let report = |read, expected| {
-                observe(read, expected).map(|diagnostic| diagnostic.owner_review())
-            };
-            let expected = Some((1, matching, Freshness::Unavailable));
-            assert_eq!(report(read, matching), expected);
-            for mismatched in [
-                Identity { statement_digest: [0; 64], ..matching },
-                Identity { release_digest: [0; 64], ..matching },
-                Identity { config_revision: matching.config_revision + 1, ..matching },
-            ] {
-                assert_eq!(report(read, mismatched), None);
-            }
-            assert_eq!(report(write, matching), None);
-            assert_eq!(report(read, matching), expected);
-        });
+        with_offline_metadata_observation(
+            OfflineMetadataCommit::None,
+            |observe, read, write, matching, _| {
+                assert_eq!(
+                    observe(read, Some(matching)).map(OfflineStatementStatus::policy_revision),
+                    Ok(Some(matching.config_revision))
+                );
+                assert_eq!(
+                    observe(read, None).map(OfflineStatementStatus::policy_revision),
+                    Ok(None)
+                );
+                for mismatched in [
+                    OfflineStatementIdentity { statement_digest: [0; 64], ..matching },
+                    OfflineStatementIdentity { release_digest: [0; 64], ..matching },
+                    OfflineStatementIdentity {
+                        config_revision: matching.config_revision + 1,
+                        ..matching
+                    },
+                ] {
+                    assert_eq!(observe(read, Some(mismatched)), Err(ConfigError::InvalidValue));
+                }
+                assert!(matches!(
+                    observe(write, Some(matching)),
+                    Err(ConfigError::Unauthorized(_))
+                ));
+                assert!(matches!(
+                    observe(write, None),
+                    Err(ConfigError::Unauthorized(_))
+                ));
+            },
+        );
     }
 
     #[test]
     fn offline_report_distinguishes_integrity_from_freshness() {
-        use offline_metadata_diagnostic::{Identity, ReportBytes};
+        use offline_metadata_diagnostic::ReportBytes;
 
-        with_offline_metadata_observation(OfflineMetadataCommit::None, |observe, read, _, matching, checked| {
-            let interval = Some(checked.validity_interval());
-            let verified = || ReportBytes::from_observation(observe(read, matching));
-            let report = verified();
-            assert_eq!(matching.config_revision, 1);
-            assert_eq!(report.as_bytes(), &[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-            assert_eq!(
-                report.read(interval),
-                Ok((
-                    "Integrity: verified",
-                    "Freshness: statement interval not evaluated",
-                    Some(1),
-                ))
-            );
+        with_offline_metadata_observation(
+            OfflineMetadataCommit::None,
+            |observe, read, _, matching, checked| {
+                let interval = Some(checked.validity_interval());
+                let verified = observe(read, Some(matching)).unwrap();
+                let report = ReportBytes::from_observation(verified);
+                assert_eq!(matching.config_revision, 1);
+                assert_eq!(report.as_bytes(), &[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+                assert_eq!(
+                    report.read(interval),
+                    Ok((
+                        "Integrity: verified",
+                        "Freshness: statement interval not evaluated",
+                        Some(1),
+                    ))
+                );
 
-            let mismatched = Identity { release_digest: [0; 64], ..matching };
-            let refused = ReportBytes::from_observation(observe(read, mismatched));
-            let missing = ReportBytes::from_observation(None);
-            assert_eq!(refused.as_bytes(), &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            assert_eq!(missing.as_bytes(), refused.as_bytes());
-            assert_eq!(
-                refused.read(interval),
-                Ok((
-                    "Integrity: unverified",
-                    "Freshness: statement interval not evaluated",
-                    None,
-                ))
-            );
-            assert_eq!(
-                missing.read(None),
-                Ok((
-                    "Integrity: unverified",
-                    "Freshness: statement evidence not supplied",
-                    None,
-                ))
-            );
-            assert_eq!(verified().as_bytes(), report.as_bytes());
-        });
+                let missing = ReportBytes::from_observation(observe(read, None).unwrap());
+                assert_eq!(missing.as_bytes(), &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(
+                    missing.read(interval),
+                    Ok((
+                        "Integrity: unverified",
+                        "Freshness: statement interval not evaluated",
+                        None,
+                    ))
+                );
+                assert_eq!(
+                    missing.read(None),
+                    Ok((
+                        "Integrity: unverified",
+                        "Freshness: statement evidence not supplied",
+                        None,
+                    ))
+                );
+            },
+        );
     }
 
     #[test]
     fn offline_report_tracks_the_selected_policy_revision() {
         use offline_metadata_diagnostic::ReportBytes;
 
-        for (commit, integrity, observed_revision) in [
-            (OfflineMetadataCommit::Unrelated, "Integrity: verified", Some(1)),
-            (OfflineMetadataCommit::Policy, "Integrity: unverified", None),
-        ] {
-            with_offline_metadata_observation(commit, |observe, read, _, matching, checked| {
-                assert_eq!(matching.config_revision, 1);
-                let report = ReportBytes::from_observation(observe(read, matching));
+        with_offline_metadata_observation(
+            OfflineMetadataCommit::Unrelated,
+            |observe, read, _, matching, checked| {
+                let status = observe(read, Some(matching)).unwrap();
+                assert_eq!(status.policy_revision(), Some(1));
                 assert_eq!(
-                    report.read(Some(checked.validity_interval())),
+                    ReportBytes::from_observation(status).read(Some(checked.validity_interval())),
                     Ok((
-                        integrity,
+                        "Integrity: verified",
                         "Freshness: statement interval not evaluated",
-                        observed_revision,
+                        Some(1),
                     ))
                 );
-            });
-        }
+            },
+        );
+        with_offline_metadata_observation(
+            OfflineMetadataCommit::Policy,
+            |observe, read, _, matching, _| {
+                assert_eq!(
+                    observe(read, Some(matching)),
+                    Err(ConfigError::RevisionConflict { current: 2 })
+                );
+            },
+        );
     }
 
     fn activated_configuration_release(

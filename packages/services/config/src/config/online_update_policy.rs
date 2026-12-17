@@ -140,6 +140,65 @@ impl<const S: usize, const A: usize> ConfigurationService<S, A> {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct OfflineStatementIdentity {
+    pub(super) statement_digest: [u8; 64],
+    pub(super) release_digest: [u8; 64],
+    pub(super) config_revision: u64,
+}
+
+#[cfg(test)]
+pub(super) enum OfflineStatementInput<'a> {
+    Absent(SettingId),
+    Checked {
+        evidence: &'a CheckedOnlineStatement,
+        expected: OfflineStatementIdentity,
+    },
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct OfflineStatementStatus(Option<u64>);
+
+#[cfg(test)]
+impl OfflineStatementStatus {
+    pub(super) fn policy_revision(self) -> Option<u64> {
+        self.0
+    }
+}
+
+#[cfg(test)]
+impl<const S: usize, const A: usize> ConfigurationService<S, A> {
+    // The fixture owner supplies the statement or explicit absence.
+    // The result carries no statement data or freshness evaluation.
+    pub(super) fn observe_offline_statement(
+        &self,
+        caps: &impl CapabilityAuthorizer,
+        control: Capability,
+        read: Capability,
+        input: OfflineStatementInput<'_>,
+    ) -> Result<OfflineStatementStatus, ConfigError> {
+        match input {
+            OfflineStatementInput::Absent(setting) => {
+                Self::authorize(caps, control, Rights::CONTROL, self.root)?;
+                self.read(caps, read, setting)?;
+                Ok(OfflineStatementStatus(None))
+            }
+            OfflineStatementInput::Checked { evidence, expected } => {
+                self.recheck_statement_policy(caps, control, read, evidence)?;
+                if *evidence.statement_digest() != expected.statement_digest
+                    || *evidence.release_digest() != expected.release_digest
+                    || evidence.setting_revision() != expected.config_revision
+                {
+                    return Err(ConfigError::InvalidValue);
+                }
+                Ok(OfflineStatementStatus(Some(evidence.setting_revision())))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
