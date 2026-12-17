@@ -163,6 +163,17 @@ To check registration before running the walkthrough, append `--list` to each ex
 
 After opening the terminal, the fixture renders the same session into two private output layouts and checks both reports in a separate text sink. The original 26 commands and public transcript stay in order. The keyboard selector prints the validated public transcript with `--nocapture`. The first-frame selector prints two lines for a separate in-memory desktop. Its regional match leaves full-frame history empty until the full comparison records frame 1. Both lines end with `installed submission unobserved`.
 
+### Open, close and reopen a terminal on Workspace two
+
+Start with an empty hosted desktop and 40 virtual cells. In the text console, `next` means Tab and `enter` activates the focused control.
+
+1. Use `workspace 1`, then `next`. The strip reads **Workspace two tab focused**. Press `enter` and it reads **Workspace two tab selected focused**.
+2. Use `next` twice to reach **Open terminal**, then `enter`. Use `type status`, `enter`, and `history`. The strip includes **Shell ready**. The text console reports row 1, column 11.
+3. With CLISHELL focused, use `next` to reach **Close terminal**, then `enter`. Focus returns to **Open terminal** on Workspace two. The strip shows the button label and `history` reports **No public output cursor**.
+4. Press `enter` to open a fresh terminal. Its history starts empty. Submit `status` again to obtain its own first public row.
+
+Run the in-memory walkthrough with the desktop test binary and `--ignored --exact keyboard_workflow::workspace_keyboard_close_and_reopen --nocapture`. It also keeps an independent console open during the close and checks that both public views stay free of draft text.
+
 To check reverse navigation, use the same desktop test binary with
 `--ignored --exact keyboard_workflow::reverse_navigation --nocapture`.
 The fixture opens the terminal, types part of a private command, and uses

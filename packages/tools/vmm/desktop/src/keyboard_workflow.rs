@@ -963,3 +963,131 @@ fn workspace_tab_return_preserves_terminal_cursor() {
     );
     print!("{text}");
 }
+
+#[test]
+#[ignore = "child of keyboard_workflow::workspace_keyboard_close_and_reopen"]
+fn workspace_keyboard_close_session() {
+    let peer = with_console(|peer| {
+        peer.refresh().unwrap();
+        for command in ["open", "type status", "enter", "type echo ambernotepeer"] {
+            peer.command(command).unwrap();
+        }
+        let peer_state = (peer.view, peer.revision, peer.braille.cells().to_vec());
+        let route = with_console(|console| {
+            console.refresh().unwrap();
+            console.command("events labeled").unwrap();
+            console.command("workspace 1").unwrap();
+            println!("BEGIN HOSTED TRANSCRIPT");
+            for (command, selected, label) in [
+                ("next", 1, "Workspace two tab focused"),
+                ("enter", 2, "Workspace two tab selected focused"),
+                ("next", 2, "Workspace three tab focused"),
+                ("next", 2, "Open terminal button focused"),
+                ("enter", 2, "CLISHELL terminal focused"),
+            ] {
+                console.command(command).unwrap();
+                assert!(console.view.selected(Control::Workspace(selected)));
+                assert_eq!(
+                    console.braille.cells(),
+                    &braille::preview_cells(label)[..40]
+                );
+            }
+            let original = console.view.instance();
+            assert_ne!(original, 0);
+            for command in [
+                "type status",
+                "enter",
+                "type echo ambernotelocal",
+                "history",
+            ] {
+                console.command(command).unwrap();
+            }
+            assert_eq!(
+                console.braille.cells(),
+                &braille::preview_cells("CLISHELL terminal focused Shell ready")[..40]
+            );
+            console.command("next").unwrap();
+            assert_eq!(console.view.focus(), Control::CloseTerminal);
+            assert_eq!(console.view.instance(), original);
+            assert_eq!(console.view.output_cursor(), Some((1, 11)));
+            console.command("enter").unwrap();
+            assert_eq!(console.view.focus(), Control::OpenTerminal);
+            assert!(console.view.selected(Control::Workspace(2)));
+            assert_eq!(console.view.instance(), 0);
+            assert_eq!(
+                console.braille.cells(),
+                &braille::preview_cells("Open terminal button focused")[..40]
+            );
+            console.command("status").unwrap();
+            console.command("history").unwrap();
+
+            let check_redraw = |current: &mut Console<'_>| {
+                assert_eq!(current.frame().unwrap().len(), raster::FRAME_BYTES);
+                let mut announcements = Vec::new();
+                assert!(current.refresh_to(&mut announcements).unwrap().is_empty());
+                assert!(announcements.is_empty());
+            };
+            check_redraw(console);
+            check_redraw(peer);
+            console.command("enter").unwrap();
+            assert!(console.view.instance() > original);
+            assert!(console.view.selected(Control::Workspace(2)));
+            assert_eq!(console.view.focus(), Control::Terminal);
+            assert_eq!(
+                console.braille.cells(),
+                &braille::preview_cells("CLISHELL terminal focused")[..40]
+            );
+            console.command("history").unwrap();
+            // A new command succeeds only if the retired terminal's edit was discarded.
+            for command in ["type status", "enter", "history"] {
+                console.command(command).unwrap();
+            }
+            assert_eq!(console.view.sequence(), 1);
+            assert_eq!(console.view.output_cursor(), Some((1, 11)));
+            assert_eq!(
+                console.braille.cells(),
+                &braille::preview_cells("CLISHELL terminal focused Shell ready")[..40]
+            );
+            println!("END HOSTED TRANSCRIPT");
+        });
+        assert_eq!(route.generation, 2);
+        assert_eq!((peer.view, peer.revision), (peer_state.0, peer_state.1));
+        assert_eq!(peer.braille.cells(), peer_state.2);
+        assert_eq!(peer.view.output_cursor(), Some((1, 11)));
+    });
+    assert!(
+        peer.shell
+            .unwrap()
+            .input()
+            .iter()
+            .copied()
+            .eq("echo ambernotepeer".chars())
+    );
+}
+
+#[test]
+#[ignore = "opt-in hosted keyboard workspace terminal lifecycle"]
+fn workspace_keyboard_close_and_reopen() {
+    let text = captured_session("keyboard_workflow::workspace_keyboard_close_session");
+    assert_eq!(
+        text,
+        concat!(
+            "Keyboard focus: Workspace two tab\n",
+            "Keyboard focus: Workspace two tab selected\n",
+            "Keyboard focus: Workspace three tab\n",
+            "Keyboard focus: Open terminal button\n",
+            "Keyboard focus: CLISHELL terminal\n",
+            "Input submitted | Result ready: Shell ready\n",
+            "1 Shell ready\noutput cursor 1 column 11\n",
+            "Keyboard focus: Close terminal button\n",
+            "Keyboard focus: Open terminal button\n",
+            "Virtual cells=40 | Keyboard focus=Open terminal (button)\n",
+            "No public output cursor\n",
+            "Keyboard focus: CLISHELL terminal\n",
+            "No public output cursor\n",
+            "Input submitted | Result ready: Shell ready\n",
+            "1 Shell ready\noutput cursor 1 column 11\n",
+        )
+    );
+    print!("{text}");
+}
