@@ -911,4 +911,106 @@ mod publisher_lifetime {
         let (slice, revision) = owner.review_strip_slice().unwrap();
         assert_eq!((slice.instance(), revision), (a.get(), 3));
     }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ReviewPreview<'a> {
+        revision: u32,
+        focused: ControlKey,
+        reviewed: ControlKey,
+        lines: &'a [PublicLine],
+    }
+
+    impl ReviewPreview<'_> {
+        fn label(&self) -> String {
+            let role = self.reviewed.0;
+            let mut label = format!("{} {}", role.accessible_name(), role.role());
+            if self.focused == self.reviewed {
+                label.push_str(" focused");
+            }
+            for line in self.lines {
+                label.push(' ');
+                label.push_str(line.text());
+            }
+            label
+        }
+    }
+
+    impl Owner {
+        fn review_preview(&self) -> Option<ReviewPreview<'_>> {
+            let Self::Subscribed {
+                reader, revisions, ..
+            } = self
+            else {
+                return None;
+            };
+            let view = revisions.current()?;
+            Some(ReviewPreview {
+                revision: view.revision,
+                focused: view.focus,
+                reviewed: reader.review,
+                lines: view.terminal_lines(reader.review)?,
+            })
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in typed hosted review preview"]
+    fn preview_uses_reviewed_history_and_actual_keyboard_identity() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let (mut owner, mut source) = Owner::attach(terminals(&help, &status));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let first = source.capture();
+        source.desktop.panes[1].press(0x1b); // private, unsent x
+        assert_eq!(
+            source.desktop.panes[1]
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        assert_eq!(source.desktop.public_frame(1).unwrap(), first.frame);
+        owner.receive(&source.capture()).unwrap();
+        let preview = owner.review_preview().unwrap();
+        assert_eq!(
+            (preview.revision, preview.focused, preview.reviewed),
+            (2, a, b)
+        );
+        assert_eq!(preview.lines, &[PublicLine::Ready]);
+        assert_eq!(preview.label(), "CLISHELL terminal Shell ready");
+        let cells = crate::braille::preview_cells(&preview.label());
+        let expected = [
+            9, 7, 10, 14, 19, 17, 7, 7, 0, 30, 17, 23, 13, 10, 29, 1, 7, 0, 14, 19, 17, 7, 7, 0,
+            23, 17, 1, 25, 61,
+        ];
+        assert_eq!(&cells[..expected.len()], &expected);
+        assert!(cells[expected.len()..].iter().all(|&cell| cell == 0));
+        assert_eq!(crate::ui::sampled_strip_cells(&cells), cells);
+        assert!(owner.review_strip_slice().is_none());
+
+        owner.review_focus().unwrap();
+        let focused = owner.review_preview().unwrap();
+        assert_eq!(
+            (focused.revision, focused.focused, focused.reviewed),
+            (2, a, a)
+        );
+        assert_eq!(
+            focused.label(),
+            "CLISHELL terminal focused Commands: status, help, echo"
+        );
+        for _ in 0..2 {
+            for key in help {
+                source.desktop.focused().press(key);
+            }
+        }
+        owner.receive(&source.capture()).unwrap();
+        let long = owner.review_preview().unwrap().label();
+        assert!(long.len() > 80);
+        let bounded = crate::braille::preview_cells(&long);
+        assert_eq!(bounded, crate::braille::preview_cells(&long[..80]));
+        assert_eq!(crate::ui::sampled_strip_cells(&bounded), bounded);
+    }
 }

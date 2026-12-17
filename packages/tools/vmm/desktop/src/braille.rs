@@ -175,6 +175,15 @@ fn dots(byte: u8) -> u8 {
 }
 
 #[cfg(test)]
+pub(super) fn preview_cells(label: &str) -> [u8; 80] {
+    let mut cells = [0; 80];
+    for (cell, byte) in cells.iter_mut().zip(label.bytes()) {
+        *cell = dots(byte);
+    }
+    cells
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
