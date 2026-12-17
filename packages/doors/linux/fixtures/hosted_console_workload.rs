@@ -2162,6 +2162,114 @@ mod tests {
     }
 
     #[test]
+    fn hosted_notice_relay_recovers_view_owned_tails_after_consumer_error() {
+        let mut stdout = FiniteInput::new(b"abc");
+        let mut stderr = FiniteInput::new(b"xy");
+        let [mut out_scratch, mut err_scratch] = [[0; 3]; 2];
+        let mut writers = [
+            ConsoleSession::new(&mut stdout, &mut out_scratch).unwrap(),
+            ConsoleSession::new(&mut stderr, &mut err_scratch).unwrap(),
+        ];
+        let [mut out_storage, mut err_storage] = [[0; 3]; 2];
+        let mut view = HostedOutputView::new([
+            ReadyOutput::new(&mut out_storage),
+            ReadyOutput::new(&mut err_storage),
+        ]);
+        let [mut out, mut err] = [[b'.'; 4]; 2];
+        for (stream, writer) in writers.iter_mut().enumerate() {
+            view.arm(stream);
+            assert!(matches!(
+                writer.drive(|bytes| view.sinks[stream].offer_available(bytes)),
+                Ok(ConsoleDrive::Progress(count)) if count.get() == [3, 2][stream]
+            ));
+            assert_eq!(writer.drive(|_| None), Ok(ConsoleDrive::Eof));
+            assert_eq!(
+                view.sinks[stream].finish_with(|| writer.finish_write()),
+                ConsoleWriteFinish::Finished
+            );
+            view.queue_ready(stream);
+        }
+
+        let first = view.ready_notice(0).unwrap();
+        let stopped = with_notice_relay(|submit, delivered| {
+            assert_eq!(view.take_notice(), Some(first));
+            submit.send(first).unwrap();
+            assert_eq!(
+                view.dispatch_notice(
+                    delivered.recv().unwrap(),
+                    &mut [&mut out[..1], &mut err[..1]],
+                ),
+                DispatchTurn::Read(first, ReadyRead::Bytes(1))
+            );
+
+            view.arm(0);
+            view.queue_ready(0);
+            for stream in [1, 0] {
+                let queued = view.take_notice().unwrap();
+                assert_eq!(view.ready_notice(stream), Some(queued));
+                submit.send(queued).unwrap();
+            }
+            // The pending notices are discarded when this callback returns.
+            Err("hosted view interrupted")
+        });
+        assert_eq!(stopped, Err("hosted view interrupted"));
+        assert_eq!((out, err), (*b"a...", *b"...."));
+        assert_eq!(view.take_notice(), None);
+
+        let old = [
+            first,
+            view.ready_notice(0).unwrap(),
+            view.ready_notice(1).unwrap(),
+        ];
+        for stream in 0..2 {
+            view.disconnect(stream);
+            view.arm(stream);
+            view.queue_ready(stream);
+        }
+
+        let mut lengths = [1, 0];
+        with_notice_relay(|submit, delivered| {
+            for (stream, expected) in [
+                (0, ReadyRead::Bytes(1)),
+                (1, ReadyRead::Bytes(1)),
+                (0, ReadyRead::Bytes(1)),
+                (1, ReadyRead::Bytes(1)),
+                (0, ReadyRead::Eof),
+                (1, ReadyRead::Eof),
+            ] {
+                let queued = view.take_notice().unwrap();
+                assert_eq!(view.ready_notice(stream), Some(queued));
+                submit.send(queued).unwrap();
+                let notice = delivered.recv().unwrap();
+                assert_eq!(notice, queued);
+                assert!(!old.contains(&notice));
+
+                let progressed = expected == ReadyRead::Bytes(1);
+                let [out_at, err_at] = lengths;
+                assert_eq!(
+                    view.dispatch_notice(
+                        notice,
+                        &mut [&mut out[out_at..out_at + 1], &mut err[err_at..err_at + 1]],
+                    ),
+                    DispatchTurn::Read(notice, expected)
+                );
+                if progressed {
+                    lengths[stream] += 1;
+                    view.arm(stream);
+                    view.queue_ready(stream);
+                }
+            }
+            assert_eq!(view.take_notice(), None);
+            drop(submit);
+            assert!(delivered.recv().is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(lengths, [3, 2]);
+        assert_eq!((out, err), (*b"abc.", *b"xy.."));
+    }
+
+    #[test]
     fn worker_lines_drains_both_replies_before_taking_exit() {
         let calls = Cell::new(0);
         let result = run_worker_lines(b"ping\nhelp\n", 2, || {
