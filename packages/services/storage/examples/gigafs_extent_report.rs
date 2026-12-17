@@ -64,7 +64,7 @@ fn main() -> std::process::ExitCode {
     use std::{eprintln, println, process::ExitCode};
 
     let mut args = std::env::args().skip(1);
-    const HELP: &str = "usage: gigafs_extent_report --report | --range OFFSET LENGTH\nReports logical ranges from an in-memory fixture only.";
+    const HELP: &str = "usage: gigafs_extent_report --report | --range OFFSET LENGTH | --summary OFFSET LENGTH\nReports logical ranges from an in-memory fixture only.\n--summary prints logical, data and hole byte counts for the selected range.";
     match (args.next().as_deref(), args.next(), args.next()) {
         (Some("--help"), None, None) => println!("{HELP}"),
         (Some("--report"), None, None) => {
@@ -73,7 +73,7 @@ fn main() -> std::process::ExitCode {
                 println!("offset={} length={} kind={:?}", row.offset, row.length, row.kind);
             }
         }
-        (Some("--range"), Some(offset), Some(length)) if args.next().is_none() => {
+        (Some(mode @ ("--range" | "--summary")), Some(offset), Some(length)) if args.next().is_none() => {
             let (Ok(offset), Ok(length)) = (offset.parse::<u64>(), length.parse::<u64>()) else {
                 eprintln!("{HELP}");
                 return ExitCode::FAILURE;
@@ -87,8 +87,24 @@ fn main() -> std::process::ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            for row in &rows[..count] {
-                println!("offset={} length={} kind={:?}", row.offset, row.length, row.kind);
+            let selected = &rows[..count];
+            if mode == "--summary" {
+                let mut data_bytes = 0;
+                let mut hole_bytes = 0;
+                for row in selected {
+                    match row.kind {
+                        ExtentKind::Data => data_bytes += row.length,
+                        ExtentKind::Hole => hole_bytes += row.length,
+                    }
+                }
+                println!(
+                    "logical_bytes={} data_bytes={} hole_bytes={}",
+                    data_bytes + hole_bytes, data_bytes, hole_bytes
+                );
+            } else {
+                for row in selected {
+                    println!("offset={} length={} kind={:?}", row.offset, row.length, row.kind);
+                }
             }
         }
         _ => {
