@@ -4564,6 +4564,49 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_distinguishes_missing_type_alias_target_from_missing_equals() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let target_message = "expected a type after `=` in the type alias";
+        for (newline, equals_byte, target_byte, eof) in [("\n", 25, 27, 27), ("\r\n", 26, 28, 29)] {
+            let prefix = std::format!("// caf\u{e9} \u{1f980}{newline}type Count");
+            let source = std::format!("{prefix} = ;{newline}");
+            assert_source_inspection_span(
+                &request, &source, ";", (2, 14), target_byte..target_byte + 1, target_message,
+            );
+            let source = std::format!("{prefix} ={newline}");
+            assert_source_inspection_span(
+                &request, &source, "", (3, 1), eof..eof, target_message,
+            );
+            let source = std::format!("{prefix} u32;{newline}");
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "u32",
+                (2, 12),
+                equals_byte..equals_byte + 3,
+                "expected `=` after the type alias name",
+            );
+            let valid = std::format!("{prefix} = u32;{newline}");
+            assert_eq!(parse_inspected_source::<1, 1>(&request, &valid), Ok(1));
+        }
+        assert_eq!(
+            parse_inspected_source::<1, 1>(
+                &request,
+                "type Callback = for<'region> fn(&'region u8) -> &'region u16;",
+            ),
+            Ok(1),
+        );
+        assert_eq!(
+            parse_inspected_source::<2, 1>(&request, "trait Marker<T> {} type Erased = dyn Marker<u8>;"),
+            Ok(2),
+        );
+    }
+
+    #[test]
     fn source_inspection_rejects_missing_and_invalid_feature_arguments() {
         let prefix = ["input.rs", "--target-os", "linux"];
         for suffix in [&[][..], &["--features", "--emit"][..], &["--features", ""][..]] {

@@ -365,6 +365,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedTypeAliasEquals) => {
                 "expected `=` after the type alias name"
             }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedTypeAliasTarget) => {
+                "expected a type after `=` in the type alias"
+            }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedScalarTypeAlias) => {
                 "expected a simple type alias with a non-primitive name"
             }
