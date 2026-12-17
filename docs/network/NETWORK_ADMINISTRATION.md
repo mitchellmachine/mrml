@@ -454,6 +454,13 @@ opportunity. The scripted turns advance each lane once, so the second reply
 can be delivered after its own drain while the first is still waiting. A
 live embedding must obtain admission and drain from its transport owner.
 
+The caller checks the queued deadline before asking for an owner. Expiry at
+the deadline and withdrawal before admission each free only the local queue
+position. When the caller cancels an admitted request before its reply
+completes, the slot stays reserved until that request's owner confirms drain.
+The other lane can complete in the meantime, and the cancellation result is
+delivered once on the retirement poll.
+
 #### Retry a read-only fetch after temporary owner loss
 
 In the in-memory HTTPS/Git fixture, use the fake authority
