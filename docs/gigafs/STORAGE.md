@@ -1146,7 +1146,29 @@ Free counts stayed at 8,026 and 51 through the write and returned to
 normally, and read-only `e2fsck` passed. The run receipt SHA-256 is
 `c0cc9a05cb8715f735ef94f9041fa773ac2f37127376ca28345bdcae9c289c63`.
 
-A separate scarcity control requires recording both free and available
-block counts before setting the cap. The bounded rival above succeeded.
-ENOSPC behavior, crash durability, and Storage-owner authorization
+#### ENOSPC with a held reservation
+
+A fresh 8 MiB guest image used the same 1 KiB ext4 block size. The
+rival reserved 7,919 KiB from the measured 7,927 KiB available after
+the original 4 KiB hold. A separate 65,536-byte request returned
+`ENOSPC` (errno 28) after partially allocating 8 KiB. The held
+descriptor then wrote, synced, and read back exactly 4,096 bytes
+(pattern `offset % 251`). Its inode still occupied eight 512-byte
+sectors and the write did not change free or available blocks.
+
+| Stage | Free 1 KiB blocks | Available 1 KiB blocks | Free inodes |
+| --- | ---: | ---: | ---: |
+| Baseline | 8,094 | 7,931 | 53 |
+| Original reservation | 8,090 | 7,927 | 52 |
+| Rival reservation | 171 | 8 | 51 |
+| Failed request and original write | 163 | 0 | 50 |
+| Cleanup | 8,094 | 7,931 | 53 |
+
+The guest closed the three descriptors, removed the three fixture
+files, unmounted, and powered down normally. Read-only `e2fsck`
+passed. The accepted receipt SHA-256 is
+`74fe1393fede425bca28efdcd15192244a934db7a6693b54bf535e3090a68729`.
+The cleaned image SHA-256 is
+`12cfd3e923181897bd11c407804d585a4bacc1a4f6c87d8721beaf78b1d2d11e`.
+Power-loss behavior, durable settlement, and Storage-owner authority
 remain unverified.
