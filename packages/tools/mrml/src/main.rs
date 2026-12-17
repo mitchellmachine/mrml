@@ -363,20 +363,35 @@ fn cert_account_rollover_plan(args: &[String]) -> Result<(), String> {
 
     const USAGE: &str = concat!(
         "CertificateAccountPlanUsage { expected: --request FILE [--output human|structured]",
+        " or --preflight FILE --expected-request-generation N --expected-policy-generation N",
+        " [--output human|structured]",
         " or --compare BASELINE CANDIDATE or --check-digest FILE --expected-digest HEX }",
     );
     match args {
         [flag, path, options @ ..] if flag == "--request" => {
-            let output = match options {
-                [] => OutputMode::Human,
-                [flag, mode] if flag == "--output" => match mode.as_str() {
-                    "human" => OutputMode::Human,
-                    "structured" => OutputMode::Structured,
-                    _ => return Err("CertificateAccountPlanOutputInvalid".into()),
-                },
-                _ => return Err(USAGE.into()),
-            };
+            let output = account_plan_output_mode(options, USAGE)?;
             let plan = inspect_account_rollover_plan_file(path)?;
+            println!("{}", render_account_rollover_plan(plan, output));
+        }
+        [flag, path, request_flag, request, policy_flag, policy, options @ ..]
+            if flag == "--preflight"
+                && request_flag == "--expected-request-generation"
+                && policy_flag == "--expected-policy-generation" =>
+        {
+            let output = account_plan_output_mode(options, USAGE)?;
+            let expected_request = parse_nonzero_generation(request)?;
+            let expected_policy = parse_nonzero_generation(policy)?;
+            let plan = inspect_account_rollover_plan_file(path)?;
+            for (field, expected, declared) in [
+                ("request_generation", expected_request, plan.request_generation()),
+                ("policy_generation", expected_policy, plan.policy_generation()),
+            ] {
+                if declared != expected {
+                    return Err(format!(
+                        "CertificateAccountPlanGenerationMismatch {{ field: {field}, expected: {expected}, declared: {declared} }}"
+                    ));
+                }
+            }
             println!("{}", render_account_rollover_plan(plan, output));
         }
         [flag, path, digest_flag, expected]
@@ -404,6 +419,19 @@ fn cert_account_rollover_plan(args: &[String]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+#[cfg(not(mrml_stage_zero))]
+fn account_plan_output_mode(options: &[String], usage: &str) -> Result<OutputMode, String> {
+    match options {
+        [] => Ok(OutputMode::Human),
+        [flag, mode] if flag == "--output" => match mode.as_str() {
+            "human" => Ok(OutputMode::Human),
+            "structured" => Ok(OutputMode::Structured),
+            _ => Err("CertificateAccountPlanOutputInvalid".into()),
+        },
+        _ => Err(usage.into()),
+    }
 }
 
 #[cfg(not(mrml_stage_zero))]

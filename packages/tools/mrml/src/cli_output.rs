@@ -27,6 +27,9 @@ pub(super) fn print_help() {
     println!("       mrml usb test OVMF_CODE OVMF_VARS QEMU");
     println!("       mrml cert caa <recommend|verify> ...");
     println!("       mrml cert account-rollover-plan --request FILE [--output human|structured]");
+    println!(
+        "       mrml cert account-rollover-plan --preflight FILE --expected-request-generation N --expected-policy-generation N [--output human|structured]"
+    );
     println!("       mrml cert account-rollover-plan --compare BASELINE CANDIDATE");
     println!("       mrml cert account-rollover-plan --check-digest FILE --expected-digest HEX");
     println!(

@@ -52,6 +52,22 @@ Use human output for the full-request digest. A rejected request produces an
 error and leaves standard output empty. Both formats keep the payload and the
 owner authorization digest opaque.
 
+To check a saved plan against request and policy generations recorded during
+review, supply both expected values as positive 64-bit integers:
+
+~~~text
+mrml cert account-rollover-plan --preflight ./candidate.request --expected-request-generation 11 --expected-policy-generation 7 --output structured
+~~~
+
+The preflight reads the same canonical account-only request as the inspector.
+A match exits 0 and emits the ordinary plan summary in the requested format.
+A malformed or out-of-scope request exits 1 with the inspector's error. A
+generation mismatch exits 1 with `CertificateAccountPlanGenerationMismatch`
+and identifies the first mismatched field, its expected value, and its declared
+value. Both failures leave standard output empty. The check compares recorded
+declarations. Current policy, request freshness, and execution consent require
+separate evidence. Use the full-request digest check when byte identity matters.
+
 To compare a reviewed request with a second local file, read both in one pass:
 
 ```text

@@ -338,6 +338,65 @@ fn synthetic_account_rollover_request() -> [u8; 150] {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn account_plan_preflight_checks_both_declared_generations() {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "mrml-account-preflight-{}-{suffix}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let valid = directory.join("account-only.request");
+    let malformed = directory.join("malformed.request");
+    let bytes = synthetic_account_rollover_request();
+    let mut malformed_bytes = bytes;
+    malformed_bytes[0] = 0;
+    fs::write(&valid, bytes).unwrap();
+    fs::write(&malformed, malformed_bytes).unwrap();
+
+    let check = |path: &Path, request: &str, policy: &str, output: &str| {
+        cert_command(&[
+            "account-rollover-plan".into(),
+            "--preflight".into(),
+            path.to_str().unwrap().into(),
+            "--expected-request-generation".into(),
+            request.into(),
+            "--expected-policy-generation".into(),
+            policy.into(),
+            "--output".into(),
+            output.into(),
+        ])
+    };
+    for output in ["human", "structured"] {
+        assert_eq!(check(&valid, "11", "7", output), Ok(()));
+        assert_eq!(
+            check(&valid, "12", "7", output),
+            Err("CertificateAccountPlanGenerationMismatch { field: request_generation, expected: 12, declared: 11 }".into()),
+        );
+        assert_eq!(
+            check(&valid, "11", "6", output),
+            Err("CertificateAccountPlanGenerationMismatch { field: policy_generation, expected: 6, declared: 7 }".into()),
+        );
+        assert_eq!(
+            check(&malformed, "12", "7", output),
+            Err("CertificateAccountPlanRejected { detail: InvalidEncoding }".into()),
+        );
+        assert_eq!(
+            check(&valid, "11", "0", output),
+            Err("CertificateGenerationInvalid".into()),
+        );
+    }
+    assert_eq!(fs::read(&valid).unwrap(), bytes);
+    assert_eq!(fs::read(&malformed).unwrap(), malformed_bytes);
+    fs::remove_file(&valid).unwrap();
+    fs::remove_file(&malformed).unwrap();
+    fs::remove_dir(&directory).unwrap();
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn account_rollover_plan_structured_summary_has_versioned_public_fields() {
     let plan =
         mrml_certificate::inspect_account_rollover_plan(&synthetic_account_rollover_request())
