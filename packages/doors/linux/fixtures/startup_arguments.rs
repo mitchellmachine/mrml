@@ -75,3 +75,19 @@ fn hosted_present_empty_entries_keep_their_slots_at_exact_capacity() {
     assert_eq!(exact.prefix(), 0..56);
     assert_eq!(window, [0x5a; 56]);
 }
+
+#[cfg(test)]
+#[test]
+fn hosted_tokens_keep_literal_spaces_and_quotes() {
+    use mrml_doors_linux::startup::HostedStartupRequest;
+
+    let mut token = *br#"note "two words""#;
+    let request = HostedStartupRequest::new(&[b"tool", &token, b"tail"], &[], b"/").unwrap();
+    token.fill(b'?');
+
+    let mut arguments = request.arguments();
+    assert_eq!(arguments.next(), Some(b"tool".as_slice()));
+    assert_eq!(arguments.next(), Some(br#"note "two words""#.as_slice()));
+    assert_eq!(arguments.next(), Some(b"tail".as_slice()));
+    assert_eq!(arguments.next(), None);
+}

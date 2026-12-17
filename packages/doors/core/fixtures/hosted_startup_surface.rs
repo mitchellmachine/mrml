@@ -203,7 +203,39 @@ fn check_unicode_queries(first: &StartupSession<'_>, peer: &StartupSession<'_>) 
     assert_eq!(destination, [0, GUARD, GUARD, GUARD, GUARD]);
 }
 
+fn check_quoted_token_and_original_command_line() {
+    let original = wide("tool \"note \\\"two words\\\"\"  tail\t\0");
+    let token = wide("note \"two words\"");
+    let mut input = original.clone();
+    let session = StartupSession::start(&input, &[0, 0], &[81, 58, 92, 0], None).unwrap();
+    input.fill(GUARD);
+
+    let command_line = session.process().command_line().unwrap();
+    let mut arguments = command_line.args();
+    assert_eq!(arguments.next(), Some(wide("tool").as_slice()));
+    assert_eq!(arguments.next(), Some(token.as_slice()));
+    assert_eq!(arguments.next(), Some(wide("tail").as_slice()));
+    assert_eq!(arguments.next(), None);
+
+    let mut copied_token = vec![GUARD; token.len() + 2];
+    assert_eq!(
+        command_line.read_argument_into(1, &mut copied_token[..token.len() + 1]),
+        Some(CommandLineRead::Written(token.len() as u32))
+    );
+    assert_eq!(&copied_token[..token.len()], token);
+    assert_eq!(&copied_token[token.len()..], &[0, GUARD]);
+
+    let mut copied_line = vec![GUARD; original.len() + 1];
+    assert_eq!(
+        command_line.read_into(&mut copied_line),
+        CommandLineRead::Written(original.len() as u32 - 1)
+    );
+    assert_eq!(&copied_line[..original.len()], original);
+    assert_eq!(copied_line[original.len()], GUARD);
+}
+
 fn main() {
+    check_quoted_token_and_original_command_line();
     let first_command = wide("\"A B\"  \"\" \"\u{1f642}\" \0");
     let peer_command = wide("B \"\u{e9}\"\0");
     let first = StartupSession::start(
