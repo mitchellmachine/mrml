@@ -860,6 +860,46 @@ mod tests {
     }
 
     #[test]
+    fn block_overlay_reuses_oldest_slot_without_retiring_pinned_successors() {
+        const N: usize = BLOCK_BYTES;
+        let descriptor = BlockDeviceDescriptor::new(
+            BlockDeviceId::new(40).unwrap(), BLOCK_BYTES as u32, 1,
+        ).unwrap();
+        let mut service = BlockService::<1, 2>::new();
+        service.register_device(descriptor).unwrap();
+        let reader = service.grant(descriptor.id(), owner(7), BlockRights::READ).unwrap();
+        let writer = service.grant(descriptor.id(), owner(8), BlockRights::WRITE).unwrap();
+        let backing = OwnedMemoryCowBlocks::<N, BLOCK_BYTES, 3, 2>::from_admitted(
+            service, reader, owner(7), [0x10; N],
+        ).ok().unwrap();
+
+        let original = backing.pin().unwrap();
+        assert_eq!(backing.publish_block(writer, owner(8), 0, [0x21; N]), Ok(2));
+        let successor = backing.pin().unwrap();
+        let mut output = [0; N];
+        original.read(0, &mut output).unwrap();
+        assert_eq!(output, [0x10; N]);
+        assert_eq!(backing.publish_block(writer, owner(8), 0, [0x32; N]), Ok(3));
+        let current = backing.pin().unwrap();
+
+        let refused = backing.publish_block(writer, owner(8), 0, [0x43; N]).unwrap_err();
+        assert_eq!(refused, (OwnedMemoryCowError::Capacity, [0x43; N]));
+        assert_eq!(backing.pin().unwrap().generation(), 3);
+        for (view, byte) in [(&original, 0x10), (&successor, 0x21), (&current, 0x32)] {
+            view.read(0, &mut output).unwrap();
+            assert_eq!(output, [byte; N]);
+        }
+
+        original.release();
+        assert_eq!(backing.publish_block(writer, owner(8), 0, refused.1), Ok(4));
+        let latest = backing.pin().unwrap();
+        for (view, byte) in [(&successor, 0x21), (&current, 0x32), (&latest, 0x43)] {
+            view.read(0, &mut output).unwrap();
+            assert_eq!(output, [byte; N]);
+        }
+    }
+
+    #[test]
     fn owned_cow_recycles_only_unpinned_intermediate_generations() {
         const N: usize = 11 * BLOCK_BYTES;
         let descriptor =
