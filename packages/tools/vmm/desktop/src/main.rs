@@ -348,6 +348,8 @@ fn capture_fenced_frame(
     Ok(private)
 }
 
+const REVIEW_HINT: &str = "Review public output: pan next to read ahead, review latest to jump to the newest row, pan prev to read back, review focus to return to keyboard focus.";
+
 type Exchange<'a> = dyn FnMut([u8; 4], u32, usize) -> Result<Vec<u8>> + 'a;
 struct Console<'a> {
     exchange: &'a mut Exchange<'a>,
@@ -728,6 +730,9 @@ fn session(
     println!(
         "status, events plain/labeled, tree, focus ID, activate ID, history, cells [N], pan next/prev, review focus, review latest (newest public terminal row in the ordinary text console), route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
     );
+    if c.window.is_none() && c.reader.is_none() && !options.inspect_only && !options.agent {
+        println!("{REVIEW_HINT}");
+    }
     if c.window.is_some() || c.reader.is_some() {
         loop {
             let input = if let Some(window) = &mut c.window {

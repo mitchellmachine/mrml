@@ -153,6 +153,30 @@ Start a fresh ordinary hosted console. Enter each command on its own line. The c
 
 In the ordinary text console, `review latest` moves this reader to the first character of the newest retained public terminal row. Use `pan next` for the rest of a long row. With no public row, the console reports **No public terminal output** and keeps your place. Keyboard focus and other readers keep their positions.
 
+#### Read an earlier page, then catch up
+
+Start a fresh ordinary text console. Use `events labeled` and `cells 16`, then enter `open`, `type help`, and `enter` on separate lines. Type `type status` and leave it pending while you review the public help result. At startup the console lists the review commands in the order used below.
+
+| Operator command | What appears on the 16-cell strip |
+| --- | --- |
+| `pan next`, then `pan next` | The second pan reaches `ds: status, help` at offset 32. |
+| `enter`, then `cells` | The terminal publishes `Shell ready`. The text console announces the result once. The strip still reads `ds: status, help`. |
+| `review latest` | `Shell ready` begins at offset 55. The remaining cells are blank. |
+| `pan prev` | The page begins at offset 39 with `tus, help, echo` followed by a space. |
+| `review focus` | The page returns to offset zero and reads `CLISHELL termina`. Keyboard focus has stayed on the terminal throughout. |
+
+To replay with a second reader, build the desktop package using the platform command below, then run the corresponding selector from the repository root:
+
+```powershell
+.\target\mrml-native\windows\release\mrml-desktop-vmm_bin_tests.exe --ignored --exact keyboard_workflow::two_instances::public_review_walkthrough --nocapture
+```
+
+```sh
+./target/mrml-native/linux/release/mrml-desktop-vmm_bin_tests --ignored --exact keyboard_workflow::two_instances::public_review_walkthrough --nocapture
+```
+
+The transcript labels operator and peer commands. Each `display` line includes the reader's redraw generation, visible text and Unicode six-dot cells. The 20-cell peer pans once before submission. Its strip stays at offset 20 on `cused Commands: stat` while it receives the new result and the operator catches up. The fixture uses one in-memory desktop with window, voice and native reader disabled. It measures public console output and emulated cells only.
+
 #### Run the keyboard and first-frame checks
 
 From the repository root, the package test command builds the desktop harness and runs its ordinary tests. If the harness is already built from these sources, run just the two exact selector commands below. On Linux, the desktop package also needs its usual SDL2 development library at link time.

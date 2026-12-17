@@ -229,6 +229,81 @@ fn subscribe<'a>(link: &'a mut Exchange<'a>, width: usize) -> Console<'a> {
 }
 
 #[test]
+#[ignore = "opt-in public two-reader operator walkthrough"]
+fn public_review_walkthrough() {
+    fn page(c: &Console<'_>, offset: usize, text: &str) {
+        assert_eq!(c.view.focus(), Control::Terminal);
+        assert_eq!(c.braille.first_visible_cell(), offset);
+        assert_eq!(c.braille.description(c.view), text);
+        assert_eq!(
+            c.braille.cells(),
+            &braille::preview_cells(text)[..c.braille.cells().len()]
+        );
+    }
+    with_console(|host| {
+        // Both console parsers see the same desktop. Only the operator sends seat commands.
+        let shared = std::cell::RefCell::new(&mut *host.exchange);
+        let mut seat = |op, rev, len| shared.borrow_mut()(op, rev, len);
+        let mut read = |op: [u8; 4], rev, len| {
+            assert!(matches!(op, [1, 0, 0, 0] | [5, 0, 0, 0]));
+            shared.borrow_mut()(op, rev, len)
+        };
+        let mut operator = subscribe(&mut seat, 16);
+        let mut peer = subscribe(&mut read, 20);
+        println!("{REVIEW_HINT}");
+        operator.refresh().unwrap();
+        peer.refresh_to(Vec::new()).unwrap();
+        for cmd in ["open", "type help", "enter", "type status"] {
+            println!("operator> {cmd}");
+            operator.command(cmd).unwrap();
+            peer.revision = operator.revision;
+            peer.refresh_to(Vec::new()).unwrap();
+        }
+        println!("peer> pan next");
+        peer.command("pan next").unwrap();
+        for _ in 0..2 {
+            println!("operator> pan next");
+            operator.command("pan next").unwrap();
+        }
+        page(&operator, 32, "ds: status, help");
+        page(&peer, 20, "cused Commands: stat");
+
+        println!("operator> enter");
+        operator.command("enter").unwrap();
+        peer.revision = operator.revision;
+        let mut event = Vec::new();
+        peer.refresh_to(&mut event).unwrap();
+        assert_eq!(event, b"Input submitted | Result ready: Shell ready\n");
+        println!("peer: {}", std::str::from_utf8(&event).unwrap().trim_end());
+        page(&operator, 32, "ds: status, help");
+        let peer_epoch = peer.braille.epoch();
+        let view = peer.view;
+        assert_eq!(view.output_cursor(), Some((2, 11)));
+        for (cmd, offset, text) in [
+            ("cells", 32, "ds: status, help"),
+            ("review latest", 55, "Shell ready"),
+            ("pan prev", 39, "tus, help, echo "),
+            ("review focus", 0, "CLISHELL termina"),
+        ] {
+            println!("operator> {cmd}");
+            operator.command(cmd).unwrap();
+            page(&operator, offset, text);
+            page(&peer, 20, "cused Commands: stat");
+            assert_eq!(operator.view, view);
+            assert_eq!(peer.braille.epoch(), peer_epoch);
+            assert_eq!(operator.revision, peer.revision);
+            for c in [&mut operator, &mut peer] {
+                let mut quiet = Vec::new();
+                assert!(c.refresh_to(&mut quiet).unwrap().is_empty());
+                assert!(quiet.is_empty());
+            }
+        }
+        println!("peer> cells");
+        peer.command("cells").unwrap();
+    });
+}
+
+#[test]
 #[ignore = "opt-in local jump to the latest public terminal row"]
 fn review_latest_moves_only_the_requesting_console() {
     let mut pane = Pane::open(0);
