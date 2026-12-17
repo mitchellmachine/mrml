@@ -325,10 +325,33 @@ mod tests {
             assert_eq!(checked.setting_revision(), rev);
         }
         assert!(service.recheck_statement_policy(&caps, control, read, &evidence).is_ok());
+
+        // Recommitting the same value changes the Config revision of the
+        // evidence while preserving the signed statement and release.
+        let policy = service.read(&caps, read, setting).unwrap().value.unwrap();
         let mut tx = ConfigTransaction::<1>::new(rev);
+        tx.push(ConfigUpdate::new(setting, write, policy)).unwrap();
+        let recommitted = service.commit(&caps, control, &tx).unwrap();
+        assert_eq!(recommitted, rev + 1);
+        assert_eq!(
+            service.recheck_statement_policy(&caps, control, read, &evidence),
+            Err(ConfigError::RevisionConflict { current: recommitted }),
+        );
+        let reported = service.verify_online_statement(
+            &caps, control, read, setting, recommitted, roles(), &public, release,
+            &statement, &signature,
+        ).unwrap();
+        assert_eq!(reported.setting_revision(), recommitted);
+        assert_eq!(reported.statement_digest(), evidence.statement_digest());
+        assert_eq!(reported.release_digest(), evidence.release_digest());
+        assert_eq!(reported.validity_interval(), evidence.validity_interval());
+        assert_eq!(reported.channel(), evidence.channel());
+        assert_eq!(service.recheck_statement_policy(&caps, control, read, &reported), Ok(()));
+
+        let mut tx = ConfigTransaction::<1>::new(recommitted);
         tx.push(ConfigUpdate::new(setting, write, ConfigValue::bytes(&[]).unwrap())).unwrap();
         service.commit(&caps, control, &tx).unwrap();
-        assert!(service.recheck_statement_policy(&caps, control, read, &evidence).is_err());
+        assert!(service.recheck_statement_policy(&caps, control, read, &reported).is_err());
     }
     fn activated_configuration_release(
         domain: ObjectId,
