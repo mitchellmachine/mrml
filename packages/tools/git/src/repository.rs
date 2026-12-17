@@ -7469,7 +7469,17 @@ mod tests {
             // Apply both limits before copying any verified bodies. A failed
             // retention attempt has no fallback reader and exposes no bodies.
             const MAX_RETAINED_BYTES: usize = 128;
-            for object_limit in [2, 3] {
+            // Stock verify-pack lists 24 + 39 + 37 and 24 + 51 + 49
+            // decoded bytes, respectively, across the three objects.
+            let exact_bytes = match format {
+                ObjectFormat::Sha1 => 100,
+                ObjectFormat::Sha256 => 124,
+            };
+            for (object_limit, byte_limit, expected_error) in [
+                (2, MAX_RETAINED_BYTES, Some(RepositoryError::TooManyFiles)),
+                (3, exact_bytes - 1, Some(RepositoryError::FileTooLarge)),
+                (3, exact_bytes, None),
+            ] {
                 let reader = BatchObjectReader::new(&packed).unwrap();
                 assert!(reader.names.0.is_empty());
                 assert_eq!(&reader.names.1[..], &[checksum]);
@@ -7483,14 +7493,15 @@ mod tests {
                     let bytes = objects.iter().try_fold(0usize, |sum, object| {
                         sum.checked_add(object.contents.len()).ok_or(RepositoryError::FileTooLarge)
                     })?;
-                    if bytes > MAX_RETAINED_BYTES {
+                    assert_eq!(bytes, exact_bytes, "decoded size matches stock");
+                    if bytes > byte_limit {
                         return Err(RepositoryError::FileTooLarge);
                     }
                     retained.try_extend_from_slice(objects).map_err(|_| RepositoryError::FileTooLarge)
                 });
                 assert_eq!(visits, 1, "one verified pack/index pair per attempt");
-                if object_limit == 2 {
-                    assert_eq!(finished, Err(RepositoryError::TooManyFiles));
+                if let Some(error) = expected_error {
+                    assert_eq!(finished, Err(error));
                     assert!(retained.is_empty());
                     continue;
                 }
