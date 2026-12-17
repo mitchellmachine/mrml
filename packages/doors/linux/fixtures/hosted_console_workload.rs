@@ -983,23 +983,30 @@ fn print_worker_io() -> Result<(), &'static str> {
 struct WorkerLines {
     replies: [[u8; 5]; 2],
     diagnostics: [u8; 2],
+    completed: usize,
+    trailing_bytes: usize,
     completion: LinuxTermination,
 }
 
 fn run_worker_lines(
+    input: &[u8],
+    scripted_reply_count: usize,
     observe_wait: impl FnOnce() -> Option<LinuxWaitStatus>,
 ) -> Result<WorkerLines, &'static str> {
     const REQUESTS: [[u8; 5]; 2] = [*b"ping\n", *b"help\n"];
     const REPLIES: [[u8; 5]; 2] = [*b"pong\n", *b"okay\n"];
-    let mut requests = FiniteInput::new(REQUESTS.as_flattened());
-    let mut replies = FiniteInput::new(REPLIES.as_flattened());
+    let scripted_replies = REPLIES
+        .get(..scripted_reply_count)
+        .ok_or("worker reply script exceeds the fixture capacity")?;
+    let mut requests = FiniteInput::new(input);
+    let mut replies = FiniteInput::new(scripted_replies.as_flattened());
     // One write window holds exactly one scripted reply.
     let mut reply_scratch = [0; 5];
     let mut console = HostedConsoleLifecycle::new(
         ConsoleReadSession::new(&mut requests),
         ConsoleSession::new(&mut replies, &mut reply_scratch).unwrap(),
     );
-    let mut events = FiniteInput::new(b"12");
+    let mut events = FiniteInput::new(&b"12"[..scripted_reply_count]);
     let mut event_scratch = [0; 1];
     let mut event_writer = ConsoleSession::new(&mut events, &mut event_scratch).unwrap();
 
@@ -1018,14 +1025,21 @@ fn run_worker_lines(
     let mut received = [[0; 5]; 2];
     let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
 
-    for ((request, reply), destination) in REQUESTS.iter().zip(&REPLIES).zip(&mut received) {
-        loop {
-            match line.advance(|bytes| console.read_into(bytes, ready)) {
-                LineStep::Partial(_) => {}
-                LineStep::Complete(_) if line.buffered() == request => break,
-                _ => return Err("worker did not read one complete request"),
-            }
+    let mut completed = 0;
+    let trailing_bytes = loop {
+        match line.advance(|bytes| console.read_into(bytes, ready)) {
+            LineStep::Partial(_) => continue,
+            LineStep::Eof(count) => break count,
+            LineStep::Complete(_) => {}
+            _ => return Err("worker could not read the next request"),
         }
+        let Some(reply) = scripted_replies.get(completed) else {
+            return Err("worker received an unexpected complete request");
+        };
+        if line.buffered() != REQUESTS[completed] {
+            return Err("worker received the wrong request");
+        }
+        let destination = &mut received[completed];
 
         let first = console.drive_write(|pending| {
             if pending != reply {
@@ -1059,20 +1073,20 @@ fn run_worker_lines(
         {
             return Err("worker did not drain one exact reply and keep the session open");
         }
+        completed += 1;
         line.clear();
-    }
+    };
 
-    if line.advance(|bytes| console.read_into(bytes, ready)) != LineStep::Eof(0)
+    if completed != scripted_replies.len()
         || console.close_read() != ConsoleReadClose::Closed
-        || console.drive_write(|_| panic!("unexpected reply after the second request"))
-            != Ok(ConsoleDrive::Eof)
+        || console.drive_write(|_| None) != Ok(ConsoleDrive::Eof)
         || console.finish_write() != ConsoleWriteFinish::Finished
     {
         return Err("worker did not close input and output at the end of the protocol");
     }
     drain_and_finish(&mut event_writer, &mut stderr)?;
-    if stderr.bytes() != b"12" {
-        return Err("worker diagnostic capture did not retain both events");
+    if stderr.bytes() != &b"12"[..completed] {
+        return Err("worker diagnostic capture did not match the completed requests");
     }
     console
         .observe_terminal(observe_wait)
@@ -1088,23 +1102,35 @@ fn run_worker_lines(
     Ok(WorkerLines {
         replies: received,
         diagnostics,
+        completed,
+        trailing_bytes,
         completion,
     })
 }
 
 #[cfg(not(test))]
-fn print_worker_lines() -> Result<(), &'static str> {
-    let result = run_worker_lines(|| LinuxWaitStatus::from_raw(7 << 8))?;
+fn print_worker_lines(partial_eof: bool) -> Result<(), &'static str> {
+    let (input, scripted_reply_count) = if partial_eof {
+        (&b"ping\nhelp"[..], 1)
+    } else {
+        (&b"ping\nhelp\n"[..], 2)
+    };
+    let result = run_worker_lines(input, scripted_reply_count, || {
+        LinuxWaitStatus::from_raw(7 << 8)
+    })?;
     let LinuxTermination::Exited(code) = result.completion else {
         return Err("worker did not report a normal hosted exit");
     };
-    for (index, reply) in result.replies.iter().enumerate() {
+    for (index, reply) in result.replies[..result.completed].iter().enumerate() {
         let body = reply.strip_suffix(b"\n").ok_or("reply is missing LF")?;
         let text = core::str::from_utf8(body).map_err(|_| "reply fixture text was not UTF-8")?;
         println!("Reply {}: {text}", index + 1);
     }
-    let diagnostics =
-        core::str::from_utf8(&result.diagnostics).map_err(|_| "diagnostic text was not UTF-8")?;
+    if result.trailing_bytes != 0 {
+        println!("Incomplete request at EOF: {} bytes", result.trailing_bytes);
+    }
+    let diagnostics = core::str::from_utf8(&result.diagnostics[..result.completed])
+        .map_err(|_| "diagnostic text was not UTF-8")?;
     println!("Worker stderr: {diagnostics}\nWorker exit: {code}");
     Ok(())
 }
@@ -1113,7 +1139,7 @@ fn print_worker_lines() -> Result<(), &'static str> {
 fn main() -> Result<(), &'static str> {
     const USAGE: &str = concat!(
         "usage: hosted_console_workload ",
-        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --worker-lines | --terminal-summary [--signal]]"
+        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --worker-lines [--partial-eof] | --terminal-summary [--signal]]"
     );
 
     let mut args = std::env::args_os().skip(1);
@@ -1133,8 +1159,13 @@ fn main() -> Result<(), &'static str> {
         if mode == "--worker-io" && args.next().is_none() {
             return print_worker_io();
         }
-        if mode == "--worker-lines" && args.next().is_none() {
-            return print_worker_lines();
+        if mode == "--worker-lines" {
+            let partial_eof = match args.next() {
+                None => false,
+                Some(option) if option == "--partial-eof" && args.next().is_none() => true,
+                _ => return Err(USAGE),
+            };
+            return print_worker_lines(partial_eof);
         }
         if mode == "--terminal-summary" {
             let raw_wait = match args.next() {
@@ -1158,7 +1189,7 @@ mod tests {
     #[test]
     fn worker_lines_drains_both_replies_before_taking_exit() {
         let calls = Cell::new(0);
-        let result = run_worker_lines(|| {
+        let result = run_worker_lines(b"ping\nhelp\n", 2, || {
             calls.set(calls.get() + 1);
             LinuxWaitStatus::from_raw(7 << 8)
         })
@@ -1169,10 +1200,44 @@ mod tests {
             WorkerLines {
                 replies: [*b"pong\n", *b"okay\n"],
                 diagnostics: *b"12",
+                completed: 2,
+                trailing_bytes: 0,
                 completion: LinuxTermination::Exited(7),
             }
         );
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn worker_lines_reports_an_incomplete_request_without_replying() {
+        for (input, replies, diagnostics, count) in [
+            (&b"ping\nhelp"[..], [*b"pong\n", [0; 5]], *b"1\0", 1),
+            (
+                &b"ping\nhelp\nping"[..],
+                [*b"pong\n", *b"okay\n"],
+                *b"12",
+                2,
+            ),
+        ] {
+            let calls = Cell::new(0);
+            let result = run_worker_lines(input, count, || {
+                calls.set(calls.get() + 1);
+                LinuxWaitStatus::from_raw(7 << 8)
+            })
+            .unwrap();
+
+            assert_eq!(
+                result,
+                WorkerLines {
+                    replies,
+                    diagnostics,
+                    completed: count,
+                    trailing_bytes: 4,
+                    completion: LinuxTermination::Exited(7),
+                }
+            );
+            assert_eq!(calls.get(), 1);
+        }
     }
 
     #[test]

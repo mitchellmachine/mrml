@@ -499,6 +499,20 @@ Worker exit: 7
 The command exits `0` with empty command stderr. All four lines are command
 stdout. The captures and exit value describe the synthetic hosted session.
 
+Add `--partial-eof` to run the fixture with `help` as the final request
+without its LF. EOF reports the four buffered bytes as incomplete. The
+worker emits a reply and diagnostic only for `ping` and takes the same
+modeled exit after closing the streams.
+
+~~~text
+Reply 1: pong
+Incomplete request at EOF: 4 bytes
+Worker stderr: 1
+Worker exit: 7
+~~~
+
+The command exits `0` with empty command stderr.
+
 ## Inspect hosted console state between operations
 
 `ConsoleReadSession::status` copies its open, last-read-would-block,
