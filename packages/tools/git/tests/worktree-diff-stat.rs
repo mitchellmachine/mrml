@@ -2786,7 +2786,9 @@ fn ref_inventory_snapshot(root: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8
     output
 }
 
-fn show_ref_quiet_listing_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn show_ref_quiet_listing_fixture(
+    stock: &Path, native: &Path, root: &Path, format: &str, mode: &str,
+) {
     let repo = root.join(format);
     fs::create_dir(&repo).unwrap();
     let git = |args: &[&str]| -> String {
@@ -2807,6 +2809,9 @@ fn show_ref_quiet_listing_fixture(stock: &Path, native: &Path, root: &Path, form
     let packed = git(&["commit-tree", &tree, "-m", "Packed"]);
     git(&["update-ref", "refs/heads/main", &packed]);
     git(&["update-ref", "refs/tags/packed", &packed]);
+    if mode == "--show-ref-same-name" {
+        git(&["update-ref", "refs/heads/shared", &packed]);
+    }
     git(&["pack-refs", "--all", "--prune"]);
     let loose = git(&["commit-tree", &tree, "-p", &packed, "-m", "Loose"]);
     git(&["update-ref", "refs/heads/topic/loose", &loose]);
@@ -2816,6 +2821,34 @@ fn show_ref_quiet_listing_fixture(stock: &Path, native: &Path, root: &Path, form
     assert!(!repo.join(".git/refs/tags/packed").exists());
     assert!(repo.join(".git/refs/heads/topic/loose").is_file());
     assert!(repo.join(".git/refs/tags/loose").is_file());
+
+    if mode == "--show-ref-same-name" {
+        git(&["update-ref", "refs/tags/shared", &loose]);
+        let head = format!("{packed} refs/heads/shared\n");
+        let tag = format!("{loose} refs/tags/shared\n");
+        let both = format!("{head}{tag}");
+        let head_id = format!("{packed}\n");
+        let tag_id = format!("{loose}\n");
+        let before = ref_inventory_snapshot(&repo);
+        for (args, expected) in [
+            (&["show-ref", "--heads", "shared"][..], head.as_bytes()),
+            (&["show-ref", "--tags", "shared"][..], tag.as_bytes()),
+            (&["show-ref", "shared"][..], both.as_bytes()),
+            (&["show-ref", "--verify", "refs/heads/shared", "refs/tags/shared"][..], both.as_bytes()),
+            (&["rev-parse", "--verify", "--quiet", "refs/heads/shared"][..], head_id.as_bytes()),
+            (&["rev-parse", "--verify", "--quiet", "refs/tags/shared"][..], tag_id.as_bytes()),
+        ] {
+            for exe in [stock, native] {
+                let out = run(exe, &repo, &repo, args);
+                assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?}: {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {exe:?} {args:?}");
+                assert!(out.stderr.is_empty(), "{format}: {exe:?} {args:?}: {out:?}");
+                assert_eq!(ref_inventory_snapshot(&repo), before);
+            }
+        }
+        println!("{format}: six same-name branch and tag comparisons; metadata unchanged");
+        return;
+    }
 
     let branches = format!("{packed} refs/heads/main\n{loose} refs/heads/topic/loose\n");
     let tags = format!("{loose} refs/tags/loose\n{packed} refs/tags/packed\n");
@@ -7079,12 +7112,14 @@ fn main() {
         }
         return;
     }
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--show-ref-quiet-listing" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && matches!(mode.to_str(), Some("--show-ref-quiet-listing" | "--show-ref-same-name"))
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            show_ref_quiet_listing_fixture(stock, native, root, format);
+            show_ref_quiet_listing_fixture(stock, native, root, format, mode.to_str().unwrap());
         }
         return;
     }
