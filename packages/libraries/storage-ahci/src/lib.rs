@@ -17,6 +17,8 @@ mod ahci_discovery;
 mod ahci_dma;
 mod ahci_engine;
 mod ahci_flush;
+#[cfg(test)]
+mod hosted_inert_startup;
 mod ahci_mapping;
 mod ahci_port;
 mod ahci_port_program;
