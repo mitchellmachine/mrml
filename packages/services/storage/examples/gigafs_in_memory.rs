@@ -880,6 +880,41 @@ mod tests {
     }
 
     #[test]
+    fn full_parent_refuses_directory_insertion_without_consuming_a_slot_or_id() {
+        let volume = VolumeId::new([125; 16]).unwrap();
+        let mut model = GigaFsNestedModel::<3, 2>::new(volume).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let child = model.create(root, name("z"), directory).unwrap();
+        let leaf = model.create(root, name("A"), file).unwrap();
+
+        let sentinel = (name("unused"), root, directory);
+        let mut page = [sentinel];
+        let (count, cursor) = model.enumerate_page_typed(root, None, &mut page).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(page, [(name("A"), leaf, file)]);
+        assert_eq!(model.remaining_directory_slots(), 1);
+
+        assert_eq!(
+            model.create(root, name("overflow"), directory),
+            Err(mrml_storage::DirectoryError::Capacity.into()),
+        );
+        assert_eq!(model.remaining_directory_slots(), 1);
+        assert_eq!(model.enumerate_page_typed(root, Some(cursor.unwrap()), &mut page), Ok((1, None)));
+        assert_eq!(page, [(name("z"), child, directory)]);
+        let mut rows = [sentinel; 2];
+        assert_eq!(model.enumerate_typed(root, &mut rows), Ok(2));
+        assert_eq!(rows, [(name("A"), leaf, file), (name("z"), child, directory)]);
+
+        let inserted = model.create(child, name("overflow"), directory).unwrap();
+        assert_eq!(inserted, StorageObjectId::new(volume, 4).unwrap());
+        assert_eq!(model.remaining_directory_slots(), 0);
+        assert_eq!(model.enumerate_typed(child, &mut page), Ok(1));
+        assert_eq!(page, [(name("overflow"), inserted, directory)]);
+    }
+
+    #[test]
     fn inventory_walk_budget_is_independent_of_row_capacity() {
         let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([152; 16]).unwrap()).unwrap();
         let root = model.root();
