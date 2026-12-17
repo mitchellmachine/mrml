@@ -1127,3 +1127,26 @@ block accounting while an independently bounded allocation competes for
 remaining space. The current receipt establishes pre-write allocation,
 ordinary reopen and exact reclamation. Power-loss behavior, durable
 settlement and Storage-owner authorization remain unverified.
+
+#### Bounded competing allocation
+
+A separate run on a fresh 8 MiB image retained the original descriptor
+throughout. Inode 12 reserved 4 KiB at length zero. Inode 13 then
+reserved 64 KiB at length zero and succeeded. Free counts moved from
+8,094 blocks and 53 inodes at baseline to 8,090 and 52 after the first
+reservation, then 8,026 and 51 after the rival reservation. Blocks were
+1 KiB.
+
+A helper inherited descriptor 3, wrote exactly 4,096 bytes with
+`pwrite`, synced with `fsync`, and read all 4,096 bytes back with
+`pread`. Each byte matched the synthetic pattern `offset % 251`.
+Inode 12 reached length 4,096 with its original eight 512-byte sectors.
+Free counts stayed at 8,026 and 51 through the write and returned to
+8,094 and 53 after both files were removed. The guest powered down
+normally, and read-only `e2fsck` passed. The run receipt SHA-256 is
+`c0cc9a05cb8715f735ef94f9041fa773ac2f37127376ca28345bdcae9c289c63`.
+
+A separate scarcity control requires recording both free and available
+block counts before setting the cap. The bounded rival above succeeded.
+ENOSPC behavior, crash durability, and Storage-owner authorization
+remain unverified.
