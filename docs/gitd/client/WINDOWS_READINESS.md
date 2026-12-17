@@ -793,6 +793,8 @@ environment overrides are outside this NUL record form.
 
 Use `mrml-git ls-tree --name-only -z FULL_TREE_ID` for just the literal
 UTF-8 names, in the same order and with a NUL after each name.
+Append `-- NAME...` to select direct entries using the same literal
+names, ordering and limits as the NUL record form.
 
 Use `mrml-git ls-tree --object-only FULL_TREE_ID` for full object IDs,
 one per direct entry in the same order, each followed by LF. Repeated

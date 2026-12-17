@@ -4969,6 +4969,36 @@ fn exact_tree_nul_fixture(
     let tree = git_id(&["rev-parse", "HEAD^{tree}"]);
     let child = git_id(&["rev-parse", "HEAD:dir"]);
     let blob = git_id(&["rev-parse", "HEAD:caf├⌐.txt"]);
+    if mode == "--ls-tree-names-direct-entry" {
+        let before = ref_inventory_snapshot(&scope);
+        for (args, expected) in [
+            (&["ls-tree", "--name-only", "-z", &tree, "--", "dir", "dir.txt", "dir"][..],
+                b"dir.txt\0dir\0".as_slice()),
+            (&["ls-tree", "--name-only", "-z", &tree, "--", "executable", "missing", "a space.txt"][..],
+                b"a space.txt\0executable\0".as_slice()),
+            (&["ls-tree", "--name-only", "-z", &tree, "--", "absent"][..], b"".as_slice()),
+            (&["ls-tree", "--name-only", "-z", &child, "--", "child"][..], b"child\0".as_slice()),
+        ] {
+            for binary in [stock, native] {
+                let result = run(binary, &primary, &scope, args);
+                assert_eq!(result.status.code(), Some(0), "{format}: {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected, "{format}: {args:?}");
+                assert!(result.stderr.is_empty(), "{result:?}");
+            }
+        }
+        for args in [
+            &["ls-tree", "--name-only", "-z", &tree, "--", "dir", "dir/child"][..],
+            &["ls-tree", "--name-only", "-z", &tree, "--", "dir", "*.txt"][..],
+            &["ls-tree", "--name-only", "-z", &tree, "--"][..],
+        ] {
+            let result = run(native, &primary, &scope, args);
+            assert_eq!(result.status.code(), Some(1), "{format}: {args:?}: {result:?}");
+            assert!(result.stdout.is_empty());
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: four selected NUL name comparisons; three empty-output refusals; metadata unchanged");
+        return;
+    }
     if mode == "--ls-tree-direct-entry" {
         let ordinary = git_id(&["rev-parse", "HEAD:a space.txt"]);
         let sibling = git_id(&["rev-parse", "HEAD:dir.txt"]);
@@ -6410,7 +6440,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--ls-tree-names-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

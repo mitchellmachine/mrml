@@ -658,7 +658,7 @@ fn help() {
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
         "[-C PATH] show-ref [--branches] [--tags] [-q|--quiet]",
         "[-C PATH] ls-tree -z <full-tree-id> [-- NAME...]",
-        "[-C PATH] ls-tree --name-only -z <full-tree-id>",
+        "[-C PATH] ls-tree --name-only -z <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --object-only [-z] <full-tree-id>",
         "[-C PATH] ls-tree {--long|-l} [-z] <full-tree-id>",
         "[-C PATH] cat-file -e <full-object-id>",
@@ -4708,8 +4708,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
             };
             list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::RecordsNul, selected)
         }
-        "ls-tree" if matches!(tail, [names, nul, _] if names == "--name-only" && nul == "-z") => {
-            list_exact_tree(repository.unwrap_or("."), &tail[2], ExactTreeOutput::NamesNul, &[])
+        "ls-tree" if matches!(tail, [names, nul, ..] if names == "--name-only" && nul == "-z") => {
+            let (id, selected) = match tail {
+                [_, _, id] => (id, &[][..]),
+                [_, _, id, separator, names @ ..] if separator == "--" && !names.is_empty() => (id, names),
+                _ => return Err(anyhow!("expected ls-tree --name-only -z FULL_TREE_ID [-- NAME...]")),
+            };
+            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::NamesNul, selected)
         }
         "ls-tree" if matches!(tail,
             [long, _] | [long, _, _] if matches!(long.as_str(), "--long" | "-l")
