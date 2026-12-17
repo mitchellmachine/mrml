@@ -224,6 +224,22 @@ mod publisher_lifetime {
             }
         }
 
+        // A v1 terminal slice names just one app instance. Only project to
+        // the strip when it can also describe the actual keyboard focus.
+        fn review_strip_slice(&self) -> Option<(Snapshot, u32)> {
+            let Self::Subscribed {
+                reader, revisions, ..
+            } = self
+            else {
+                return None;
+            };
+            let view = revisions.current()?;
+            if reader.review != view.focus {
+                return None;
+            }
+            Some((view.terminal_slice(reader.review)?, view.revision))
+        }
+
         // A redraw only formats this subscription's latest accepted public snapshot.
         fn redraw(&self) -> Option<Observation> {
             let Self::Subscribed {
@@ -659,25 +675,13 @@ mod publisher_lifetime {
         let b = (Control::Terminal, source.desktop.panes[1].instance.get());
         let mut owner = source.subscribe(a);
         let mut strip = crate::braille::Braille::new(20).unwrap();
-        // Render the subscriber's accepted review slice. The v1 strip can
-        // represent this case faithfully because review and keyboard focus coincide.
-        let project = |owner: &Owner| {
-            let Owner::Subscribed {
-                reader, revisions, ..
-            } = owner
-            else {
-                panic!("expected subscription")
-            };
-            let view = revisions.current().unwrap();
-            assert_eq!((reader.review, view.focus), (a, a));
-            (view.terminal_slice(reader.review).unwrap(), view.revision)
-        };
         let first = owner.receive(&source.capture()).unwrap().expect_terminals();
         assert_eq!(
             first.announcements,
             [Announcement::Focus(Control::Terminal, false)]
         );
-        let (slice, rev) = project(&owner);
+        assert_eq!(owner.current_view().unwrap().focus, a);
+        let (slice, rev) = owner.review_strip_slice().unwrap();
         strip.update(slice, rev);
         strip.pan(slice, rev, true).unwrap();
         let page = [
@@ -696,7 +700,7 @@ mod publisher_lifetime {
         );
         assert_eq!(update.reviewed, first.reviewed);
         assert!(update.announcements.is_empty());
-        let (next, revision) = project(&owner);
+        let (next, revision) = owner.review_strip_slice().unwrap();
         assert_eq!((next, revision), (slice, rev + 1));
         strip.update(next, revision);
         assert_eq!(strip.description(next), "cused Shell ready");
@@ -722,7 +726,7 @@ mod publisher_lifetime {
             changed.reviewed.unwrap().1,
             "Shell ready\nCommands: status, help, echo"
         );
-        let (next, revision) = project(&owner);
+        let (next, revision) = owner.review_strip_slice().unwrap();
         strip.update(next, revision);
         assert_eq!(strip.description(next), "CLISHELL terminal fo");
         assert_eq!(
@@ -739,5 +743,131 @@ mod publisher_lifetime {
                 .announcements
                 .is_empty()
         );
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted split review and keyboard focus"]
+    fn review_page_is_unavailable_for_a_separately_focused_terminal() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let (mut owner, mut source) = Owner::attach(terminals(&status, &help));
+        let a = source.desktop.panes[0].instance;
+        let b = source.desktop.panes[1].instance;
+        let first = owner.receive(&source.capture()).unwrap().expect_terminals();
+        assert_eq!(first.focused.0, format!("7.{a}"));
+        assert_eq!(first.focused.1, "Shell ready");
+        let reviewed = first.reviewed.unwrap();
+        assert_eq!(reviewed.0, format!("7.{b}"));
+        assert_eq!(reviewed.1, "Commands: status, help, echo");
+        assert!(owner.review_strip_slice().is_none());
+
+        source.desktop.focused().press(0x1b); // unsubmitted x in A
+        assert_eq!(
+            source
+                .desktop
+                .focused()
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        let next = owner.receive(&source.capture()).unwrap().expect_terminals();
+        assert_eq!(next.focused, first.focused);
+        assert_eq!(next.reviewed, Ok(reviewed));
+        assert!(next.announcements.is_empty());
+        assert!(owner.review_strip_slice().is_none());
+        let after = owner.redraw().unwrap().expect_terminals();
+        assert_eq!(after.focused, next.focused);
+        assert_eq!(after.reviewed, next.reviewed);
+        assert!(after.announcements.is_empty());
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted announcements across a terminal focus change"]
+    fn background_lines_are_quiet_until_focus_and_do_not_replay() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&[], &[]));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = source.desktop.panes[1].instance;
+        let mut immediate = source.subscribe(a);
+        let mut batched = source.subscribe(a);
+        let first = source.capture();
+        for owner in [&mut immediate, &mut batched] {
+            let reading = owner.receive(&first).unwrap().expect_terminals();
+            assert_eq!(
+                reading.announcements,
+                [Announcement::Focus(Control::Terminal, false)]
+            );
+        }
+
+        // Only the first subscriber receives the intervening public revisions.
+        for command in [&status[..], &help[..]] {
+            for &key in command {
+                source.desktop.panes[1].press(key);
+            }
+            let reading = immediate
+                .receive(&source.capture())
+                .unwrap()
+                .expect_terminals();
+            assert!(reading.announcements.is_empty());
+            assert_eq!(reading.reviewed.as_ref(), Ok(&reading.focused));
+            assert!(reading.focused.1.is_empty());
+        }
+        let before_draft = source.desktop.public_frame(3).unwrap();
+        source.desktop.panes[1].press(0x1b);
+        assert_eq!(
+            source.desktop.panes[1]
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        assert_eq!(source.desktop.public_frame(3).unwrap(), before_draft);
+
+        source.desktop.focus = (Control::Terminal, b);
+        let moved = source.capture();
+        for owner in [&mut immediate, &mut batched] {
+            let reading = owner.receive(&moved).unwrap().expect_terminals();
+            assert_eq!(reading.focused.0, format!("7.{b}"));
+            assert_eq!(
+                reading.focused.1,
+                "Shell ready\nCommands: status, help, echo"
+            );
+            assert_eq!(reading.reviewed.unwrap().0, format!("7.{}", a.1));
+            assert_eq!(
+                reading.announcements,
+                [Announcement::Focus(Control::Terminal, false)]
+            );
+            assert!(
+                owner
+                    .redraw()
+                    .unwrap()
+                    .expect_terminals()
+                    .announcements
+                    .is_empty()
+            );
+        }
+
+        source.desktop.focused().press(0x2a); // erase the unsent draft
+        for key in status {
+            source.desktop.focused().press(key);
+        }
+        let submitted = source.capture();
+        for owner in [&mut immediate, &mut batched] {
+            let reading = owner.receive(&submitted).unwrap().expect_terminals();
+            assert_eq!(
+                reading.announcements,
+                [Announcement::Line(PublicLine::Ready)]
+            );
+            assert_eq!(
+                reading.focused.1,
+                "Shell ready\nCommands: status, help, echo\nShell ready"
+            );
+        }
     }
 }
