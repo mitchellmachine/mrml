@@ -1,6 +1,8 @@
 //! Bounded in-memory demonstration. This executable is not an installed Gitd command.
 
 mod mirror_multipack_candidate;
+#[cfg(test)]
+mod mirror_pending_reopen_fixture;
 mod mirror_snapshot_signer_fixture;
 
 use mirror_multipack_candidate::{

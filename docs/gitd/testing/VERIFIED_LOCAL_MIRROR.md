@@ -1240,6 +1240,36 @@ with the previous tip and file URL, then with the candidate tip and file
 URL. This exercises stock static pack discovery without a listener.
 Compare the client's pack/index bytes with the admitted source pairs.
 
+#### Reopen a saved pending fixture
+
+Build `packages/services/gitd/tests/mirror_intake_multipack_example.rs` as a
+test harness with the pinned compiler, `--edition 2024 --test -D warnings`,
+and matching dependency paths and archives for `mrml_git`,
+`mrml_git_core`, `mrml_crypto`, `mrml_openpgp`, and `mrml_runtime`.
+Enable `gitd_offline_graph_fixture` when building the Git provider. With
+panic-abort archives, also pass `-C panic=abort -Zpanic-abort-tests` to the
+harness build. The commands below use `HARNESS` for the resulting test executable.
+
+Choose an absolute, nonexistent disposable directory with an existing parent.
+Keep the same `MRML_GITD_REOPEN_ROOT` for the writer and both fresh reader
+processes. This example uses a POSIX shell.
+
+```sh
+export MRML_GITD_REOPEN_ROOT=/absolute/scratch/new-pending-fixture
+HARNESS --ignored --exact mirror_pending_reopen_fixture::save_pending_reopen_fixture --nocapture
+MRML_GITD_REOPEN_CASE=complete HARNESS --ignored --exact mirror_pending_reopen_fixture::reopen_pending_fixture --nocapture
+MRML_GITD_REOPEN_CASE=incomplete HARNESS --ignored --exact mirror_pending_reopen_fixture::reopen_pending_fixture --nocapture
+```
+
+The complete reader reports `closure=complete reachable=4 selected_generation=2`.
+Pending generation 3 has symbolic HEAD at `refs/heads/main`, which advances
+to `d99283fdce66df32cfa0353eaac0017bfdf10c2e`. The
+`refs/heads/topic` tip stays at `c070aec8734e89201c6fdf394aed4f2c4b3778ee`.
+The incomplete reader reports `closure=refused reason=MissingPair selected_generation=2`.
+Verify that `selected.statement` and the other fixture bytes remain unchanged
+after both reads. The fixture checks ordinary file reopen. Storage reservation,
+immutable owner handles, and durable settlement remain separate prerequisites.
+
 ### Storage-owner handoff
 
 The model's `assess` produces a `LogicalFit` only when all applicable bounds
