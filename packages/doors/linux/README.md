@@ -437,9 +437,26 @@ The separate hosted I/O example also retains its original modes.
 
 ## Run a hosted worker through input, output and exit
 
-Build the standalone workload as above and pass `--worker-io`. The fixture
-lends immutable synthetic stdin in one-byte and two-byte read windows, with
-a temporary unavailable result between them. The worker echoes those bytes.
+Build the standalone workload as above. Run the hosted fixture from the
+repository root and read the command's exit status immediately afterward.
+
+On Windows PowerShell:
+
+~~~powershell
+.\target\mrml-native\windows\release\mrml-doors-linux-console-workload.exe --worker-io
+$LASTEXITCODE
+~~~
+
+On Linux:
+
+~~~sh
+./target/mrml-native/linux/release/mrml-doors-linux-console-workload --worker-io
+printf '%s\n' "$?"
+~~~
+
+The fixture lends immutable synthetic stdin in one-byte and two-byte read
+windows, with a temporary unavailable result between them. The worker echoes
+those bytes.
 Its two-byte stdout sink fills, accepts nothing on a retry, then accepts the
 remaining byte after the consumer drains one byte. A separate stderr capture
 accepts its diagnostic while stdout is full. Empty transfers change neither
@@ -454,10 +471,12 @@ Worker stderr: !
 Worker exit: 7
 ~~~
 
-The workload executable exits successfully. The printed `7` comes from the
-supplied hosted wait observer. The fixture uses caller-owned bytes, readiness
-and sinks. Installed stdio, process launch and authenticated wait delivery
-require their own evidence.
+Expect these four lines on command stdout, empty command stderr, and command
+exit status `0`. The `Worker stderr: !` line reports the fixture's separate
+stderr capture. `Worker exit: 7` reports the modeled process exit supplied
+to the hosted wait observer. The fixture drives readiness, EOF, drainage and
+completion using caller-owned buffers. Installed stdio, process launch and
+authenticated wait delivery require their own evidence.
 
 ## Inspect hosted console state between operations
 
