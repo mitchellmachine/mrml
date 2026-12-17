@@ -270,11 +270,13 @@ contained records. The report carries no addresses, route decision, or
 readiness claim.
 
 When displaying both families, show the caller's preference alongside two
-independent outcomes. An IPv6 preference still preserves a returned A answer
-when AAAA is empty or times out.
+independent outcomes. A returned A answer stays visible when the AAAA lookup
+reports an empty reply, NXDOMAIN, or a timeout. The labels describe separate
+observations, so they can reflect different DNS state.
 
 ```text
 dns-address-report|preferred-family=ipv6|a=records-present|aaaa=no-records
+dns-address-report|preferred-family=ipv6|a=records-present|aaaa=name-not-found
 dns-address-report|preferred-family=ipv6|a=records-present|aaaa=transport-timeout
 ```
 

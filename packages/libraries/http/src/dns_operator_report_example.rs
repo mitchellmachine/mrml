@@ -115,15 +115,33 @@ fn operator_aaaa_report_preserves_negative_and_unavailable_results() {
 }
 
 #[test]
-fn operator_family_report_retains_a_when_aaaa_is_empty_or_times_out() {
-    use super::{DnsDiscovery, DnsQuestion, reply_from_answers};
+fn operator_family_report_retains_a_across_distinct_aaaa_outcomes() {
+    use super::{
+        DnsDiscovery, DnsQuestion, reply_from_answers, tests::authoritative_example_nxdomain,
+    };
 
     let a_question = DnsQuestion::new("origin.example", RecordType::A).unwrap();
     let aaaa_question = DnsQuestion::new("origin.example", RecordType::Aaaa).unwrap();
     let name = a_question.name();
 
-    for (timed_out, aaaa_outcome) in [(false, "no-records"), (true, "transport-timeout")] {
-        for aaaa_first in [false, true] {
+    for aaaa_first in [false, true] {
+        let cases = [
+            (
+                Ok(DiscoveryAnswer::Reply(reply_from_answers(&aaaa_question, &[]))),
+                "no-records",
+            ),
+            (
+                Ok(DiscoveryAnswer::Reply(authoritative_example_nxdomain(&aaaa_question))),
+                "name-not-found",
+            ),
+            (
+                Err(DnsError::Quic(QuicError::SocketTimeout)),
+                "transport-timeout",
+            ),
+        ];
+        for (aaaa_result, aaaa_outcome) in cases {
+            // Independent replies can reflect different DNS state. Keep the
+            // A observation even when the AAAA lookup reports NXDOMAIN.
             let a_answer = DnsObservation {
                 question: a_question.clone(),
                 answer: Ok(DiscoveryAnswer::Reply(reply_from_answers(
@@ -133,11 +151,7 @@ fn operator_family_report_retains_a_when_aaaa_is_empty_or_times_out() {
             };
             let aaaa_answer = DnsObservation {
                 question: aaaa_question.clone(),
-                answer: if timed_out {
-                    Err(DnsError::Quic(QuicError::SocketTimeout))
-                } else {
-                    Ok(DiscoveryAnswer::Reply(reply_from_answers(&aaaa_question, &[])))
-                },
+                answer: aaaa_result,
             };
             let (send, receive) = mrml_runtime::blocking_channel(2);
             let answers = if aaaa_first { [aaaa_answer, a_answer] } else { [a_answer, aaaa_answer] };

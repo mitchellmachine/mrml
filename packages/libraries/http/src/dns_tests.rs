@@ -74,6 +74,15 @@ pub(super) fn wire_reply_from_answers(question: &DnsQuestion, records: &[&[u8]])
     packet
 }
 
+pub(super) fn authoritative_example_nxdomain(question: &DnsQuestion) -> DnsReply {
+    let mut packet = response(question, 0x8403, [0, 1, 0]); // AA and NXDOMAIN.
+    // example. SOA ns.example. hostmaster.example. 1 3600 600 86400 60
+    let soa = b"\x02ns\x07example\0\x0ahostmaster\x07example\0\
+                \0\0\0\x01\0\0\x0e\x10\0\0\x02\x58\0\x01\x51\x80\0\0\0\x3c";
+    add_rr(&mut packet, b"\x07example\0", 6, soa);
+    DnsReply::parse(question, packet).unwrap()
+}
+
 #[test]
 fn serializes_exact_absolute_question_and_https_port_prefix() {
     let q = question(RecordType::Aaaa);
