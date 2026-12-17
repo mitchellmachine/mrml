@@ -806,6 +806,28 @@ mod tests {
             |mut file| Err(file.collect_owned::<{ 2 * BLOCK_BYTES + 5 }>().unwrap().opened()),
         ).unwrap();
         let retired = refused.unwrap_err();
+        let immediate = recovered.with_checked_root_file::<16, _, _>(
+            &mut table, root_grant, owner(7), name, |mut file| {
+                let snapshot = file.collect_owned::<{ 2 * BLOCK_BYTES + 5 }>().unwrap();
+                assert_eq!(&snapshot.bytes()[2 * BLOCK_BYTES..], b"BBBBB");
+                snapshot.opened()
+            },
+        ).unwrap();
+        assert_ne!(immediate, retired);
+        assert!(matches!(
+            recovered.with_checked_root_file::<16, _, _>(
+                &mut table, root_grant, owner(9), name, |_| panic!("peer invoked callback"),
+            ),
+            Err(OwnedCowCheckedOpenError::Directory(_))
+        ));
+        for principal in [owner(7), owner(9)] {
+            for child in [retired, immediate] {
+                assert!(table.get_mut().authorize(
+                    child, principal, StorageObjectKind::File, StorageRights::READ,
+                ).is_err());
+            }
+        }
+
         assert!(table.get_mut().authorize(
             retired, owner(7), StorageObjectKind::File, StorageRights::READ,
         ).is_err());
