@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::Read;
+
 use mrml_windows_compat::{
     ConsoleFixture, FixtureError, STD_OUTPUT_HANDLE,
     hosted::{HostedConsole, STD_ERROR_HANDLE, StdinRead},
@@ -9,7 +11,55 @@ use mrml_windows_compat::{
 
 const STD_INPUT_SELECTOR: u32 = (-10_i32) as u32;
 
+fn check_closed_stdout_drains_while_stderr_remains_open() -> Result<(), FixtureError> {
+    let mut out = [b'.'; 3];
+    let mut err = [b'.'; 3];
+    let mut console = HostedConsole::with_stdin(b"ab", Some(&mut out), Some(&mut err))?;
+    let input = console.stdin_handle()?;
+    let output = console.get_std_handle(STD_OUTPUT_HANDLE)?;
+    let diagnostic = console.get_std_handle(STD_ERROR_HANDLE)?;
+
+    let mut copied = [0; 2];
+    assert_eq!(console.read_stdin(input, &mut copied)?, StdinRead::Bytes(2));
+    assert_eq!(console.read_stdin(input, &mut copied)?, StdinRead::Eof);
+    assert_eq!(console.write_prefix(output, &copied)?, 2);
+    console.close_output(output)?;
+    assert_eq!(console.write_prefix(diagnostic, b":")?, 1);
+
+    let mut byte = [0];
+    let mut stdout = console.stdout();
+    assert_eq!(stdout.read(&mut copied).unwrap(), 2);
+    assert_eq!(copied, *b"ab");
+    assert_eq!(stdout.read(&mut byte).unwrap(), 0);
+
+    let mut stderr = console.stderr().unwrap();
+    assert_eq!(stderr.read(&mut byte).unwrap(), 1);
+    assert_eq!(byte, *b":");
+    assert_eq!(stderr.read(&mut byte).unwrap(), 0);
+    assert_eq!(console.exit_status(), None);
+
+    // Exhausting a borrowed prefix leaves the open stream available to its writer.
+    assert_eq!(console.write_prefix(diagnostic, b"!")?, 1);
+    assert_eq!(
+        console.write_prefix(output, b"x"),
+        Err(FixtureError::InvalidHandle)
+    );
+    console.exit_process(0x8000_0103)?;
+
+    let mut stderr = console.stderr().unwrap();
+    assert_eq!(stderr.read(&mut byte).unwrap(), 1);
+    assert_eq!(byte, *b":");
+    assert_eq!(console.exit_status(), Some(0x8000_0103));
+    assert_eq!(stderr.read(&mut byte).unwrap(), 1);
+    assert_eq!(byte, *b"!");
+    assert_eq!(stderr.read(&mut byte).unwrap(), 0);
+    assert_eq!(console.exit_status(), Some(0x8000_0103));
+    assert_eq!(console.stdout(), b"ab");
+    Ok(())
+}
+
 fn main() -> Result<(), FixtureError> {
+    check_closed_stdout_drains_while_stderr_remains_open()?;
     let mut first_stdout = [0; 5];
     let mut first_stderr = [0; 2];
     let mut second_stdout = [0; 6];
