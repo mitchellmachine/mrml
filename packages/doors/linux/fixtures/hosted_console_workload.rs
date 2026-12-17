@@ -219,16 +219,29 @@ impl<'a> HostedOutputView<'a> {
         *slot = Some(notice);
     }
 
-    fn dispatch_turn(&mut self, destinations: &mut [&mut [u8]; 2]) -> Option<DispatchTurn> {
+    fn take_notice(&mut self) -> Option<ViewRegistration> {
         let notice = self.pending[0].take()?;
         self.pending[0] = self.pending[1].take();
+        Some(notice)
+    }
+
+    fn dispatch_turn(&mut self, destinations: &mut [&mut [u8]; 2]) -> Option<DispatchTurn> {
+        let notice = self.take_notice()?;
+        Some(self.dispatch_notice(notice, destinations))
+    }
+
+    fn dispatch_notice(
+        &mut self,
+        notice: ViewRegistration,
+        destinations: &mut [&mut [u8]; 2],
+    ) -> DispatchTurn {
         let stream = notice.stream;
         if let Some(read) = self.dispatch(notice, destinations[stream]) {
-            Some(DispatchTurn::Read(notice, read))
+            DispatchTurn::Read(notice, read)
         } else {
             // A replacement can already be ready. Queue it behind the peer.
             self.queue_ready(stream);
-            Some(DispatchTurn::Discarded(notice))
+            DispatchTurn::Discarded(notice)
         }
     }
 
@@ -1869,6 +1882,117 @@ mod tests {
         }
         assert_eq!((*out, *err), (*b"abc.", *b"xy.."));
         assert_eq!(view.dispatch_turn(&mut [out, err]), None);
+    }
+
+    #[test]
+    fn hosted_notice_relay_survives_reconnect_and_shuts_down_in_order() {
+        use std::{sync::mpsc::sync_channel, thread};
+
+        let mut out = FiniteInput::new(b"a");
+        let mut err = FiniteInput::new(b"xy");
+        let [mut out_scratch, mut err_scratch] = [[0; 2]; 2];
+        let mut writers = [
+            ConsoleSession::new(&mut out, &mut out_scratch).unwrap(),
+            ConsoleSession::new(&mut err, &mut err_scratch).unwrap(),
+        ];
+        let [mut out_storage, mut err_storage] = [[0; 2]; 2];
+        let mut view = HostedOutputView::new([
+            ReadyOutput::new(&mut out_storage),
+            ReadyOutput::new(&mut err_storage),
+        ]);
+        let [mut out, mut err] = [[b'.'; 3]; 2];
+        for (stream, writer) in writers.iter_mut().enumerate() {
+            view.arm(stream);
+            assert!(matches!(
+                writer.drive(|bytes| view.sinks[stream].offer_available(bytes)),
+                Ok(ConsoleDrive::Progress(count)) if count.get() == [1, 2][stream]
+            ));
+            view.queue_ready(stream);
+        }
+
+        thread::scope(|threads| {
+            let (submit, submitted) = sync_channel::<ViewRegistration>(0);
+            let (deliver, delivered) = sync_channel(1);
+            let relay = threads.spawn(move || {
+                for notice in submitted {
+                    if deliver.send(notice).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // The rendezvous puts the old notice in flight before disconnect.
+            let old = view.take_notice().unwrap();
+            submit.send(old).unwrap();
+            view.disconnect(0);
+            view.arm(0);
+            view.queue_ready(0);
+            let current = view.ready_notice(0).unwrap();
+            assert_ne!(old, current);
+
+            let peer = view.take_notice().unwrap();
+            assert_eq!(peer.stream, 1);
+            submit.send(peer).unwrap();
+            let notice = delivered.recv().unwrap();
+            assert_eq!(
+                view.dispatch_notice(notice, &mut [&mut out[..1], &mut err[..1]]),
+                DispatchTurn::Discarded(old)
+            );
+            assert_eq!((out, err), (*b"...", *b"..."));
+
+            submit.send(view.take_notice().unwrap()).unwrap();
+            let notice = delivered.recv().unwrap();
+            assert_eq!(
+                view.dispatch_notice(notice, &mut [&mut out[..1], &mut err[..1]]),
+                DispatchTurn::Read(peer, ReadyRead::Bytes(1))
+            );
+            assert_eq!((out, err), (*b"...", *b"x.."));
+            let notice = delivered.recv().unwrap();
+            assert_eq!(
+                view.dispatch_notice(notice, &mut [&mut out[..1], &mut err[1..2]]),
+                DispatchTurn::Read(current, ReadyRead::Bytes(1))
+            );
+
+            for (stream, writer) in writers.iter_mut().enumerate() {
+                assert_eq!(writer.drive(|_| None), Ok(ConsoleDrive::Eof));
+                assert_eq!(
+                    view.sinks[stream].finish_with(|| writer.finish_write()),
+                    ConsoleWriteFinish::Finished
+                );
+                view.arm(stream);
+                view.queue_ready(stream);
+            }
+            // Deliver both finish notices in order. The peer still has data.
+            for outcome in [ReadyRead::Eof, ReadyRead::Bytes(1)] {
+                let notice = view.take_notice().unwrap();
+                submit.send(notice).unwrap();
+                assert_eq!(
+                    view.dispatch_notice(
+                        delivered.recv().unwrap(),
+                        &mut [&mut out[1..2], &mut err[1..2]],
+                    ),
+                    DispatchTurn::Read(notice, outcome)
+                );
+            }
+            assert_eq!((out, err), (*b"a..", *b"xy."));
+
+            view.arm(1);
+            view.queue_ready(1);
+            let peer_eof = view.take_notice().unwrap();
+            submit.send(peer_eof).unwrap();
+            assert_eq!(
+                view.dispatch_notice(
+                    delivered.recv().unwrap(),
+                    &mut [&mut out[1..], &mut err[2..]],
+                ),
+                DispatchTurn::Read(peer_eof, ReadyRead::Eof)
+            );
+            assert_eq!((out, err), (*b"a..", *b"xy."));
+            assert_eq!(view.take_notice(), None);
+            drop(submit);
+            assert!(delivered.recv().is_err());
+            relay.join().unwrap();
+        });
     }
 
     #[test]
