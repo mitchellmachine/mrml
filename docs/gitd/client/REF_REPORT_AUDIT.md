@@ -115,3 +115,43 @@ LF framing. It reads local refs and their objects, and writes only the
 new output directory. It covers ordinary branch and tag reports within
 the client's existing limits. Signature verification, ancestry and
 freshness require their own checks.
+
+## Accepting a saved ref set before a migration
+
+Use the offline [migration ref checker](../../../tools/review/migration-ref-check.rs)
+against an operator-owned, quiescent local Git directory. Compile it with
+the pinned Oracle 6 r2 Rust compiler using `--edition 2024 -D warnings`.
+Use a stock Git that supports `--no-lazy-fetch` and a trusted OpenSSH
+`ssh-keygen` executable. Git for Windows can use its bundled
+`usr/bin/ssh-keygen.exe`.
+
+1. Review an independent baseline capture containing exactly the admitted
+   branches and tags. Pin the expected full `refs/heads/main` ID and an
+   OpenSSH allowed-signers file through your established approval process.
+2. Save the baseline and candidate reports as UTF-8 without BOM, retaining
+   LF endings. The report is the raw output of the local command
+   `git --no-lazy-fetch --no-replace-objects --git-dir LOCAL_GIT_DIR show-ref --head --dereference`.
+   Keep the direct annotated-tag row and its separate peeled `^{}` row.
+3. Run `migration-ref-check GIT SSH_KEYGEN GIT_DIR ALLOWED_SIGNERS MAIN_ID EXPECTED_CAPTURE CANDIDATE_CAPTURE`.
+   Supply absolute paths for the two executables, local Git directory, and
+   allowed-signers file. The checker compares the two captures and the local
+   ref report by exact name and full ID, including both tag rows. It requires
+   the local symbolic `HEAD` to name `refs/heads/main` and both reported IDs
+   to equal the main pin. Stock Git verifies SSH signatures on branch and
+   lightweight-tag commits, direct annotated-tag objects, and their terminal
+   commits. Use the SSH-signature profile only where every selected object
+   required to carry a signature has one from the supplied policy.
+
+Each capture is limited to 1 MiB and one object format. The checker accepts
+only `HEAD` and ordinary ASCII branch/tag names. Use a trusted local
+repository configuration and trusted executable paths. The checker reads
+the local refs and object database. Git/OpenSSH may use temporary signature
+files.
+
+Saved captures record names and IDs at the time of collection. They cannot
+establish the live remote's current refs, hidden refs, default branch, or
+who supplied the capture. This check also leaves object-store completeness,
+reachable-history signatures, authorization and migration freshness to their
+separate gates. Keep the reference capture, main pin and signer approval
+independent of the candidate. Use the [history audit](../../human/VERIFY_COMMITS.md)
+when the gate requires every reachable commit.

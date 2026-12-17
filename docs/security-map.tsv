@@ -1,6 +1,7 @@
 # MRML Rust impact map. See SECURITY_MAP_USAGE.md for format and maintenance.
 basis	4caedbb1c76d3433261cb0ea31e807fc260928b3
 folder	+	tools/security-map
+folder	+	tools/review
 folder	+	packages/tools/keygen/src
 folder	+	packages/tools/chatgpt-plan/src
 folder	+	packages/libraries/crypto/src/hqc256_round4
@@ -123,6 +124,7 @@ path	packages/services/gitd	Network and repository inputs
 path	packages/tools/git/src/windows_primary_producer_tests.rs	Test fixtures
 path	packages/tools/git/src/windows_primary_producer_tests	Test fixtures
 path	packages/tools/git	Network and repository inputs
+path	tools/review/migration-ref-check.rs	Network and repository inputs
 path	packages/services/tor-metadata	Network and repository inputs
 path	packages/apps/server	Network and repository inputs
 area	Storage and devices	High	Raw devices, persistent user data and shared storage ownership
