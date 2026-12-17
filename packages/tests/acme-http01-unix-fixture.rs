@@ -14,14 +14,17 @@ use mrml_acme::{
 };
 use mrml_acmed::{AcmedConfig, LocalHttp01Worker, parse_acmed_config};
 use mrml_certificate::{
-    AccountRsaSigningKey, CertdChannelPolicy, CertdChannelRole, CertdPeerIdentity, HostedSecret,
-    HostedSecretError, RSA3072_SIGNATURE_BYTES, Rsa3072ProviderError, Rsa3072SigningProvider,
-    TemporaryRsa3072SigningProvider, UnixCertdChannelError, UnixCertdListener, UnixCertdSession,
+    AccountRsaSigningKey, CertdChannelPolicy, CertdChannelRole, CertdPeerIdentity,
+    DurableNamespace, DurableObjectId, DurableRecord, DurableRecordKind, DurableStateStore,
+    HmacSha256DurableAuthenticator, HostedDurableStateStore, HostedSecret, HostedSecretError,
+    MAX_DURABLE_RECORD_BYTES, RSA3072_SIGNATURE_BYTES, Rsa3072ProviderError,
+    Rsa3072SigningProvider, TemporaryRsa3072SigningProvider, UnixCertdChannelError,
+    UnixCertdListener, UnixCertdSession,
 };
 use mrml_crypto::Sha256;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -125,7 +128,7 @@ fn read_grant(
     Ok(expected)
 }
 
-fn provision() -> io::Result<()> {
+fn provision(route: &str) -> io::Result<()> {
     if !owner_directory() {
         return Err(io::Error::other("untrusted fixture provisioning directory"));
     }
@@ -134,7 +137,7 @@ fn provision() -> io::Result<()> {
         .create_new(true)
         .mode(MODE)
         .open(GRANT)?;
-    file.write_all(&expected_record(GENERATION, ROUTE))?;
+    file.write_all(&expected_record(GENERATION, route))?;
     println!("owner fixture record installed read-only");
     Ok(())
 }
@@ -315,7 +318,7 @@ fn serve_lookup(
     let (body, body_length) = key_authorization(request);
     let active = state == PublicationState::Active
         && (request.not_before_unix..request.expires_unix).contains(&150);
-    for _ in 0..3 {
+    for _ in 0..4 {
         let bytes = recv(&mut session)?;
         verify_admission(&session, WORKER, grant)?;
         let step = Step::parse(bytes[GRANT_BYTES])?;
@@ -335,6 +338,18 @@ fn serve_lookup(
                     .map_err(|error| format!("fixture HTTP observation: {error:?}"))?;
                     frame(grant, step, true, receipt, &body[..body_length])
                 }
+                Step::ObserveOther if active => {
+                    if validate_http01_identifier_request(
+                        WRONG_HOST_REQUEST,
+                        &request.identifier,
+                        &request.token,
+                    )
+                    .is_ok()
+                    {
+                        return Err("alternate host unexpectedly matched publisher scope".into());
+                    }
+                    frame(grant, step, true, receipt, &[])
+                }
                 _ => return Err("operation not supported by fixture lookup session".into()),
             };
         } else if step == Step::ReadActive {
@@ -347,15 +362,99 @@ fn serve_lookup(
     Ok(())
 }
 
-fn publisher() -> Result<(), String> {
+const PUBLISHER_STATE: &str = "/run/mrml/http01-publisher-fixture/state";
+const PUBLICATION_OBJECT: DurableObjectId = DurableObjectId(*b"http01-publisher");
+
+fn active_record(grant: [u8; GRANT_BYTES], receipt: PublicationReceipt) -> [u8; 152] {
+    let mut payload = [0; 152];
+    payload[..8].copy_from_slice(b"ACTIVE01");
+    payload[8..104].copy_from_slice(&grant);
+    let encoded = frame(grant, Step::ReadActive, false, receipt, &[]);
+    payload[104..].copy_from_slice(&encoded[RECEIPT_OFFSET..BODY_OFFSET - 2]);
+    payload
+}
+
+fn record_authenticator() -> HmacSha256DurableAuthenticator {
+    // The public test vector used by the separate restart fixture.
+    HmacSha256DurableAuthenticator::new([0x11; 32])
+}
+
+fn commit_active(grant: [u8; GRANT_BYTES], receipt: PublicationReceipt) -> Result<(), String> {
+    let path = Path::new(PUBLISHER_STATE);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| format!("create publisher journal: {error}"))?;
+    let mut store = HostedDurableStateStore::open(path)
+        .map_err(|error| format!("open publisher journal: {error:?}"))?;
+    let record = DurableRecord::prepare(
+        DurableNamespace::PublicState,
+        DurableRecordKind::Challenge,
+        PUBLICATION_OBJECT,
+        0,
+        &active_record(grant, receipt),
+        &mut record_authenticator(),
+    )
+    .map_err(|error| format!("encode publisher journal: {error:?}"))?;
+    let prepared = store
+        .prepare(&record)
+        .map_err(|error| format!("prepare publisher journal: {error:?}"))?;
+    store
+        .commit(prepared)
+        .map_err(|error| format!("commit publisher journal: {error:?}"))?;
+    Ok(())
+}
+
+fn recover_active(
+    grant: [u8; GRANT_BYTES],
+    request: ChallengePublicationRequest,
+) -> Result<PublicationState, String> {
+    let path = Path::new(PUBLISHER_STATE);
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| "publisher observation unresolved: journal unavailable")?;
+    if !metadata.is_dir() || metadata.uid() != PUBLISHER.uid || metadata.mode() & 0o777 != 0o700 {
+        return Err("publisher observation unresolved: journal owner or mode".into());
+    }
+    let store = HostedDurableStateStore::open(path)
+        .map_err(|error| format!("publisher observation unresolved: {error:?}"))?;
+    let mut encoded = [0; MAX_DURABLE_RECORD_BYTES];
+    let length = store
+        .load_authoritative(
+            DurableNamespace::PublicState,
+            PUBLICATION_OBJECT,
+            &mut encoded,
+        )
+        .map_err(|error| format!("publisher observation unresolved: {error:?}"))?
+        .ok_or("publisher observation unresolved: active record missing")?;
+    let record = DurableRecord::decode(&encoded[..length], &mut record_authenticator())
+        .map_err(|error| format!("publisher observation unresolved: {error:?}"))?;
+    if record.kind != DurableRecordKind::Challenge
+        || record.object != PUBLICATION_OBJECT
+        || record.previous_generation != 0
+        || record.generation != 1
+        || record.payload() != active_record(grant, receipt_for(request))
+    {
+        return Err(
+            "publisher observation unresolved: record differs from current grant or receipt".into(),
+        );
+    }
+    Ok(PublicationState::Active)
+}
+
+fn recover_publisher() -> Result<(), String> {
     let grant = expected_record(GENERATION, ROUTE);
     read_grant(OWNER_UID, grant)
-        .map_err(|error| format!("publisher admission denied: {error:?}"))?;
+        .map_err(|error| format!("publisher recovery admission denied: {error:?}"))?;
     let request = scoped_request(GENERATION);
-    let receipt = receipt_for(request);
-    let (body, body_length) = key_authorization(request);
-    // Use only the ordinary Unix framing and kernel credentials. No Certd application codec.
-    let listener = UnixCertdListener::bind(
+    let state = recover_active(grant, request)?;
+    let listener = bind_publisher()?;
+    println!("restarted publisher recovered its own active journal record");
+    serve_lookup(&listener, grant, request, state)
+}
+
+fn bind_publisher() -> Result<UnixCertdListener, String> {
+    // Use ordinary Unix framing and kernel credentials without the Certd application codec.
+    UnixCertdListener::bind(
         Path::new(SOCKET),
         0o660,
         CertdChannelPolicy {
@@ -363,7 +462,17 @@ fn publisher() -> Result<(), String> {
             peer: WORKER,
         },
     )
-    .map_err(|error| format!("bind: {error:?}"))?;
+    .map_err(|error| format!("bind: {error:?}"))
+}
+
+fn publisher(persist: bool) -> Result<(), String> {
+    let grant = expected_record(GENERATION, ROUTE);
+    read_grant(OWNER_UID, grant)
+        .map_err(|error| format!("publisher admission denied: {error:?}"))?;
+    let request = scoped_request(GENERATION);
+    let receipt = receipt_for(request);
+    let (body, body_length) = key_authorization(request);
+    let listener = bind_publisher()?;
     println!("fixture publisher ready");
     let mut session = accept_fixture_session(&listener)?;
 
@@ -410,9 +519,16 @@ fn publisher() -> Result<(), String> {
                 }
             }
             (Step::Handoff, Some(PublicationState::Active)) => {
+                if persist {
+                    commit_active(grant, receipt)?;
+                    println!("publisher committed its own observed active receipt");
+                }
                 send(&mut session, &frame(grant, step, true, receipt, &[]))?;
                 drop(session);
                 println!("first session released with the receipt still active");
+                if persist {
+                    return Ok(());
+                }
                 return serve_lookup(&listener, grant, request, PublicationState::Active);
             }
             (Step::ReadRemoved | Step::Finish, Some(PublicationState::Removed)) => {}
@@ -594,8 +710,9 @@ fn lookup() -> Result<(), String> {
     publisher.check(Step::ReadActive, receipt, b"active")?;
     let (body, length) = key_authorization(request);
     publisher.check(Step::Observe, receipt, &body[..length])?;
+    publisher.check(Step::ObserveOther, receipt, &[])?;
     println!(
-        "new worker verified unrelated-receipt refusal, saved active receipt and unchanged HTTP challenge"
+        "new worker verified unrelated-receipt refusal, saved active receipt, unchanged HTTP challenge and alternate-host refusal"
     );
     Ok(())
 }
@@ -761,8 +878,12 @@ fn main() -> Result<(), String> {
             std::thread::sleep(Duration::from_secs(65));
             Ok(())
         }
-        Some("provision") => provision().map_err(|error| format!("provision: {error}")),
-        Some("publisher") => publisher(),
+        Some("provision") => provision(ROUTE).map_err(|error| format!("provision: {error}")),
+        Some("provision-other-route") => provision("other-fixture-route")
+            .map_err(|error| format!("provision alternate: {error}")),
+        Some("publisher") => publisher(false),
+        Some("publisher-journal") => publisher(true),
+        Some("publisher-recover") => recover_publisher(),
         Some("worker") => worker(false),
         Some("worker-handoff") => worker(true),
         Some("lookup") => lookup(),

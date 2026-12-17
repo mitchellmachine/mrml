@@ -71,14 +71,9 @@ container=$(docker run -d --rm --pull never --runtime runsc-kvm --network none \
   --entrypoint /probe "$image" hold)
 trap 'docker stop --time 2 "$container" >/dev/null 2>&1 || :' EXIT
 
-if timeout 8s docker exec --user 21005:21005 "$container" /probe publisher \
-    >"$out/missing.log" 2>&1; then
-  exit 1
-fi
-grep -Fx 'Error: "publisher admission denied: File(ReadFailed)"' "$out/missing.log"
 timeout 8s docker exec --user 0:0 "$container" /probe provision
 : >"$out/publisher.log"
-timeout 25s docker exec --user 21005:21005 "$container" /probe publisher \
+timeout 25s docker exec --user 21005:21005 "$container" /probe publisher-journal \
   >"$out/publisher.log" 2>&1 &
 publisher_pid=$!
 for attempt in $(seq 1 50); do
@@ -87,30 +82,69 @@ for attempt in $(seq 1 50); do
 done
 grep -qx 'fixture publisher ready' "$out/publisher.log"
 timeout 20s docker exec --user 21003:21003 "$container" /probe worker-handoff
-timeout 5s docker exec --user 0:0 "$container" /probe withdraw-grant
-if timeout 5s docker exec --user 21003:21003 "$container" /probe lookup     >"$out/missing-lookup.log" 2>&1; then
+wait "$publisher_pid"
+grep -Fx 'publisher committed its own observed active receipt' "$out/publisher.log"
+grep -Fx 'first session released with the receipt still active' "$out/publisher.log"
+
+state=/run/mrml/http01-publisher-fixture/state
+held=/run/mrml/http01-publisher-fixture/held-state
+record="$state/n01-o6874747030312d7075626c6973686572-g0000000000000001.record"
+before=$(docker exec --user 21005:21005 "$container" sha256sum "$record")
+
+docker exec --user 21005:21005 "$container" mv "$state" "$held"
+if timeout 5s docker exec --user 21005:21005 "$container" /probe publisher-recover \
+    >"$out/missing-journal.log" 2>&1; then
   exit 1
 fi
-grep -Fx 'Error: "lookup admission denied: File(ReadFailed)"' "$out/missing-lookup.log"
-timeout 5s docker exec --user 0:0 "$container" /probe provision
+grep -Fx 'Error: "publisher observation unresolved: journal unavailable"' "$out/missing-journal.log"
+docker exec --user 21005:21005 "$container" mv "$held" "$state"
+
+docker exec --user 0:0 "$container" /probe withdraw-grant
+docker exec --user 0:0 "$container" /probe provision-other-route
+if timeout 5s docker exec --user 21005:21005 "$container" /probe publisher-recover \
+    >"$out/alternate-grant.log" 2>&1; then
+  exit 1
+fi
+grep -Fx 'Error: "publisher recovery admission denied: Scope"' "$out/alternate-grant.log"
+docker exec --user 0:0 "$container" /probe withdraw-grant
+docker exec --user 0:0 "$container" /probe provision
+
+: >"$out/recovered-publisher.log"
+timeout 25s docker exec --user 21005:21005 "$container" /probe publisher-recover \
+  >"$out/recovered-publisher.log" 2>&1 &
+publisher_pid=$!
+for attempt in $(seq 1 50); do
+  if grep -qx 'restarted publisher recovered its own active journal record' "$out/recovered-publisher.log"; then break; fi
+  sleep 0.1
+done
+grep -qx 'restarted publisher recovered its own active journal record' "$out/recovered-publisher.log"
 timeout 8s docker exec --user 21003:21003 "$container" /probe lookup
 wait "$publisher_pid"
-cat "$out/publisher.log"
+cat "$out/recovered-publisher.log"
+after=$(docker exec --user 21005:21005 "$container" sha256sum "$record")
+test "$before" = "$after"
+echo 'publisher journal unchanged by lookup'
 ~~~
 
-The first worker saves its exact synthetic receipt in its own tmpfs and exits.
-The owner withdraws the grant to verify that a lookup fails before it connects.
-After the same owner reinstalls the exact grant, a new worker session reads
-the saved receipt from tmpfs. The still-running publisher checks the session
-peer, grant, request binding and generation. It refuses a well-formed receipt
-with a different binding, reports the exact receipt as active, and serves the
-same challenge body to a separate read-only HTTP observation. The lookup
-session has no activation or retirement operation.
+The first worker saves its receipt in its own tmpfs. On handoff the original
+publisher commits its observed active receipt through HostedDurableStateStore
+to a publisher-owned mode-0700 directory and exits. The authenticated
+record binds the exact synthetic owner grant and receipt. With that record
+unavailable, a new publisher process leaves the observation unresolved even
+though the worker's receipt remains. With the journal restored, the wrong
+route grant still refuses. After the owner provisions the exact grant,
+the restarted publisher can read its own authenticated active record and
+answer the new worker's exact receipt lookup. The worker also checks refusal
+of an unrelated receipt, the unchanged HTTP challenge body, and the
+absence of a body for the alternate hostname. The journal bytes remain
+unchanged through the read.
 
-The standalone lifecycle control is available by substituting the single
-worker invocation for the handoff, withdrawal, reinstatement and lookup
-sequence. It completes retirement in the original session.
-
-This fixture retains publisher state in memory and uses tmpfs for the saved
-receipt. A production supervisor grant, publisher restart, power-loss recovery,
-deployed frontend ownership and public issuance remain separate gates.
+The same-publisher controls remain available as publisher and worker-handoff
+followed by lookup, or publisher and worker for the original full lifecycle.
+Publisher-journal and publisher-recover exercise the restart path. The
+publisher and worker directories are separate and both live in tmpfs for the
+sandbox lifetime. The journal authenticator uses an existing public test
+vector. File ownership supplies fixture isolation. This test covers an
+orderly publisher process exit in a running sandbox. Production owner
+admission, publisher durable storage outside tmpfs and power-loss
+recovery require separate evidence.
