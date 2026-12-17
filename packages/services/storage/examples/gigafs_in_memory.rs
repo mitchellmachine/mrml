@@ -915,6 +915,41 @@ mod tests {
     }
 
     #[test]
+    fn retained_pagers_stay_bound_to_their_own_capture() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([129; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let left = model.create(root, name("left"), directory).unwrap();
+        let right = model.create(root, name("right"), directory).unwrap();
+        // Both parents have the same creation and insertion history.
+        let expected = [left, right].map(|parent| {
+            [name("a"), name("z")].map(|label| {
+                (label, model.create(parent, label, file).unwrap(), file)
+            })
+        });
+        let sentinel = (name("unused"), root, directory);
+        let mut right_rows = [sentinel; 2];
+        let right_count = model.enumerate_typed(right, &mut right_rows).unwrap();
+        let mut right_pager = right_rows[..right_count].chunks(1);
+
+        {
+            let mut left_rows = [sentinel; 2];
+            let left_count = model.enumerate_typed(left, &mut left_rows).unwrap();
+            let mut left_pager = left_rows[..left_count].chunks(1);
+            // Each iterator already borrows its capture. Advancing takes no
+            // capture argument, so it cannot switch to the other row array.
+            assert_eq!(left_pager.next(), Some(&expected[0][..1]));
+            assert_eq!(right_pager.next(), Some(&expected[1][..1]));
+            assert_eq!(left_pager.next(), Some(&expected[0][1..]));
+            assert_eq!(left_pager.next(), None);
+        }
+
+        assert_eq!(right_pager.next(), Some(&expected[1][1..]));
+        assert_eq!(right_pager.next(), None);
+    }
+
+    #[test]
     fn retained_directory_rows_survive_a_live_rename() {
         let mut model = GigaFsNestedModel::<1, 3>::new(VolumeId::new([128; 16]).unwrap()).unwrap();
         let root = model.root();
