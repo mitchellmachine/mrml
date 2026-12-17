@@ -392,12 +392,15 @@ per input, one record per line, in argument order. Repeated paths produce
 repeated records. Each record uses the single-file JSON format.
 
 A read or parse failure records that file's diagnostic and inspection
-continues with later paths. The command exits with status 1 if any file
-failed and reports the batch failure on standard error. An invalid batch
-request, including an empty input list, exits with status 1 without
-writing records. An empty or overlong path identifies the first invalid
-path by its one-based position after the separator. An output write
-failure stops the batch.
+continues with later paths. As in single-file JSON output, failures to
+open, read or decode a file as UTF-8 have a null span. The message can
+vary by host. For example, an empty directory as input reported
+`failed to open file` on Windows and `failed to read file` on Debian.
+The command exits with status 1 if any file failed and reports the batch
+failure on standard error. An invalid batch request, including an empty
+input list, exits with status 1 without writing records. An empty or
+overlong path identifies the first invalid path by its one-based position
+after the separator. An output write failure stops the batch.
 
 ### Read a mixed batch result
 
