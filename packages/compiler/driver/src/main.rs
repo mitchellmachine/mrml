@@ -4641,6 +4641,39 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_distinguishes_missing_declaration_initializer_from_missing_semicolon() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let missing = "expected an initializer expression";
+        for (newline, added_cr) in [("\n", 0), ("\r\n", 1)] {
+            let inspect = |declaration| std::format!("// caf\u{e9} \u{1f980}{newline}{declaration}{newline}");
+            for (declaration, token, line, column, start, end, message) in [
+                ("const VALUE: u8 = ;", ";", 2, 19, 32 + added_cr, 33 + added_cr, missing),
+                ("const VALUE: u8 =", "", 3, 1, 32 + 2 * added_cr, 32 + 2 * added_cr, missing),
+                ("static VALUE: u8 = ;", ";", 2, 20, 33 + added_cr, 34 + added_cr, missing),
+                ("trait Source { const VALUE: u8 = ; }", ";", 2, 34, 47 + added_cr, 48 + added_cr, missing),
+                ("const VALUE: u8 = 1", "", 3, 1, 34 + 2 * added_cr, 34 + 2 * added_cr, "expected `;`"),
+            ] {
+                let source = inspect(declaration);
+                assert_source_inspection_span(
+                    &request, &source, token, (line, column), start..end, message,
+                );
+            }
+            for declaration in [
+                "const VALUE: u8 = 1;",
+                "static VALUE: u8 = 1;",
+                "trait Source { const VALUE: u8; }",
+            ] {
+                let source = inspect(declaration);
+                assert_eq!(parse_inspected_source::<1, 1>(&request, &source), Ok(1));
+            }
+        }
+    }
+
+    #[test]
     fn source_inspection_rejects_missing_and_invalid_feature_arguments() {
         let prefix = ["input.rs", "--target-os", "linux"];
         for suffix in [&[][..], &["--features", "--emit"][..], &["--features", ""][..]] {

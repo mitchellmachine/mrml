@@ -555,6 +555,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::TypeParameterUsedAsTrait) => {
                 "type parameter cannot be used as a trait"
             }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedInitializer) => {
+                "expected an initializer expression"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedSemicolon) => "expected `;`",
             CompileErrorKind::Parse(ParseErrorKind::ExpectedFunctionParameterListOpen) => {
                 "expected `(` to start the function parameter list"
