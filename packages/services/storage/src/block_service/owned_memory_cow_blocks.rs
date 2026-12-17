@@ -224,6 +224,139 @@ impl<const N: usize, const BLOCK_BYTES: usize, const CHANGES: usize, const SESSI
         Ok(next)
     }
 
+    /// Publishes one bounded byte range as a single generation transition.
+    ///
+    /// The complete range, destination generation, and all changed-block
+    /// slots are checked before any owned bytes or map entry is changed.
+    /// Unwritten neighbors in the first and last block retain their bytes.
+    pub fn publish_range(
+        &self,
+        writer: BlockSessionHandle,
+        writer_owner: StoragePrincipal,
+        byte_offset: u64,
+        input: &[u8],
+    ) -> Result<u64, OwnedMemoryCowError> {
+        let service = self
+            .service
+            .try_borrow()
+            .map_err(|_| OwnedMemoryCowError::Busy)?;
+        let descriptor = service
+            .authorize::<Infallible>(writer, writer_owner, BlockRights::WRITE)
+            .map_err(OwnedMemoryCowError::Session)?;
+        if descriptor != self.descriptor {
+            return Err(OwnedMemoryCowError::Session(BlockServiceError::Denied));
+        }
+        let offset = usize::try_from(byte_offset).map_err(|_| OwnedMemoryCowError::InvalidRange)?;
+        let end = offset
+            .checked_add(input.len())
+            .ok_or(OwnedMemoryCowError::InvalidRange)?;
+        if input.is_empty() || end > N {
+            return Err(OwnedMemoryCowError::InvalidRange);
+        }
+        let first = offset / BLOCK_BYTES;
+        let count = (end - 1) / BLOCK_BYTES - first + 1;
+        if count > CHANGES {
+            return Err(OwnedMemoryCowError::Capacity);
+        }
+        drop(service);
+
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| OwnedMemoryCowError::Busy)?;
+        let active = state.active;
+        let destination = (0..GENERATION_SLOTS)
+            .find(|&slot| slot != active && state.generations[slot].is_none())
+            .or_else(|| {
+                (0..GENERATION_SLOTS).find(|&slot| {
+                    slot != active
+                        && state.generations[slot]
+                            .as_ref()
+                            .is_some_and(|generation| generation.readers == 0)
+                })
+            })
+            .ok_or(OwnedMemoryCowError::Capacity)?;
+        let next = state
+            .next
+            .checked_add(1)
+            .ok_or(OwnedMemoryCowError::GenerationExhausted)?;
+        let active_generation = state.generations[active].ok_or(OwnedMemoryCowError::Busy)?;
+
+        let mut allocated = [None; CHANGES];
+        for ordinal in 0..count {
+            let slot = (0..CHANGES).find(|&candidate| {
+                !allocated[..ordinal].contains(&Some(candidate))
+                    && state
+                        .generations
+                        .iter()
+                        .enumerate()
+                        .all(|(index, generation)| {
+                            index == destination
+                                || generation.as_ref().is_none_or(|generation| {
+                                    !generation.changes.contains(&Some(candidate))
+                                })
+                        })
+            });
+            let Some(slot) = slot else {
+                return Err(OwnedMemoryCowError::Capacity);
+            };
+            allocated[ordinal] = Some(slot);
+        }
+
+        let mut staged = [None; CHANGES];
+        for (ordinal, slot) in staged.iter_mut().take(count).enumerate() {
+            let block = first + ordinal;
+            let block_start = block
+                .checked_mul(BLOCK_BYTES)
+                .ok_or(OwnedMemoryCowError::InvalidRange)?;
+            let block_end = block_start
+                .checked_add(BLOCK_BYTES)
+                .ok_or(OwnedMemoryCowError::InvalidRange)?;
+            let source = match active_generation
+                .changes
+                .get(block)
+                .ok_or(OwnedMemoryCowError::Busy)?
+            {
+                Some(change) => state
+                    .changed
+                    .get(*change)
+                    .and_then(Option::as_ref)
+                    .map(<[u8; BLOCK_BYTES]>::as_slice),
+                None => state.base.get(block_start..block_end),
+            }
+            .ok_or(OwnedMemoryCowError::Busy)?;
+            let mut changed = [0; BLOCK_BYTES];
+            changed.copy_from_slice(source);
+            let write_start = offset.max(block_start);
+            let write_end = end.min(block_end);
+            let length = write_end - write_start;
+            changed
+                .get_mut(write_start - block_start..write_start - block_start + length)
+                .ok_or(OwnedMemoryCowError::InvalidRange)?
+                .copy_from_slice(
+                    input
+                        .get(write_start - offset..write_start - offset + length)
+                        .ok_or(OwnedMemoryCowError::InvalidRange)?,
+                );
+            *slot = Some(changed);
+        }
+
+        let mut map = active_generation.changes;
+        for ordinal in 0..count {
+            let change = allocated[ordinal].expect("every changed block was preflighted");
+            state.changed[change] = staged[ordinal].take();
+            map[first + ordinal] = Some(change);
+        }
+        state.generations[destination] = Some(BlockGeneration {
+            changes: map,
+            number: next,
+            readers: 0,
+        });
+        state.active = destination;
+        state.next = next;
+        Ok(next)
+    }
+
     /// Drops only inactive, unpinned maps and their now-unreferenced blocks.
     pub fn reclaim_inactive(&self) -> Result<bool, OwnedMemoryCowError> {
         let mut state = self
@@ -518,6 +651,132 @@ mod tests {
             Err(OwnedMemoryCowError::Session(BlockServiceError::StaleHandle))
         );
         assert_eq!(crossing, [0; 2 * BLOCK_BYTES]);
+        active.release();
+    }
+
+    #[test]
+    fn byte_range_publication_preserves_neighbors_and_crossing_pins() {
+        let (service, reader, writer) = admitted();
+        let owner = OwnedMemoryCowBlocks::<IMAGE_BYTES, BLOCK_BYTES, 5, 2>::from_admitted(
+            service,
+            reader,
+            principal(7),
+            [0x10; IMAGE_BYTES],
+        )
+        .ok()
+        .unwrap();
+        let original = owner.pin().unwrap();
+        assert_eq!(
+            owner.publish_range(writer, principal(8), (BLOCK_BYTES - 3) as u64, &[0x21; 7]),
+            Ok(2)
+        );
+        let intermediate = owner.pin().unwrap();
+        assert_eq!(
+            owner.publish_range(
+                writer,
+                principal(8),
+                (3 * BLOCK_BYTES + 4) as u64,
+                &[0x32; 2]
+            ),
+            Ok(3)
+        );
+        let current = owner.pin().unwrap();
+
+        let mut crossing = [0; 2 * BLOCK_BYTES];
+        original.read(0, &mut crossing).unwrap();
+        assert_eq!(crossing, [0x10; 2 * BLOCK_BYTES]);
+        intermediate.read(0, &mut crossing).unwrap();
+        assert_eq!(&crossing[..BLOCK_BYTES - 3], &[0x10; BLOCK_BYTES - 3]);
+        assert_eq!(&crossing[BLOCK_BYTES - 3..BLOCK_BYTES + 4], &[0x21; 7]);
+        assert_eq!(&crossing[BLOCK_BYTES + 4..], &[0x10; BLOCK_BYTES - 4]);
+        current.read(0, &mut crossing).unwrap();
+        assert_eq!(&crossing[BLOCK_BYTES - 3..BLOCK_BYTES + 4], &[0x21; 7]);
+        current.read(3, &mut crossing[..BLOCK_BYTES]).unwrap();
+        assert_eq!(&crossing[..4], &[0x10; 4]);
+        assert_eq!(&crossing[4..6], &[0x32; 2]);
+        assert_eq!(&crossing[6..BLOCK_BYTES], &[0x10; BLOCK_BYTES - 6]);
+
+        let retry = [0x43; 8];
+        assert_eq!(
+            owner.publish_range(writer, principal(8), (BLOCK_BYTES - 2) as u64, &retry),
+            Err(OwnedMemoryCowError::Capacity)
+        );
+        current.read(0, &mut crossing).unwrap();
+        assert_eq!(&crossing[BLOCK_BYTES - 3..BLOCK_BYTES + 4], &[0x21; 7]);
+        current.release();
+        intermediate.release();
+        assert_eq!(
+            owner.publish_range(writer, principal(8), (BLOCK_BYTES - 2) as u64, &retry),
+            Ok(4)
+        );
+        let latest = owner.pin().unwrap();
+        original.read(0, &mut crossing).unwrap();
+        assert_eq!(crossing, [0x10; 2 * BLOCK_BYTES]);
+        latest.read(0, &mut crossing).unwrap();
+        assert_eq!(crossing[BLOCK_BYTES - 3], 0x21);
+        assert_eq!(&crossing[BLOCK_BYTES - 2..BLOCK_BYTES + 6], &retry);
+        assert_eq!(crossing[BLOCK_BYTES + 6], 0x10);
+        assert_eq!(owner.reclaim_inactive(), Ok(true));
+        original.read(0, &mut crossing).unwrap();
+        assert_eq!(crossing, [0x10; 2 * BLOCK_BYTES]);
+        latest.read(0, &mut crossing).unwrap();
+        assert_eq!(&crossing[BLOCK_BYTES - 2..BLOCK_BYTES + 6], &retry);
+        original.release();
+        assert_eq!(owner.reclaim_inactive(), Ok(true));
+        latest.release();
+    }
+
+    #[test]
+    fn byte_range_refuses_stale_session_and_insufficient_overlay_atomically() {
+        let (service, reader, writer) = admitted();
+        let owner = OwnedMemoryCowBlocks::<IMAGE_BYTES, BLOCK_BYTES, 3, 2>::from_admitted(
+            service,
+            reader,
+            principal(7),
+            [0x10; IMAGE_BYTES],
+        )
+        .ok()
+        .unwrap();
+        let stale = BlockSessionHandle::from_token(writer.token() + (1_u64 << 32)).unwrap();
+        let missing = BlockSessionHandle::from_token((1_u64 << 32) | 99).unwrap();
+        assert_eq!(
+            owner.publish_range(missing, principal(8), (BLOCK_BYTES - 2) as u64, &[0x21; 4]),
+            Err(OwnedMemoryCowError::Session(BlockServiceError::StaleHandle))
+        );
+        assert_eq!(
+            owner.publish_range(stale, principal(8), (BLOCK_BYTES - 2) as u64, &[0x21; 4]),
+            Err(OwnedMemoryCowError::Session(BlockServiceError::StaleHandle))
+        );
+        assert_eq!(
+            owner.publish_range(writer, principal(9), (BLOCK_BYTES - 2) as u64, &[0x21; 4]),
+            Err(OwnedMemoryCowError::Session(BlockServiceError::Denied))
+        );
+        assert_eq!(
+            owner.publish_range(writer, principal(8), (BLOCK_BYTES - 2) as u64, &[0x21; 4]),
+            Ok(2)
+        );
+        assert_eq!(
+            owner.publish_range(writer, principal(8), (2 * BLOCK_BYTES + 1) as u64, &[0x32]),
+            Ok(3)
+        );
+        let active = owner.pin().unwrap();
+        let mut crossing = [0; 2 * BLOCK_BYTES];
+        active.read(0, &mut crossing).unwrap();
+        assert_eq!(&crossing[BLOCK_BYTES - 2..BLOCK_BYTES + 2], &[0x21; 4]);
+        assert_eq!(
+            owner.publish_range(writer, principal(8), (BLOCK_BYTES - 3) as u64, &[0x43; 6]),
+            Err(OwnedMemoryCowError::Capacity)
+        );
+        assert_eq!(
+            owner.publish_range(writer, principal(8), (IMAGE_BYTES - 2) as u64, &[0x44; 4]),
+            Err(OwnedMemoryCowError::InvalidRange)
+        );
+        active.read(0, &mut crossing).unwrap();
+        assert_eq!(
+            &crossing[BLOCK_BYTES - 3..BLOCK_BYTES + 3],
+            &[0x10, 0x21, 0x21, 0x21, 0x21, 0x10]
+        );
+        assert_eq!(active.generation(), 3);
         active.release();
     }
 }
