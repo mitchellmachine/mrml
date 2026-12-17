@@ -1663,7 +1663,10 @@ pub use owned_memory_cow::{OwnedMemoryCowBlock, OwnedMemoryCowError, OwnedMemory
 
 #[path = "block_service/owned_memory_cow_blocks.rs"]
 mod owned_memory_cow_blocks;
-pub use owned_memory_cow_blocks::{OwnedMemoryCowBlocks, OwnedMemoryCowBlocksRead};
+pub use owned_memory_cow_blocks::{
+    OwnedCowExtentError, OwnedCowFileError, OwnedCowOpenError, OwnedCowRecoveredImage,
+    OwnedMemoryCowBlocks, OwnedMemoryCowBlocksRead,
+};
 
 #[cfg(test)]
 mod tests {

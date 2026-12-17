@@ -240,7 +240,7 @@ mod tests {
         AllocationImage, AllocationKind, AllocationRecord, BlockDeviceId, DIRECTORY_METADATA_BYTES,
         DirectoryEntry, DirectoryImage, DirectoryMetadata, ExtentImage, ExtentRecord,
         FILE_METADATA_BYTES, FileMetadata, ObjectIdAllocatorImage, OwnedMemoryCowBlock,
-        OwnedMemoryCowBlocks, OwnedMemoryCowBlocksRead, OwnedMemoryCowError, SUPERBLOCK_BYTES,
+        OwnedMemoryCowBlocks, OwnedMemoryCowError, SUPERBLOCK_BYTES,
         StorageName, StorageObjectId, StorageObjectKind,
         StoragePrincipal, Superblock, VOLUME_HEADER_BYTES, VolumeHeader, VolumeId,
     };
@@ -632,26 +632,15 @@ mod tests {
         let original = backing.pin().unwrap();
         assert_eq!(original.generation(), 1);
 
-        let mut header_block = [0; BLOCK_BYTES];
-        original.read(0, &mut header_block).unwrap();
-        let header = VolumeHeader::decode(&header_block[..VOLUME_HEADER_BYTES]).unwrap();
-        let mut primary = [0; BLOCK_BYTES];
-        let mut secondary = [0; BLOCK_BYTES];
-        original.read(header.primary_superblock(), &mut primary).unwrap();
-        original.read(header.secondary_superblock(), &mut secondary).unwrap();
-        let mut metadata_scratch = [0; BLOCK_BYTES];
-        let recovered = recover_reachable_from_exact_reader::<_, 32, 16, 16, 16>(
-            header,
-            &primary[..SUPERBLOCK_BYTES],
-            &secondary[..SUPERBLOCK_BYTES],
-            &original,
-            &mut metadata_scratch,
-        )
-        .unwrap();
-        let file = StorageObjectId::new(header.volume(), 7).unwrap();
-        let selected = recovered.select_file(file).unwrap();
-        assert_eq!(selected.root_generation(), 5);
-        assert_eq!(selected.generation(), 3);
+        let recovered = original.recover_image::<32, 16, 16, 16>().unwrap();
+        let file = StorageObjectId::new(VolumeId::new([7; 16]).unwrap(), 7).unwrap();
+        let absent = StorageObjectId::new(VolumeId::new([7; 16]).unwrap(), 8).unwrap();
+        let mut denied = [0xa5; 5];
+        assert_eq!(
+            recovered.copy_file(absent, 0, &mut denied),
+            Err(crate::OwnedCowFileError::MissingFile)
+        );
+        assert_eq!(denied, [0; 5]);
 
         // Both data extents change in one successor, after selection and before
         // verified copy. The original selected state must use its original pin.
@@ -667,45 +656,33 @@ mod tests {
         assert_eq!(&crossing[BLOCK_BYTES - 2..BLOCK_BYTES + 2], &[b'C'; 4]);
         assert_eq!(&crossing[BLOCK_BYTES + 2..], &[b'B'; BLOCK_BYTES - 2]);
 
-        let copy = |pin: &OwnedMemoryCowBlocksRead<'_, N, BLOCK_BYTES, 2, 2>,
-                    output: &mut [u8]| {
-            selected.file_state().read_verified_ranges(0, output, |record, offset, destination| {
-                if record.block_count() != 1 {
-                    return Err(OwnedMemoryCowError::InvalidRange);
-                }
-                let mut complete = [0; BLOCK_BYTES];
-                pin.read(
-                    record.physical_block().ok_or(OwnedMemoryCowError::InvalidRange)?,
-                    &mut complete,
-                )?;
-                if Sha3_256::digest(&complete) != record.content_digest() {
-                    return Err(OwnedMemoryCowError::InvalidRange);
-                }
-                let start = usize::try_from(offset).map_err(|_| OwnedMemoryCowError::InvalidRange)?;
-                let end = start.checked_add(destination.len())
-                    .ok_or(OwnedMemoryCowError::InvalidRange)?;
-                destination.copy_from_slice(
-                    complete.get(start..end).ok_or(OwnedMemoryCowError::InvalidRange)?
-                );
-                Ok(())
-            })
-        };
         let mut output = [0xa5; 2 * BLOCK_BYTES + 5];
-        assert_eq!(copy(&original, &mut output), Ok(output.len()));
+        assert_eq!(recovered.copy_file(file, 0, &mut output), Ok(output.len()));
         assert_eq!(&output[..BLOCK_BYTES], &[b'A'; BLOCK_BYTES]);
         assert_eq!(&output[BLOCK_BYTES..2 * BLOCK_BYTES], &[0; BLOCK_BYTES]);
         assert_eq!(&output[2 * BLOCK_BYTES..], &[b'B'; 5]);
 
         output.fill(0xa5);
-        assert!(copy(&fresh, &mut output).is_err());
+        let fresh_recovered = fresh.recover_image::<32, 16, 16, 16>().unwrap();
+        assert!(fresh_recovered.copy_file(file, 0, &mut output).is_err());
         assert_eq!(output, [0; 2 * BLOCK_BYTES + 5]);
-        assert_eq!(copy(&original, &mut output), Ok(output.len()));
+        assert_eq!(recovered.copy_file(file, 0, &mut output), Ok(output.len()));
         assert_eq!(&output[..BLOCK_BYTES], &[b'A'; BLOCK_BYTES]);
         assert_eq!(&output[2 * BLOCK_BYTES..], &[b'B'; 5]);
+        drop(recovered);
         original.release();
         assert_eq!(backing.reclaim_inactive(), Ok(true));
         fresh.read(9, &mut crossing).unwrap();
         assert_eq!(&crossing[BLOCK_BYTES - 2..BLOCK_BYTES + 2], &[b'C'; 4]);
+        backing.revoke_original_read().unwrap();
+        let mut empty = [];
+        assert_eq!(
+            fresh_recovered.copy_file(file, 0, &mut empty),
+            Err(crate::OwnedCowFileError::Session(OwnedMemoryCowError::Session(
+                BlockServiceError::StaleHandle
+            )))
+        );
+        drop(fresh_recovered);
         fresh.release();
     }
 

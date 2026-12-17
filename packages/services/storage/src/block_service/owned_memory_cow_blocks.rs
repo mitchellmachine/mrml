@@ -6,18 +6,64 @@
 
 use core::cell::RefCell;
 use core::convert::Infallible;
+use mrml_crypto::Sha3_256;
 
 use super::{
     BlockDeviceDescriptor, BlockRights, BlockService, BlockServiceError, BlockSessionHandle,
     OwnedMemoryCowError, StoragePrincipal, validate_transfer,
 };
-use crate::MetadataPointer;
 use crate::provider_owned_generation::MAX_PROVIDER_OWNED_BYTES;
-use crate::recovery::ExactMetadataReader;
+use crate::recovery::{ExactMetadataReader, recover_reachable_from_exact_reader};
+use crate::{
+    ExtentRecord, FileReadError, MAX_APPLICATION_FILE_READ, MetadataError, MetadataPointer,
+    RecoveredReachableState, RecoveryError, SUPERBLOCK_BYTES, StorageObjectId, VOLUME_HEADER_BYTES,
+    VolumeHeader,
+};
 
 const MAX_TRACKED_BLOCKS: usize = 256;
 const MAX_CHANGED_BLOCKS: usize = 16;
 const GENERATION_SLOTS: usize = 3;
+const MAX_OFFLINE_FILE_BLOCK_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedCowOpenError {
+    Geometry,
+    Read(OwnedMemoryCowError),
+    Header(MetadataError),
+    Recovery(RecoveryError<OwnedMemoryCowError>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedCowExtentError {
+    InvalidRange,
+    Read(OwnedMemoryCowError),
+    WrongDigest,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedCowFileError {
+    Session(OwnedMemoryCowError),
+    MissingFile,
+    TooLarge,
+    Read(FileReadError<OwnedCowExtentError>),
+}
+
+/// An offline recovered graph and the same original pinned block generation.
+/// It cannot be built from separately supplied file metadata or a fresh pin.
+/// Recovery checks local consistency, not signed-member or mounted authority.
+pub struct OwnedCowRecoveredImage<
+    'p,
+    'a,
+    const N: usize,
+    const BLOCK_BYTES: usize,
+    const CHANGES: usize,
+    const SESSIONS: usize,
+    const E: usize,
+    const O: usize,
+> {
+    pin: &'p OwnedMemoryCowBlocksRead<'a, N, BLOCK_BYTES, CHANGES, SESSIONS>,
+    recovered: RecoveredReachableState<E, O>,
+}
 
 #[derive(Clone, Copy)]
 struct BlockGeneration {
@@ -413,8 +459,8 @@ impl<const N: usize, const BLOCK_BYTES: usize, const CHANGES: usize, const SESSI
     }
 }
 
-impl<const N: usize, const BLOCK_BYTES: usize, const CHANGES: usize, const SESSIONS: usize>
-    OwnedMemoryCowBlocksRead<'_, N, BLOCK_BYTES, CHANGES, SESSIONS>
+impl<'a, const N: usize, const BLOCK_BYTES: usize, const CHANGES: usize, const SESSIONS: usize>
+    OwnedMemoryCowBlocksRead<'a, N, BLOCK_BYTES, CHANGES, SESSIONS>
 {
     pub const fn generation(&self) -> u64 {
         self.generation
@@ -472,6 +518,152 @@ impl<const N: usize, const BLOCK_BYTES: usize, const CHANGES: usize, const SESSI
 
     pub fn release(self) {
         drop(self);
+    }
+
+    /// Recovers one offline graph using only this already-admitted, pinned
+    /// generation. The returned view cannot substitute a later pin for its
+    /// selected file metadata. This is not mounted or signed content custody.
+    pub fn recover_image<const A: usize, const D: usize, const E: usize, const O: usize>(
+        &self,
+    ) -> Result<
+        OwnedCowRecoveredImage<'_, 'a, N, BLOCK_BYTES, CHANGES, SESSIONS, E, O>,
+        OwnedCowOpenError,
+    > {
+        if BLOCK_BYTES < VOLUME_HEADER_BYTES
+            || BLOCK_BYTES < SUPERBLOCK_BYTES
+            || BLOCK_BYTES > MAX_OFFLINE_FILE_BLOCK_BYTES
+        {
+            return Err(OwnedCowOpenError::Geometry);
+        }
+        let mut header_block = [0; MAX_OFFLINE_FILE_BLOCK_BYTES];
+        self.read(0, &mut header_block[..BLOCK_BYTES])
+            .map_err(OwnedCowOpenError::Read)?;
+        let header = VolumeHeader::decode(&header_block[..VOLUME_HEADER_BYTES])
+            .map_err(OwnedCowOpenError::Header)?;
+        if usize::try_from(header.block_size()).ok() != Some(BLOCK_BYTES)
+            || usize::try_from(header.block_count())
+                .ok()
+                .and_then(|count| count.checked_mul(BLOCK_BYTES))
+                != Some(N)
+        {
+            return Err(OwnedCowOpenError::Geometry);
+        }
+        let mut primary = [0; MAX_OFFLINE_FILE_BLOCK_BYTES];
+        let mut secondary = [0; MAX_OFFLINE_FILE_BLOCK_BYTES];
+        self.read(header.primary_superblock(), &mut primary[..BLOCK_BYTES])
+            .map_err(OwnedCowOpenError::Read)?;
+        self.read(header.secondary_superblock(), &mut secondary[..BLOCK_BYTES])
+            .map_err(OwnedCowOpenError::Read)?;
+        let mut metadata = [0; MAX_OFFLINE_FILE_BLOCK_BYTES];
+        let recovered = recover_reachable_from_exact_reader::<_, A, D, E, O>(
+            header,
+            &primary[..SUPERBLOCK_BYTES],
+            &secondary[..SUPERBLOCK_BYTES],
+            self,
+            &mut metadata[..BLOCK_BYTES],
+        )
+        .map_err(OwnedCowOpenError::Recovery)?;
+        Ok(OwnedCowRecoveredImage {
+            pin: self,
+            recovered,
+        })
+    }
+}
+
+impl<
+    const N: usize,
+    const BLOCK_BYTES: usize,
+    const CHANGES: usize,
+    const SESSIONS: usize,
+    const E: usize,
+    const O: usize,
+> OwnedCowRecoveredImage<'_, '_, N, BLOCK_BYTES, CHANGES, SESSIONS, E, O>
+{
+    /// Copies from the exact selected file while the original generation pin
+    /// remains borrowed. No output survives a digest, range, or session error.
+    pub fn copy_file(
+        &self,
+        object: StorageObjectId,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<usize, OwnedCowFileError> {
+        output.fill(0);
+        self.pin
+            .owner
+            .check_original_read()
+            .map_err(OwnedCowFileError::Session)?;
+        if output.len() > MAX_APPLICATION_FILE_READ {
+            return Err(OwnedCowFileError::TooLarge);
+        }
+        let selected = self
+            .recovered
+            .select_file(object)
+            .ok_or(OwnedCowFileError::MissingFile)?;
+        let result = selected.file_state().read_verified_ranges(
+            offset,
+            output,
+            |record, extent_offset, destination| {
+                self.read_verified_extent(record, extent_offset, destination)
+            },
+        );
+        if result.is_err() {
+            output.fill(0);
+        }
+        result.map_err(OwnedCowFileError::Read)
+    }
+
+    fn read_verified_extent(
+        &self,
+        record: ExtentRecord,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<(), OwnedCowExtentError> {
+        let first = record
+            .physical_block()
+            .ok_or(OwnedCowExtentError::InvalidRange)?;
+        let count =
+            usize::try_from(record.block_count()).map_err(|_| OwnedCowExtentError::InvalidRange)?;
+        let total = count
+            .checked_mul(BLOCK_BYTES)
+            .ok_or(OwnedCowExtentError::InvalidRange)?;
+        let start = usize::try_from(offset).map_err(|_| OwnedCowExtentError::InvalidRange)?;
+        if start
+            .checked_add(output.len())
+            .filter(|end| *end <= total)
+            .is_none()
+        {
+            return Err(OwnedCowExtentError::InvalidRange);
+        }
+        let mut block = [0; MAX_OFFLINE_FILE_BLOCK_BYTES];
+        let mut digest = Sha3_256::new();
+        for index in 0..count {
+            let physical = first
+                .checked_add(u64::try_from(index).map_err(|_| OwnedCowExtentError::InvalidRange)?)
+                .ok_or(OwnedCowExtentError::InvalidRange)?;
+            self.pin
+                .read(physical, &mut block[..BLOCK_BYTES])
+                .map_err(OwnedCowExtentError::Read)?;
+            digest.update(&block[..BLOCK_BYTES]);
+        }
+        if digest.finalize() != record.content_digest() {
+            return Err(OwnedCowExtentError::WrongDigest);
+        }
+        let mut written = 0;
+        while written < output.len() {
+            let position = start + written;
+            let index = position / BLOCK_BYTES;
+            let inside = position % BLOCK_BYTES;
+            let physical = first
+                .checked_add(u64::try_from(index).map_err(|_| OwnedCowExtentError::InvalidRange)?)
+                .ok_or(OwnedCowExtentError::InvalidRange)?;
+            self.pin
+                .read(physical, &mut block[..BLOCK_BYTES])
+                .map_err(OwnedCowExtentError::Read)?;
+            let count = (BLOCK_BYTES - inside).min(output.len() - written);
+            output[written..written + count].copy_from_slice(&block[inside..inside + count]);
+            written += count;
+        }
+        Ok(())
     }
 }
 
