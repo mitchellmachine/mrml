@@ -501,6 +501,10 @@ struct HostedAdmittedImage<const N: usize> {
 #[cfg(test)]
 impl<const N: usize> HostedImageRead<'_, N> {
     fn read_tail(&self, output: &mut [u8]) -> Result<(), ()> {
+        self.read_tail_with_injected_error(output, false)
+    }
+
+    fn read_tail_with_injected_error(&self, output: &mut [u8], inject_error: bool) -> Result<(), ()> {
         let result = (|| {
             if output.len() != 5
                 || !self.service.session_descriptor(self.original, self.owner)
@@ -513,6 +517,14 @@ impl<const N: usize> HostedImageRead<'_, N> {
                 self.image, self.generation, self.digest, &mut scratch,
             ).map_err(|_| ())?;
             let mut staged = [0; 5];
+            if inject_error {
+                recovered.read_file(
+                    offline_fixture::FILE_ID,
+                    offline_fixture::LOGICAL_EOF - 5,
+                    &mut staged[..2],
+                ).map_err(|_| ())?;
+                return Err(());
+            }
             recovered.read_file(
                 offline_fixture::FILE_ID,
                 offline_fixture::LOGICAL_EOF - 5,
@@ -578,6 +590,30 @@ impl<const N: usize> HostedAdmittedImage<N> {
         self.image_reads.set(self.image_reads.get() + 1);
         lease.read_tail(output)
     }
+}
+
+#[test]
+fn hosted_read_error_releases_original_guard_for_fresh_acquisition() {
+    use offline_fixture::{BLOCK, hex, image};
+
+    const BYTES: usize = 11 * BLOCK;
+    let mut bytes = [0; BYTES];
+    bytes.copy_from_slice(&image());
+    let digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let mut fixture = HostedAdmittedImage::new(bytes, digest);
+    let failed = fixture.acquire(fixture.original).unwrap();
+    let mut output = [0xff; 5];
+    assert_eq!(failed.read_tail_with_injected_error(&mut output, true), Err(()));
+    assert_eq!(output, [0; 5]);
+    drop(failed);
+
+    let fresh = fixture.acquire(fixture.original).unwrap();
+    assert_eq!(fresh.read_tail(&mut output), Ok(()));
+    assert_eq!(output, [b'B'; 5]);
+    drop(fresh);
+
+    fixture.image.replace(bytes).unwrap();
+    assert!(fixture.acquire(fixture.original).is_err());
 }
 
 #[test]
