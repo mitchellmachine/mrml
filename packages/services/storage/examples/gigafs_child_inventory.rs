@@ -397,3 +397,47 @@ fn profile_selection_stays_bound_to_id_after_paging_rename_and_label_reuse() {
     );
     assert_eq!(page, [(name("zeta"), original, file)]);
 }
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+#[ignore = "set GIGAFS_CHILD_INVENTORY_BIN to the hosted example executable"]
+fn hosted_navigation_recipe() {
+    let binary = std::env::var_os("GIGAFS_CHILD_INVENTORY_BIN").expect("set the hosted binary path");
+    let run = |args: &[&str]| std::process::Command::new(&binary).args(args).output().unwrap();
+    let named = run(&["--lookup-name", "2", "alpha"]);
+    assert!(named.status.success());
+    assert_eq!(named.stdout, b"in-memory fixture: parent=2 object=6 kind=File\n");
+    assert!(named.stderr.is_empty());
+    let id = core::str::from_utf8(&named.stdout)
+        .unwrap()
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("object="))
+        .unwrap();
+
+    for (args, expected) in [
+        (["--lookup", "2", id], "in-memory fixture: parent=2 object=6 kind=File\n"),
+        (["--ancestry", "1", "1"], "depth=0 object=1\n"),
+        (["--ancestry", id, "3"], "depth=0 object=1\ndepth=1 object=2\ndepth=2 object=6\n"),
+        (["--ancestry-after-move", id, "4"], "depth=0 object=1\ndepth=1 object=3\ndepth=2 object=8\ndepth=3 object=6\n"),
+    ] {
+        let result = run(&args);
+        assert!(result.status.success(), "{args:?}: {:?}", result.stderr);
+        assert_eq!(result.stdout, expected.as_bytes(), "{args:?}");
+        assert!(result.stderr.is_empty(), "{args:?}");
+    }
+
+    for (args, diagnostic) in [
+        (["--lookup", "3", id], "child lookup unavailable"),
+        (["--ancestry", "99", "4"], "ancestry unavailable"),
+        (["--ancestry-after-move", id, "3"], "ancestry buffer too short"),
+    ] {
+        let result = run(&args);
+        assert_eq!(result.status.code(), Some(1), "{args:?}");
+        assert!(result.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            result.stderr,
+            std::format!("gigafs_child_inventory: {diagnostic}\n").as_bytes(),
+            "{args:?}"
+        );
+    }
+}

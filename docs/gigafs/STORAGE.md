@@ -523,3 +523,27 @@ selected synthetic directory and reports its immediate children by stable ID.
 The profile command requests metadata presence for one explicit child inside the
 fixture's admitted view. Ordinary listings contain no profile metadata. This
 example accepts no image input and evaluates no operating-system permissions.
+
+To follow a stable ID from a literal name through a synthetic move, run:
+
+~~~sh
+gigafs_child_inventory --lookup-name 2 alpha
+gigafs_child_inventory --lookup 2 6
+gigafs_child_inventory --ancestry 6 3
+gigafs_child_inventory --ancestry-after-move 6 4
+~~~
+
+The two lookups report `parent=2 object=6 kind=File`. Ancestry prints
+`depth=<ordinal> object=<local_id>` from the root through the selected
+object. The first chain is `1, 2, 6`. The second is `1, 3, 8, 6` after
+the fixture renames and moves object `6`. Each invocation starts with
+a fresh fixture. The second ancestry command performs the move locally.
+
+Capacity includes both the root and selected object. The root query
+`--ancestry 1 1` prints only `depth=0 object=1`. A wrong parent
+(`--lookup 3 6`), missing ID (`--ancestry 99 4`), or short destination
+(`--ancestry-after-move 6 3`) exits with status `1` and empty stdout.
+
+To check the recipe, set `GIGAFS_CHILD_INVENTORY_BIN` to the hosted
+executable and run the example's Rust test harness with
+`--ignored --exact hosted_navigation_recipe`.
