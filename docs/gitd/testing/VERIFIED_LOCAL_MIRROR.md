@@ -1173,6 +1173,31 @@ different format cannot match a single selected receipt. There is no file
 or pack argument. The verification record leaves decoder work unknown,
 backing unverified, and admission unassessed.
 
+### Check a private multi-pack declaration offline
+
+`mirror_intake_multipack_example.rs` runs one fixed SHA-1 example in memory.
+Build it with the pinned native compiler, ordinary Git Core and Crypto
+archives, and their matching dependency search path. Run the example
+without arguments. It has no installed Gitd command or repository operand.
+
+The example checks the declared order and verifies both pack/index pairs
+before generating a candidate statement digest. Each pair binds its pack
+and index SHA-256 digests, exact byte lengths, and object count. The same
+statement binds the repository label, generation, and exact supplied refs
+and HEAD bytes by digest. The validator checks Git pack data with a shared
+expansion budget, rebuilds each canonical v2 index, and requires exact
+index bytes. The private fixture limits each file to 16 MiB, the combined
+encoded bytes to 64 MiB, the expansion charge to 16 MiB, and the list to
+32 pairs and 65,536 objects. Missing, extra, duplicate, and over-budget
+pairs produce no statement.
+
+The success record has `closure=unchecked`, `input=unverified`,
+`backing=unverified`, and `admission=not-assessed`. The supplied refs and
+HEAD are byte commitments. Canonical ref validation and complete graph
+checking need a loader confined to the verified pack set, including links
+whose targets are in another pack. The shipped single-pack export and
+the publisher and reader entry points remain in force.
+
 ### Storage-owner handoff
 
 The model's `assess` produces a `LogicalFit` only when all applicable bounds

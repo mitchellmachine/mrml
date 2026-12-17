@@ -1,0 +1,214 @@
+//! Private offline check of a complete ordered SHA-1 pack/index declaration.
+
+#[path = "../src/mirror_intake_limits.rs"]
+mod intake_limits;
+
+use mrml_crypto::Sha256;
+use mrml_git_core::{ObjectFormat, ObjectId, build_pack_index_v2, parse_pack_with_index_bounded};
+use std::fmt::Write as _;
+
+const FORMAT: ObjectFormat = ObjectFormat::Sha1;
+const FILE_LIMIT: usize = intake_limits::MAX_PACK_BYTES as usize;
+const MAX_REPOSITORY_BYTES: usize = 256;
+const MAX_REFS_BYTES: usize = 1024 * 1024;
+const MAX_HEAD_BYTES: usize = 1024;
+
+#[derive(Clone, Copy)]
+pub(super) struct PairRecord {
+    pub(super) pack_sha256: [u8; 32],
+    pub(super) index_sha256: [u8; 32],
+    pub(super) pack_bytes: usize,
+    pub(super) index_bytes: usize,
+    pub(super) objects: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PairBytes<'a> {
+    pub(super) pack: &'a [u8],
+    pub(super) index: &'a [u8],
+}
+
+pub(super) struct Candidate<'a> {
+    pub(super) repository: &'a str,
+    pub(super) generation: u64,
+    pub(super) refs: &'a [u8],
+    pub(super) head: &'a [u8],
+    pub(super) pairs: &'a [PairRecord],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    pub(super) pairs: usize,
+    pub(super) encoded_bytes: usize,
+    pub(super) objects: usize,
+    pub(super) expanded_bytes: usize,
+}
+
+// Developer bounds for one offline check. The serving and publisher limits
+// remain independent. A shared decode budget covers all pairs in this check.
+pub(super) const OFFLINE_LIMITS: Limits = Limits {
+    pairs: 32,
+    encoded_bytes: 64 * 1024 * 1024,
+    objects: 65_536,
+    expanded_bytes: intake_limits::SHA1_STATIC_INDEX_EXPANDED_BYTES,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    Selection,
+    PairCount,
+    MissingPair,
+    ExtraPair,
+    FileLimit,
+    AggregateBytes,
+    AggregateObjects,
+    DuplicatePack,
+    DuplicateIndex,
+    Length,
+    ObjectCount,
+    Digest,
+    Pack,
+    Index,
+}
+
+#[derive(Debug)]
+pub(super) struct CheckedPairs {
+    pub(super) statement: String,
+    pub(super) encoded_bytes: usize,
+    pub(super) objects: usize,
+}
+
+/// Return a statement only after every supplied pair matches its declaration
+/// and its canonical index. Refs and HEAD are bound byte-for-byte. The result
+/// does not assert ref closure, authentication, storage backing or admission.
+pub(super) fn check(
+    candidate: &Candidate<'_>,
+    files: &[PairBytes<'_>],
+) -> Result<CheckedPairs, Refusal> {
+    check_bounded(candidate, files, OFFLINE_LIMITS)
+}
+
+pub(super) fn check_bounded(
+    candidate: &Candidate<'_>,
+    files: &[PairBytes<'_>],
+    limits: Limits,
+) -> Result<CheckedPairs, Refusal> {
+    if candidate.generation == 0
+        || candidate.repository.is_empty()
+        || candidate.repository.len() > MAX_REPOSITORY_BYTES
+        || candidate.refs.is_empty()
+        || candidate.refs.len() > MAX_REFS_BYTES
+        || candidate.head.is_empty()
+        || candidate.head.len() > MAX_HEAD_BYTES
+    {
+        return Err(Refusal::Selection);
+    }
+    if candidate.pairs.is_empty()
+        || candidate.pairs.len() > limits.pairs
+        || files.len() > limits.pairs
+    {
+        return Err(Refusal::PairCount);
+    }
+    if files.len() < candidate.pairs.len() {
+        return Err(Refusal::MissingPair);
+    }
+    if files.len() > candidate.pairs.len() {
+        return Err(Refusal::ExtraPair);
+    }
+
+    let mut encoded_bytes = 0usize;
+    let mut objects = 0usize;
+    for (position, (record, bytes)) in candidate.pairs.iter().zip(files).enumerate() {
+        if [
+            record.pack_bytes,
+            record.index_bytes,
+            bytes.pack.len(),
+            bytes.index.len(),
+        ]
+        .into_iter()
+        .any(|size| size > FILE_LIMIT)
+        {
+            return Err(Refusal::FileLimit);
+        }
+        if record.pack_bytes != bytes.pack.len() || record.index_bytes != bytes.index.len() {
+            return Err(Refusal::Length);
+        }
+        encoded_bytes = encoded_bytes
+            .checked_add(record.pack_bytes)
+            .and_then(|sum| sum.checked_add(record.index_bytes))
+            .filter(|&sum| sum <= limits.encoded_bytes)
+            .ok_or(Refusal::AggregateBytes)?;
+        let pack_count = bytes.pack.get(8..12).ok_or(Refusal::Pack)?;
+        let pack_count = u32::from_be_bytes(pack_count.try_into().expect("four-byte count"));
+        if record.objects == 0 || usize::try_from(pack_count).ok() != Some(record.objects) {
+            return Err(Refusal::ObjectCount);
+        }
+        objects = objects
+            .checked_add(record.objects)
+            .filter(|&sum| sum <= limits.objects)
+            .ok_or(Refusal::AggregateObjects)?;
+        let previous = &candidate.pairs[..position];
+        if previous
+            .iter()
+            .any(|pair| pair.pack_sha256 == record.pack_sha256)
+        {
+            return Err(Refusal::DuplicatePack);
+        }
+        if previous
+            .iter()
+            .any(|pair| pair.index_sha256 == record.index_sha256)
+        {
+            return Err(Refusal::DuplicateIndex);
+        }
+    }
+
+    let mut expanded_remaining = limits.expanded_bytes;
+    for (record, bytes) in candidate.pairs.iter().zip(files) {
+        if Sha256::digest(bytes.pack) != record.pack_sha256
+            || Sha256::digest(bytes.index) != record.index_sha256
+        {
+            return Err(Refusal::Digest);
+        }
+        let (_, entries) =
+            parse_pack_with_index_bounded(bytes.pack, FORMAT, &mut expanded_remaining)
+                .map_err(|_| Refusal::Pack)?;
+        // The pack parser has checked the SHA-1 trailer and reconstructed every entry.
+        let checksum =
+            ObjectId::from_bytes(FORMAT, &bytes.pack[bytes.pack.len() - FORMAT.hash_len()..])
+                .ok_or(Refusal::Pack)?;
+        let index = build_pack_index_v2(FORMAT, &entries, checksum).map_err(|_| Refusal::Index)?;
+        if &index[..] != bytes.index {
+            return Err(Refusal::Index);
+        }
+    }
+
+    let mut statement = format!(
+        "MRML offline SHA-1 multi-pack candidate v1\nrepository-sha256={}\ngeneration={}\nrefs-sha256={}\nhead-sha256={}\npairs={}\n",
+        hex(&Sha256::digest(candidate.repository.as_bytes())),
+        candidate.generation,
+        hex(&Sha256::digest(candidate.refs)),
+        hex(&Sha256::digest(candidate.head)),
+        candidate.pairs.len(),
+    );
+    for record in candidate.pairs {
+        writeln!(
+            statement,
+            "pair={} {} {} {} {}",
+            record.pack_bytes,
+            record.index_bytes,
+            record.objects,
+            hex(&record.pack_sha256),
+            hex(&record.index_sha256),
+        )
+        .expect("formatting a string succeeds");
+    }
+    Ok(CheckedPairs {
+        statement,
+        encoded_bytes,
+        objects,
+    })
+}
+
+pub(super) fn hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
