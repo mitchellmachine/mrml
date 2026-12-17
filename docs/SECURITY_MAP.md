@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 8eb3a55f91e935738417a7e2fe9851c35c051de5 (committed 2026-12-17T17:42:27-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
+Source revision f6d7dc4be5af50185cb500e884a0950462fc241a (committed 2026-12-17T17:46:57-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -32,9 +32,9 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | 722 | 550504 | 20964924 | 20965078 | 4192985–10482462 | 209.649–524.123 | Uncalibrated |
 | Medium | 221 | 111675 | 3987307 | 3987782 | 797462–1993654 | 39.873–99.683 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 253 | 80152 | 3255056 | 3255631 | 651012–1627528 | 32.551–81.376 | Uncalibrated |
+| Very Low | 255 | 80393 | 3264934 | 3265509 | 652987–1632467 | 32.649–81.623 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1441 | 968345 | 36451924 | 36453199 | 7290385–18225962 | 364.519–911.298 | Uncalibrated |
+| **Total** | 1443 | 968586 | 36461802 | 36463077 | 7292361–18230901 | 364.618–911.545 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 88 | 69590 | 503424–1258558 | 25.171–62.928 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 250 | 79175 | 643921–1609801 | 32.196–80.490 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 252 | 79416 | 645896–1614740 | 32.295–80.737 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -123,6 +123,7 @@ None.
 - <code>packages/doors/linux/fixtures/hosted_console_workload.rs</code>
 - <code>packages/doors/linux/fixtures/hosted_io_example.rs</code>
 - <code>packages/doors/linux/fixtures/hosted_line_buffer.rs</code>
+- <code>packages/doors/linux/fixtures/hosted_output_view.rs</code>
 - <code>packages/doors/linux/fixtures/input_alias_lifetime_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/input_position_bytes_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/input_position_hosted.rs</code>
@@ -162,6 +163,7 @@ None.
 - <code>packages/doors/pe/src/tests/console_text.rs</code>
 - <code>packages/doors/pe/src/tests/hosted_startup.rs</code>
 - <code>packages/doors/pe/src/tests/import_profile.rs</code>
+- <code>packages/doors/result/fixtures/hosted_endpoint_relay.rs</code>
 - <code>packages/doors/result/fixtures/replay_result.rs</code>
 - <code>packages/doors/result/src/launch_plan.rs</code>
 - <code>packages/doors/result/src/lib.rs</code>
