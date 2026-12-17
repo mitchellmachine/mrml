@@ -5,7 +5,7 @@ use mrml_crypto::Sha3_256;
 use crate::recovery::{ExactMetadataReader, recover_reachable_from_exact_reader};
 use crate::{
     ExtentRecord, FileReadError, GigaFsImageReadError, GigaFsImageView, MetadataPointer,
-    RecoveredReachableState, RecoveryError, StorageObjectId, SUPERBLOCK_BYTES, VolumeHeader,
+    RecoveredReachableState, RecoveryError, SUPERBLOCK_BYTES, StorageObjectId, VolumeHeader,
 };
 
 pub const MAX_OFFLINE_IMAGE_BYTES: usize = 1024 * 1024;
@@ -50,6 +50,7 @@ pub struct OwnedOfflineRead<'a, const N: usize> {
 pub enum OwnedOfflineReadError {
     WrongProvider,
     WrongGeneration,
+    InvalidBlock,
     Image(OfflineImageError),
 }
 
@@ -58,7 +59,10 @@ impl<const N: usize> OwnedOfflineImage<N> {
         if N == 0 || N > MAX_OFFLINE_IMAGE_BYTES {
             return Err(bytes);
         }
-        Ok(Self { bytes, generation: 1 })
+        Ok(Self {
+            bytes,
+            generation: 1,
+        })
     }
 
     /// The caller retains the original replacement on generation exhaustion.
@@ -73,7 +77,10 @@ impl<const N: usize> OwnedOfflineImage<N> {
     }
 
     pub fn read_guard(&self) -> OwnedOfflineRead<'_, N> {
-        OwnedOfflineRead { provider: self, generation: self.generation }
+        OwnedOfflineRead {
+            provider: self,
+            generation: self.generation,
+        }
     }
 }
 
@@ -82,10 +89,37 @@ impl<const N: usize> OwnedOfflineRead<'_, N> {
         self.generation
     }
 
+    /// Exact block data from this provider's original immutable image.
+    /// This is a hosted data borrow, not a block-session or file grant.
+    pub fn read_block(
+        &self,
+        block: u64,
+        block_bytes: usize,
+        output: &mut [u8],
+    ) -> Result<(), OwnedOfflineReadError> {
+        output.fill(0);
+        let start = usize::try_from(block)
+            .ok()
+            .and_then(|index| index.checked_mul(block_bytes))
+            .ok_or(OwnedOfflineReadError::InvalidBlock)?;
+        let end = start
+            .checked_add(block_bytes)
+            .ok_or(OwnedOfflineReadError::InvalidBlock)?;
+        if block_bytes == 0 || output.len() != block_bytes || !N.is_multiple_of(block_bytes) {
+            return Err(OwnedOfflineReadError::InvalidBlock);
+        }
+        let source = self
+            .provider
+            .bytes
+            .get(start..end)
+            .ok_or(OwnedOfflineReadError::InvalidBlock)?;
+        output.copy_from_slice(source);
+        Ok(())
+    }
+
     /// Identity and generation only narrow an owned read; they never grant
     /// authority. The digest must come from an independent trusted source.
-    pub fn open_recovered<'a, const E: usize, const O: usize,
-        const A: usize, const D: usize>(
+    pub fn open_recovered<'a, const E: usize, const O: usize, const A: usize, const D: usize>(
         &'a self,
         expected_provider: &OwnedOfflineImage<N>,
         expected_generation: u64,
@@ -98,9 +132,8 @@ impl<const N: usize> OwnedOfflineRead<'_, N> {
         if self.generation != expected_generation {
             return Err(OwnedOfflineReadError::WrongGeneration);
         }
-        OfflineGigaFsImage::open::<A, D>(
-            &self.provider.bytes, expected_digest, scratch,
-        ).map_err(OwnedOfflineReadError::Image)
+        OfflineGigaFsImage::open::<A, D>(&self.provider.bytes, expected_digest, scratch)
+            .map_err(OwnedOfflineReadError::Image)
     }
 }
 
@@ -125,10 +158,13 @@ impl<'a, const E: usize, const O: usize> OfflineGigaFsImage<'a, E, O> {
             return Err(OfflineImageError::WrongDigest);
         }
 
-        let header = GigaFsImageView::new(bytes).map_err(OfflineImageError::Image)?.header();
+        let header = GigaFsImageView::new(bytes)
+            .map_err(OfflineImageError::Image)?
+            .header();
         let backing = ImageBytes { bytes, header };
         let slot = |block| {
-            backing.blocks(block, 1)
+            backing
+                .blocks(block, 1)
                 .map_err(|_| OfflineImageError::Image(GigaFsImageReadError::BlockOutOfRange))
         };
         let recovered = recover_reachable_from_exact_reader::<_, A, D, E, O>(
@@ -170,11 +206,19 @@ struct ImageBytes<'a> {
 impl<'a> ImageBytes<'a> {
     fn blocks(&self, block: u64, count: u32) -> Result<&'a [u8], OfflineBackingError> {
         let size = u64::from(self.header.block_size());
-        let start = block.checked_mul(size).and_then(|n| usize::try_from(n).ok())
+        let start = block
+            .checked_mul(size)
+            .and_then(|n| usize::try_from(n).ok())
             .ok_or(OfflineBackingError::InvalidRange)?;
         let length = usize::try_from(u64::from(count) * size)
             .map_err(|_| OfflineBackingError::InvalidRange)?;
-        self.bytes.get(start..start.checked_add(length).ok_or(OfflineBackingError::InvalidRange)?)
+        self.bytes
+            .get(
+                start
+                    ..start
+                        .checked_add(length)
+                        .ok_or(OfflineBackingError::InvalidRange)?,
+            )
             .ok_or(OfflineBackingError::InvalidRange)
     }
 
@@ -184,14 +228,22 @@ impl<'a> ImageBytes<'a> {
         offset: u64,
         output: &mut [u8],
     ) -> Result<(), OfflineBackingError> {
-        let block = record.physical_block().ok_or(OfflineBackingError::InvalidRange)?;
+        let block = record
+            .physical_block()
+            .ok_or(OfflineBackingError::InvalidRange)?;
         let bytes = self.blocks(block, record.block_count())?;
         if digest(bytes) != record.content_digest() {
             return Err(OfflineBackingError::DigestMismatch);
         }
         let start = usize::try_from(offset).map_err(|_| OfflineBackingError::InvalidRange)?;
-        let end = start.checked_add(output.len()).ok_or(OfflineBackingError::InvalidRange)?;
-        output.copy_from_slice(bytes.get(start..end).ok_or(OfflineBackingError::InvalidRange)?);
+        let end = start
+            .checked_add(output.len())
+            .ok_or(OfflineBackingError::InvalidRange)?;
+        output.copy_from_slice(
+            bytes
+                .get(start..end)
+                .ok_or(OfflineBackingError::InvalidRange)?,
+        );
         Ok(())
     }
 }
@@ -217,4 +269,34 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     let mut sha3 = Sha3_256::new();
     sha3.update(bytes);
     sha3.finalize()
+}
+
+#[cfg(test)]
+mod owned_block_tests {
+    use super::*;
+
+    #[test]
+    fn owned_block_borrow_reads_one_generation_and_clears_refusal() {
+        let mut image = OwnedOfflineImage::new([0x53; 8192]).unwrap();
+        let first_generation;
+        {
+            let guard = image.read_guard();
+            first_generation = guard.generation();
+            let mut output = [0; 4096];
+            guard.read_block(1, 4096, &mut output).unwrap();
+            assert_eq!(output, [0x53; 4096]);
+            output.fill(0xa5);
+            assert_eq!(
+                guard.read_block(2, 4096, &mut output),
+                Err(OwnedOfflineReadError::InvalidBlock)
+            );
+            assert_eq!(output, [0; 4096]);
+        }
+        image.replace([0x62; 8192]).unwrap();
+        let guard = image.read_guard();
+        assert_ne!(guard.generation(), first_generation);
+        let mut output = [0; 4096];
+        guard.read_block(1, 4096, &mut output).unwrap();
+        assert_eq!(output, [0x62; 4096]);
+    }
 }
