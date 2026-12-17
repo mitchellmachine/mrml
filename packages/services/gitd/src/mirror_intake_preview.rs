@@ -432,6 +432,52 @@ mod tests {
     }
 
     #[test]
+    fn refuses_expected_main_in_empty_and_detached_captures() {
+        let scope = "input=declared selection=unchecked object=unchecked backing=unverified admission=not-assessed";
+        // The tips come from stock Git fixtures that have a topic ref and no main ref.
+        for (format, tip, empty_pack, index) in [
+            ("sha1", "0578d56f27e4db78c55ceed28450b4ed20b0f616", "32", "100"),
+            ("sha256", "af98f84e5da66a0295a04088e3f76578014f978547c972f746606e0b1f37e945", "44", "unused"),
+        ] {
+            let refs = format!("refs/heads/topic {tip}\n");
+            let detached = format!("{tip}\n");
+            let unborn = "ref: refs/heads/main\n";
+            let run = |refs, head, pack, decoded, objects, largest| {
+                render(
+                    [
+                        "--expect-head-v1", "refs/heads/main", tip, "none", "5",
+                        "candidate", refs, head, format, pack, decoded, objects,
+                        largest, "200", index, "48", "4",
+                    ]
+                    .into_iter()
+                    .map(OsString::from),
+                )
+            };
+
+            assert_eq!(
+                run("", unborn, empty_pack, "0", "0", "0"),
+                (format!("mirror-intake-preview-expect-head-v1 result=usage {scope}"), 64),
+            );
+
+            for (refs, head, reason) in [
+                ("", unborn, "missing-ref-row"),
+                (refs.as_str(), detached.as_str(), "detached-head"),
+            ] {
+                assert_eq!(
+                    run(refs, head, "80", "40", "2", "30"),
+                    (
+                        format!(
+                            "mirror-intake-preview-expect-head-v1 result=unresolved reason={reason} {scope} \
+                             format={format} capacity_result=within-logical-limits scratch_bytes=42 scratch_file_slots=2"
+                        ),
+                        1,
+                    ),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn checks_declared_plan_outcomes_independently() {
         let run = |expected, reported, permission, decoder, limits: &[&str]| {
             render(
