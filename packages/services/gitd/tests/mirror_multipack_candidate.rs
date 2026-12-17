@@ -9,6 +9,10 @@ mod mirror_ref_inventory;
 #[path = "../src/snapshot_signature.rs"]
 mod snapshot_signature;
 
+#[cfg(test)]
+#[path = "mirror_file_frontier_fixture.rs"]
+mod mirror_file_frontier_fixture;
+
 use mirror_ref_inventory::parse_snapshot_inventory;
 use mrml_crypto::Sha256;
 use mrml_git::{Repository, RepositoryError, RepositoryIdentity};
@@ -115,6 +119,10 @@ pub(super) struct CheckedPairs<'a> {
     pub(super) encoded_bytes: usize,
     pub(super) objects: usize,
     pub(super) reachable: usize,
+    #[cfg(test)]
+    reachable_ids: std::collections::BTreeSet<ObjectId>,
+    #[cfg(test)]
+    decoded: BTreeMap<ObjectId, mrml_git_core::PackObject>,
 }
 
 /// The caller supplies this selection independently of the submitted statement.
@@ -342,6 +350,8 @@ fn check_declared<'a>(
 
     let mut remaining_links = 4 * limits.objects;
     let mut remaining_bytes = GRAPH_READ_BYTES;
+    #[cfg(test)]
+    let mut reachable_ids = std::collections::BTreeSet::new();
     let reachable =
         Repository::verify_offline_object_closure(FORMAT, &roots, limits.objects, |id| {
             remaining_links = remaining_links
@@ -351,6 +361,8 @@ fn check_declared<'a>(
             remaining_bytes = remaining_bytes
                 .checked_sub(object.contents.len())
                 .ok_or(RepositoryError::FileTooLarge)?;
+            #[cfg(test)]
+            reachable_ids.insert(id);
             Ok((object.kind, &object.contents[..]))
         })
         .map_err(Refusal::Closure)?;
@@ -379,6 +391,10 @@ fn check_declared<'a>(
         encoded_bytes,
         objects,
         reachable,
+        #[cfg(test)]
+        reachable_ids,
+        #[cfg(test)]
+        decoded: loaded,
     })
 }
 

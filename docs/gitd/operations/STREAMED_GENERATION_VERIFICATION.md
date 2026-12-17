@@ -125,12 +125,15 @@ remain charged independently of temporary candidate cleanup.
   Git in the disposable owner-backed pilot. The released single-pair
   serving path has separate compatibility and response bounds.
 
-**First executable step:** add a private test-only traversal entry in
-`packages/tools/git/src/repository.rs` that reuses `visit_object_links`
-with a caller-supplied bounded frontier and visited index. Use the
-existing two-pack synthetic closure for a small file-backed union and
-prove that lowering the frontier bound refuses without changing the
-exact-fit unique result. This can run with an ordinary disposable
-fixture and existing pack checks. It exercises an externalized graph
-work set, while owner-bound backing and durable activation remain
-dependent on the enrolled Storage capability.
+**Developer traversal fixture.** Build the same test harness described in
+the [offline mirror guide](../testing/VERIFIED_LOCAL_MIRROR.md#reopen-a-saved-pending-fixture).
+Set `MRML_GITD_FRONTIER_ROOT` to an absolute, nonexistent directory under
+the worktree. Run the ignored selector
+`mirror_multipack_candidate::mirror_file_frontier_fixture::file_frontier_matches_memory_and_refuses_short_caps`
+with `--ignored --exact` and `--nocapture`. It compares the exact IDs from
+the in-memory checker against the file-backed frontier and visited files.
+The four-object closure fits a three-record frontier and a four-record
+visited file. Lowering either capacity refuses and preserves the selected
+generation-2 statement. The fixture's decoded object bodies are still
+resident in memory. An owner-bound object index, enforceable reservations,
+and durable activation remain separate integration gates.

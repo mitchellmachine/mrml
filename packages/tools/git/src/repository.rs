@@ -2464,6 +2464,18 @@ impl Repository {
         Self::walk_object_links(format, roots, load, true, max_entries)
     }
 
+    /// Give the offline fixture's bounded work list the same strict link rules.
+    #[cfg(feature = "gitd_offline_graph_fixture")]
+    pub fn visit_offline_fixture_links(
+        format: ObjectFormat,
+        kind: ObjectKind,
+        contents: &[u8],
+        max_children: usize,
+        link: impl FnMut(ObjectId, Option<ObjectKind>) -> Result<(), RepositoryError>,
+    ) -> Result<(), RepositoryError> {
+        Self::visit_object_links(format, kind, contents, true, max_children, link)
+    }
+
     fn walk_object_links<T: AsRef<[u8]>>(
         format: ObjectFormat,
         mut pending: Vector<(ObjectId, Option<ObjectKind>)>,
