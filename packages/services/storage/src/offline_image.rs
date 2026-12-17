@@ -2,6 +2,10 @@
 
 use mrml_crypto::Sha3_256;
 
+use crate::provider_owned_generation::{
+    MAX_PROVIDER_OWNED_BYTES, ProviderGenerationRead, ProviderGenerationReadError,
+    ProviderOwnedGeneration,
+};
 use crate::recovery::{ExactMetadataReader, recover_reachable_from_exact_reader};
 use crate::{
     ExtentRecord, FileReadError, FileState, GigaFsImageReadError, GigaFsImageView, MetadataPointer,
@@ -9,7 +13,7 @@ use crate::{
     MAX_APPLICATION_FILE_READ, SUPERBLOCK_BYTES, VolumeHeader,
 };
 
-pub const MAX_OFFLINE_IMAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_OFFLINE_IMAGE_BYTES: usize = MAX_PROVIDER_OWNED_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OfflineImageError {
@@ -36,16 +40,14 @@ pub enum OfflineFileReadError {
 /// offline data source, not an admitted block session or mounted-file grant.
 /// There is no mutable byte access while a read guard exists.
 pub struct OwnedOfflineImage<const N: usize> {
-    bytes: [u8; N],
-    generation: u64,
+    owner: ProviderOwnedGeneration<N>,
 }
 
 /// One noncopyable borrow of the provider's original bytes and generation.
 /// Replacing the image requires an exclusive borrow of the provider, so safe
 /// Rust cannot replace it during recovery, verification, or a file read.
 pub struct OwnedOfflineRead<'a, const N: usize> {
-    provider: &'a OwnedOfflineImage<N>,
-    generation: u64,
+    read: ProviderGenerationRead<'a, N>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -59,31 +61,23 @@ pub enum OwnedOfflineReadError {
 
 impl<const N: usize> OwnedOfflineImage<N> {
     pub fn new(bytes: [u8; N]) -> Result<Self, [u8; N]> {
-        if N == 0 || N > MAX_OFFLINE_IMAGE_BYTES {
-            return Err(bytes);
-        }
-        Ok(Self { bytes, generation: 1 })
+        ProviderOwnedGeneration::new(bytes).map(|owner| Self { owner })
     }
 
     /// The caller retains the original replacement on generation exhaustion.
     /// This cannot run while a guard or recovered view borrows this provider.
     pub fn replace(&mut self, bytes: [u8; N]) -> Result<(), [u8; N]> {
-        let Some(next) = self.generation.checked_add(1) else {
-            return Err(bytes);
-        };
-        self.bytes = bytes;
-        self.generation = next;
-        Ok(())
+        self.owner.replace(bytes)
     }
 
     pub fn read_guard(&self) -> OwnedOfflineRead<'_, N> {
-        OwnedOfflineRead { provider: self, generation: self.generation }
+        OwnedOfflineRead { read: self.owner.read() }
     }
 }
 
 impl<const N: usize> OwnedOfflineRead<'_, N> {
     pub const fn generation(&self) -> u64 {
-        self.generation
+        self.read.generation()
     }
 
     /// Exact block data from this provider's original immutable image.
@@ -94,24 +88,9 @@ impl<const N: usize> OwnedOfflineRead<'_, N> {
         block_bytes: usize,
         output: &mut [u8],
     ) -> Result<(), OwnedOfflineReadError> {
-        output.fill(0);
-        let start = usize::try_from(block)
-            .ok()
-            .and_then(|index| index.checked_mul(block_bytes))
-            .ok_or(OwnedOfflineReadError::InvalidBlock)?;
-        let end = start
-            .checked_add(block_bytes)
-            .ok_or(OwnedOfflineReadError::InvalidBlock)?;
-        if block_bytes == 0 || output.len() != block_bytes || !N.is_multiple_of(block_bytes) {
-            return Err(OwnedOfflineReadError::InvalidBlock);
-        }
-        let source = self
-            .provider
-            .bytes
-            .get(start..end)
-            .ok_or(OwnedOfflineReadError::InvalidBlock)?;
-        output.copy_from_slice(source);
-        Ok(())
+        self.read.read_block(block, block_bytes, output).map_err(|error| match error {
+            ProviderGenerationReadError::InvalidBlock => OwnedOfflineReadError::InvalidBlock,
+        })
     }
 
     /// Identity and generation only narrow an owned read; they never grant
@@ -124,14 +103,14 @@ impl<const N: usize> OwnedOfflineRead<'_, N> {
         expected_digest: [u8; 32],
         scratch: &mut [u8],
     ) -> Result<OfflineGigaFsImage<'a, E, O>, OwnedOfflineReadError> {
-        if !core::ptr::eq(self.provider, expected_provider) {
+        if !self.read.same_owner(&expected_provider.owner) {
             return Err(OwnedOfflineReadError::WrongProvider);
         }
-        if self.generation != expected_generation {
+        if self.generation() != expected_generation {
             return Err(OwnedOfflineReadError::WrongGeneration);
         }
         OfflineGigaFsImage::open::<A, D>(
-            &self.provider.bytes, expected_digest, scratch,
+            self.read.bytes(), expected_digest, scratch,
         ).map_err(OwnedOfflineReadError::Image)
     }
 

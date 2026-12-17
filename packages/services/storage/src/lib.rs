@@ -32,6 +32,7 @@ mod microvm_block_read;
 mod object_id_allocator;
 mod read_only_block_image;
 mod offline_image;
+mod provider_owned_generation;
 mod recovery;
 mod recovery_journal;
 mod release_journal;
