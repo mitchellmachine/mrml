@@ -34,9 +34,12 @@ struct LocalReader {
     events: Reader,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct MissingReview(ControlKey);
+
 struct Reading {
     focused: (String, String, String),
-    reviewed: (String, String, String),
+    reviewed: std::result::Result<(String, String, String), MissingReview>,
     announcements: Vec<Announcement>,
 }
 
@@ -45,29 +48,24 @@ impl LocalReader {
         self.read_view(&View::decode(wire)?)
     }
 
-    fn slices(&self, view: &View) -> Option<(Snapshot, Snapshot)> {
-        Some((
-            view.terminal_slice(view.focus)?,
-            view.terminal_slice(self.review)?,
-        ))
+    fn render(&self, view: &View, focused: Snapshot) -> Reading {
+        let reviewed = view
+            .terminal_slice(self.review)
+            .map(public_terminal_fields)
+            .ok_or(MissingReview(self.review));
+        Reading {
+            focused: public_terminal_fields(focused),
+            reviewed,
+            announcements: Vec::new(),
+        }
     }
 
     fn read_view(&mut self, view: &View) -> Option<Reading> {
-        let (focused, reviewed) = self.slices(view)?;
-        let mut reading = Reading::render(focused, reviewed);
+        let focused = view.terminal_slice(view.focus)?;
+        let mut reading = self.render(view, focused);
         self.events
             .update(focused, |event| reading.announcements.push(event));
         Some(reading)
-    }
-}
-
-impl Reading {
-    fn render(focused: Snapshot, reviewed: Snapshot) -> Self {
-        Self {
-            focused: public_terminal_fields(focused),
-            reviewed: public_terminal_fields(reviewed),
-            announcements: Vec::new(),
-        }
     }
 }
 
@@ -99,7 +97,7 @@ fn review_reads_only_the_selected_public_history() {
     let first = reader.read(&wire).unwrap();
     // The existing v1 node formatter provides the compatibility oracle.
     assert_eq!(first.focused, public_terminal_fields(a.view()));
-    assert_eq!(first.reviewed, public_terminal_fields(b.view()));
+    assert_eq!(first.reviewed, Ok(public_terminal_fields(b.view())));
     assert_eq!(
         first.focused,
         (
@@ -109,8 +107,8 @@ fn review_reads_only_the_selected_public_history() {
         )
     );
     assert_eq!(
-        first.reviewed,
-        (
+        first.reviewed.as_ref().unwrap(),
+        &(
             "7.2".into(),
             "Commands: status, help, echo\nPrivate output".into(),
             "No public output cursor".into()
@@ -240,8 +238,23 @@ mod publisher_lifetime {
                     revision: view.revision,
                 });
             }
-            let (focused, reviewed) = reader.slices(view)?;
-            Some(Observation::Terminals(Reading::render(focused, reviewed)))
+            Some(Observation::Terminals(
+                reader.render(view, view.terminal_slice(view.focus)?),
+            ))
+        }
+
+        // Explicit subscriber navigation follows only the currently accepted focus.
+        fn review_focus(&mut self) -> Option<Observation> {
+            let Self::Subscribed {
+                revisions, reader, ..
+            } = self
+            else {
+                return None;
+            };
+            let view = revisions.current()?;
+            let focused = view.terminal_slice(view.focus)?;
+            reader.review = view.focus;
+            Some(Observation::Terminals(reader.render(view, focused)))
         }
 
         fn receive(&mut self, delivery: &Delivery) -> Option<Observation> {
@@ -293,7 +306,10 @@ mod publisher_lifetime {
         let first = owner.receive(&old.capture()).unwrap().expect_terminals();
         assert_eq!(first.announcements, focus);
         assert_eq!(first.focused.1, "Shell ready");
-        assert_eq!(first.reviewed.1, "Commands: status, help, echo");
+        assert_eq!(
+            first.reviewed.as_ref().unwrap().1,
+            "Commands: status, help, echo"
+        );
         let delayed = old.capture();
 
         // The successor deliberately reuses both terminal numbers and starts at revision one.
@@ -304,10 +320,13 @@ mod publisher_lifetime {
         assert!(owner.receive(&delayed).is_none());
         let presented = owner.receive(&fresh).unwrap().expect_terminals();
         assert_eq!(presented.focused.0, first.focused.0);
-        assert_eq!(presented.reviewed.0, first.reviewed.0);
-        assert_ne!(presented.focused.0, presented.reviewed.0);
+        assert_eq!(
+            presented.reviewed.as_ref().unwrap().0,
+            first.reviewed.as_ref().unwrap().0
+        );
+        assert_ne!(presented.focused.0, presented.reviewed.as_ref().unwrap().0);
         assert_eq!(presented.focused.1, "Commands: status, help, echo");
-        assert_eq!(presented.reviewed.1, "Shell ready");
+        assert_eq!(presented.reviewed.as_ref().unwrap().1, "Shell ready");
         assert_eq!(presented.announcements, focus);
         assert!(owner.receive(&delayed).is_none());
         assert!(owner.receive(&fresh).is_none());
@@ -362,7 +381,7 @@ mod publisher_lifetime {
             public_terminal_fields(fresh.desktop.panes[0].view())
         );
         assert!(reading.focused.1.is_empty());
-        assert_eq!(reading.reviewed.1, "Shell ready");
+        assert_eq!(reading.reviewed.unwrap().1, "Shell ready");
         assert_eq!(
             reading.announcements,
             [Announcement::Focus(Control::Terminal, false)]
@@ -431,12 +450,18 @@ mod publisher_lifetime {
         assert_eq!(b_fields.1, "Commands: status, help, echo");
         let l = left.redraw().unwrap().expect_terminals();
         let r = right.redraw().unwrap().expect_terminals();
-        assert_eq!((&l.focused, &l.reviewed), (&b_fields, &b_fields));
-        assert_eq!((&r.focused, &r.reviewed), (&a_fields, &a_fields));
+        assert_eq!(
+            (&l.focused, l.reviewed.as_ref().unwrap()),
+            (&b_fields, &b_fields)
+        );
+        assert_eq!(
+            (&r.focused, r.reviewed.as_ref().unwrap()),
+            (&a_fields, &a_fields)
+        );
         assert!(l.announcements.is_empty() && r.announcements.is_empty());
         let catch_up = right.receive(&moved).unwrap().expect_terminals();
         assert_eq!(
-            (&catch_up.focused, &catch_up.reviewed),
+            (&catch_up.focused, catch_up.reviewed.as_ref().unwrap()),
             (&b_fields, &a_fields)
         );
         assert_eq!(
@@ -461,5 +486,73 @@ mod publisher_lifetime {
         ));
         assert!(left.receive(&empty).is_none());
         assert!(left.redraw().is_none());
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted recovery of a missing terminal review target"]
+    fn missing_review_keeps_the_live_focus_until_explicit_navigation() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let (mut left, mut source) = Owner::attach(terminals(&status, &help));
+        let a = source.desktop.panes[0].instance;
+        let b = source.desktop.panes[1].instance;
+        let mut right = source.subscribe((Control::Terminal, a.get()));
+        let initial = source.capture();
+        let first = left.receive(&initial).unwrap().expect_terminals();
+        assert_eq!(first.reviewed.unwrap().1, "Commands: status, help, echo");
+        right.receive(&initial).unwrap();
+
+        source.desktop.focused().press(0x1b); // unsent x
+        assert_eq!(
+            source
+                .desktop
+                .focused()
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        source.desktop.close(b);
+        let remaining = source.capture();
+        let focus = public_terminal_fields(source.desktop.focused().view());
+        assert_eq!(focus.1, "Shell ready");
+        let received = left.receive(&remaining).unwrap().expect_terminals();
+        let painted = left.redraw().unwrap().expect_terminals();
+        for reading in [received, painted] {
+            assert_eq!(reading.focused, focus);
+            assert_eq!(
+                reading.reviewed,
+                Err(MissingReview((Control::Terminal, b.get())))
+            );
+            assert!(reading.announcements.is_empty());
+        }
+        let other = right.receive(&remaining).unwrap().expect_terminals();
+        assert_eq!(other.reviewed.as_ref(), Ok(&focus));
+        assert!(other.announcements.is_empty());
+        let recovered = left.review_focus().unwrap().expect_terminals();
+        assert_eq!(recovered.reviewed.as_ref(), Ok(&focus));
+        assert!(recovered.announcements.is_empty());
+        let after = left.redraw().unwrap().expect_terminals();
+        assert_eq!(after.reviewed, recovered.reviewed);
+        assert!(after.announcements.is_empty());
+        let view = left.current_view().unwrap();
+        assert_eq!(Some(view), right.current_view());
+        assert_eq!(view.focus, (Control::Terminal, a.get()));
+        assert_eq!(view.revision, 2);
+
+        // Only the explicitly recovered, focused v1 slice is rendered here.
+        let slice = view.terminal_slice(view.focus).unwrap();
+        let mut strip = crate::braille::Braille::new(40).unwrap();
+        strip.update(slice, view.revision);
+        assert_eq!(
+            strip.description(slice),
+            "CLISHELL terminal focused Shell ready"
+        );
+        assert_eq!(
+            &strip.cells()[26..],
+            &[14, 19, 17, 7, 7, 0, 23, 17, 1, 25, 61, 0, 0, 0]
+        );
     }
 }
