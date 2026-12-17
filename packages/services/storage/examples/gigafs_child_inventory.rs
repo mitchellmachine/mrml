@@ -634,3 +634,35 @@ fn same_name_child_lookup_and_listing_keep_parent_identity() {
         assert_eq!(page, [(shared, expected, file)]);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn moved_subdirectory_refreshes_breadcrumbs_and_ordered_children() {
+    let volume = mrml_storage::VolumeId::new([42; 16]).unwrap();
+    let mut model = GigaFsNestedModel::<5, 3>::new(volume).unwrap();
+    let root = model.root();
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let left = model.create(root, name("left"), dir).unwrap();
+    let right = model.create(root, name("right"), dir).unwrap();
+    let branch = model.create(left, name("branch"), dir).unwrap();
+    let untouched = model.create(left, name("untouched"), dir).unwrap();
+    let z = model.create(branch, name("z"), file).unwrap();
+    let a = model.create(branch, name("a"), file).unwrap();
+
+    let mut sibling_path = [(name("unused"), root); 2];
+    assert_eq!(model.ancestry_path(root, untouched, &mut sibling_path), Ok(2));
+    let mut fresh = sibling_path;
+    model.move_directory(left, name("branch"), branch, right, name("branch")).unwrap();
+
+    assert_eq!(model.inspect(right, name("branch"), None), Ok((name("branch"), dir, branch)));
+    assert!(model.inspect(left, name("branch"), None).is_err());
+    assert_eq!(model.ancestry_path(root, untouched, &mut fresh), Ok(2));
+    assert_eq!(fresh, sibling_path);
+    assert_eq!(model.ancestry_path(root, branch, &mut fresh), Ok(2));
+    assert_eq!(fresh, [(name("right"), right), (name("branch"), branch)]);
+    let mut page = [(name("unused"), root, dir); 2];
+    assert_eq!(selected_children_page(&model, right, branch, None, &mut page).unwrap(), (2, None));
+    assert_eq!(page, [(name("a"), a, file), (name("z"), z, file)]);
+}
