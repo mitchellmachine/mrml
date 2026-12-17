@@ -115,3 +115,28 @@ fn only_unambiguous_success_length_is_accepted() {
         assert_eq!(body_length(header), Err(ReadError::InvalidFrame));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn exact_header_limit_preserves_split_terminator_and_body() {
+    const BODY: &[u8; 5] = b"alpha";
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Fixture: ";
+    let head_end = MAX_RESPONSE_HEAD_BYTES - 4;
+    let mut frame = [b'x'; MAX_RESPONSE_HEAD_BYTES + BODY.len()];
+    frame[..head.len()].copy_from_slice(head);
+    frame[head_end..MAX_RESPONSE_HEAD_BYTES].copy_from_slice(b"\r\n\r\n");
+    frame[MAX_RESPONSE_HEAD_BYTES..].copy_from_slice(BODY);
+
+    assert_eq!(body_length(&frame[..head_end]), Ok(BODY.len()));
+    let declared_body = MAX_RESPONSE_HEAD_BYTES..frame.len();
+    for split in head_end..MAX_RESPONSE_HEAD_BYTES {
+        assert_eq!(response_extent(&frame[..split], 0), Ok(None));
+        assert_eq!(
+            response_extent(&frame[..MAX_RESPONSE_HEAD_BYTES], split),
+            Ok(Some(declared_body.clone()))
+        );
+    }
+    let body = response_body(&frame).unwrap();
+    assert_eq!(body, BODY);
+    assert_eq!(body.as_ptr(), frame[MAX_RESPONSE_HEAD_BYTES..].as_ptr());
+}
