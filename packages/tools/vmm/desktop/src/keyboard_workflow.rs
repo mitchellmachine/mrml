@@ -610,6 +610,35 @@ fn task_panel_review_and_traversal() {
 }
 
 #[test]
+#[ignore = "opt-in hosted punctuation in a public review row"]
+fn pan_public_help_punctuation() {
+    with_console(|console| {
+        console.refresh().unwrap();
+        for command in ["open", "type help", "enter", "next", "cells 8", "review latest"] {
+            console.command(command).unwrap();
+        }
+        let revision = console.revision;
+        // Literal six-dot masks keep the expected punctuation independent of the encoder.
+        for (command, page, dots) in [
+            ("pan next", ": status", [18, 0, 14, 30, 1, 30, 37, 14]),
+            ("pan next", ", help, ", [2, 0, 19, 17, 7, 15, 2, 0]),
+            ("pan prev", ": status", [18, 0, 14, 30, 1, 30, 37, 14]),
+        ] {
+            console.command(command).unwrap();
+            console.command("review help").unwrap();
+            assert_eq!(console.braille.description(console.view), page);
+            assert_eq!(console.braille.cells(), dots);
+            assert_eq!(console.revision, revision);
+            assert_eq!(console.view.focus(), Control::CloseTerminal);
+            assert_eq!(
+                console.braille.review_context(),
+                format!("Reviewing CLISHELL (terminal) | Keyboard focus=Close terminal (button)\nVisible page: {page}\nFirst cell in public row 1: Commands: status, help, echo")
+            );
+        }
+    });
+}
+
+#[test]
 #[ignore = "opt-in hosted review help at three widths"]
 fn review_help_context() {
     let text = captured_session("keyboard_workflow::review_help_context_session");
