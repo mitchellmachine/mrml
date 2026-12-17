@@ -206,6 +206,7 @@ path	packages/services/certificate/src/rsa_signer/tests.rs	Test fixtures
 path	packages/services/certificate/src/renewal_executor/tests	Test fixtures
 path	packages/services/gitd/src/identity/rsa_fixture.rs	Test fixtures
 path	packages/services/gitd/src/mirror_inventory_tests.rs	Test fixtures
+path	packages/services/gitd/tests/mirror_capture_binding_fixture.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_intake_inventory_example.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_intake_preflight.rs	Test fixtures
 path	packages/tools/vmm/desktop/src/keyboard_workflow	Test fixtures

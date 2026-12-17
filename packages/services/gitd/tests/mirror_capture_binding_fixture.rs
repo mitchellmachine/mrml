@@ -1,0 +1,55 @@
+//! Emits candidate-binding declarations from fixed, stock-derived synthetic inputs.
+
+#[path = "mirror_ref_count_inputs.rs"]
+mod stock;
+
+use mrml_crypto::Sha256;
+use std::process::ExitCode;
+
+const REFS_LIMIT: usize = 4096;
+const HEAD_LIMIT: usize = 1024;
+
+fn emit_binding(format: &str, refs: &str, head: &str) {
+    assert!(refs.len() <= REFS_LIMIT && head.len() <= HEAD_LIMIT, "synthetic inventory exceeds its bounds");
+    let hex_digest = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    println!(
+        "mirror-candidate-binding-v1 repository=owner/fixture object_format={format} generation=7 \
+         refs_sha256={} head_sha256={}",
+        hex_digest(refs.as_bytes()),
+        hex_digest(head.as_bytes()),
+    );
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let selected = args.next();
+    let change = args.next();
+    let fixture = stock::inventories().into_iter().find(|fixture| {
+        selected.as_deref().and_then(std::ffi::OsStr::to_str) == Some(fixture.format)
+    });
+    let Some((fixture, change)) = fixture.zip(change.as_deref().and_then(std::ffi::OsStr::to_str))
+        .filter(|_| args.next().is_none())
+    else {
+        return usage();
+    };
+    let candidate = fixture.candidate.as_str();
+    let (before_refs, after_refs, after_head) = match change {
+        "same" => (candidate, candidate, stock::PREVIOUS_HEAD),
+        "refs-changed" => {
+            let (_, without_early) = candidate.split_once('\n').expect("stock inventory has an early branch");
+            (fixture.previous.as_str(), without_early, stock::PREVIOUS_HEAD)
+        }
+        "head-changed" => (candidate, candidate, stock::CANDIDATE_HEAD),
+        _ => return usage(),
+    };
+    emit_binding(fixture.format, before_refs, stock::PREVIOUS_HEAD);
+    emit_binding(fixture.format, after_refs, after_head);
+    ExitCode::SUCCESS
+}
+
+fn usage() -> ExitCode {
+    eprintln!("usage: mirror-capture-binding-fixture sha1|sha256 same|refs-changed|head-changed");
+    ExitCode::from(64)
+}
