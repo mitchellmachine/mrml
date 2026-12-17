@@ -1203,6 +1203,18 @@ reachable object resolves. The record retains `input=unverified`,
 `backing=unverified`, and `admission=not-assessed`. The shipped single-pack
 export and the publisher and reader entry points remain in force.
 
+The private example signs its fixed synthetic selection with the existing
+recovery fixture publisher. The read-only admission check uses the same
+Gitd detached v6 signature verifier and compares the submitted public key
+with the independently configured fixture pin. It also compares the
+repository, SHA-1 format, generation, refs and HEAD with the approved
+selection. A signature covers the byte-exact multi-pack statement and
+its ordered pair records. The legacy single-pack statement has another
+domain and cannot authorize this view. Only a signature check followed
+by the pair and reachable-object checks yields the view. The example
+reports fixture signature verification while leaving backing unverified
+and production admission unassessed.
+
 For a file-backed stock Git check, pass `--write-stock-fixture NEW_DIRECTORY`
 to the same developer example. It writes two new disposable bare repositories.
 The export view is built after closure validation and maps exact request

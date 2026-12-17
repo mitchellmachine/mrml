@@ -6,10 +6,15 @@ mod intake_limits;
 #[path = "../src/mirror_ref_inventory.rs"]
 mod mirror_ref_inventory;
 
+#[path = "../src/snapshot_signature.rs"]
+mod snapshot_signature;
+
 use mirror_ref_inventory::parse_snapshot_inventory;
 use mrml_crypto::Sha256;
-use mrml_git::{Repository, RepositoryError};
+use mrml_git::{Repository, RepositoryError, RepositoryIdentity};
 use mrml_git_core::{ObjectFormat, ObjectId, build_pack_index_v2, parse_pack_with_index_bounded};
+use mrml_openpgp::{MAX_OPENPGP_PUBLIC_KEY_BYTES, MAX_OPENPGP_SIGNATURE_BYTES};
+use snapshot_signature::verify_snapshot_statement;
 use std::borrow::Cow;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::fmt::Write as _;
@@ -80,6 +85,9 @@ pub(super) enum Refusal {
     Index,
     ConflictingObject,
     Closure(RepositoryError),
+    Statement,
+    KeyPin,
+    Signature,
 }
 
 /// An offline view over exactly the verified member bytes and derived Git metadata.
@@ -102,16 +110,80 @@ impl ExportView<'_> {
 
 #[derive(Debug)]
 pub(super) struct CheckedPairs<'a> {
-    pub(super) export: ExportView<'a>,
+    export: ExportView<'a>,
     pub(super) statement: String,
     pub(super) encoded_bytes: usize,
     pub(super) objects: usize,
     pub(super) reachable: usize,
 }
 
+/// The caller supplies this selection independently of the submitted statement.
+pub(super) struct ExpectedSelection<'a> {
+    pub(super) repository: &'a str,
+    pub(super) format: ObjectFormat,
+    pub(super) generation: u64,
+    pub(super) refs: &'a [u8],
+    pub(super) head: &'a [u8],
+}
+
+pub(super) struct SnapshotProof<'a> {
+    pub(super) statement: &'a [u8],
+    pub(super) public_key: &'a [u8],
+    pub(super) signature: &'a [u8],
+}
+
+#[derive(Debug)]
+pub(super) struct AdmittedExport<'a>(CheckedPairs<'a>);
+
+impl<'a> AdmittedExport<'a> {
+    pub(super) fn report(&self) -> &CheckedPairs<'a> {
+        &self.0
+    }
+
+    pub(super) fn export(&self) -> &ExportView<'a> {
+        &self.0.export
+    }
+}
+
+/// Admit an offline view only against the exact approved selection and pin.
+/// The signature covers the multi-pack domain and never a legacy statement.
+pub(super) fn admit<'a>(
+    expected: &ExpectedSelection<'_>,
+    pinned_key_sha256: [u8; 32],
+    candidate: &Candidate<'_>,
+    files: &[PairBytes<'a>],
+    proof: &SnapshotProof<'_>,
+) -> Result<AdmittedExport<'a>, Refusal> {
+    if expected.format != FORMAT
+        || expected.repository != candidate.repository
+        || expected.generation != candidate.generation
+        || expected.refs != candidate.refs
+        || expected.head != candidate.head
+        || RepositoryIdentity::parse(candidate.repository).is_err()
+    {
+        return Err(Refusal::Selection);
+    }
+    let statement = candidate_statement(candidate)?;
+    if proof.statement != statement.as_bytes() {
+        return Err(Refusal::Statement);
+    }
+    if proof.public_key.len() > MAX_OPENPGP_PUBLIC_KEY_BYTES
+        || Sha256::digest(proof.public_key) != pinned_key_sha256
+    {
+        return Err(Refusal::KeyPin);
+    }
+    if proof.signature.len() > MAX_OPENPGP_SIGNATURE_BYTES {
+        return Err(Refusal::Signature);
+    }
+    verify_snapshot_statement(proof.statement, proof.public_key, proof.signature)
+        .map_err(|_| Refusal::Signature)?;
+    check_declared(candidate, files, OFFLINE_LIMITS).map(AdmittedExport)
+}
+
 /// Return a statement only after every supplied pair matches its declaration
 /// and all selected objects resolve within those decoded packs. Refs and HEAD
 /// are bound byte-for-byte. The result provides no authentication or admission.
+#[cfg(test)]
 pub(super) fn check<'a>(
     candidate: &Candidate<'_>,
     files: &[PairBytes<'a>],
@@ -119,11 +191,16 @@ pub(super) fn check<'a>(
     check_bounded(candidate, files, OFFLINE_LIMITS)
 }
 
+#[cfg(test)]
 pub(super) fn check_bounded<'a>(
     candidate: &Candidate<'_>,
     files: &[PairBytes<'a>],
     limits: Limits,
 ) -> Result<CheckedPairs<'a>, Refusal> {
+    check_declared(candidate, files, limits)
+}
+
+fn validate_declaration(candidate: &Candidate<'_>, limits: Limits) -> Result<(), Refusal> {
     if candidate.generation == 0
         || candidate.repository.is_empty()
         || candidate.repository.len() > MAX_REPOSITORY_BYTES
@@ -134,10 +211,24 @@ pub(super) fn check_bounded<'a>(
     {
         return Err(Refusal::Selection);
     }
-    if candidate.pairs.is_empty()
-        || candidate.pairs.len() > limits.pairs
-        || files.len() > limits.pairs
-    {
+    if candidate.pairs.is_empty() || candidate.pairs.len() > limits.pairs {
+        return Err(Refusal::PairCount);
+    }
+    Ok(())
+}
+
+pub(super) fn candidate_statement(candidate: &Candidate<'_>) -> Result<String, Refusal> {
+    validate_declaration(candidate, OFFLINE_LIMITS)?;
+    Ok(canonical_statement(candidate))
+}
+
+fn check_declared<'a>(
+    candidate: &Candidate<'_>,
+    files: &[PairBytes<'a>],
+    limits: Limits,
+) -> Result<CheckedPairs<'a>, Refusal> {
+    validate_declaration(candidate, limits)?;
+    if files.len() > limits.pairs {
         return Err(Refusal::PairCount);
     }
     if files.len() < candidate.pairs.len() {
@@ -276,6 +367,18 @@ pub(super) fn check_bounded<'a>(
         Cow::Owned(pack_listing.into_bytes()),
     );
 
+    Ok(CheckedPairs {
+        export: ExportView {
+            files: export_files,
+        },
+        statement: canonical_statement(candidate),
+        encoded_bytes,
+        objects,
+        reachable,
+    })
+}
+
+fn canonical_statement(candidate: &Candidate<'_>) -> String {
     let mut statement = format!(
         "MRML offline SHA-1 multi-pack candidate v1\nrepository-sha256={}\ngeneration={}\nrefs-sha256={}\nhead-sha256={}\npairs={}\n",
         hex(&Sha256::digest(candidate.repository.as_bytes())),
@@ -296,15 +399,7 @@ pub(super) fn check_bounded<'a>(
         )
         .expect("formatting a string succeeds");
     }
-    Ok(CheckedPairs {
-        export: ExportView {
-            files: export_files,
-        },
-        statement,
-        encoded_bytes,
-        objects,
-        reachable,
-    })
+    statement
 }
 
 pub(super) fn hex(digest: &[u8; 32]) -> String {

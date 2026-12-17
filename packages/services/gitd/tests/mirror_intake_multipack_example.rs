@@ -1,12 +1,19 @@
 //! Bounded in-memory demonstration. This executable is not an installed Gitd command.
 
 mod mirror_multipack_candidate;
+mod mirror_snapshot_signer_fixture;
 
-use mirror_multipack_candidate::{Candidate, ExportView, PairBytes, PairRecord, check, hex};
+use mirror_multipack_candidate::{
+    AdmittedExport, Candidate, ExpectedSelection, ExportView, PairBytes, PairRecord, SnapshotProof,
+    admit, candidate_statement, hex,
+};
 use mrml_crypto::Sha256;
 use mrml_git_core::{
     ObjectFormat, ObjectId, ObjectKind, PackObject, build_pack_index_v2, encode_pack_with_format,
     hash_object, parse_pack_with_index_bounded,
+};
+use mrml_openpgp::{
+    DigestAlgorithm, MAX_OPENPGP_SIGNATURE_BYTES, sign_detached_v6_ascii_with_salt,
 };
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -119,13 +126,86 @@ impl Fixture {
 
     fn candidate<'a>(&'a self, pairs: &'a [PairRecord]) -> Candidate<'a> {
         Candidate {
-            repository: "owner/synthetic",
+            repository: FIXTURE_REPOSITORY,
             generation: self.generation,
             refs: self.refs.as_bytes(),
             head: HEAD,
             pairs,
         }
     }
+}
+
+// SHA-256 of the existing recovery fixture publisher's exact armored public key.
+// This pin is selected independently of the key in the submitted proof.
+const FIXTURE_PUBLIC_KEY_PIN: [u8; 32] = [
+    0xe2, 0x56, 0x1f, 0x07, 0x18, 0x8f, 0x84, 0x1c, 0xf1, 0x42, 0x6d, 0x20, 0xce, 0x12, 0xf4, 0xef,
+    0x92, 0x11, 0x23, 0x8d, 0xe9, 0x54, 0xe7, 0x27, 0x0a, 0x43, 0x58, 0x9b, 0x50, 0x86, 0x20, 0x65,
+];
+const FIXTURE_REPOSITORY: &str = "owner/synthetic";
+
+struct SignedFixture {
+    statement: String,
+    public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl SignedFixture {
+    fn sign(statement: String) -> io::Result<Self> {
+        let now = mrml_runtime::unix_time_seconds()
+            .and_then(|time| time.checked_sub(1))
+            .ok_or_else(|| io::Error::other("fixture clock unavailable"))?;
+        let mut signature = vec![0; MAX_OPENPGP_SIGNATURE_BYTES];
+        let size = sign_detached_v6_ascii_with_salt(
+            &mirror_snapshot_signer_fixture::synthetic_publisher(),
+            statement.as_bytes(),
+            DigestAlgorithm::Sha256,
+            now,
+            &[8; 16],
+            &mut signature,
+        )
+        .map_err(|error| io::Error::other(format!("fixture signing: {error:?}")))?;
+        signature.truncate(size);
+        Ok(Self {
+            statement,
+            public_key: mirror_snapshot_signer_fixture::publisher_public_key(),
+            signature,
+        })
+    }
+
+    fn proof(&self) -> SnapshotProof<'_> {
+        SnapshotProof {
+            statement: self.statement.as_bytes(),
+            public_key: &self.public_key,
+            signature: &self.signature,
+        }
+    }
+}
+
+fn admit_fixture<'a>(
+    fixture: &Fixture,
+    expected_generation: u64,
+    records: &[PairRecord],
+    files: &[PairBytes<'a>],
+) -> io::Result<AdmittedExport<'a>> {
+    let candidate = fixture.candidate(records);
+    let expected = ExpectedSelection {
+        repository: FIXTURE_REPOSITORY,
+        format: FORMAT,
+        generation: expected_generation,
+        refs: fixture.refs.as_bytes(),
+        head: HEAD,
+    };
+    let statement = candidate_statement(&candidate)
+        .map_err(|error| io::Error::other(format!("fixture statement: {error:?}")))?;
+    let signed = SignedFixture::sign(statement)?;
+    admit(
+        &expected,
+        FIXTURE_PUBLIC_KEY_PIN,
+        &candidate,
+        files,
+        &signed.proof(),
+    )
+    .map_err(|error| io::Error::other(format!("fixture admission: {error:?}")))
 }
 
 fn write_export(root: &Path, view: &ExportView<'_>) -> io::Result<()> {
@@ -166,19 +246,21 @@ fn write_stock_fixture(root: &Path) -> io::Result<()> {
     let candidate = Fixture::at_generation(true, true);
     let previous_records = [previous.first.record(), previous.second.record()];
     let candidate_records = [candidate.first.record(), candidate.second.record()];
-    let previous = check(
-        &previous.candidate(&previous_records),
+    let previous = admit_fixture(
+        &previous,
+        2,
+        &previous_records,
         &[previous.first.bytes(), previous.second.bytes()],
-    )
-    .map_err(|error| io::Error::other(format!("previous fixture: {error:?}")))?;
-    let candidate = check(
-        &candidate.candidate(&candidate_records),
+    )?;
+    let candidate = admit_fixture(
+        &candidate,
+        3,
+        &candidate_records,
         &[candidate.first.bytes(), candidate.second.bytes()],
-    )
-    .map_err(|error| io::Error::other(format!("candidate fixture: {error:?}")))?;
+    )?;
     std::fs::create_dir(root)?;
-    write_export(&root.join("previous.git"), &previous.export)?;
-    write_export(&root.join("candidate.git"), &candidate.export)
+    write_export(&root.join("previous.git"), previous.export())?;
+    write_export(&root.join("candidate.git"), candidate.export())
 }
 
 fn main() -> ExitCode {
@@ -202,10 +284,11 @@ fn main() -> ExitCode {
     let fixture = Fixture::new();
     let records = [fixture.first.record(), fixture.second.record()];
     let files = [fixture.first.bytes(), fixture.second.bytes()];
-    match check(&fixture.candidate(&records), &files) {
-        Ok(checked) => {
+    match admit_fixture(&fixture, 2, &records, &files) {
+        Ok(admitted) => {
+            let checked = admitted.report();
             println!(
-                "offline-multipack-candidate-v1 result=closure-checked pairs={} encoded_bytes={} objects={} reachable={} statement_sha256={} closure=complete input=unverified backing=unverified admission=not-assessed",
+                "offline-multipack-candidate-v1 result=closure-checked pairs={} encoded_bytes={} objects={} reachable={} statement_sha256={} closure=complete input=fixture-signature-verified backing=unverified admission=not-assessed",
                 records.len(),
                 checked.encoded_bytes,
                 checked.objects,
@@ -224,7 +307,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mirror_multipack_candidate::{Limits, OFFLINE_LIMITS, Refusal, check_bounded};
+    use mirror_multipack_candidate::{Limits, OFFLINE_LIMITS, Refusal, check, check_bounded};
 
     #[test]
     fn binds_complete_ordered_pairs_and_exact_selection_bytes() {
@@ -367,8 +450,8 @@ mod tests {
         let fixture = Fixture::new();
         let files = [fixture.first.bytes(), fixture.second.bytes()];
         let records = [fixture.first.record(), fixture.second.record()];
-        let checked = check(&fixture.candidate(&records), &files).unwrap();
-        let view = checked.export;
+        let admitted = admit_fixture(&fixture, 2, &records, &files).unwrap();
+        let view = admitted.export();
         let first = ObjectId::from_bytes(FORMAT, &files[0].pack[files[0].pack.len() - 20..])
             .unwrap()
             .to_hex();
@@ -407,6 +490,173 @@ mod tests {
         assert_eq!(
             view.response("objects/pack/pack-0000000000000000000000000000000000000000.pack"),
             None
+        );
+    }
+
+    #[test]
+    fn signed_scope_and_pin_are_checked_independently() {
+        let fixture = Fixture::new();
+        let records = [fixture.first.record(), fixture.second.record()];
+        let files = [fixture.first.bytes(), fixture.second.bytes()];
+        let candidate = fixture.candidate(&records);
+        let mut expected = ExpectedSelection {
+            repository: FIXTURE_REPOSITORY,
+            format: FORMAT,
+            generation: 2,
+            refs: fixture.refs.as_bytes(),
+            head: HEAD,
+        };
+        let signed = SignedFixture::sign(candidate_statement(&candidate).unwrap()).unwrap();
+        let admitted = admit(
+            &expected,
+            FIXTURE_PUBLIC_KEY_PIN,
+            &candidate,
+            &files,
+            &signed.proof(),
+        )
+        .unwrap();
+        assert_eq!(admitted.report().statement, signed.statement);
+        assert_eq!(
+            admitted.export().response("HEAD"),
+            Some(&b"ref: refs/heads/main\n"[..])
+        );
+        let mut wrong_pin = FIXTURE_PUBLIC_KEY_PIN;
+        wrong_pin[0] ^= 1;
+        assert_eq!(
+            admit(&expected, wrong_pin, &candidate, &files, &signed.proof()).unwrap_err(),
+            Refusal::KeyPin
+        );
+        expected.generation = 3;
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &candidate,
+                &files,
+                &signed.proof()
+            )
+            .unwrap_err(),
+            Refusal::Selection
+        );
+        expected.generation = 2;
+        expected.repository = "owner/other";
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &candidate,
+                &files,
+                &signed.proof()
+            )
+            .unwrap_err(),
+            Refusal::Selection
+        );
+        expected.repository = FIXTURE_REPOSITORY;
+        expected.format = ObjectFormat::Sha256;
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &candidate,
+                &files,
+                &signed.proof()
+            )
+            .unwrap_err(),
+            Refusal::Selection
+        );
+        expected.format = FORMAT;
+        expected.head = b"refs/heads/topic\n";
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &candidate,
+                &files,
+                &signed.proof()
+            )
+            .unwrap_err(),
+            Refusal::Selection
+        );
+    }
+
+    #[test]
+    fn signed_admission_refuses_foreign_statements_and_missing_closure() {
+        let fixture = Fixture::new();
+        let records = [fixture.first.record(), fixture.second.record()];
+        let files = [fixture.first.bytes(), fixture.second.bytes()];
+        let candidate = fixture.candidate(&records);
+        let expected = ExpectedSelection {
+            repository: FIXTURE_REPOSITORY,
+            format: FORMAT,
+            generation: 2,
+            refs: fixture.refs.as_bytes(),
+            head: HEAD,
+        };
+        let canonical = candidate_statement(&candidate).unwrap();
+        let signed = SignedFixture::sign(canonical.clone()).unwrap();
+        let legacy = format!(
+            "MRML Gitd SHA-1 snapshot v1\nrepository={}\ngeneration=2\npack-sha256={}\nrefs-sha256={}\nhead-sha256={}\n",
+            FIXTURE_REPOSITORY,
+            hex(&records[0].pack_sha256),
+            hex(&Sha256::digest(candidate.refs)),
+            hex(&Sha256::digest(candidate.head)),
+        );
+        let legacy = SignedFixture::sign(legacy).unwrap();
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &candidate,
+                &files,
+                &legacy.proof()
+            )
+            .unwrap_err(),
+            Refusal::Statement
+        );
+        let mismatched = SnapshotProof {
+            statement: canonical.as_bytes(),
+            ..legacy.proof()
+        };
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &candidate,
+                &files,
+                &mismatched
+            )
+            .unwrap_err(),
+            Refusal::Signature
+        );
+        let reversed = [records[1], records[0]];
+        let reversed_files = [files[1], files[0]];
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &fixture.candidate(&reversed),
+                &reversed_files,
+                &signed.proof()
+            )
+            .unwrap_err(),
+            Refusal::Statement,
+        );
+
+        let incomplete = Fixture::with_blob(false);
+        let records = [incomplete.first.record(), incomplete.second.record()];
+        let files = [incomplete.first.bytes(), incomplete.second.bytes()];
+        let candidate = incomplete.candidate(&records);
+        let signed = SignedFixture::sign(candidate_statement(&candidate).unwrap()).unwrap();
+        assert_eq!(
+            admit(
+                &expected,
+                FIXTURE_PUBLIC_KEY_PIN,
+                &candidate,
+                &files,
+                &signed.proof()
+            )
+            .unwrap_err(),
+            Refusal::Closure(mrml_git::RepositoryError::ReferenceMissing),
         );
     }
 

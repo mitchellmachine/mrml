@@ -6,9 +6,12 @@ use mrml_gitd::{
     load_gitd_config, validate_configured_mirror, verify_mirror_commit_transition,
 };
 use mrml_openpgp::{
-    DigestAlgorithm, MAX_OPENPGP_PUBLIC_KEY_BYTES, MAX_OPENPGP_SIGNATURE_BYTES,
-    SigningKeyV6, sign_detached_v6_ascii_with_salt,
+    DigestAlgorithm, MAX_OPENPGP_SIGNATURE_BYTES, sign_detached_v6_ascii_with_salt,
 };
+
+#[path = "../tests/mirror_snapshot_signer_fixture.rs"]
+mod mirror_snapshot_signer_fixture;
+use mirror_snapshot_signer_fixture::{publisher_public_key, synthetic_publisher};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -524,17 +527,6 @@ fn promote_prepared_fixture(
             Ok(receipt)
         },
     )
-}
-
-fn synthetic_publisher() -> SigningKeyV6 {
-    SigningKeyV6::from_seed([7; 32], 1_700_000_000).unwrap()
-}
-
-fn publisher_public_key() -> Vec<u8> {
-    let mut public = vec![0; MAX_OPENPGP_PUBLIC_KEY_BYTES];
-    let length = synthetic_publisher().public_key().encode_ascii(&mut public).unwrap();
-    public.truncate(length);
-    public
 }
 
 fn digest(bytes: &[u8]) -> String {
