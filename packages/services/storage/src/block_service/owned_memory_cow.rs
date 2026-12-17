@@ -32,12 +32,12 @@ struct Generation<const N: usize> {
 }
 
 struct Generations<const N: usize> {
-    slots: [Option<Generation<N>>; 2],
+    slots: [Option<Generation<N>>; 3],
     active: usize,
     next: u64,
 }
 
-/// In-memory data ownership with two complete fixed-capacity generations.
+/// In-memory data ownership with three complete fixed-capacity generations.
 ///
 /// The original already-admitted BlockService is moved here. A separate
 /// writer session must have been admitted before the move. Neither a caller
@@ -92,6 +92,7 @@ impl<const N: usize, const SESSIONS: usize> OwnedMemoryCowBlock<N, SESSIONS> {
                 slots: [
                     Some(Generation { bytes, number: 1, readers: 0 }),
                     None,
+                    None,
                 ],
                 active: 0,
                 next: 1,
@@ -138,10 +139,19 @@ impl<const N: usize, const SESSIONS: usize> OwnedMemoryCowBlock<N, SESSIONS> {
             Ok(generations) => generations,
             Err(_) => return Err((OwnedMemoryCowError::Busy, successor)),
         };
-        let destination = 1 - generations.active;
-        if generations.slots[destination].as_ref().is_some_and(|slot| slot.readers != 0) {
+        // Prefer an unused slot, then recycle an inactive generation only after
+        // its last reader has released it. The active image is never replaced
+        // before the complete successor is ready.
+        let destination = generations.slots.iter().enumerate()
+            .find(|(index, slot)| *index != generations.active && slot.is_none())
+            .or_else(|| generations.slots.iter().enumerate().find(|(index, slot)| {
+                *index != generations.active
+                    && slot.as_ref().is_some_and(|generation| generation.readers == 0)
+            }))
+            .map(|(index, _)| index);
+        let Some(destination) = destination else {
             return Err((OwnedMemoryCowError::Capacity, successor));
-        }
+        };
         let Some(next) = generations.next.checked_add(1) else {
             return Err((OwnedMemoryCowError::GenerationExhausted, successor));
         };
@@ -155,15 +165,18 @@ impl<const N: usize, const SESSIONS: usize> OwnedMemoryCowBlock<N, SESSIONS> {
         Ok(next)
     }
 
-    /// Clears only an inactive generation whose last read has ended.
+    /// Clears inactive generations whose last reads have ended.
     pub fn reclaim_inactive(&self) -> Result<bool, OwnedMemoryCowError> {
         let mut generations = self.generations.try_borrow_mut()
             .map_err(|_| OwnedMemoryCowError::Busy)?;
-        let inactive = 1 - generations.active;
-        if generations.slots[inactive].as_ref().is_some_and(|slot| slot.readers != 0) {
-            return Ok(false);
+        let active = generations.active;
+        let mut reclaimed = false;
+        for (index, slot) in generations.slots.iter_mut().enumerate() {
+            if index != active && slot.as_ref().is_some_and(|generation| generation.readers == 0) {
+                reclaimed |= slot.take().is_some();
+            }
         }
-        Ok(generations.slots[inactive].take().is_some())
+        Ok(reclaimed)
     }
 
     /// Revocation affects later reads, including an already pinned view.

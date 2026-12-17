@@ -548,10 +548,8 @@ mod tests {
             backing.publish(writer, owner(9), [0x33; N]).unwrap_err().0,
             OwnedMemoryCowError::Session(BlockServiceError::Denied)
         );
-        let refused = backing.publish(writer, owner(8), [0x44; N]).unwrap_err();
-        assert_eq!(refused.0, OwnedMemoryCowError::Capacity);
-        assert_eq!(refused.1, [0x44; N]);
-        assert_eq!(backing.reclaim_inactive(), Ok(false));
+        assert_eq!(backing.publish(writer, owner(8), [0x44; N]), Ok(3));
+        assert_eq!(backing.reclaim_inactive(), Ok(true));
 
         let mut header_block = [0; BLOCK_BYTES];
         old.read(0, &mut header_block).unwrap();
@@ -594,14 +592,14 @@ mod tests {
         assert_eq!(output, [b'B'; 5]);
 
         let fresh = backing.pin().unwrap();
-        assert_eq!(fresh.generation(), 2);
+        assert_eq!(fresh.generation(), 3);
         let mut changed = [0; BLOCK_BYTES];
         fresh.read(10, &mut changed).unwrap();
-        assert_eq!(changed, [b'C'; BLOCK_BYTES]);
+        assert_eq!(changed, [0x44; BLOCK_BYTES]);
         old.release();
         assert_eq!(backing.reclaim_inactive(), Ok(true));
         fresh.read(10, &mut changed).unwrap();
-        assert_eq!(changed, [b'C'; BLOCK_BYTES]);
+        assert_eq!(changed, [0x44; BLOCK_BYTES]);
         backing.revoke_original_read().unwrap();
         changed.fill(0xa5);
         assert_eq!(
@@ -610,5 +608,50 @@ mod tests {
         );
         assert_eq!(changed, [0; BLOCK_BYTES]);
         fresh.release();
+    }
+
+    #[test]
+    fn owned_cow_recycles_only_unpinned_intermediate_generations() {
+        const N: usize = 11 * BLOCK_BYTES;
+        let descriptor =
+            BlockDeviceDescriptor::new(BlockDeviceId::new(30).unwrap(), BLOCK_BYTES as u32, 11)
+                .unwrap();
+        let mut service = BlockService::<1, 2>::new();
+        service.register_device(descriptor).unwrap();
+        let reader = service.grant(descriptor.id(), owner(7), BlockRights::READ).unwrap();
+        let writer = service.grant(descriptor.id(), owner(8), BlockRights::WRITE).unwrap();
+        let backing = OwnedMemoryCowBlock::from_admitted(service, reader, owner(7), [0x11; N])
+            .ok().unwrap();
+        let original = backing.pin().unwrap();
+        assert_eq!(backing.publish(writer, owner(8), [0x22; N]), Ok(2));
+        let intermediate = backing.pin().unwrap();
+        assert_eq!(backing.publish(writer, owner(8), [0x33; N]), Ok(3));
+
+        let refused = backing.publish(writer, owner(8), [0x44; N]).unwrap_err();
+        assert_eq!(refused, (OwnedMemoryCowError::Capacity, [0x44; N]));
+        assert_eq!(backing.reclaim_inactive(), Ok(false));
+        let mut block = [0; BLOCK_BYTES];
+        original.read(0, &mut block).unwrap();
+        assert_eq!(block, [0x11; BLOCK_BYTES]);
+        intermediate.read(0, &mut block).unwrap();
+        assert_eq!(block, [0x22; BLOCK_BYTES]);
+
+        intermediate.release();
+        assert_eq!(backing.publish(writer, owner(8), refused.1), Ok(4));
+        let current = backing.pin().unwrap();
+        assert_eq!(current.generation(), 4);
+        original.read(0, &mut block).unwrap();
+        assert_eq!(block, [0x11; BLOCK_BYTES]);
+        current.read(0, &mut block).unwrap();
+        assert_eq!(block, [0x44; BLOCK_BYTES]);
+        assert_eq!(backing.reclaim_inactive(), Ok(true));
+        original.read(0, &mut block).unwrap();
+        assert_eq!(block, [0x11; BLOCK_BYTES]);
+        original.release();
+        assert_eq!(backing.reclaim_inactive(), Ok(true));
+        current.read(0, &mut block).unwrap();
+        assert_eq!(block, [0x44; BLOCK_BYTES]);
+        current.release();
+        assert_eq!(backing.reclaim_inactive(), Ok(false));
     }
 }
