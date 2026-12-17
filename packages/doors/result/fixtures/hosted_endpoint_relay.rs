@@ -15,11 +15,18 @@ use mrml_kernel::{
     PreparedMicrovmApplicationBackend, route_isolation_application,
 };
 use mrml_windows_compat_result::{
-    ApplicationResultCollector, ConsoleBudget, GuestResultEvent, ResultState,
+    ApplicationResultCollector, ConsoleBudget, GuestResultEvent, ResultIngressState, ResultState,
 };
 
-#[test]
-fn two_hosted_launches_keep_results_separate_when_one_view_reconnects() {
+type HostedBackend = PreparedMicrovmApplicationBackend<AdmittedApplicationGuestFactory<()>>;
+
+fn admit_pair(
+    budgets: [usize; 2],
+) -> (
+    IsolationAdmissionTable<2>,
+    [HostedBackend; 2],
+    [ApplicationResultCollector; 2],
+) {
     let specs = [1, 2].map(|domain| {
         IsolationApplicationSpec::new(
             ObjectId(domain),
@@ -37,13 +44,19 @@ fn two_hosted_launches_keep_results_separate_when_one_view_reconnects() {
         PreparedMicrovmApplicationBackend::new(AdmittedApplicationGuestFactory::new(spec, ()))
     });
     let mut admission = IsolationAdmissionTable::<2>::new(IsolationMode::TotalMicrovm, 5, 6).unwrap();
-    let payloads = [b"abc".as_slice(), b"xy".as_slice()];
-    let mut collectors: [ApplicationResultCollector; 2] = std::array::from_fn(|stream| {
+    let collectors = std::array::from_fn(|stream| {
         let route = route_isolation_application(&mut admission, &mut backends[stream], specs[stream])
             .unwrap();
         assert!(route.is_live_in(&admission));
-        ApplicationResultCollector::new(route, ConsoleBudget::new(payloads[stream].len()).unwrap())
+        ApplicationResultCollector::new(route, ConsoleBudget::new(budgets[stream]).unwrap())
     });
+    (admission, backends, collectors)
+}
+
+#[test]
+fn two_hosted_launches_keep_results_separate_when_one_view_reconnects() {
+    let payloads = [b"abc".as_slice(), b"xy".as_slice()];
+    let (mut admission, mut backends, mut collectors) = admit_pair(payloads.map(|bytes| bytes.len()));
     // The hosted owner binds each view slot to the exact admitted endpoint.
     let endpoints = [collectors[0].endpoint(), collectors[1].endpoint()];
     assert_ne!(
@@ -178,4 +191,57 @@ fn two_hosted_launches_keep_results_separate_when_one_view_reconnects() {
         collectors.map(|collector| collector.state()),
         [ResultState::Validated; 2]
     );
+}
+
+#[test]
+fn full_stdout_collector_keeps_its_result_when_peer_retires() {
+    let (mut admission, [mut full_backend, mut peer_backend], [mut full, mut peer]) =
+        admit_pair([3, 2]);
+    let full_endpoint = full.endpoint();
+    let peer_endpoint = peer.endpoint();
+    assert_ne!(full_endpoint, peer_endpoint);
+
+    full.record(&admission, full_endpoint, 0, GuestResultEvent::Stdout(b"a"))
+        .unwrap();
+    peer.record(
+        &admission,
+        peer_endpoint,
+        0,
+        GuestResultEvent::Stdout(b"ok"),
+    )
+    .unwrap();
+    full.record(
+        &admission,
+        full_endpoint,
+        1,
+        GuestResultEvent::Stdout(b"bc"),
+    )
+    .unwrap();
+    assert_eq!(full.state(), ResultState::Receiving);
+
+    peer.record(&admission, peer_endpoint, 1, GuestResultEvent::Exit(19))
+        .unwrap();
+    peer.close_ingress(&mut admission).unwrap();
+    let peer_retired = peer_backend.retire_guest(&peer_endpoint).unwrap();
+    let peer_result = peer.validate_after_teardown(&peer_retired).unwrap();
+    assert_eq!(peer_result.endpoint(), peer_endpoint);
+    assert_eq!(peer_result.stdout(), b"ok");
+    assert_eq!(peer_result.guest_exit_code(), 19);
+    assert_eq!(peer_backend.active(), None);
+
+    assert_eq!(full_backend.active(), Some(full_endpoint));
+    assert_eq!(full.ingress_state(), ResultIngressState::Open);
+    assert_eq!(full.state(), ResultState::Receiving);
+    full.record(&admission, full_endpoint, 2, GuestResultEvent::Exit(37))
+        .unwrap();
+    full.close_ingress(&mut admission).unwrap();
+    let full_retired = full_backend.retire_guest(&full_endpoint).unwrap();
+    let full_result = full.validate_after_teardown(&full_retired).unwrap();
+    assert_eq!(full_result.endpoint(), full_endpoint);
+    assert_eq!(full_result.stdout(), b"abc");
+    assert_eq!(full_result.guest_exit_code(), 37);
+    assert_eq!(full_backend.active(), None);
+
+    assert_eq!(peer_result.stdout(), b"ok");
+    assert_eq!(peer_result.guest_exit_code(), 19);
 }
