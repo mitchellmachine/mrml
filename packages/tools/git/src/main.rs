@@ -661,7 +661,7 @@ fn help() {
         "[-C PATH] ls-tree --name-only -z <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --object-only <full-tree-id>",
         "[-C PATH] ls-tree --object-only -z <full-tree-id> [-- NAME...]",
-        "[-C PATH] ls-tree {--long|-l} <full-tree-id>",
+        "[-C PATH] ls-tree {--long|-l} <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree {--long|-l} -z <full-tree-id> [-- NAME...]",
         "[-C PATH] cat-file -e <full-object-id>",
         #[cfg(any(windows, target_os = "linux"))]
@@ -4723,11 +4723,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
         {
             let (id, nul, selected) = match tail {
                 [long, id] if matches!(long.as_str(), "--long" | "-l") => (id, false, &[][..]),
+                [long, id, separator, names @ ..]
+                    if matches!(long.as_str(), "--long" | "-l") && separator == "--" && !names.is_empty() =>
+                    (id, false, names),
                 [first, second, id] if first == "-z" || second == "-z" => (id, true, &[][..]),
                 [first, second, id, separator, names @ ..]
                     if (first == "-z" || second == "-z") && separator == "--" && !names.is_empty() =>
                     (id, true, names),
-                _ => return Err(anyhow!("expected ls-tree --long FULL_TREE_ID or --long -z FULL_TREE_ID [-- NAME...]")),
+                _ => return Err(anyhow!("expected ls-tree --long [-z] FULL_TREE_ID [-- NAME...]")),
             };
             list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Long { nul }, selected)
         }

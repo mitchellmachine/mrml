@@ -810,9 +810,11 @@ right-aligned byte size to each file row and a dash to each subtree
 row. This form reads local file blobs with a 16 MiB total decoded
 byte limit. Text output accepts printable ASCII names that need no
 quoting, including spaces. Add a separate `-z` before or after the
-long flag for literal UTF-8 names and NUL terminators. In that form,
-append `-- NAME...` to select literal direct entries in stored tree
-order. For example, a local packaging check can read the stored size
+long flag for literal UTF-8 names and NUL terminators. Append
+`-- NAME...` in either form to select literal direct entries in stored
+tree order. For a text size check, use
+`mrml-git ls-tree --long FULL_TREE_ID -- "release notes.txt"`.
+Text selection retains the printable-name rule above. For example, a local packaging check can read the stored size
 of a release note and confirm an asset directory is present with
 `mrml-git ls-tree --long -z FULL_TREE_ID -- "release notes.txt" assets`.
 The script receives NUL-terminated rows and a dash for any subtree.
