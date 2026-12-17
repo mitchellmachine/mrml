@@ -1236,6 +1236,94 @@ mod tests {
     }
 
     #[test]
+    fn hosted_text_delivers_complete_split_utf8_records_before_partial_eof() {
+        let complete = b"\xc3\xa9\n\xe7\x8c\xab\r\n";
+        let mut input = FiniteInput::new(b"\xc3\xa9\n\xe7\x8c\xab\r\n\xc3\xa9");
+        let mut echo = FiniteInput::new(complete);
+        let mut scratch = [0; 1];
+        let mut console = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut input),
+            ConsoleSession::new(&mut echo, &mut scratch).unwrap(),
+        );
+        let mut line_storage = [0; 5];
+        let mut line = LineBuffer::new(&mut line_storage).unwrap();
+        let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+        let mut received = [b'.'; 10];
+        let mut capture = BufferedOutput {
+            storage: &mut received[1..9],
+            occupied: 0,
+        };
+
+        assert_eq!(
+            line.advance(|bytes| console.read_into(bytes, ready)),
+            LineStep::Partial(1)
+        );
+        assert_eq!(
+            line.advance(|bytes| console.read_into(bytes, ConsoleReadAvailability::WouldBlock)),
+            LineStep::WouldBlock(1)
+        );
+        assert_eq!(line.buffered(), b"\xc3");
+        assert!(capture.bytes().is_empty());
+
+        for (framed, text) in [(3, "\u{00e9}\n"), (5, "\u{732b}\r\n")] {
+            let boundary = loop {
+                match line.advance(|bytes| console.read_into(bytes, ready)) {
+                    LineStep::Partial(_) => {}
+                    boundary => break boundary,
+                }
+            };
+            assert_eq!(boundary, LineStep::Complete(framed));
+            assert_eq!(core::str::from_utf8(line.buffered()), Ok(text));
+            for byte in text.bytes() {
+                assert_eq!(
+                    console.drive_write(|pending| {
+                        assert_eq!(pending, &[byte]);
+                        capture.offer_available(pending)
+                    }),
+                    Ok(ConsoleDrive::Progress(WriteByteCount::new(1).unwrap()))
+                );
+            }
+            line.clear();
+        }
+
+        assert_eq!(
+            line.advance(|bytes| console.read_into(bytes, ready)),
+            LineStep::Partial(1)
+        );
+        assert_eq!(
+            line.advance(|bytes| console.read_into(bytes, ready)),
+            LineStep::Partial(2)
+        );
+        assert_eq!(
+            line.advance(|bytes| console.read_into(bytes, ready)),
+            LineStep::Eof(2)
+        );
+        assert_eq!(line.buffered(), b"\xc3\xa9");
+        assert_eq!(capture.bytes(), complete);
+        assert_eq!(received, *b".\xc3\xa9\n\xe7\x8c\xab\r\n.");
+        assert_eq!(
+            console.terminal_status(),
+            ConsoleTerminalState::PendingDrain
+        );
+        assert_eq!(console.close_read(), ConsoleReadClose::Closed);
+        assert_eq!(
+            console.drive_write(|_| panic!("partial EOF must not produce a reply")),
+            Ok(ConsoleDrive::Eof)
+        );
+        assert_eq!(console.finish_write(), ConsoleWriteFinish::Finished);
+        assert_eq!(
+            console.observe_terminal(|| LinuxWaitStatus::from_raw(7 << 8)),
+            Ok(())
+        );
+        assert_eq!(
+            console
+                .into_completion()
+                .unwrap_or_else(|_| panic!("hosted exit was not delivered")),
+            LinuxTermination::Exited(7)
+        );
+    }
+
+    #[test]
     fn worker_lines_reports_bare_cr_as_part_of_an_incomplete_request() {
         let result =
             run_worker_lines(b"ping\nhelp\r", 1, || LinuxWaitStatus::from_raw(7 << 8)).unwrap();
