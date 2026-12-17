@@ -795,6 +795,16 @@ The LF form accepts printable ASCII names that need no quoting. Use
 Nested paths, glob patterns, pathspec modifiers and pathspec environment
 overrides are outside these direct record forms.
 
+Use `mrml-git ls-tree -d FULL_TREE_ID` to list only direct subtree
+rows. For a packaging checklist, use
+`mrml-git ls-tree -d --name-only FULL_TREE_ID -- assets resources`.
+Place `-d` first, then optionally `--name-only`, `--object-only`,
+or `--long` (also `-l`), followed by an optional `-z`.
+The output follows tree order and uses the same LF name restrictions
+and NUL framing as the corresponding direct projection. A selected
+file contributes no row. The listing uses the parent tree's directory
+entries without opening the listed subtrees or walking their contents.
+
 Use `mrml-git ls-tree --name-only FULL_TREE_ID` for one name per LF
 record. Text output accepts printable ASCII names that need no quoting,
 including spaces. Add `-z` after `--name-only` for literal UTF-8 names

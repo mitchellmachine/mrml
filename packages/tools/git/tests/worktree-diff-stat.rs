@@ -4996,6 +4996,11 @@ fn exact_tree_nul_fixture(
     ] {
         fs::write(primary.join(path), bytes).unwrap();
     }
+    if mode == "--ls-tree-directories" {
+        let alpha = primary.join("alpha dir");
+        fs::create_dir(&alpha).unwrap();
+        fs::write(alpha.join("leaf"), b"another subtree\n").unwrap();
+    }
     git(&primary, &["add", "--", "."]);
     git(&primary, &["update-index", "--chmod=+x", "--", "executable"]);
     git(&primary, &["commit", "-qm", "Fixture"]);
@@ -5003,6 +5008,67 @@ fn exact_tree_nul_fixture(
     let tree = git_id(&["rev-parse", "HEAD^{tree}"]);
     let child = git_id(&["rev-parse", "HEAD:dir"]);
     let blob = git_id(&["rev-parse", &format!("HEAD:{utf8_name}")]);
+    if mode == "--ls-tree-directories" {
+        let alpha = git_id(&["rev-parse", "HEAD:alpha dir"]);
+        let rows = format!("040000 tree {alpha}\talpha dir\n040000 tree {child}\tdir\n");
+        let nul_rows = rows.replace('\n', "\0");
+        let ids = format!("{alpha}\n{child}\n");
+        let nul_ids = ids.replace('\n', "\0");
+        let long = format!("040000 tree {alpha}       -\talpha dir\n040000 tree {child}       -\tdir\n");
+        let nul_long = long.replace('\n', "\0");
+
+        let mut mktree = command(stock, &primary, &scope, &["mktree", "-z"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            mktree.stdin.take().unwrap(),
+            "040000 tree {alpha}\talpha dir\0\
+             040000 tree {child}\tcaf\u{e9} dir\0",
+        ).unwrap();
+        let utf8_tree = checked(mktree.wait_with_output().unwrap());
+        let utf8_tree = std::str::from_utf8(&utf8_tree).unwrap().trim_end();
+
+        let before = ref_inventory_snapshot(&scope);
+        for (args, expected) in [
+            (&["ls-tree", "-d", &tree][..], rows.as_bytes()),
+            (&["ls-tree", "-d", &tree, "--", "dir", "a space.txt", "alpha dir", "dir"][..], rows.as_bytes()),
+            (&["ls-tree", "-d", &tree, "--", "a space.txt", "missing"][..], b"".as_slice()),
+            (&["ls-tree", "-d", &child][..], b"".as_slice()),
+            (&["ls-tree", "-d", "-z", &tree][..], nul_rows.as_bytes()),
+            (&["ls-tree", "-d", "--name-only", &tree][..], b"alpha dir\ndir\n".as_slice()),
+            (&["ls-tree", "-d", "--name-only", "-z", utf8_tree, "--", "caf\u{e9} dir"][..],
+                "caf\u{e9} dir\0".as_bytes()),
+            (&["ls-tree", "-d", "--object-only", &tree][..], ids.as_bytes()),
+            (&["ls-tree", "-d", "--object-only", "-z", &tree][..], nul_ids.as_bytes()),
+            (&["ls-tree", "-d", "--long", &tree][..], long.as_bytes()),
+            (&["ls-tree", "-d", "--long", "-z", &tree][..], nul_long.as_bytes()),
+            (&["ls-tree", "-d", "-l", &tree][..], long.as_bytes()),
+            (&["ls-tree", "-d", "-l", "-z", &tree][..], nul_long.as_bytes()),
+        ] {
+            for binary in [stock, native] {
+                let result = run(binary, &primary, &scope, args);
+                assert_eq!(result.status.code(), Some(0), "{format}: {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected, "{format}: {args:?}: {result:?}");
+                assert!(result.stderr.is_empty(), "{result:?}");
+            }
+        }
+        for args in [
+            &["ls-tree", "-d", utf8_tree][..],
+            &["ls-tree", "-d", "--long", utf8_tree][..],
+            &["ls-tree", "-d", &tree, "--"][..],
+            &["ls-tree", "-d", &tree, "--", "dir/child"][..],
+            &["ls-tree", "-d", "HEAD"][..],
+        ] {
+            let result = run(native, &primary, &scope, args);
+            assert_eq!(result.status.code(), Some(1), "{format}: {args:?}: {result:?}");
+            assert!(result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 13 directory-only stock comparisons; five empty-output refusals; metadata unchanged");
+        return;
+    }
     if mode == "--ls-tree-records-lf" {
         let regular = git_id(&["rev-parse", "HEAD:a space.txt"]);
         let executable = git_id(&["rev-parse", "HEAD:executable"]);
@@ -6557,7 +6623,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-names-lf" | "--ls-tree-records-lf" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--ls-tree-names-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-names-lf" | "--ls-tree-records-lf" | "--ls-tree-directories" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--ls-tree-names-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
