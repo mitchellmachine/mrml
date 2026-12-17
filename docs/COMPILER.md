@@ -439,6 +439,45 @@ In automation, read standard output even when the batch exits with status 1.
 It contains individual successes and failures. The batch diagnostic on
 standard error summarizes the overall failure.
 
+### Read batch JSON Lines in a script
+
+Run either example as a script from the walkthrough fixture directory.
+Each array element is one path, including spaces. The scripts save the
+aggregate diagnostic in `inspection.stderr` and read one stdout record
+per line on exit `0` or `1`. They return the compiler status to the caller.
+
+PowerShell 7 parses each line into an object.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$paths = @('review mismatch.rs', 'missing.rs', 'review tuple.rs')
+$batchArgs = @('--inspect-sources-json', '--target-os', 'linux', '--features', '--') + $paths
+$jsonl = & mrml-rustc @batchArgs 2> inspection.stderr
+$status = $LASTEXITCODE
+if ($status -notin @(0, 1)) { exit $status }
+
+foreach ($line in $jsonl) {
+    ConvertFrom-Json -InputObject $line -ErrorAction Stop
+}
+exit $status
+```
+
+Bash reads each complete JSON line for forwarding to a consumer.
+
+```bash
+paths=('review mismatch.rs' 'missing.rs' 'review tuple.rs')
+status=0
+mrml-rustc --inspect-sources-json --target-os linux --features -- "${paths[@]}" \
+    > inspection.jsonl 2> inspection.stderr || status=$?
+if (( status != 0 && status != 1 )); then exit "$status"; fi
+
+while IFS= read -r record; do
+    printf '%s\n' "$record" || exit $?
+done < inspection.jsonl || exit $?
+exit "$status"
+```
+
 ### Check free-function parameter names
 
 Each active free function must use distinct names for its simple parameter
