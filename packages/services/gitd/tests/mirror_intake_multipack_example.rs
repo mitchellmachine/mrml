@@ -856,7 +856,7 @@ mod tests {
             Refusal::AggregateBytes
         );
         let object_short = Limits {
-            objects: 1,
+            objects: exact.objects - 1,
             ..exact
         };
         assert_eq!(

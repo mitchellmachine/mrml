@@ -222,6 +222,13 @@ pub(super) fn candidate_statement(candidate: &Candidate<'_>) -> Result<String, R
     Ok(canonical_statement(candidate))
 }
 
+fn add_pack_entries(total: usize, entries: usize, limit: usize) -> Result<usize, Refusal> {
+    total
+        .checked_add(entries)
+        .filter(|&sum| sum <= limit)
+        .ok_or(Refusal::AggregateObjects)
+}
+
 fn check_declared<'a>(
     candidate: &Candidate<'_>,
     files: &[PairBytes<'a>],
@@ -265,10 +272,7 @@ fn check_declared<'a>(
         if record.objects == 0 || usize::try_from(pack_count).ok() != Some(record.objects) {
             return Err(Refusal::ObjectCount);
         }
-        objects = objects
-            .checked_add(record.objects)
-            .filter(|&sum| sum <= limits.objects)
-            .ok_or(Refusal::AggregateObjects)?;
+        objects = add_pack_entries(objects, record.objects, limits.objects)?;
         let previous = &candidate.pairs[..position];
         if previous
             .iter()
@@ -376,6 +380,24 @@ fn check_declared<'a>(
         objects,
         reachable,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OFFLINE_LIMITS, Refusal, add_pack_entries};
+
+    #[test]
+    fn aggregate_pack_entries_fit_at_65536_and_refuse_at_65537() {
+        let limit = OFFLINE_LIMITS.objects;
+        assert_eq!(limit, 65_536);
+        let first = add_pack_entries(0, 32_768, limit).unwrap();
+        assert_eq!(add_pack_entries(first, 32_768, limit), Ok(65_536));
+        assert_eq!(add_pack_entries(0, 32_769, limit), Ok(32_769));
+        assert_eq!(
+            add_pack_entries(first, 32_769, limit),
+            Err(Refusal::AggregateObjects)
+        );
+    }
 }
 
 fn canonical_statement(candidate: &Candidate<'_>) -> String {
