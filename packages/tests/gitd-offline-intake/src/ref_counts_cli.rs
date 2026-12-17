@@ -285,13 +285,89 @@ fn lost_head_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn main_ref_tip(refs: &str, width: usize) -> Result<&str> {
+    refs.strip_prefix("refs/heads/main ")
+        .and_then(|row| row.strip_suffix('\n'))
+        .filter(|id| {
+            id.len() == width && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or_else(|| "expected one stock main ref row in the selected object format".into())
+}
+
+fn detached_head_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
+    if !root.is_absolute() {
+        return Err("expected an absolute stock fixture directory".into());
+    }
+    for (format, width) in [("sha1", 40), ("sha256", 64)] {
+        let dir = root.join(format);
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err("expected a local stock fixture subdirectory".into());
+        }
+        let previous = read_capture(&dir, "previous.refs")?;
+        let moved = read_capture(&dir, "moved.refs")?;
+        let detached_head = read_capture(&dir, "detached.HEAD")?;
+        let symbolic_head = read_capture(&dir, "symbolic.HEAD")?;
+        let previous_tip = main_ref_tip(&previous, width)?;
+        let moved_tip = main_ref_tip(&moved, width)?;
+        if previous_tip == moved_tip
+            || detached_head.strip_suffix('\n') != Some(previous_tip)
+            || symbolic_head != stock::PREVIOUS_HEAD
+        {
+            return Err("expected detached HEAD at the previous tip and a distinct moved main ref".into());
+        }
+        let files = [
+            ("previous.refs", previous.as_str()),
+            ("moved.refs", moved.as_str()),
+            ("detached.HEAD", detached_head.as_str()),
+            ("symbolic.HEAD", symbolic_head.as_str()),
+        ];
+        assert_inventory_inputs(&dir, &files)?;
+        let head_record = format!("{HEAD_COMMAND} result=ok input=unverified object=unchecked");
+        assert_case(cli, &dir, &format!("{format}-detached"),
+            &[HEAD_COMMAND, format, "moved.refs", "detached.HEAD"], 0,
+            &format!("{head_record} head_state=detached tip={previous_tip}"))?;
+        assert_case(cli, &dir, &format!("{format}-missing-head-input"),
+            &[HEAD_COMMAND, format, "missing.refs", "detached.HEAD"], 2,
+            &format!("{HEAD_COMMAND} result=invalid-input input=unverified object=unchecked"))?;
+
+        let counts_args = |candidate_head| [
+            COMMAND, "owner/fixture", format, "7", "9",
+            "previous.refs", "symbolic.HEAD", "moved.refs", candidate_head,
+        ];
+        let refused = assert_case(cli, &dir, &format!("{format}-detached-counts"),
+            &counts_args("detached.HEAD"), 2,
+            &format!("{COMMAND} result=invalid-candidate input=unverified"))?;
+        assert_summary(summary, &dir, &format!("{format}-detached-counts"), &refused, SUMMARY_UNAVAILABLE)?;
+
+        for (label, refs, tip) in [
+            ("previous-head", "previous.refs", previous_tip),
+            ("moved-symbolic-head", "moved.refs", moved_tip),
+        ] {
+            assert_case(cli, &dir, &format!("{format}-{label}"),
+                &[HEAD_COMMAND, format, refs, "symbolic.HEAD"], 0,
+                &format!("{head_record} head_state=symbolic-declared head=refs/heads/main tip={tip}"))?;
+        }
+        let changed = assert_case(cli, &dir, &format!("{format}-symbolic-counts"),
+            &counts_args("symbolic.HEAD"), 0, &format!(
+                "{COMMAND} result=ok format={format} previous=7 candidate=9 previous_refs=1 \
+                 candidate_refs=1 added=0 moved=1 removed=0 unchanged=0 head_changed=false input=unverified"
+            ))?;
+        assert_summary(summary, &dir, &format!("{format}-symbolic-counts"), &changed, &format!(
+            "inventory_input=reported inventory_refs=changed inventory_head=unchanged \
+             inventory_format={format} previous_generation=7 candidate_generation=9 previous_refs=1 candidate_refs=1"
+        ))?;
+        assert_inventory_inputs(&dir, &files)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (cli, selector, smoke) = match args.as_slice() {
         [cli] => (cli, None, None),
         [cli, selector, summary, root]
             if selector == "--summary-smoke" || selector == "--first-ref-smoke"
-                || selector == "--lost-head-smoke" =>
+                || selector == "--lost-head-smoke" || selector == "--detached-head-smoke" =>
         {
             (cli, selector.to_str(), Some((summary, root)))
         }
@@ -312,7 +388,9 @@ fn main() -> Result<()> {
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
                 "--first-ref-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
-                "--lost-head-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
+                "--lost-head-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
+                "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
+                "--detached-head-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
             ).into(),
         ),
     };
@@ -332,6 +410,7 @@ fn main() -> Result<()> {
         return match selector {
             Some("--first-ref-smoke") => first_ref_to_summary(&cli, summary, Path::new(root)),
             Some("--lost-head-smoke") => lost_head_to_summary(&cli, summary, Path::new(root)),
+            Some("--detached-head-smoke") => detached_head_to_summary(&cli, summary, Path::new(root)),
             _ => counts_to_summary(&cli, summary, Path::new(root)),
         };
     }

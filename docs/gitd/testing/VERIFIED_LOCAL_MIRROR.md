@@ -297,6 +297,36 @@ with itself reports two unchanged rows, and the summary reports
 their directory entries stay intact. Object availability stays unchecked,
 backing unverified, and admission unassessed.
 
+#### Check a detached HEAD while its former branch moves
+
+In a fresh disposable stock Git repository for each format, create a
+commit on `main` and save the one-row inventory as `previous.refs`. Save
+the canonical `git symbolic-ref HEAD` output as `symbolic.HEAD`. Detach
+HEAD at that commit, create a child commit, and retain its exact object ID.
+Move only `refs/heads/main` to the child, then capture the sorted inventory
+as `moved.refs` and the raw detached HEAD as `detached.HEAD`. Keep the four
+files for each format together under `sha1` and `sha256`. For the comparison
+control, reattach the scratch repository to `main` explicitly and confirm
+the symbolic HEAD line matches the saved `symbolic.HEAD`.
+
+Run the same Linux fixture and summary binaries from the
+[first-ref workflow](#check-a-fresh-repository-through-its-first-ref-move)
+with the new capture directory.
+
+    target/mrml-native/linux/release/mrml-gitd-ref-counts-fixture \
+      "$PWD/target/mrml-native/linux/release/mrml-gitd" \
+      --detached-head-smoke "$PWD/target/mirror-readout-summary" /absolute/scratch/captures
+
+The inspector reports `detached` (exit 0) with the original commit ID,
+even though the main ref row points to its child. A missing refs file
+returns `invalid-input` (exit 2). The comparator refuses the detached
+candidate as `invalid-candidate` (exit 2), which the summary reports as
+`inventory_input=unavailable`. With the separately captured symbolic HEAD
+declaration, comparing the same two ref inventories reports one moved ref
+and unchanged symbolic HEAD (exit 0). The fixture preserves both captures.
+The inspector leaves object availability unchecked, and the summary
+leaves backing unverified and admission unassessed.
+
 ### Record metadata from a verified selection
 
 Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the
