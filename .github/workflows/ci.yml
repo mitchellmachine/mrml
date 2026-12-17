@@ -85,6 +85,8 @@ jobs:
           "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/tree-list-repos" --ls-tree-exact-nul
           "$scope/fixture" "$(command -v git)" \
+            "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/tree-batch-unicode-repos" --ls-tree-batch-unicode
+          "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/staged-blobs" --staged-blob-bytes
           "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/blob-sizes" --staged-blob-size
@@ -157,6 +159,8 @@ jobs:
           & $fixture $stock $native (Join-Path $scope "tree-peel-repos") --exact-tree-peel
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fixture $stock $native (Join-Path $scope "tree-list-repos") --ls-tree-exact-nul
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fixture $stock $native (Join-Path $scope "tree-batch-unicode-repos") --ls-tree-batch-unicode
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $fixture $stock $native (Join-Path $scope "staged-blobs") --staged-blob-bytes
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
