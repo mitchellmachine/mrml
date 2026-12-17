@@ -274,6 +274,26 @@ mod hosted_statement_retention {
         }
     }
 
+    struct RestartedReportConsumer {
+        historical: ReportBytes,
+        current: Option<ReportBytes>,
+    }
+
+    impl RestartedReportConsumer {
+        fn from_history(historical: ReportBytes) -> Self {
+            Self { historical, current: None }
+        }
+
+        fn apply_observation(
+            &mut self,
+            observation: Result<OfflineStatementStatus, ConfigError>,
+        ) -> Result<(), ConfigError> {
+            self.current = None;
+            self.current = Some(ReportBytes::from_observation(observation?));
+            Ok(())
+        }
+    }
+
     #[test]
     fn hosted_owner_observes_only_its_retained_verified_statement() {
         let setting = SettingId::new(1).unwrap();
@@ -349,27 +369,42 @@ mod hosted_statement_retention {
         );
         assert_eq!(owner.observe(read), Err(ConfigError::RevisionConflict { current: 3 }));
 
-        owner.verify_and_retain(roles(), &key, release, &statement, &signature).unwrap();
-        displayed = owner.observe(read).map(ReportBytes::from_observation);
+        let mut restarted = RestartedReportConsumer::from_history(saved);
+        assert!(restarted.current.is_none());
+        assert_eq!(restarted.historical.read(interval), first_display);
         assert_eq!(
-            displayed.as_ref().unwrap().read(interval),
+            restarted.apply_observation(owner.observe(other_read)),
+            Err(ConfigError::WrongObject)
+        );
+        assert!(restarted.current.is_none());
+        assert_eq!(
+            restarted.apply_observation(owner.observe(read)),
+            Err(ConfigError::RevisionConflict { current: 3 })
+        );
+        assert!(restarted.current.is_none());
+
+        owner.verify_and_retain(roles(), &key, release, &statement, &signature).unwrap();
+        assert_eq!(restarted.apply_observation(owner.observe(read)), Ok(()));
+        let current = restarted.current.as_ref().unwrap();
+        assert_eq!(
+            current.read(interval),
             Ok(("Integrity: verified", "Freshness: statement interval not evaluated", Some(3)))
         );
-        assert_eq!(saved.as_bytes(), &first_bytes);
-        assert_eq!(saved.read(interval), first_display);
+        assert_ne!(current.as_bytes(), &first_bytes);
+        assert_eq!(restarted.historical.as_bytes(), &first_bytes);
+        assert_eq!(restarted.historical.read(interval), first_display);
 
         let mut disabled = ConfigTransaction::<1>::new(3);
         let empty = ConfigValue::bytes(&[]).unwrap();
         disabled.push(ConfigUpdate::new(setting, write, empty)).unwrap();
         assert_eq!(owner.config.commit(&caps, control, &disabled), Ok(4));
-        displayed = owner.observe(read).map(ReportBytes::from_observation);
         assert_eq!(
-            displayed.as_ref().err(),
-            Some(&ConfigError::RevisionConflict { current: 4 })
+            restarted.apply_observation(owner.observe(read)),
+            Err(ConfigError::RevisionConflict { current: 4 })
         );
-        assert_eq!(displayed.ok().map(|report| report.read(interval)), None);
-        assert_eq!(saved.as_bytes(), &first_bytes);
-        assert_eq!(saved.read(interval), first_display);
+        assert!(restarted.current.is_none());
+        assert_eq!(restarted.historical.as_bytes(), &first_bytes);
+        assert_eq!(restarted.historical.read(interval), first_display);
         assert_eq!(
             owner.verify_and_retain(roles(), &key, release, &statement, &signature),
             Err(ConfigError::InvalidValue)
