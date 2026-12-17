@@ -43,3 +43,35 @@ const _: () = {
     assert!(StartupArgumentTable::in_slice(&[0; 72], 0, usize::MAX, 0).is_none());
     assert!(StartupArgumentTable::in_slice(&[0; 72], 0, 0, usize::MAX).is_none());
 };
+
+#[cfg(test)]
+#[test]
+fn hosted_present_empty_entries_keep_their_slots_at_exact_capacity() {
+    use mrml_doors_linux::startup::HostedStartupRequest;
+
+    let request =
+        HostedStartupRequest::new(&[b"tool", b""], &[b"Mode=", b"MODE=value"], b"/").unwrap();
+    let mut arguments = request.arguments();
+    assert_eq!(arguments.next(), Some(b"tool".as_slice()));
+    assert_eq!(arguments.next(), Some(b"".as_slice()));
+    assert_eq!(arguments.next(), None);
+
+    // The caller compares raw names and uses the first separator.
+    let value = |name: &[u8]| {
+        request.environment().find_map(|entry| {
+            let separator = entry.iter().position(|&byte| byte == b'=')?;
+            (&entry[..separator] == name).then_some(&entry[separator + 1..])
+        })
+    };
+    assert_eq!(value(b"Mode"), Some(b"".as_slice()));
+    assert_eq!(value(b"MODE"), Some(b"value".as_slice()));
+    assert_eq!(value(b"mode"), None);
+
+    let window = [0x5a; 56];
+    assert_eq!(request.argument_table(&window[..55], 0), None);
+    let exact = request.argument_table(&window, 0).unwrap();
+    assert_eq!(exact.argv(), 8..24);
+    assert_eq!(exact.envp(), 32..48);
+    assert_eq!(exact.prefix(), 0..56);
+    assert_eq!(window, [0x5a; 56]);
+}

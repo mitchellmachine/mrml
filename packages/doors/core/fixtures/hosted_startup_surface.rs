@@ -189,11 +189,18 @@ fn check_unicode_queries(first: &StartupSession<'_>, peer: &StartupSession<'_>) 
         Some(CommandLineRead::Written(1))
     );
     assert_eq!(destination, [0x00e9, 0, 0, GUARD, GUARD]);
+    destination.fill(GUARD);
     assert_eq!(
-        first_args.read_argument_into(1, &mut destination),
+        first_args.read_argument_into(1, &mut destination[..1]),
         Some(CommandLineRead::Written(0))
     );
-    assert_eq!(destination, [0, 0, 0, GUARD, GUARD]);
+    assert_eq!(destination, [0, GUARD, GUARD, GUARD, GUARD]);
+    assert_eq!(
+        first_args.read_argument_into(2, &mut destination[..1]),
+        Some(CommandLineRead::Required(3))
+    );
+    assert_eq!(peer_args.read_argument_into(2, &mut destination), None);
+    assert_eq!(destination, [0, GUARD, GUARD, GUARD, GUARD]);
 }
 
 fn main() {
