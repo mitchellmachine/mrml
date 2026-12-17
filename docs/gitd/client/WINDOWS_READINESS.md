@@ -799,11 +799,10 @@ names, ordering and limits as the NUL record form.
 Use `mrml-git ls-tree --object-only FULL_TREE_ID` for full object IDs,
 one per direct entry in the same order, each followed by LF. Repeated
 IDs are preserved. Use `--object-only -z FULL_TREE_ID` for the same
-IDs with a NUL after each one. To select direct entries, use
-`ls-tree --object-only -z FULL_TREE_ID -- NAME...` with the same
-literal selector rules as the NUL record form. Each matching entry
-emits one ID, so distinct names can emit the same ID. An empty tree
-or selection emits no bytes.
+IDs with a NUL after each one. Append `-- NAME...` in either form
+to select literal direct entries. Each matching entry emits one ID,
+so distinct names can emit the same ID. An empty tree or selection
+emits no bytes.
 
 Use `mrml-git ls-tree --long FULL_TREE_ID` or `-l` to add a
 right-aligned byte size to each file row and a dash to each subtree

@@ -5127,6 +5127,9 @@ fn exact_tree_nul_fixture(
             (&primary, &["ls-tree", "--object-only", "-z", repeated][..], expected_nul.as_bytes()),
             (&primary, &["ls-tree", "--object-only", "-z", &child][..], child_nul.as_bytes()),
             (&primary, &["ls-tree", "--object-only", "-z", empty][..], b"".as_slice()),
+            (&primary, &["ls-tree", "--object-only", repeated, "--", "c-dir", "b.txt", "a.txt", "b.txt"][..], expected_ids.as_bytes()),
+            (&primary, &["ls-tree", "--object-only", repeated, "--", "b.txt", "b.txt"][..], &expected_ids.as_bytes()[..blob.len() + 1]),
+            (&primary, &["ls-tree", "--object-only", repeated, "--", "absent"][..], b"".as_slice()),
             (&primary, &["ls-tree", "--object-only", "-z", repeated, "--", "c-dir", "b.txt", "a.txt", "b.txt"][..], expected_nul.as_bytes()),
             (&primary, &["ls-tree", "--object-only", "-z", repeated, "--", "b.txt", "b.txt"][..], &expected_nul.as_bytes()[..blob.len() + 1]),
             (&primary, &["ls-tree", "--object-only", "-z", repeated, "--", "absent"][..], b"".as_slice()),
@@ -5145,7 +5148,7 @@ fn exact_tree_nul_fixture(
             (&primary, &["ls-tree", "--object-only", &commit][..]),
             (&primary, &["ls-tree", "--object-only", &blob][..]),
             (&primary, &["ls-tree", "--object-only", &unsupported_tree][..]),
-            (&primary, &["ls-tree", "--object-only", &tree, "--", "dir"][..]),
+            (&primary, &["ls-tree", "--object-only", &tree, "--"][..]),
             (&primary, &["ls-tree", "-r", "--object-only", &tree][..]),
             (&primary, &["ls-tree", "--object-only", "--abbrev=8", &tree][..]),
             (&primary, &["ls-tree", "--object-only", "-z", &tree[..12]][..]),
@@ -5158,7 +5161,7 @@ fn exact_tree_nul_fixture(
             assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
         }
         assert_eq!(ref_inventory_snapshot(&scope), before);
-        println!("{format}: 10 LF/NUL object-only stock comparisons; 13 empty-output refusals; metadata unchanged");
+        println!("{format}: 13 LF/NUL object-only stock comparisons; 13 empty-output refusals; metadata unchanged");
         return;
     }
 

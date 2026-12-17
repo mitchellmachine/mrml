@@ -659,7 +659,7 @@ fn help() {
         "[-C PATH] show-ref [--branches] [--tags] [-q|--quiet]",
         "[-C PATH] ls-tree -z <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --name-only -z <full-tree-id> [-- NAME...]",
-        "[-C PATH] ls-tree --object-only <full-tree-id>",
+        "[-C PATH] ls-tree --object-only <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --object-only -z <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree {--long|-l} <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree {--long|-l} -z <full-tree-id> [-- NAME...]",
@@ -4740,7 +4740,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 [_, flag, id] if flag == "-z" => (id, true, &[][..]),
                 [_, flag, id, separator, names @ ..] if flag == "-z" && separator == "--" && !names.is_empty() =>
                     (id, true, names),
-                _ => return Err(anyhow!("expected ls-tree --object-only FULL_TREE_ID or --object-only -z FULL_TREE_ID [-- NAME...]")),
+                [_, id, separator, names @ ..] if separator == "--" && !names.is_empty() =>
+                    (id, false, names),
+                _ => return Err(anyhow!("expected ls-tree --object-only [-z] FULL_TREE_ID [-- NAME...]")),
             };
             list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::ObjectIds { nul }, selected)
         }
