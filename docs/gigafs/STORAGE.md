@@ -1310,3 +1310,52 @@ generation with unequal prior digest. It must refuse before the
 provisional record is written. The real owner's enrolled identity
 types and durable compare-and-store boundary are prerequisites for
 that test to prove admission.
+
+##### Restart comparison and publication boundary
+
+`AuthenticatedRecoveryJournal::compare_and_store` compares the
+selected fixed-size authority state, writes and verifies the inactive
+slot, advances the expected counter, and reloads the selected state.
+`load_current` derives the slot from the authenticated counter and
+checks that exact slot. It has no search for a fallback generation.
+The tests `uncommitted_inactive_slot_is_ignored_after_increment_failure`
+and `corrupt_current_slot_never_selects_valid_prior_generation`
+already cover those recovery rules for authority state.
+[Storage recovery journal](../../packages/services/storage/src/recovery_journal.rs)
+
+The concrete `open_recovery_journal` path verifies the layout and
+policy before obtaining a TPM-backed counter and two fixed NV slots.
+Those slots belong to authority recovery. The journal's Rust
+`&mut self` serializes calls on one instance, while the backend
+contract requires a serialized expected-counter advance. A Gitd
+owner needs separate export-scoped serialization spanning enrollment
+validation, prior-selection comparison, record publication and restart
+recovery. Neither the authority slots nor Gitd's later
+`publisher.lock` supplies that scope.
+[TPM journal admission](../../packages/libraries/uefi/src/tpm.rs)
+· [Gitd publisher](../../packages/services/gitd/src/mirror_ingest.rs)
+
+Once the real owner and its separately provisioned record store
+exist, use one private export, one selected generation and two
+distinct prior digests. Run these bounded offline checks through the
+owner's actual compare-and-store boundary:
+
+1. With durable selection `(g, A)`, present expected selection
+   `(g, B)` where `B != A`, keeping owner, backing and peer fixed.
+   Require a conflict before writing the inactive record or advancing
+   its publication marker. Reload under a new owner instance and
+   compare the exact selected record and revision with the baseline.
+2. With expected selection `(g, A)`, inject a single stop immediately
+   after the inactive provisional record is verified and before the
+   publication marker advances. Reopen the same disposable backing
+   using a new owner instance. Verify that the old marker still
+   selects the old state and that the provisional bytes confer no
+   visible attempt. Retry the same request once and require at most
+   one published provisional row if compare-and-store succeeds.
+   An unreadable or ambiguous marker must return unavailable and
+   block retry until reconciled.
+
+Both checks observe record and revision only. The publisher remains
+uninvoked, so no publisher lock, candidate, capacity grant, or staging
+handle is created. An injected stop checks selection across reopen.
+A power-loss test and live export authority are separate prerequisites.
