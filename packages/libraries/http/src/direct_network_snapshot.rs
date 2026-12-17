@@ -602,6 +602,107 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_source_sample_keeps_route_identity_and_drops_expired_replacements() {
+        let changes = DirectNetworkChanges::default();
+        let generation = Cell::new(Some(1));
+        let clock = Cell::new(Duration::ZERO);
+        let lifetime = Duration::from_millis(20);
+        let interface = NonZeroU64::new(4).unwrap();
+        let endpoint = "[2001:db8::10]:8443".parse().unwrap();
+        let source = |address: &str| {
+            SelectedSource::new(address.parse().unwrap(), 64, false)
+                .unwrap()
+                .with_owner_interface(interface)
+        };
+        let original_source = source("2001:db8::1");
+        let replacement_source = source("2001:db8::2");
+        let initial = SourceDeprecationObservation {
+            generation: 1,
+            endpoint,
+            transport: DirectTransport::Quic,
+            source: original_source.identity().unwrap(),
+            deprecation: SourceDeprecation::Deprecated,
+            observed_at: Instant::now(),
+            valid_for: lifetime,
+        };
+        let observe = |selected, sample: SourceDeprecationObservation<u64>| {
+            changes
+                .observe(|| {
+                    let mut owner = Owner::new(&generation);
+                    owner.endpoint = endpoint;
+                    owner.source = Some(selected);
+                    owner.deprecation.set(Some(sample));
+                    Ok(owner)
+                })
+                .unwrap()
+        };
+        let read = |snapshot: &DirectNetworkSnapshot<'_, Owner<'_>>,
+                    sample: SourceDeprecationObservation<u64>,
+                    sampled_at| {
+            snapshot
+                .route
+                .checked_selected_source(endpoint, DirectTransport::Quic, |observed_at| {
+                    assert_eq!(observed_at, sample.observed_at);
+                    clock.get() - sampled_at
+                })
+        };
+
+        let mut observed = observe(original_source, initial);
+        let original = observed.snapshot().unwrap();
+        assert_eq!(original.generation(), 1);
+        assert_eq!(
+            read(&original, initial, Duration::ZERO),
+            Ok(Some(original_source.with_deprecation(SourceDeprecation::Deprecated)))
+        );
+
+        clock.set(lifetime);
+        let mut relayed = observe(original_source, initial);
+        let relayed = relayed.snapshot().unwrap();
+        assert_eq!(relayed.generation(), original.generation());
+        assert_eq!(
+            read(&relayed, initial, Duration::ZERO),
+            Ok(Some(original_source.with_deprecation(SourceDeprecation::Unknown)))
+        );
+
+        changes.invalidate();
+        let refreshed = SourceDeprecationObservation {
+            observed_at: Instant::now(),
+            ..initial
+        };
+        let mut observed = observe(original_source, refreshed);
+        let current = observed.snapshot().unwrap();
+        assert_eq!(current.generation(), original.generation());
+        assert_eq!(
+            read(&current, refreshed, lifetime),
+            Ok(Some(original_source.with_deprecation(SourceDeprecation::Deprecated)))
+        );
+        assert_eq!(
+            read(&original, initial, Duration::ZERO),
+            Err(HappyEyeballsError::NetworkChanged)
+        );
+
+        generation.set(Some(2));
+        let replacement = SourceDeprecationObservation {
+            generation: 2,
+            source: replacement_source.identity().unwrap(),
+            observed_at: Instant::now(),
+            ..initial
+        };
+        let mut observed = observe(replacement_source, replacement);
+        let replacement_view = observed.snapshot().unwrap();
+        clock.set(lifetime + lifetime);
+        assert_eq!(replacement_view.generation(), 2);
+        assert_eq!(
+            read(&current, refreshed, lifetime),
+            Err(HappyEyeballsError::NetworkChanged)
+        );
+        assert_eq!(
+            read(&replacement_view, replacement, lifetime),
+            Ok(Some(replacement_source.with_deprecation(SourceDeprecation::Unknown)))
+        );
+    }
+
+    #[test]
     fn platform_change_invalidates_snapshot_and_requires_fresh_observation() {
         let changes = DirectNetworkChanges::default();
         let generation = Cell::new(Some(1));
