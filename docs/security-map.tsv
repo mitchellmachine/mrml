@@ -229,6 +229,7 @@ path	tools/ci/hosted-storage-result-endpoint.rs	Test fixtures
 path	tools/ci/whp-worker-return-hosted.rs	Test fixtures
 path	tools/ci/whp-cancellation-borrow-must-fail.rs	Test fixtures
 path	tools/ci/whp-cancellation-owned-typecheck.rs	Test fixtures
+path	tools/ci/whp-cancellation-owned-return-hosted.rs	Test fixtures
 path	docs/compiler/probes	Test fixtures
 path	docs/gitd/operations	Test fixtures
 path	packages/apps/gui-probe	Test fixtures
