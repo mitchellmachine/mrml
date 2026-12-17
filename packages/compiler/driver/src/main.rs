@@ -4669,6 +4669,67 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_missing_tuple_alias_separator_between_names() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let message = "expected `,` after the tuple type element";
+        for (newline, offset) in [("\n", 0), ("\r\n", 3)] {
+            let prefix = std::format!(
+                "// caf\u{e9} \u{1f980}{newline}type Word = u8;{newline}type Wide = u16;{newline}"
+            );
+            for (alias, token, column, start) in [
+                ("type Pair = (Word Wide, u32);", "Wide", 19, 65),
+                ("type Pair = (u8, Wide Word);", "Word", 23, 69),
+                ("type Pair = (u8 Word, Wide);", "Word", 17, 63),
+            ] {
+                let source = std::format!("{prefix}{alias}{newline}struct Following;");
+                let start = start + offset;
+                assert_source_inspection_span(
+                    &request,
+                    &source,
+                    token,
+                    (4, column),
+                    start..start + token.len(),
+                    message,
+                );
+            }
+
+            let missing_close = std::format!("{prefix}type Pair = (Word, Wide;");
+            assert_source_inspection_span(
+                &request,
+                &missing_close,
+                ";",
+                (4, 24),
+                70 + offset..71 + offset,
+                "expected `)` to close the tuple type alias",
+            );
+
+            for alias in [
+                "type Pair = (Word, Wide,);",
+                "type Pair = (Word, crate::Wide);",
+                "type Pair = (fn(Word) -> Wide, [Word; 2]);",
+            ] {
+                let source = std::format!("{prefix}{alias}");
+                assert_eq!(parse_inspected_source::<3, 1>(&request, &source), Ok(3));
+            }
+            let nested = std::format!(
+                "{prefix}type Pair = ({newline}    Word,{newline}    (Wide, [Word; 2]),{newline});"
+            );
+            assert_eq!(parse_inspected_source::<3, 1>(&request, &nested), Ok(3));
+
+            for source in [
+                std::format!("{prefix}trait Marker {{}} type Pair = (Word, dyn Marker);"),
+                std::format!("{prefix}type r#type = u8; type Pair = (r#type, Word,);"),
+            ] {
+                assert_eq!(parse_inspected_source::<4, 1>(&request, &source), Ok(4));
+            }
+        }
+    }
+
+    #[test]
     fn source_inspection_distinguishes_missing_type_alias_target_from_missing_equals() {
         let request = SourceInspection {
             input: "library.rs",

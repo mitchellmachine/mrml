@@ -1696,6 +1696,13 @@ fn supported_core_primitive(name: &str) -> bool {
         || crate::IntegerType::from_name(name).is_some()
 }
 
+fn bare_tuple_alias_element_name(token: Token<'_>) -> bool {
+    supported_core_primitive(token.text)
+        || token
+            .value_identifier()
+            .is_some_and(|name| name.text != "_" && !is_primitive_type_name(name.text))
+}
+
 pub(crate) struct CorePrimitivePath<'source> {
     pub(crate) member: Option<&'source str>,
     absolute: bool,
@@ -6783,12 +6790,12 @@ impl<'source> Parser<'source> {
                 }
             }
             let outer_tuple = tuple_open && delimiter_depth == 1;
-            // Two adjacent bare primitives at the start of a field cannot form one type.
+            // Two adjacent bare type names at the start of an element require a separator.
             if outer_tuple
                 && tuple_element_start
-                && supported_core_primitive(token.text)
+                && bare_tuple_alias_element_name(token)
                 && let Some(next) = self.lexer.clone().next_token().map_err(Self::lexical)?
-                && supported_core_primitive(next.text)
+                && bare_tuple_alias_element_name(next)
             {
                 return Err(self.error(ParseErrorKind::ExpectedTupleAliasSeparator, Some(next)));
             }
