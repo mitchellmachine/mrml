@@ -1760,6 +1760,27 @@ mod tests {
         assert_eq!(c.response(&f).unwrap().status, 200)
     }
     #[test]
+    fn buffered_response_reports_size_limit_without_appending_an_overflowing_chunk() {
+        let read = |tail: &[u8]| {
+            let mut body = LimitedBody {
+                bytes: Vector::new(),
+                limit: 5,
+            };
+            body.write(b"abc").unwrap();
+            let result = body.write(tail);
+            (result, body.bytes)
+        };
+
+        let (result, bytes) = read(b"de");
+        assert_eq!(result, Ok(()));
+        assert_eq!(&bytes[..], b"abcde");
+
+        let (result, bytes) = read(b"def");
+        assert_eq!(result, Err(HttpError::BodyTooLarge));
+        assert_eq!(&bytes[..], b"abc");
+    }
+
+    #[test]
     fn control_request_body_is_exact_and_bounded() {
         let client = Http3Client::new();
         let wire = client
