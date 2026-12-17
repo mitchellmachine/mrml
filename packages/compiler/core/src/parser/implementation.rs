@@ -4300,6 +4300,7 @@ pub enum ParseErrorKind {
     ExpectedEnumVariantFieldSeparator,
     ExpectedNestedFieldTypeArgumentSeparator,
     ExpectedNestedParameterTypeArgumentSeparator,
+    ExpectedNestedReferenceAliasTypeArgumentSeparator,
     ExpectedNestedReturnTypeArgumentSeparator,
     ExpectedStructRepresentation,
     InvalidRepresentationAlignment,
@@ -4489,6 +4490,9 @@ impl ParseErrorKind {
             }
             Self::ExpectedNestedParameterTypeArgumentSeparator => {
                 Some("expected `,` after the nested parameter type argument")
+            }
+            Self::ExpectedNestedReferenceAliasTypeArgumentSeparator => {
+                Some("expected `,` after the nested reference alias type argument")
             }
             Self::ExpectedNestedReturnTypeArgumentSeparator => {
                 Some("expected `,` after the nested return type argument")
@@ -4747,6 +4751,7 @@ enum TypeScanMode<'a> {
     Plain,
     UntilText(&'a str),
     TupleAlias,
+    ReferenceAlias,
     NamedField(ParseErrorKind),
     Parameter,
     Return,
@@ -6829,6 +6834,9 @@ impl<'source> Parser<'source> {
         let mut nested_argument_separator_error = match mode {
             TypeScanMode::NamedField(_) => Some(ParseErrorKind::ExpectedNestedFieldTypeArgumentSeparator),
             TypeScanMode::Parameter => Some(ParseErrorKind::ExpectedNestedParameterTypeArgumentSeparator),
+            TypeScanMode::ReferenceAlias => {
+                Some(ParseErrorKind::ExpectedNestedReferenceAliasTypeArgumentSeparator)
+            }
             TypeScanMode::Return => Some(ParseErrorKind::ExpectedNestedReturnTypeArgumentSeparator),
             _ => None,
         };
@@ -8121,17 +8129,20 @@ impl<'source> Parser<'source> {
             let token = self.peek()?;
             return Err(self.error(ParseErrorKind::ExpectedTypeAliasEquals, token));
         };
-        if self
-            .peek()?
-            .is_some_and(|next| self.type_alias_followed_by_item(equals.span.end, next))
-        {
+        let first = self.peek()?;
+        if first.is_some_and(|next| self.type_alias_followed_by_item(equals.span.end, next)) {
             return Err(ParseError {
                 kind: ParseErrorKind::ExpectedTypeAliasTarget,
                 span: Span { start: equals.span.end, end: equals.span.end },
             });
         }
+        let mode = if first.is_some_and(|token| token.text == "&") {
+            TypeScanMode::ReferenceAlias
+        } else {
+            TypeScanMode::TupleAlias
+        };
         let target = self
-            .scan_delimited_type(&[TokenKind::Semicolon], TypeScanMode::TupleAlias)
+            .scan_delimited_type(&[TokenKind::Semicolon], mode)
             .map_err(|mut error| {
                 if error.kind == ParseErrorKind::ExpectedType {
                     error.kind = ParseErrorKind::ExpectedTypeAliasTarget;

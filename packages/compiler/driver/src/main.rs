@@ -4776,6 +4776,47 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_separator_after_nested_reference_alias_type_argument() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, argument_start, close_end) in [("\n", 63, 70), ("\r\n", 64, 72)] {
+            let source = std::format!(
+                "pub type Handle = &'static Result<Option<u8>{newline}\t/* caf\u{e9} \u{1f980} */ bool>;{newline}",
+            );
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "bool",
+                (2, 15),
+                argument_start..argument_start + 4,
+                "expected `,` after the nested reference alias type argument",
+            );
+            let valid = source.replace("Option<u8>", "Option<u8>,");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &valid), Ok(1));
+            let unclosed = valid.replace("bool>", "bool");
+            assert_source_inspection_span(
+                &request,
+                &unclosed,
+                "",
+                (3, 1),
+                close_end..close_end,
+                "missing closing delimiter",
+            );
+        }
+        assert_source_inspection_span(
+            &request,
+            "pub type Pair = Result<Option<u8>, bool>;\n",
+            "Result<Option<u8>, bool>",
+            (1, 17),
+            16..40,
+            "expected a simple type alias with a non-primitive name",
+        );
+    }
+
+    #[test]
     fn source_inspection_reports_the_missing_tuple_alias_close() {
         let request = SourceInspection {
             input: "library.rs",

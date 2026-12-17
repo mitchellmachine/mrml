@@ -284,6 +284,9 @@ type argument. In `fn sample(value: Result<Option<u8> bool>) {}`, it points to `
 A return type has the same diagnostic. In `fn sample() -> Result<Option<u8> bool> { loop {} }`,
 it points to `bool`.
 
+In a reference alias such as `pub type Handle = &'static Result<Option<u8> bool>;`,
+a missing comma similarly highlights `bool`.
+
 ### Check direct scalar returns
 
 Source inspection checks an active, safe, non-const, non-generic Rust
