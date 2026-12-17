@@ -385,6 +385,35 @@ In terminal `7.1`, `history` printed `1 Shell ready` and `output cursor 1 column
 
 Offline replay verified the retained guest console capture. The runner exited 0 with empty stderr. This check covers emulated console history. Native teardown was outside its scope.
 
+#### Review the replacement terminal's first public row
+
+This 40-cell WHP capture used `status` in terminal `7.1` and `help` in its replacement, `7.2`, so each session produced a distinguishable public line. The recorded input used LF after every command, including `quit`.
+
+```text
+events labeled
+open
+type status
+enter
+tree
+next
+enter
+enter
+type help
+enter
+tree
+review latest
+review help
+history
+quit
+```
+
+In `7.1`, the terminal value was `Shell ready`. After reopening, `review latest` selected the help result in `7.2`. The first emulated cell belonged to public row 1, and the visible page read `Commands: status, help, echo`. The same text was the only row in `history`, whose output cursor was at row 1, column 28. Keyboard focus stayed on CLISHELL during review. `Shell ready` did not appear after reopening.
+
+| Capture | SHA-256 |
+| --- | --- |
+| Raw stdin (LF) | `d42a1e508e1c3462e970386061eb95384f5eb0599fabdfd5a3f4b0d471e532e3` |
+| Raw stdout | `912bfbd63917cd2c450e463b528ad26208362cc4e32c5e4e2943576ccbf20b54` |
+
 ### Recorded development run, 2026-12-01
 
 The base was GitHub main `fc8f8115af3c01939284a44edb7a0197cd783531`. Oracle 5 built the guest against the CPU Graphics API. Its SHA-256 was `3359bca919f53b98196085fc2144536c8e7e8e8c08235260ee919de553e08f1f`. Both native backends loaded the same independently verified development envelope, SHA-256 `7eca60f9103cb33a9ee7d4f192e3c130cea2d850ddcba3499b4a082f629b7673`.
