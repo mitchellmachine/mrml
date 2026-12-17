@@ -3,9 +3,11 @@
 #![forbid(unsafe_code)]
 
 mod hosted_console_workflow;
+mod hosted_line_buffer;
 
 use core::num::NonZeroUsize;
 use hosted_console_workflow::{HostedWorkflow, WorkflowResult};
+use hosted_line_buffer::{LineBuffer, LineStep};
 use mrml_doors_common::console_bytes::append;
 use mrml_doors_linux::{
     LinuxTermination, LinuxWaitStatus,
@@ -977,11 +979,141 @@ fn print_worker_io() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct WorkerLines {
+    replies: [[u8; 5]; 2],
+    diagnostics: [u8; 2],
+    completion: LinuxTermination,
+}
+
+fn run_worker_lines(
+    observe_wait: impl FnOnce() -> Option<LinuxWaitStatus>,
+) -> Result<WorkerLines, &'static str> {
+    const REQUESTS: [[u8; 5]; 2] = [*b"ping\n", *b"help\n"];
+    const REPLIES: [[u8; 5]; 2] = [*b"pong\n", *b"okay\n"];
+    let mut requests = FiniteInput::new(REQUESTS.as_flattened());
+    let mut replies = FiniteInput::new(REPLIES.as_flattened());
+    // One write window holds exactly one scripted reply.
+    let mut reply_scratch = [0; 5];
+    let mut console = HostedConsoleLifecycle::new(
+        ConsoleReadSession::new(&mut requests),
+        ConsoleSession::new(&mut replies, &mut reply_scratch).unwrap(),
+    );
+    let mut events = FiniteInput::new(b"12");
+    let mut event_scratch = [0; 1];
+    let mut event_writer = ConsoleSession::new(&mut events, &mut event_scratch).unwrap();
+
+    let mut line_storage = [0; 5];
+    let mut line = LineBuffer::new(&mut line_storage).unwrap();
+    let mut reply_storage = [0; 3];
+    let mut stdout = BufferedOutput {
+        storage: &mut reply_storage,
+        occupied: 0,
+    };
+    let mut diagnostics = [0; 2];
+    let mut stderr = BufferedOutput {
+        storage: &mut diagnostics,
+        occupied: 0,
+    };
+    let mut received = [[0; 5]; 2];
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+
+    for ((request, reply), destination) in REQUESTS.iter().zip(&REPLIES).zip(&mut received) {
+        loop {
+            match line.advance(|bytes| console.read_into(bytes, ready)) {
+                LineStep::Partial(_) => {}
+                LineStep::Complete(_) if line.buffered() == request => break,
+                _ => return Err("worker did not read one complete request"),
+            }
+        }
+
+        let first = console.drive_write(|pending| {
+            if pending != reply {
+                return None;
+            }
+            stdout.offer_available(pending)
+        });
+        if !matches!(first, Ok(ConsoleDrive::Progress(count)) if count.get() == 3)
+            || console.drive_write(|pending| stdout.offer_available(pending))
+                != Ok(ConsoleDrive::WouldBlock)
+            || console.write_status().pending_bytes != 2
+            || stdout.bytes() != &reply[..3]
+        {
+            return Err("worker did not retain the unwritten reply behind the full sink");
+        }
+        if !matches!(event_writer.drive(|pending| stderr.offer_available(pending)),
+            Ok(ConsoleDrive::Progress(count)) if count.get() == 1)
+            || stdout.bytes() != &reply[..3]
+            || console.write_status().pending_bytes != 2
+        {
+            return Err("worker diagnostic disturbed the pending reply");
+        }
+
+        if stdout.drain_into(&mut destination[..3]) != 3
+            || !matches!(console.drive_write(|pending| stdout.offer_available(pending)),
+                Ok(ConsoleDrive::Progress(count)) if count.get() == 2)
+            || stdout.drain_into(&mut destination[3..]) != 2
+            || destination != reply
+            || console.observe_terminal(|| panic!("a reply must not observe terminal status"))
+                != Err(ConsoleTerminalError::PendingDrain)
+        {
+            return Err("worker did not drain one exact reply and keep the session open");
+        }
+        line.clear();
+    }
+
+    if line.advance(|bytes| console.read_into(bytes, ready)) != LineStep::Eof(0)
+        || console.close_read() != ConsoleReadClose::Closed
+        || console.drive_write(|_| panic!("unexpected reply after the second request"))
+            != Ok(ConsoleDrive::Eof)
+        || console.finish_write() != ConsoleWriteFinish::Finished
+    {
+        return Err("worker did not close input and output at the end of the protocol");
+    }
+    drain_and_finish(&mut event_writer, &mut stderr)?;
+    if stderr.bytes() != b"12" {
+        return Err("worker diagnostic capture did not retain both events");
+    }
+    console
+        .observe_terminal(observe_wait)
+        .map_err(terminal_error_message)?;
+    if console.observe_terminal(|| panic!("completion has already been observed"))
+        != Err(ConsoleTerminalError::AlreadyRecorded)
+    {
+        return Err("worker did not retain its first terminal observation");
+    }
+    let completion = console
+        .into_completion()
+        .map_err(|_| "worker exit was missing")?;
+    Ok(WorkerLines {
+        replies: received,
+        diagnostics,
+        completion,
+    })
+}
+
+#[cfg(not(test))]
+fn print_worker_lines() -> Result<(), &'static str> {
+    let result = run_worker_lines(|| LinuxWaitStatus::from_raw(7 << 8))?;
+    let LinuxTermination::Exited(code) = result.completion else {
+        return Err("worker did not report a normal hosted exit");
+    };
+    for (index, reply) in result.replies.iter().enumerate() {
+        let body = reply.strip_suffix(b"\n").ok_or("reply is missing LF")?;
+        let text = core::str::from_utf8(body).map_err(|_| "reply fixture text was not UTF-8")?;
+        println!("Reply {}: {text}", index + 1);
+    }
+    let diagnostics =
+        core::str::from_utf8(&result.diagnostics).map_err(|_| "diagnostic text was not UTF-8")?;
+    println!("Worker stderr: {diagnostics}\nWorker exit: {code}");
+    Ok(())
+}
+
 #[cfg(not(test))]
 fn main() -> Result<(), &'static str> {
     const USAGE: &str = concat!(
         "usage: hosted_console_workload ",
-        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --terminal-summary [--signal]]"
+        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --worker-lines | --terminal-summary [--signal]]"
     );
 
     let mut args = std::env::args_os().skip(1);
@@ -1001,6 +1133,9 @@ fn main() -> Result<(), &'static str> {
         if mode == "--worker-io" && args.next().is_none() {
             return print_worker_io();
         }
+        if mode == "--worker-lines" && args.next().is_none() {
+            return print_worker_lines();
+        }
         if mode == "--terminal-summary" {
             let raw_wait = match args.next() {
                 None => 7 << 8,
@@ -1019,6 +1154,26 @@ fn main() -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn worker_lines_drains_both_replies_before_taking_exit() {
+        let calls = Cell::new(0);
+        let result = run_worker_lines(|| {
+            calls.set(calls.get() + 1);
+            LinuxWaitStatus::from_raw(7 << 8)
+        })
+        .unwrap();
+
+        assert_eq!(
+            result,
+            WorkerLines {
+                replies: [*b"pong\n", *b"okay\n"],
+                diagnostics: *b"12",
+                completion: LinuxTermination::Exited(7),
+            }
+        );
+        assert_eq!(calls.get(), 1);
+    }
 
     #[test]
     fn worker_io_drains_bounded_streams_before_taking_exit() {

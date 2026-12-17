@@ -478,6 +478,27 @@ to the hosted wait observer. The fixture drives readiness, EOF, drainage and
 completion using caller-owned buffers. Installed stdio, process launch and
 authenticated wait delivery require their own evidence.
 
+## Drive two line requests in one worker session
+
+Use the same command as above with `--worker-lines`. The fixture reads
+`ping` and `help` as LF-terminated requests and releases one scripted reply
+per completed line. Each five-byte reply fills a three-byte sink. A retry
+reports backpressure, then the caller drains the accepted prefix
+and collects the remainder before reading the next line. The independent
+diagnostic stream advances during the blocked writes. Once both requests
+are handled, the fixture observes input and output EOF, finishes the streams,
+and takes one modeled completion.
+
+~~~text
+Reply 1: pong
+Reply 2: okay
+Worker stderr: 12
+Worker exit: 7
+~~~
+
+The command exits `0` with empty command stderr. All four lines are command
+stdout. The captures and exit value describe the synthetic hosted session.
+
 ## Inspect hosted console state between operations
 
 `ConsoleReadSession::status` copies its open, last-read-would-block,

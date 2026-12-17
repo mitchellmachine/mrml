@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+mod hosted_line_buffer;
+
 use core::num::NonZeroUsize;
+use hosted_line_buffer::{LineBuffer, LineStep};
 use mrml_doors_common::console_bytes::append;
 use mrml_doors_linux::{
     LinuxTermination, LinuxWaitStatus,
@@ -112,70 +115,6 @@ fn print_read_lifecycle() -> Result<(), &'static str> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LineStep {
-    Complete(usize),
-    Partial(usize),
-    Full(usize),
-    WouldBlock(usize),
-    Eof(usize),
-    Closed(usize),
-}
-
-/// The example's borrowed byte buffer. A complete line includes its LF.
-struct LineBuffer<'a> {
-    storage: &'a mut [u8],
-    len: usize,
-}
-
-impl<'a> LineBuffer<'a> {
-    fn new(storage: &'a mut [u8]) -> Option<Self> {
-        if storage.is_empty() {
-            return None;
-        }
-        Some(Self { storage, len: 0 })
-    }
-
-    fn buffered(&self) -> &[u8] {
-        &self.storage[..self.len]
-    }
-
-    fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    fn boundary(&self) -> Option<LineStep> {
-        if self.buffered().ends_with(b"\n") {
-            Some(LineStep::Complete(self.len))
-        } else if self.len == self.storage.len() {
-            Some(LineStep::Full(self.len))
-        } else {
-            None
-        }
-    }
-
-    fn advance(
-        &mut self,
-        reader: &mut ConsoleReadSession<'_, '_>,
-        availability: ConsoleReadAvailability,
-    ) -> LineStep {
-        if let Some(step) = self.boundary() {
-            return step;
-        }
-        // At most one byte enters the buffer, so the next line stays unread.
-        match reader.read_into(&mut self.storage[self.len..self.len + 1], availability) {
-            ConsoleRead::Progress(_) => {
-                self.len += 1;
-                self.boundary().unwrap_or(LineStep::Partial(self.len))
-            }
-            ConsoleRead::WouldBlock => LineStep::WouldBlock(self.len),
-            ConsoleRead::Eof => LineStep::Eof(self.len),
-            ConsoleRead::Closed => LineStep::Closed(self.len),
-            ConsoleRead::NoRequest => unreachable!("the line reader offered one byte"),
-        }
-    }
-}
-
 #[cfg(not(test))]
 fn print_line_example(capacity: usize) -> Result<(), &'static str> {
     let mut storage = [0; 8];
@@ -188,9 +127,10 @@ fn print_line_example(capacity: usize) -> Result<(), &'static str> {
     let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
     let mut paused = false;
     loop {
-        match line.advance(&mut reader, ready) {
+        match line.advance(|bytes| reader.read_into(bytes, ready)) {
             LineStep::Partial(count) if !paused => {
-                if line.advance(&mut reader, ConsoleReadAvailability::WouldBlock)
+                if line
+                    .advance(|bytes| reader.read_into(bytes, ConsoleReadAvailability::WouldBlock))
                     != LineStep::WouldBlock(count)
                 {
                     return Err("the unavailable input changed the partial line");
@@ -459,19 +399,37 @@ fn bounded_line_retains_partial_bytes_and_stops_at_lf() {
     let mut reader = ConsoleReadSession::new(&mut source);
     let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
 
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Partial(1));
     assert_eq!(
-        line.advance(&mut reader, ConsoleReadAvailability::WouldBlock),
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Partial(1)
+    );
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ConsoleReadAvailability::WouldBlock)),
         LineStep::WouldBlock(1)
     );
     assert!(line.buffered() == b"a");
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Complete(2));
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Complete(2));
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Complete(2)
+    );
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Complete(2)
+    );
     assert!(line.buffered() == b"a\n");
     line.clear();
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Partial(1));
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Eof(1));
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Eof(1));
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Partial(1)
+    );
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Eof(1)
+    );
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Eof(1)
+    );
     assert!(line.buffered() == b"b");
 }
 
@@ -483,16 +441,34 @@ fn full_line_buffer_leaves_the_delimiter_for_the_next_chunk() {
     let mut reader = ConsoleReadSession::new(&mut source);
     let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
 
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Partial(1));
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Full(2));
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Full(2));
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Partial(1)
+    );
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Full(2)
+    );
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Full(2)
+    );
     assert!(line.buffered() == b"xy");
     line.clear();
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Complete(1));
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Complete(1)
+    );
     assert!(line.buffered() == b"\n");
     line.clear();
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Partial(1));
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Eof(1));
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Partial(1)
+    );
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Eof(1)
+    );
     assert!(line.buffered() == b"z");
 }
 
@@ -505,9 +481,15 @@ fn bounded_line_rejects_zero_capacity_and_keeps_empty_eof_distinct() {
     let mut reader = ConsoleReadSession::new(&mut source);
     let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
 
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Eof(0));
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Eof(0)
+    );
     assert_eq!(reader.close(), ConsoleReadClose::Closed);
-    assert_eq!(line.advance(&mut reader, ready), LineStep::Closed(0));
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Closed(0)
+    );
     assert!(line.buffered().is_empty());
 }
 
