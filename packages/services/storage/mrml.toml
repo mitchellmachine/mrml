@@ -115,3 +115,19 @@ targets = ["WINDOWS", "LINUX"]
 
 [test_policy]
 stack_bytes = 67108864
+
+[[build_input]]
+fingerprint = "fnv1a64:8b1762b0355021b3"
+id = "external-command.hosted-navigation-recipe"
+kind = "external-command"
+line = 462
+path = "packages/services/storage/examples/gigafs_child_inventory.rs"
+reason = "Run the built hosted child-inventory fixture for the explicitly selected navigation recipe test."
+
+[[build_input]]
+fingerprint = "fnv1a64:521c60964bdc3d98"
+id = "external-command.hosted-binding-refresh-recipe"
+kind = "external-command"
+line = 521
+path = "packages/services/storage/examples/gigafs_child_inventory.rs"
+reason = "Run the built hosted child-inventory fixture for the explicitly selected binding refresh recipe test."
