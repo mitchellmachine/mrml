@@ -4986,9 +4986,10 @@ fn exact_tree_nul_fixture(
     let object_format = format!("--object-format={format}");
     git(&primary, &["init", "-q", "-b", "main", &object_format]);
     git(&bare, &["init", "-q", "--bare", &object_format]);
+    let utf8_name = if mode == "--ls-tree-names-lf" { "caf\u{e9}.txt" } else { "caf├⌐.txt" };
     for (path, bytes) in [
         ("a space.txt", &b"regular\n"[..]),
-        ("caf├⌐.txt", &b"utf8\n"[..]),
+        (utf8_name, &b"utf8\n"[..]),
         ("dir/child", &b"subtree\n"[..]),
         ("dir.txt", &b"before directory\n"[..]),
         ("executable", &b"program\n"[..]),
@@ -5001,7 +5002,39 @@ fn exact_tree_nul_fixture(
     git(&primary, &["tag", "-a", "fixture-tag", "-m", "Fixture tag"]);
     let tree = git_id(&["rev-parse", "HEAD^{tree}"]);
     let child = git_id(&["rev-parse", "HEAD:dir"]);
-    let blob = git_id(&["rev-parse", "HEAD:caf├⌐.txt"]);
+    let blob = git_id(&["rev-parse", &format!("HEAD:{utf8_name}")]);
+    if mode == "--ls-tree-names-lf" {
+        let before = ref_inventory_snapshot(&scope);
+        for (args, expected) in [
+            (&["ls-tree", "--name-only", &child][..], b"child\n".as_slice()),
+            (&["ls-tree", "--name-only", &tree, "--", "dir", "a space.txt", "dir"][..],
+                b"a space.txt\ndir\n".as_slice()),
+            (&["ls-tree", "--name-only", &tree, "--", "dir", "dir.txt"][..],
+                b"dir.txt\ndir\n".as_slice()),
+            (&["ls-tree", "--name-only", &tree, "--", "absent"][..], b"".as_slice()),
+            (&["ls-tree", "--name-only", "-z", &tree, "--", "dir", "caf\u{e9}.txt", "a space.txt"][..],
+                "a space.txt\0caf\u{e9}.txt\0dir\0".as_bytes()),
+        ] {
+            for binary in [stock, native] {
+                let result = run(binary, &primary, &scope, args);
+                assert_eq!(result.status.code(), Some(0), "{format}: {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected, "{format}: {args:?}");
+                assert!(result.stderr.is_empty(), "{result:?}");
+            }
+        }
+        for args in [
+            &["ls-tree", "--name-only", &tree][..],
+            &["ls-tree", "--name-only", &tree, "--", "a space.txt", "caf\u{e9}.txt"][..],
+            &["ls-tree", "--name-only", &child, "--"][..],
+        ] {
+            let result = run(native, &primary, &scope, args);
+            assert_eq!(result.status.code(), Some(1), "{format}: {args:?}: {result:?}");
+            assert!(result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: four LF name comparisons, one NUL control, three empty-output refusals; metadata unchanged");
+        return;
+    }
     if mode == "--ls-tree-names-direct-entry" {
         let before = ref_inventory_snapshot(&scope);
         for (args, expected) in [
@@ -6482,7 +6515,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--ls-tree-names-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-names-lf" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--ls-tree-names-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

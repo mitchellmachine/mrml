@@ -791,10 +791,15 @@ A selected directory produces one tree record without listing its
 contents. Nested paths, glob patterns, pathspec modifiers and pathspec
 environment overrides are outside this NUL record form.
 
-Use `mrml-git ls-tree --name-only -z FULL_TREE_ID` for just the literal
-UTF-8 names, in the same order and with a NUL after each name.
-Append `-- NAME...` to select direct entries using the same literal
-names, ordering and limits as the NUL record form.
+Use `mrml-git ls-tree --name-only FULL_TREE_ID` for one name per LF
+record. Text output accepts printable ASCII names that need no quoting,
+including spaces. Add `-z` after `--name-only` for literal UTF-8 names
+and NUL terminators. Append `-- NAME...` in either form to select
+direct entries using the same names, ordering and limits as the NUL
+record form. For a local packaging checklist, run
+`mrml-git ls-tree --name-only FULL_TREE_ID -- "release notes.txt" assets`.
+The output lists matching entries in tree order, including the directory
+name itself when present.
 
 Use `mrml-git ls-tree --object-only FULL_TREE_ID` for full object IDs,
 one per direct entry in the same order, each followed by LF. Repeated
