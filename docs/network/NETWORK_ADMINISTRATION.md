@@ -461,6 +461,14 @@ completes, the slot stays reserved until that request's owner confirms drain.
 The other lane can complete in the meantime, and the cancellation result is
 delivered once on the retirement poll.
 
+The ordering fixture keeps a separate, bounded queue for one slot. The
+caller considers its oldest waiting request first. An expired head leaves
+the surviving requests in their original order. An allocator refusal keeps
+the head ahead of its followers until it is admitted, withdrawn, or expires.
+The caller dispatches the next request on a later turn, after polling the
+original owner's confirmed drain. A different slot's retirement has no
+effect on that queue.
+
 #### Retry a read-only fetch after temporary owner loss
 
 In the in-memory HTTPS/Git fixture, use the fake authority
