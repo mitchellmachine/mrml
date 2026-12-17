@@ -30,7 +30,41 @@ fn verify(summary: TerminalSummary, stdout: usize, stderr: Option<usize>, exit: 
     );
 }
 
+fn check_split_bytes_in_retired_streams() {
+    let mut out = [0xa5; 6];
+    let mut err = [0x7e; 6];
+    let mut session = start(&mut out, &mut err);
+
+    assert_eq!(session.write_stdout_prefix(b"x\r"), Ok(2));
+    assert_eq!(session.write_stderr_prefix(b"\xe2\x82"), Ok(2));
+    assert_eq!(session.write_stdout_prefix(b"\n\xc3"), Ok(2));
+    assert_eq!(session.write_stderr_prefix(b"\xac\r\n"), Ok(3));
+    assert_eq!(session.write_stdout_prefix(b"\xa9"), Ok(1));
+    session.exit_process(0).unwrap();
+    let capture = session.retire_capture().unwrap();
+
+    let mut stdout = capture.stdout();
+    let mut stderr = capture.stderr().unwrap();
+    let mut stdout_bytes = [b'.'; 6];
+    let mut stderr_bytes = [b'.'; 6];
+    assert_eq!(stdout.read(&mut stdout_bytes[..2]).unwrap(), 2);
+    assert_eq!(&stdout_bytes[..2], b"x\r");
+    assert_eq!(stderr.read(&mut stderr_bytes[..2]).unwrap(), 2);
+    assert_eq!(&stderr_bytes[..2], b"\xe2\x82");
+    assert_eq!(stdout.read(&mut stdout_bytes[2..4]).unwrap(), 2);
+    assert_eq!(&stdout_bytes[2..4], b"\n\xc3");
+
+    assert_eq!(stderr.read(&mut stderr_bytes[2..]).unwrap(), 3);
+    assert_eq!(stderr.read(&mut stderr_bytes[5..]).unwrap(), 0);
+    assert_eq!(stderr_bytes, *b"\xe2\x82\xac\r\n.");
+    assert_eq!(stdout.read(&mut stdout_bytes[4..]).unwrap(), 1);
+    assert_eq!(stdout.read(&mut stdout_bytes[5..]).unwrap(), 0);
+    assert_eq!(stdout_bytes, *b"x\r\n\xc3\xa9.");
+    verify(capture.into_summary(), 5, Some(5), 0);
+}
+
 fn main() {
+    check_split_bytes_in_retired_streams();
     let mut out = [0xa5; 6];
     let mut err = [0xa5; 4];
     let mut peer_out = [0x7e; 4];
