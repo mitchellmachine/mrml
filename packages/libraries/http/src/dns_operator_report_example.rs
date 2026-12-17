@@ -36,7 +36,7 @@ fn aaaa_report(
     )
 }
 
-fn address_family_report(
+pub(super) fn address_family_report(
     expected_name: &DnsName,
     a: Option<&DnsObservation>,
     aaaa: Option<&DnsObservation>,

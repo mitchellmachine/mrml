@@ -563,6 +563,12 @@ mod tests {
         observation: &'a DnsObservation,
     }
 
+    impl<'a> RequestObservation<'a> {
+        fn for_request(&self, request_id: u64) -> Option<&'a DnsObservation> {
+            (self.request_id == request_id).then_some(self.observation)
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum DnsDisposition {
         EmptyAnswer,
@@ -576,8 +582,8 @@ mod tests {
         current_request: u64,
         captured: Option<RequestObservation<'_>>,
     ) -> Option<DnsDisposition> {
-        let captured = captured.filter(|entry| entry.request_id == current_request)?;
-        Some(match &captured.observation.answer {
+        let observation = captured?.for_request(current_request)?;
+        Some(match &observation.answer {
             Ok(DiscoveryAnswer::Reply(reply)) if reply.is_nxdomain() => {
                 DnsDisposition::NameNotFound
             }
@@ -717,6 +723,65 @@ mod tests {
             discovery.stop_and_join().unwrap();
         }
         assert_eq!(origin.authority().as_str(), "origin.example:8443");
+    }
+
+    #[test]
+    fn interleaved_request_reports_keep_pending_aaaa_separate() {
+        use crate::dns::dns_operator_report_example::address_family_report;
+
+        let a = DnsQuestion::new("origin.example", RecordType::A).unwrap();
+        let aaaa = DnsQuestion::new("origin.example", RecordType::Aaaa).unwrap();
+        let first_a = DnsObservation {
+            question: a.clone(),
+            answer: Ok(DiscoveryAnswer::Reply(answer(&a, &[&[192, 0, 2, 9]]))),
+        };
+        let first_aaaa = DnsObservation {
+            question: aaaa.clone(),
+            answer: Ok(DiscoveryAnswer::Reply(answer(&aaaa, &[]))),
+        };
+        let second_a = DnsObservation {
+            question: a.clone(),
+            answer: Ok(DiscoveryAnswer::Reply(answer(&a, &[]))),
+        };
+        let second_aaaa = DnsObservation {
+            question: aaaa.clone(),
+            answer: Err(DnsError::Quic(crate::QuicError::SocketTimeout)),
+        };
+        let arrivals = [
+            RequestObservation { request_id: 11, observation: &first_a },
+            RequestObservation { request_id: 12, observation: &second_aaaa },
+            RequestObservation { request_id: 12, observation: &second_a },
+            RequestObservation { request_id: 11, observation: &first_aaaa },
+        ];
+
+        let mut first = [None; 2];
+        let mut second = [None; 2];
+        for (step, captured) in arrivals.iter().enumerate() {
+            for (request_id, results) in [(11, &mut first), (12, &mut second)] {
+                if let Some(observation) = captured.for_request(request_id) {
+                    let family = usize::from(observation.question.record_type() == RecordType::Aaaa);
+                    results[family] = Some(observation);
+                }
+            }
+            if step == 2 {
+                assert_eq!(
+                    address_family_report(a.name(), first[0], first[1], true).as_str(),
+                    "dns-address-report|preferred-family=ipv6|a=records-present|aaaa=not-observed"
+                );
+                assert_eq!(
+                    address_family_report(a.name(), second[0], second[1], false).as_str(),
+                    "dns-address-report|preferred-family=ipv4|a=no-records|aaaa=transport-timeout"
+                );
+            }
+        }
+        assert_eq!(
+            address_family_report(a.name(), first[0], first[1], true).as_str(),
+            "dns-address-report|preferred-family=ipv6|a=records-present|aaaa=no-records"
+        );
+        assert_eq!(
+            address_family_report(a.name(), second[0], second[1], false).as_str(),
+            "dns-address-report|preferred-family=ipv4|a=no-records|aaaa=transport-timeout"
+        );
     }
 
     #[test]
