@@ -593,6 +593,35 @@ impl<const N: usize> HostedAdmittedImage<N> {
 }
 
 #[test]
+fn hosted_original_session_withdrawal_cannot_substitute_equal_generation_peer() {
+    use mrml_storage::BlockRights;
+    use offline_fixture::{BLOCK, hex, image};
+
+    const BYTES: usize = 11 * BLOCK;
+    let mut bytes = [0; BYTES];
+    bytes.copy_from_slice(&image());
+    let digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let mut fixture = HostedAdmittedImage::new(bytes, digest);
+    let peer = fixture.service.grant(fixture.device, fixture.owner, BlockRights::READ).unwrap();
+    let mut output = [0xff; 5];
+
+    assert_eq!(fixture.read(fixture.original, &mut output), Ok(()));
+    assert_eq!(output, [b'B'; 5]);
+    assert_eq!(fixture.image_reads.get(), 1);
+    fixture.service.revoke(fixture.original, fixture.owner).unwrap();
+    assert!(fixture.service.session_descriptor(peer, fixture.owner).is_ok());
+    assert_eq!(fixture.image.read_guard().generation(), 1);
+
+    output.fill(0xff);
+    assert_eq!(fixture.read(fixture.original, &mut output), Err(()));
+    assert_eq!(output, [0; 5]);
+    output.fill(0xff);
+    assert_eq!(fixture.read(peer, &mut output), Err(()));
+    assert_eq!(output, [0; 5]);
+    assert_eq!(fixture.image_reads.get(), 1);
+}
+
+#[test]
 fn hosted_read_error_releases_original_guard_for_fresh_acquisition() {
     use offline_fixture::{BLOCK, hex, image};
 
