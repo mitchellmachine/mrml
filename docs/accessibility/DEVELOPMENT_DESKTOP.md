@@ -103,6 +103,8 @@ In the console, `tree` prints the parent, explicit reading order, slot and incar
 
 Local seat commands include `next`, `previous`, `enter`, `open`, `workspace 2`, `type status`, `backspace` and `quit`. The window displays the virtual device as a separate strip of six-dot cells below the guest image. Select between 1 and 80 virtual cells with `--cells N`; the default is 40. In the ordinary text console, `cells N` changes the virtual width during the session. The first visible character and keyboard focus stay in place. A changed width issues a fresh cell-routing generation. Repeating the same width keeps that generation. `cells` returns the current display generation, text window and Unicode rendering of the six-dot cell patterns. `pan next` and `pan prev` review labels and terminal history without changing desktop focus. `route CELL` routes a one-based cell in the current display. `route CELL GENERATION` rejects a press captured before a pan or refresh. Padding has no target.
 
+When new public output is appended to the focused terminal, a reader on a complete earlier page keeps its first visible character if the earlier rows are still present. Use `pan next` to read toward the new line. `review focus` returns to the first page of the focused control.
+
 For a step-by-step session using focus, review, and public results, see [Walk through the terminal using only the text console](#walk-through-the-terminal-using-only-the-text-console).
 
 ## Device and event contracts

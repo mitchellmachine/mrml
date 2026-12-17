@@ -476,3 +476,61 @@ fn reviewed_terminal_close_returns_two_readers_to_open() {
         assert_eq!(c.view.focus(), Control::OpenTerminal);
     }
 }
+
+#[test]
+#[ignore = "opt-in console review across a public history append"]
+fn earlier_page_survives_append_while_peer_reads_new_line() {
+    let mut pane = Pane::open(0);
+    for key in [0x0b, 0x08, 0x0f, 0x13, 0x28] {
+        pane.press(key); // Publish help.
+    }
+    let before = pane.view();
+    let mut reader = Reader::default();
+    let current = Cell::new((1, before, event_batch(&mut reader, before, 1)));
+    let mut review_link = connection(&current);
+    let mut live_link = connection(&current);
+    let mut review = subscribe(&mut review_link, 16);
+    let mut live = subscribe(&mut live_link, 80);
+    for c in [&mut review, &mut live] {
+        c.refresh_to(Vec::new()).unwrap();
+    }
+    review.command("pan next").unwrap();
+    review.command("pan next").unwrap();
+    let earlier = "ds: status, help";
+    assert_eq!(review.braille.description(before), earlier);
+    assert_eq!(review.braille.first_visible_cell(), 32);
+
+    for key in [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28] {
+        pane.press(key); // Publish status.
+    }
+    let after = pane.view();
+    current.set((2, after, event_batch(&mut reader, after, 2)));
+    for c in [&mut live, &mut review] {
+        c.revision = 2;
+        let mut text = Vec::new();
+        assert_eq!(
+            c.refresh_to(&mut text).unwrap(),
+            [Announcement::Line(
+                mrml_terminal_probe::PublicLine::Ready
+            )]
+        );
+        assert!(c.refresh_to(&mut text).unwrap().is_empty());
+        assert_eq!(text, b"Input submitted | Result ready: Shell ready\n");
+        assert_eq!(c.view.focus(), Control::Terminal);
+        assert_eq!(c.view.instance(), before.instance());
+        assert_eq!(c.view.output_cursor(), Some((2, 11)));
+    }
+    assert_eq!(review.braille.first_visible_cell(), 32);
+    assert_eq!(review.braille.description(after), earlier);
+    assert_eq!(
+        review.braille.cells(),
+        &braille::preview_cells(earlier)[..16]
+    );
+    let all = "CLISHELL terminal focused Commands: status, help, echo Shell ready";
+    assert_eq!(live.braille.description(after), all);
+    assert_eq!(live.braille.cells(), &braille::preview_cells(all));
+    review.command("pan next").unwrap();
+    assert_eq!(review.braille.description(after), ", echo Shell rea");
+    review.command("pan next").unwrap();
+    assert_eq!(review.braille.description(after), "dy");
+}

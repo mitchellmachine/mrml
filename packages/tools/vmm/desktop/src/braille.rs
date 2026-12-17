@@ -46,7 +46,7 @@ impl Braille {
     pub fn update(&mut self, view: Snapshot, revision: u32) {
         let keep_page = self.revision.checked_add(1) == Some(revision)
             && self.drawn_view.is_some_and(|old| {
-                old == view || (self.offset != 0 && self.same_focused_label(old, view))
+                old == view || (self.offset != 0 && self.retains_focused_page(old, view))
             });
         if !keep_page {
             self.review = view.focus();
@@ -54,14 +54,33 @@ impl Braille {
         }
         self.draw(view, revision);
     }
-    fn same_focused_label(&self, old: Snapshot, current: Snapshot) -> bool {
+    fn retains_focused_page(&self, old: Snapshot, current: Snapshot) -> bool {
         // A parsed snapshot's focus is visible. Terminal controls also carry
         // the application's incarnation; ordinary desktop slots are fixed.
-        old.focus() == self.review
-            && current.focus() == self.review
-            && (!matches!(self.review, Control::Terminal | Control::CloseTerminal)
-                || old.instance() == current.instance())
-            && self.label(old) == self.label(current)
+        if old.focus() != self.review
+            || current.focus() != self.review
+            || (matches!(self.review, Control::Terminal | Control::CloseTerminal)
+                && old.instance() != current.instance())
+        {
+            return false;
+        }
+        let previous = self.label(old);
+        let next = self.label(current);
+        if previous == next {
+            return true;
+        }
+
+        // Keep a complete earlier page only when the retained history grew
+        // by every newly published row. A rolling window can reuse the same text.
+        let added = current
+            .history()
+            .count()
+            .saturating_sub(old.history().count());
+        self.review == Control::Terminal
+            && added > 0
+            && old.sequence().checked_add(added as u64) == Some(current.sequence())
+            && next.starts_with(&previous)
+            && self.offset + self.cells.len() <= previous.len()
     }
     fn label(&self, view: Snapshot) -> String {
         let mut label = format!(
