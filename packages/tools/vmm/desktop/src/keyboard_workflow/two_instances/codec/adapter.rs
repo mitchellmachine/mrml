@@ -648,4 +648,96 @@ mod publisher_lifetime {
         assert_eq!(follow.reviewed.as_ref(), Ok(&current.focused));
         assert!(follow.announcements.is_empty());
     }
+
+    #[test]
+    #[ignore = "opt-in hosted two-terminal review with a paged virtual strip"]
+    fn review_page_tracks_only_the_reviewed_terminals_public_content() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&status, &[]));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let mut owner = source.subscribe(a);
+        let mut strip = crate::braille::Braille::new(20).unwrap();
+        // Render the subscriber's accepted review slice. The v1 strip can
+        // represent this case faithfully because review and keyboard focus coincide.
+        let project = |owner: &Owner| {
+            let Owner::Subscribed {
+                reader, revisions, ..
+            } = owner
+            else {
+                panic!("expected subscription")
+            };
+            let view = revisions.current().unwrap();
+            assert_eq!((reader.review, view.focus), (a, a));
+            (view.terminal_slice(reader.review).unwrap(), view.revision)
+        };
+        let first = owner.receive(&source.capture()).unwrap().expect_terminals();
+        assert_eq!(
+            first.announcements,
+            [Announcement::Focus(Control::Terminal, false)]
+        );
+        let (slice, rev) = project(&owner);
+        strip.update(slice, rev);
+        strip.pan(slice, rev, true).unwrap();
+        let page = [
+            9, 37, 14, 17, 25, 0, 14, 19, 17, 7, 7, 0, 23, 17, 1, 25, 61, 0, 0, 0,
+        ];
+        assert_eq!(strip.description(slice), "cused Shell ready");
+        assert_eq!(strip.cells(), page);
+
+        for key in help {
+            source.desktop.panes[1].press(key);
+        }
+        let update = owner.receive(&source.capture()).unwrap().expect_terminals();
+        assert_eq!(
+            owner.current_view().unwrap().terminal_lines(b),
+            Some([PublicLine::Help].as_slice())
+        );
+        assert_eq!(update.reviewed, first.reviewed);
+        assert!(update.announcements.is_empty());
+        let (next, revision) = project(&owner);
+        assert_eq!((next, revision), (slice, rev + 1));
+        strip.update(next, revision);
+        assert_eq!(strip.description(next), "cused Shell ready");
+        assert_eq!(strip.cells(), page);
+        assert!(
+            owner
+                .redraw()
+                .unwrap()
+                .expect_terminals()
+                .announcements
+                .is_empty()
+        );
+
+        for key in help {
+            source.desktop.focused().press(key);
+        }
+        let changed = owner.receive(&source.capture()).unwrap().expect_terminals();
+        assert_eq!(
+            changed.announcements,
+            [Announcement::Line(PublicLine::Help)]
+        );
+        assert_eq!(
+            changed.reviewed.unwrap().1,
+            "Shell ready\nCommands: status, help, echo"
+        );
+        let (next, revision) = project(&owner);
+        strip.update(next, revision);
+        assert_eq!(strip.description(next), "CLISHELL terminal fo");
+        assert_eq!(
+            strip.cells(),
+            [
+                9, 7, 10, 14, 19, 17, 7, 7, 0, 30, 17, 23, 13, 10, 29, 1, 7, 0, 11, 21
+            ]
+        );
+        assert!(
+            owner
+                .redraw()
+                .unwrap()
+                .expect_terminals()
+                .announcements
+                .is_empty()
+        );
+    }
 }
