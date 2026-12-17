@@ -143,7 +143,6 @@ fn main() {
         assert_eq!(peer.write_stderr_prefix(b"."), Ok(1));
         peer.exit_process(259).unwrap();
         let peer_capture = peer.retire_capture().unwrap();
-        assert_eq!(peer.observe_exit(), ExitObservation::Exited(259));
         let mut peer_stdout = peer_capture.stdout();
 
         assert_eq!(caller.observe_exit(), ExitObservation::Pending);
@@ -157,28 +156,39 @@ fn main() {
         );
 
         caller.exit_process(u32::MAX).unwrap();
-        assert_eq!(caller.observe_exit(), ExitObservation::Exited(u32::MAX));
         let capture = caller.retire_capture().unwrap();
         let mut remaining_stdout = capture.stdout();
         let mut destination = [b'.'; 7];
         assert_eq!(remaining_stdout.read(&mut destination[..0]).unwrap(), 0);
         assert_eq!(destination, *b".......");
+        let mut peer_byte = [0];
+        assert_eq!(peer_stdout.read(&mut peer_byte[..0]).unwrap(), 0);
         assert_eq!(remaining_stdout.read(&mut destination[..2]).unwrap(), 2);
         assert_eq!(destination, *b"he.....");
-        let mut peer_byte = [0];
         assert_eq!(peer_stdout.read(&mut peer_byte).unwrap(), 1);
         assert_eq!(peer_byte, *b"o");
+        assert_eq!(remaining_stdout.read(&mut destination[..0]).unwrap(), 0);
+        assert_eq!(peer_stdout.read(&mut peer_byte[..0]).unwrap(), 0);
+
+        let mut peer_exact = peer_stdout;
+        let mut peer_tail = [b'.'; 2];
+        assert_eq!(peer_stdout.read(&mut peer_tail).unwrap(), 1);
+        assert_eq!(peer_tail, *b"k.");
+        assert_eq!(peer_stdout.read(&mut peer_byte).unwrap(), 0);
         assert_eq!(remaining_stdout.read(&mut destination[2..]).unwrap(), 3);
         assert_eq!(remaining_stdout.read(&mut destination[5..]).unwrap(), 0);
         assert_eq!(destination, *b"hello..");
         assert_eq!(capture.stdout(), text);
         assert_eq!(capture.stderr(), Some(b"not".as_slice()));
-        assert_eq!(peer_stdout, b"k");
         assert_eq!(peer_capture.stderr(), Some(b".".as_slice()));
 
-        let error = peer_stdout.read_exact(&mut [0; 2]).unwrap_err();
+        let error = peer_exact.read_exact(&mut [0; 2]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
         assert_eq!(peer.process().exit_status(), Some(259));
+        // Reading either capture leaves both first exit observations available.
+        assert_eq!(caller.observe_exit(), ExitObservation::Exited(u32::MAX));
+        assert_eq!(peer.observe_exit(), ExitObservation::Exited(259));
+        assert_eq!(caller.observe_exit(), ExitObservation::AlreadyObserved);
         assert_eq!(peer.observe_exit(), ExitObservation::AlreadyObserved);
         assert_eq!(peer_capture.stdout(), b"ok");
         let peer_summary = peer_capture.into_summary();
