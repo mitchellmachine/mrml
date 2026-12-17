@@ -440,7 +440,7 @@ fn public_review_walkthrough() {
         };
         let mut operator = subscribe(&mut seat, 16);
         let mut peer = subscribe(&mut read, 20);
-        println!("{REVIEW_HINT}");
+        operator.command("review help").unwrap();
         operator.refresh().unwrap();
         peer.refresh_to(Vec::new()).unwrap();
         for cmd in ["open", "type help", "enter", "type status"] {
@@ -466,6 +466,24 @@ fn public_review_walkthrough() {
         assert_eq!(event, b"Input submitted | Result ready: Shell ready\n");
         println!("peer: {}", std::str::from_utf8(&event).unwrap().trim_end());
         page(&operator, 32, "ds: status, help");
+        // Consult help while each reader is midway through a different page.
+        for (name, console, offset, text) in [
+            ("operator", &mut operator, 32, "ds: status, help"),
+            ("peer", &mut peer, 20, "cused Commands: stat"),
+        ] {
+            let epoch = console.braille.epoch();
+            let revision = console.revision;
+            println!("{name}> review help");
+            console.command("review help").unwrap();
+            console.command("status").unwrap();
+            console.command("cells").unwrap();
+            page(console, offset, text);
+            assert_eq!(console.braille.epoch(), epoch);
+            assert_eq!(console.revision, revision);
+            let mut quiet = Vec::new();
+            assert!(console.refresh_to(&mut quiet).unwrap().is_empty());
+            assert!(quiet.is_empty());
+        }
         let peer_epoch = peer.braille.epoch();
         let view = peer.view;
         assert_eq!(view.output_cursor(), Some((2, 11)));

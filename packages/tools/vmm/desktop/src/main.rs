@@ -348,7 +348,12 @@ fn capture_fenced_frame(
     Ok(private)
 }
 
-const REVIEW_HINT: &str = "Review public output: pan next to read ahead, review latest to jump to the newest row, pan prev to read back, review focus to return to keyboard focus.";
+const REVIEW_HINT: &str = concat!(
+    "Read your current page with cells. Move review with pan prev or pan next.\n",
+    "List public rows with history. Jump to the newest row with review latest. ",
+    "Return to keyboard focus with review focus.\n",
+    "Read your virtual width and keyboard focus with status. Move keyboard focus with previous or next."
+);
 
 type Exchange<'a> = dyn FnMut([u8; 4], u32, usize) -> Result<Vec<u8>> + 'a;
 struct Console<'a> {
@@ -439,6 +444,7 @@ impl Console<'_> {
         };
         match line {
             "quit" => return Ok(false),
+            "review help" => println!("{REVIEW_HINT}"),
             "events labeled" => self.labeled_events = true,
             "events plain" => self.labeled_events = false,
             "status" => {
@@ -734,7 +740,7 @@ fn session(
         "status, events plain/labeled, tree, focus ID, activate ID, history, cells [N], pan next/prev, review focus, review latest (newest public terminal row in the ordinary text console), route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
     );
     if c.window.is_none() && c.reader.is_none() && !options.inspect_only && !options.agent {
-        println!("{REVIEW_HINT}");
+        println!("{REVIEW_HINT}\nType review help to repeat these commands.");
     }
     if c.window.is_some() || c.reader.is_some() {
         loop {

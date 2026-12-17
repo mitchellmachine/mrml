@@ -155,7 +155,7 @@ In the ordinary text console, `review latest` moves this reader to the first cha
 
 #### Read an earlier page, then catch up
 
-Use the silent, line-oriented console described under **Run it**, or replay the same commands in memory with the selector below. In the startup command list, `pan next` and `pan prev` move the virtual strip, `history` lists numbered public rows, and `review latest` jumps to the newest one. The separate commands `next` and `previous` move keyboard focus. Start with a fresh session. Use `events labeled` and `cells 16`, then enter `open`, `type help`, and `enter` on separate lines. Type `type status` and leave it pending while you review the public help result.
+Use the silent, line-oriented console described under **Run it**, or replay the same commands in memory with the selector below. Type `review help` at the console prompt any time to repeat the review commands. Use `cells` to read your current page and `status` to check your virtual width and keyboard focus. These reads keep your place. In the command list, `pan next` and `pan prev` move the virtual strip, `history` lists numbered public rows, and `review latest` jumps to the newest one. The separate commands `next` and `previous` move keyboard focus. Start with a fresh session. Use `events labeled` and `cells 16`, then enter `open`, `type help`, and `enter` on separate lines. Type `type status` and leave it pending while you review the public help result.
 
 | Operator command | Expected public output or strip position |
 | --- | --- |
