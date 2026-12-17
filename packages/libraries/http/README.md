@@ -325,6 +325,12 @@ route withdrawal, elapsed deadline, rejected budget, or other failure.
 Keep the last started reason alongside the outcome as scheduling context.
 The view carries no peer address, origin, headers, or response body.
 
+For a bounded batch, assign one fixed observation slot to each request. Keep
+pending slots out of the terminal totals and record the first terminal outcome
+once per slot. Keep completed slots assigned until the batch ends, so repeated
+reads leave totals unchanged. Independent requests with the same outcome still
+count separately. An observation outside the batch capacity leaves totals intact.
+
 `Client::get_happy_eyeballs_on_snapshot` also accepts a
 `DirectNetworkSnapshot` captured from one `DirectNetworkOwner`. The owner
 supplies the configured resolver for its active network and admission
