@@ -201,6 +201,7 @@ impl<const S: usize, const A: usize> ConfigurationService<S, A> {
 #[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
 mod hosted_statement_retention {
     use super::*;
+    use crate::tests::offline_metadata_diagnostic::ReportBytes;
 
     // One owner-local slot. Its populated state can only come from this
     // Config instance's verifier, and observing it only returns status.
@@ -307,10 +308,23 @@ mod hosted_statement_retention {
         let mut owner = HostedStatementOwner::new(&mut config, &caps, control, read, setting)
             .unwrap();
 
-        assert_eq!(owner.observe(read).map(OfflineStatementStatus::policy_revision), Ok(None));
+        let mut displayed = ReportBytes::from_observation(owner.observe(read).unwrap());
+        assert_eq!(
+            displayed.read(None),
+            Ok(("Integrity: unverified", "Freshness: statement evidence not supplied", None))
+        );
         assert_eq!(owner.observe(other_read), Err(ConfigError::WrongObject));
+
         owner.verify_and_retain(roles(), &key, release, &statement, &signature).unwrap();
-        assert_eq!(owner.observe(read).map(OfflineStatementStatus::policy_revision), Ok(Some(1)));
+        let interval = Some((10, 20)); // Declared by the synthetic statement.
+        displayed = ReportBytes::from_observation(owner.observe(read).unwrap());
+        let first_display = displayed.read(interval);
+        assert_eq!(
+            first_display,
+            Ok(("Integrity: verified", "Freshness: statement interval not evaluated", Some(1)))
+        );
+        let first_bytes = *displayed.as_bytes();
+        let saved = displayed;
         assert_eq!(owner.observe(other_read), Err(ConfigError::WrongObject));
 
         let mut other = ConfigTransaction::<1>::new(1);
@@ -333,7 +347,13 @@ mod hosted_statement_retention {
         assert_eq!(owner.observe(read), Err(ConfigError::RevisionConflict { current: 3 }));
 
         owner.verify_and_retain(roles(), &key, release, &statement, &signature).unwrap();
-        assert_eq!(owner.observe(read).map(OfflineStatementStatus::policy_revision), Ok(Some(3)));
+        displayed = ReportBytes::from_observation(owner.observe(read).unwrap());
+        assert_eq!(
+            displayed.read(interval),
+            Ok(("Integrity: verified", "Freshness: statement interval not evaluated", Some(3)))
+        );
+        assert_eq!(saved.as_bytes(), &first_bytes);
+        assert_eq!(saved.read(interval), first_display);
 
         let mut disabled = ConfigTransaction::<1>::new(3);
         let empty = ConfigValue::bytes(&[]).unwrap();

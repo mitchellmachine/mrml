@@ -358,13 +358,13 @@ mod tests {
         OfflineStatementIdentity, OfflineStatementInput, OfflineStatementStatus,
     };
 
-    mod offline_metadata_diagnostic {
+    pub(super) mod offline_metadata_diagnostic {
         use super::OfflineStatementStatus;
 
         const REPORT_VERSION: u8 = 1;
 
         #[derive(Debug, PartialEq, Eq)]
-        pub(super) enum ReportReadError {
+        pub(crate) enum ReportReadError {
             UnsupportedVersion,
             UnknownStatus,
             InconsistentRevision,
@@ -372,10 +372,10 @@ mod tests {
 
         // Fixed bytes for this in-process test reader: version, integrity,
         // freshness, then the eight-byte big-endian policy setting revision.
-        pub(super) struct ReportBytes([u8; 11]);
+        pub(crate) struct ReportBytes([u8; 11]);
 
         impl ReportBytes {
-            pub(super) fn from_observation(observation: OfflineStatementStatus) -> Self {
+            pub(crate) fn from_observation(observation: OfflineStatementStatus) -> Self {
                 let mut record = [0; 11];
                 record[0] = REPORT_VERSION;
                 if let Some(policy_revision) = observation.policy_revision() {
@@ -385,11 +385,11 @@ mod tests {
                 Self(record)
             }
 
-            pub(super) fn as_bytes(&self) -> &[u8; 11] {
+            pub(crate) fn as_bytes(&self) -> &[u8; 11] {
                 &self.0
             }
 
-            pub(super) fn read(
+            pub(crate) fn read(
                 &self,
                 statement_interval: Option<(u64, u64)>,
             ) -> Result<(&'static str, &'static str, Option<u64>), ReportReadError> {
