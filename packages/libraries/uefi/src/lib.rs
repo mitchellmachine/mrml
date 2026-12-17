@@ -4490,6 +4490,23 @@ mod tests {
     }
 
     #[test]
+    fn boot_report_distinguishes_unknown_descriptor_from_empty_snapshot() {
+        let unknown = descriptor(u32::MAX, 0x1000, 1);
+        let mut report = [0; BOOT_REPORT_BYTES];
+        encode_boot_report(&mut report, "fixture", None, Ok((&unknown, 40, 1))).unwrap();
+        let text = core::str::from_utf8(&report).unwrap();
+        assert!(text.contains("Map: pre-exit snapshot; entries=1 stride=40 version=1"));
+        assert!(text.contains("ffffffff 0000000000001000"));
+        assert!(!text.contains("Map unavailable"));
+
+        encode_boot_report(&mut report, "fixture", None, Ok((&[], 40, 1))).unwrap();
+        let text = core::str::from_utf8(&report).unwrap();
+        assert!(text.contains("Map unavailable: invalid returned geometry"));
+        assert!(!text.contains("entries=1"));
+        assert!(!text.contains("ffffffff"));
+    }
+
+    #[test]
     fn sorts_firmware_order_before_merging_and_rejects_overlaps() {
         // Firmware may list high available RAM before low reserved ranges.
         let high = descriptor(7, 0x1_0000_0000, 2);
