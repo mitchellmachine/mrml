@@ -124,20 +124,37 @@ On Windows use the hosted Windows build and the corresponding `.exe` paths.
 A synthetic identity renewal request must produce an error and no consumer
 standard output.
 
-Matching generation summaries can describe different requests. The same
-consumer can compare the exact bytes in two synthetic requests.
+Matching generation summaries can describe different requests. For a local
+developer check, use the [canonical request encoder](../packages/services/certificate/src/administration.rs)
+to create a synthetic account-rollover request named `reviewed.request`.
+Encode `header-edited.request` from that request with only the request
+generation changed. Encode `payload-edited.request` from the same baseline
+with different payload bytes and the same declared generations and owner
+authorization digest. The encoder computes the derived payload digest.
 
 ```text
-./cert-account-plan-consumer ./target/mrml-native/linux/release/mrml --compare ./reviewed.request ./candidate.request
+./cert-account-plan-consumer ./target/mrml-native/linux/release/mrml --compare ./reviewed.request ./reviewed.request
+./cert-account-plan-consumer ./target/mrml-native/linux/release/mrml --compare ./reviewed.request ./header-edited.request
+./cert-account-plan-consumer ./target/mrml-native/linux/release/mrml --compare ./reviewed.request ./payload-edited.request
 ```
 
 The consumer requires a successful child exit and one complete
 `comparison=account-rollover` record with the five documented boolean fields.
-It prints only the validated record. Both identical and different requests
-exit 0. Read `canonical_bytes_identical` and the change flags to direct review.
-A child refusal preserves its exit code when representable by the consumer.
-An empty or invalid record also fails. Failures leave standard output empty
-and omit raw child diagnostics and field values.
+All three comparisons above exit 0. The validated record supplies the
+following results without exposing either request's field values or payload.
+
+| Candidate | `canonical_bytes_identical` | Change flags set to `true` |
+| --- | --- | --- |
+| Same request | `true` | None |
+| Request generation changed | `false` | `request_generation_changed` |
+| Payload changed | `false` | `payload_changed` |
+
+Automation can retain the validated flags alone for this comparison. The
+consumer discards output when the child fails and preserves the child's exit
+code when representable. An empty record or missing or contradictory flags
+also fail. These failures leave standard output empty and omit raw child
+diagnostics. The flags describe the local pair of files. Producer identity,
+freshness, and execution consent require separate evidence.
 
 For a record of one inspection, save the full-request `request_sha256` from
 human output alongside the review. Both checks describe local bytes.
