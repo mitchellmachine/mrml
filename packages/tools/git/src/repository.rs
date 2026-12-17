@@ -486,6 +486,56 @@ struct VerifiedObjectBatch<T> {
     order: Vector<usize>,
 }
 
+/// The checked names and shared decode allowance for one fixed-ID batch.
+#[cfg(any(windows, target_os = "linux"))]
+struct BatchObjectReader<'repo> {
+    repo: &'repo Repository,
+    names: (Vector<ObjectId>, Vector<ObjectId>),
+    root: Text,
+    remaining: usize,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl<'repo> BatchObjectReader<'repo> {
+    fn inventory(repo: &Repository) -> Result<(Vector<ObjectId>, Vector<ObjectId>), RepositoryError> {
+        repo.storage_names_with_reader(true, true, |path| {
+            mrml_runtime::read_directory_complete(path, 4096)
+        })
+    }
+
+    fn new(repo: &'repo Repository) -> Result<Self, RepositoryError> {
+        Ok(Self {
+            repo,
+            names: Self::inventory(repo)?,
+            root: join_path(&repo.git_dir, "objects"),
+            remaining: 64 * 1024 * 1024,
+        })
+    }
+
+    /// A missing loose ID says nothing about the packed inventory.
+    fn read_loose(&mut self, id: ObjectId) -> Result<Option<Object>, RepositoryError> {
+        if self.names.0.binary_search_by(|entry| entry.as_bytes().cmp(id.as_bytes())).is_err() {
+            return Ok(None);
+        }
+        self.repo.read_verified_loose_bounded(&self.root, id, &mut self.remaining).map(Some)
+    }
+
+    fn finish(
+        mut self,
+        mut visit_pack: impl FnMut(&[PackObject]) -> Result<(), RepositoryError>,
+    ) -> Result<(), RepositoryError> {
+        // Verify every pack/index pair even when every requested object was loose.
+        for &checksum in &self.names.1 {
+            let (objects, _) = self.repo.verified_named_pack_contents(checksum, &mut self.remaining)?;
+            visit_pack(&objects)?;
+        }
+        if Self::inventory(self.repo)? != self.names {
+            return Err(RepositoryError::CheckpointChanged);
+        }
+        Ok(())
+    }
+}
+
 impl Repository {
     /// Writes a deterministic pack containing every object reachable from
     /// local branches, tags, and HEAD. Existing objects and packs are retained.
@@ -1319,20 +1369,13 @@ impl Repository {
             };
             order.push(slot);
         }
-        let read_complete = |path: &str| mrml_runtime::read_directory_complete(path, 4096);
-        let names = repo.storage_names_with_reader(true, true, read_complete)?;
-        let root = join_path(&repo.git_dir, "objects");
-        let mut remaining = 64 * 1024 * 1024;
+        let mut reader = BatchObjectReader::new(&repo)?;
         for (id, metadata) in &mut rows {
-            if names.0.binary_search_by(|entry| entry.as_bytes().cmp(id.as_bytes())).is_ok() {
-                let object = repo.read_verified_loose_bounded(&root, *id, &mut remaining)?;
+            if let Some(object) = reader.read_loose(*id)? {
                 *metadata = Some(select(*id, object.kind, &object.contents)?);
             }
         }
-        // Require complete pack verification even if all requested IDs were
-        // found before the final pack.
-        for &checksum in &names.1 {
-            let (objects, _) = repo.verified_named_pack_contents(checksum, &mut remaining)?;
+        reader.finish(|objects| {
             for (id, metadata) in &mut rows {
                 if metadata.is_none() {
                     if let Some(object) = objects.iter().find(|object| object.id == *id) {
@@ -1340,10 +1383,8 @@ impl Repository {
                     }
                 }
             }
-        }
-        if repo.storage_names_with_reader(true, true, read_complete)? != names {
-            return Err(RepositoryError::CheckpointChanged);
-        }
+            Ok(())
+        })?;
         Ok(VerifiedObjectBatch { objects: rows, order })
     }
 
@@ -7306,6 +7347,63 @@ mod tests {
             &temporary_directory(),
             &mrml_runtime::mrml_format!("mrml-git-{name}-{}", process_id()),
         )
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn batch_reader_keeps_one_loose_inventory_and_budget_for_nested_tree() {
+        fn store_tree(repo: &Repository, entry: &[u8], id: ObjectId) -> (ObjectId, usize) {
+            let mut bytes: Vector<_> = entry.iter().copied().collect();
+            bytes.try_extend_from_slice(id.as_bytes()).unwrap();
+            let expanded = mrml_runtime::mrml_format!("tree {}\0", bytes.len()).len() + bytes.len();
+            (repo.write_object(ObjectKind::Tree, &bytes).unwrap(), expanded)
+        }
+
+        // Same object bytes and expected IDs as the tiny stock Git fixtures.
+        for (name, format, expected_root, expected_leaf) in [
+            ("sha1", ObjectFormat::Sha1, "fdaade1ef5ab1a15ecc9547750604f4963ef96a9",
+                "80bc1ee9b3c3a7531c8da94911c69e9bc8ff669b"),
+            ("sha256", ObjectFormat::Sha256, "2570f89ee2c4ea28408d7845d33515270c494431cee147e6fb62d22fbdd2defe",
+                "559c61263efd505f3cac7b52c365463e9f3e9257b076d3ef5eb5d0c1adb2a970"),
+        ] {
+            let path = root(name);
+            let repo = Repository::init_with_format(&path, format).unwrap();
+            let payload = b"Ordinary nested payload\n";
+            let leaf = repo.write_object(ObjectKind::Blob, payload).unwrap();
+            let (child, child_expanded) = store_tree(&repo, "100644 a caf\u{e9}.txt\0".as_bytes(), leaf);
+            let (tree, root_expanded) = store_tree(&repo, b"40000 nested dir\0", child);
+            assert_eq!(ObjectId::parse_for(format, expected_root), Some(tree));
+            assert_eq!(ObjectId::parse_for(format, expected_leaf), Some(leaf));
+
+            let tree_budget = root_expanded + child_expanded;
+            for short in [false, true] {
+                let mut reader = BatchObjectReader::new(&repo).unwrap();
+                assert!(reader.names.1.is_empty(), "this test exercises loose data only");
+                if short {
+                    reader.remaining = tree_budget;
+                }
+                let mut loaded = Vector::new();
+                let mut attempted = Vector::new();
+                let result = Repository::read_selected_blob(
+                    format, tree, "nested dir/a caf\u{e9}.txt", |id| {
+                        attempted.push(id);
+                        let object = reader.read_loose(id)?.ok_or(RepositoryError::ReferenceMissing)?;
+                        loaded.push(id);
+                        Ok(object)
+                    },
+                );
+                assert_eq!(&attempted[..], &[tree, child, leaf]);
+                if short {
+                    assert_eq!(&loaded[..], &[tree, child]);
+                    assert_eq!(reader.remaining, 0);
+                    assert_eq!(result.unwrap_err(), RepositoryError::Object(ObjectError::InvalidBlock));
+                } else {
+                    assert_eq!(&loaded[..], &[tree, child, leaf]);
+                    assert_eq!(&result.unwrap()[..], payload);
+                }
+                reader.finish(|_| unreachable!("fixture has no packs")).unwrap();
+            }
+        }
     }
 
     #[test]
