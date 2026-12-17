@@ -195,41 +195,42 @@ fn replacing_background_terminal_preserves_reader_and_input() {
 
 mod codec;
 
+use mrml_desktop::semantics::EVENT_BYTES;
+use std::cell::Cell;
+
+// One immutable snapshot and event batch for both read-only console connections.
+type Publication = (u32, Snapshot, [u8; EVENT_BYTES]);
+fn connection(
+    current: &Cell<Publication>,
+) -> impl FnMut([u8; 4], u32, usize) -> Result<Vec<u8>> + '_ {
+    |request, revision, bytes| {
+        let (published, view, events) = current.get();
+        assert_eq!(revision, published);
+        match (request, bytes) {
+            ([1, 0, 0, 0], SNAPSHOT_BYTES) => Ok(view.bytes().to_vec()),
+            ([5, 0, 0, 0], EVENT_BYTES) => Ok(events.to_vec()),
+            _ => panic!("unexpected request from read-only console"),
+        }
+    }
+}
+fn subscribe<'a>(link: &'a mut Exchange<'a>, width: usize) -> Console<'a> {
+    let view = snapshot(link, 1).unwrap();
+    Console {
+        exchange: link,
+        revision: 1,
+        view,
+        last_announcement: 0,
+        labeled_events: true,
+        braille: Braille::new(width).unwrap(),
+        reader: None,
+        window: None,
+        voice: None,
+    }
+}
+
 #[test]
 #[ignore = "opt-in hosted delivery of one public revision to two console readers"]
 fn shared_publication_reaches_two_console_readers() {
-    use mrml_desktop::semantics::EVENT_BYTES;
-    use std::cell::Cell;
-
-    // One immutable snapshot and event batch for both read-only console connections.
-    type Publication = (u32, Snapshot, [u8; EVENT_BYTES]);
-    fn connection(
-        current: &Cell<Publication>,
-    ) -> impl FnMut([u8; 4], u32, usize) -> Result<Vec<u8>> + '_ {
-        |request, revision, bytes| {
-            let (published, view, events) = current.get();
-            assert_eq!(revision, published);
-            match (request, bytes) {
-                ([1, 0, 0, 0], SNAPSHOT_BYTES) => Ok(view.bytes().to_vec()),
-                ([5, 0, 0, 0], EVENT_BYTES) => Ok(events.to_vec()),
-                _ => panic!("unexpected request from read-only console"),
-            }
-        }
-    }
-    fn subscribe<'a>(link: &'a mut Exchange<'a>, width: usize) -> Console<'a> {
-        let view = snapshot(link, 1).unwrap();
-        Console {
-            exchange: link,
-            revision: 1,
-            view,
-            last_announcement: 0,
-            labeled_events: true,
-            braille: Braille::new(width).unwrap(),
-            reader: None,
-            window: None,
-            voice: None,
-        }
-    }
     fn observe(
         c: &mut Console<'_>,
         revision: u32,
@@ -327,4 +328,77 @@ fn shared_publication_reaches_two_console_readers() {
         assert_eq!(c.view.focus(), Control::CloseTerminal);
         assert_eq!(c.view.instance(), pane.instance.get());
     }
+}
+
+#[test]
+#[ignore = "opt-in independent cell widths on one hosted publication"]
+fn off_focus_resize_preserves_peer_until_keyboard_focus_moves() {
+    fn check_page(c: &Console<'_>, width: usize, offset: usize, text: &str) {
+        assert_eq!(c.braille.first_visible_cell(), offset);
+        assert_eq!(c.braille.description(c.view), text);
+        assert_eq!(c.braille.cells(), &braille::preview_cells(text)[..width]);
+    }
+
+    let mut pane = Pane::open(0);
+    for key in [0x0b, 0x08, 0x0f, 0x13, 0x28, 0x1b, 0x2b] {
+        pane.press(key); // Submit help, leave x unsent, then Tab to Close.
+    }
+    let initial = pane.view();
+    assert_eq!(initial.focus(), Control::CloseTerminal);
+    let mut reader = Reader::default();
+    let current = Cell::new((1, initial, event_batch(&mut reader, initial, 1)));
+    let mut first_link = connection(&current);
+    let mut peer_link = connection(&current);
+    let mut first = subscribe(&mut first_link, 20);
+    let mut peer = subscribe(&mut peer_link, 9);
+    for c in [&mut first, &mut peer] {
+        let mut initial_text = Vec::new();
+        c.refresh_to(&mut initial_text).unwrap();
+        assert_eq!(initial_text, b"Keyboard focus: Close terminal button\n");
+    }
+
+    peer.command("pan next").unwrap();
+    check_page(&peer, 9, 9, "minal but");
+    let peer_epoch = peer.braille.epoch();
+    first.command("pan prev").unwrap();
+    check_page(&first, 20, 40, ", echo");
+    first.command("pan prev").unwrap();
+    check_page(&first, 20, 20, "mmands: status, help");
+    first.command("cells 13").unwrap();
+    check_page(&first, 13, 20, "mmands: statu");
+    first.command("pan next").unwrap();
+    check_page(&first, 13, 33, "s, help, echo");
+    first.command("pan next").unwrap();
+    check_page(&first, 13, 0, "Close termina");
+    check_page(&peer, 9, 9, "minal but");
+    assert_eq!(peer.braille.epoch(), peer_epoch);
+    for c in [&mut first, &mut peer] {
+        let mut quiet = Vec::new();
+        assert!(c.refresh_to(&mut quiet).unwrap().is_empty());
+        assert!(quiet.is_empty());
+        assert_eq!((c.last_announcement, c.view), (1, initial));
+    }
+
+    let previous = seat::usb_keyboard(KeyPress {
+        usage: 0x2b,
+        modifiers: 2,
+    })
+    .unwrap();
+    pane.desktop.event(previous, &mut pane.route).unwrap(); // Shift+Tab
+    let focused = pane.view();
+    assert_eq!(focused.focus(), Control::Terminal);
+    current.set((2, focused, event_batch(&mut reader, focused, 2)));
+    for (c, width) in [(&mut first, 13), (&mut peer, 9)] {
+        c.revision = 2;
+        let mut text = Vec::new();
+        assert_eq!(
+            c.refresh_to(&mut text).unwrap(),
+            [Announcement::Focus(Control::Terminal, false)]
+        );
+        assert!(c.refresh_to(&mut text).unwrap().is_empty());
+        assert_eq!(text, b"Keyboard focus: CLISHELL terminal\n");
+        check_page(c, width, 0, &"CLISHELL terminal focused"[..width]);
+        assert_eq!(c.view.output_cursor(), Some((1, 28)));
+    }
+    assert_eq!(pane.route.shell.as_ref().unwrap().input(), &['x']);
 }
