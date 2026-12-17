@@ -81,7 +81,7 @@ fn main() -> std::process::ExitCode {
 
     let mut args = std::env::args().skip(1);
     let selection = args.next();
-    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
+    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
     if selection.as_deref() == Some("--help") && args.next().is_none() {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -94,8 +94,13 @@ fn main() -> std::process::ExitCode {
             .and_then(|id| StorageObjectId::new(volume, id).ok())
     };
     let selected = parse_id();
+    let mut requested_name = None;
     let (mode, child) = match selection.as_deref() {
         Some("--select") => (true, None),
+        Some("--lookup-name") => {
+            requested_name = args.next().and_then(|value| StorageName::new(&value).ok());
+            (requested_name.is_some(), None)
+        }
         Some("--profile" | "--lookup") => {
             let child = parse_id();
             (child.is_some(), child)
@@ -118,24 +123,37 @@ fn main() -> std::process::ExitCode {
     let alpha = model.create(reports, name("alpha"), file).unwrap();
     model.create(sibling, name("alpha"), file).unwrap();
 
-    if let Some(child) = child {
-        if selection.as_deref() == Some("--lookup") {
-            return match selected_child_identity(&model, selected, child) {
-                Ok((object, kind)) => {
-                    println!(
-                        "in-memory fixture: parent={} object={} kind={kind:?}",
-                        selected.local(),
-                        object.local()
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(_) => {
-                    eprintln!("gigafs_child_inventory: child lookup unavailable");
-                    ExitCode::FAILURE
-                }
-            };
-        }
+    let identity = match (selection.as_deref(), child, requested_name) {
+        (Some("--lookup"), Some(child), _) => Some(selected_child_identity(&model, selected, child)),
+        (Some("--lookup-name"), _, Some(name)) => Some(
+            model.inspect(selected, name, None).map(|(_, kind, object)| (object, kind))
+        ),
+        _ => None,
+    };
+    if let Some(identity) = identity {
+        return match identity {
+            Ok((object, kind)) => {
+                println!(
+                    "in-memory fixture: parent={} object={} kind={kind:?}",
+                    selected.local(),
+                    object.local()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(GigaFsModelError::Directory(DirectoryError::NotFound))
+                if requested_name.is_some() =>
+            {
+                eprintln!("gigafs_child_inventory: child name not found");
+                ExitCode::FAILURE
+            }
+            Err(_) => {
+                eprintln!("gigafs_child_inventory: child lookup unavailable");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
+    if let Some(child) = child {
         let provider = |id| (id == alpha).then_some(GigaFsProfileMetadata {
             posix: Some(GigaFsPosixProfile { uid: 1001, gid: 1002, mode: 0o640 }),
             windows_acl: Some(b"synthetic-acl"),
