@@ -2786,6 +2786,65 @@ fn ref_inventory_snapshot(root: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8
     output
 }
 
+fn show_ref_quiet_listing_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let repo = root.join(format);
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = command(stock, &repo, &repo, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .stdin(std::process::Stdio::null())
+            .output().unwrap();
+        String::from_utf8(checked(out)).unwrap().trim_end().to_owned()
+    };
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    fs::write(repo.join("tracked"), b"fixture\n").unwrap();
+    git(&["add", "--", "tracked"]);
+    let tree = git(&["write-tree"]);
+    let packed = git(&["commit-tree", &tree, "-m", "Packed"]);
+    git(&["update-ref", "refs/heads/main", &packed]);
+    git(&["update-ref", "refs/tags/packed", &packed]);
+    git(&["pack-refs", "--all", "--prune"]);
+    let loose = git(&["commit-tree", &tree, "-p", &packed, "-m", "Loose"]);
+    git(&["update-ref", "refs/heads/topic/loose", &loose]);
+    git(&["update-ref", "refs/tags/loose", &loose]);
+    assert!(repo.join(".git/packed-refs").is_file());
+    assert!(!repo.join(".git/refs/heads/main").exists());
+    assert!(!repo.join(".git/refs/tags/packed").exists());
+    assert!(repo.join(".git/refs/heads/topic/loose").is_file());
+    assert!(repo.join(".git/refs/tags/loose").is_file());
+
+    let branches = format!("{packed} refs/heads/main\n{loose} refs/heads/topic/loose\n");
+    let tags = format!("{loose} refs/tags/loose\n{packed} refs/tags/packed\n");
+    let before = ref_inventory_snapshot(&repo);
+    for (name, args, code, stdout, stderr) in [
+        ("heads", &["show-ref", "--heads"][..], 0, branches.as_bytes(), b"".as_slice()),
+        ("tags", &["show-ref", "--tags"][..], 0, tags.as_bytes(), b"".as_slice()),
+        ("quiet-packed", &["show-ref", "--quiet", "--heads", "main"][..], 0, b"".as_slice(), b"".as_slice()),
+        ("quiet-loose", &["show-ref", "-q", "--tags", "--", "loose"][..], 0, b"".as_slice(), b"".as_slice()),
+        ("quiet-filtered", &["show-ref", "--quiet", "--heads", "packed"][..], 1, b"".as_slice(), b"".as_slice()),
+        ("quiet-no-match", &["show-ref", "-q", "absent"][..], 1, b"".as_slice(), b"".as_slice()),
+        ("exists-packed", &["show-ref", "--exists", "refs/tags/packed"][..], 0, b"".as_slice(), b"".as_slice()),
+        ("exists-absent", &["show-ref", "--exists", "refs/heads/absent"][..], 2, b"".as_slice(),
+            b"error: reference does not exist\n".as_slice()),
+    ] {
+        for (tool, exe) in [("stock", stock), ("mrml", native)] {
+            let out = run(exe, &repo, &repo, args);
+            fs::write(root.join(format!("{format}-{name}.{tool}.stdout")), &out.stdout).unwrap();
+            fs::write(root.join(format!("{format}-{name}.{tool}.stderr")), &out.stderr).unwrap();
+            fs::write(root.join(format!("{format}-{name}.{tool}.exit")), format!("{:?}\n", out.status.code())).unwrap();
+            assert_eq!(out.status.code(), Some(code), "{format}: {tool} {args:?} {out:?}");
+            assert_eq!(out.stdout, stdout, "{format}: {tool} {args:?}");
+            assert_eq!(out.stderr, stderr, "{format}: {tool} {args:?}");
+            assert_eq!(ref_inventory_snapshot(&repo), before);
+        }
+    }
+    println!("{format}: eight stock matches for quiet listing, namespace filters and exact existence; fixture unchanged");
+}
+
 fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let repo = scope.join("repo");
@@ -6464,6 +6523,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             status_show_stash_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--show-ref-quiet-listing" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            show_ref_quiet_listing_fixture(stock, native, root, format);
         }
         return;
     }

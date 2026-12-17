@@ -655,7 +655,7 @@ fn help() {
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
-        "[-C PATH] show-ref [--branches] [--tags]",
+        "[-C PATH] show-ref [--branches] [--tags] [-q|--quiet]",
         "[-C PATH] ls-tree -z <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --name-only -z <full-tree-id>",
         "[-C PATH] ls-tree --object-only <full-tree-id>",
@@ -822,6 +822,7 @@ fn show_ref_verify(repository: Option<&str>, args: &[Text]) -> Result<()> {
 }
 
 fn show_ref_listing(repository: Option<&str>, args: &[Text]) -> Result<()> {
+    let mut quiet = false;
     let mut head = false;
     let mut branches = false;
     let mut tags = false;
@@ -835,6 +836,7 @@ fn show_ref_listing(repository: Option<&str>, args: &[Text]) -> Result<()> {
             match arg.as_str() {
                 "--" => options = false,
                 "--head" => head = true,
+                "-q" | "--quiet" => quiet = true,
                 "--branches" | "--heads" => branches = true,
                 "--tags" => tags = true,
                 "-d" | "--dereference" => dereference = true,
@@ -863,6 +865,9 @@ fn show_ref_listing(repository: Option<&str>, args: &[Text]) -> Result<()> {
     }).map_err(|error| anyhow!("{}", error))?;
     if rows.is_empty() {
         mrml_runtime::exit_process(1);
+    }
+    if quiet {
+        return Ok(());
     }
     for (name, id, peeled) in rows {
         if hash_only {

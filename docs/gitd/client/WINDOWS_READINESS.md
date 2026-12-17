@@ -921,6 +921,13 @@ prints the full ID on success, including the tag's own ID for annotated tags.
 A genuinely absent ref returns status 1 with both streams empty. Unsupported
 operands, layouts and unreadable or unresolved targets remain errors.
 
+Use `mrml-git show-ref --quiet` (or `-q`) to check whether a listing
+has any matching refs without printing rows. Listing filters such as
+`--branches` (also `--heads`) and `--tags` still apply. A verified
+match returns status 0 and an empty selection returns status 1.
+For exact-name existence, `show-ref --exists FULL_REF` returns status 2
+when the ref is absent.
+
 Use `mrml-git rev-parse --verify FULL-OBJECT-ID^{tree}` in an ordinary
 primary or registered linked checkout. The operand must be a full ID
 in the repository's SHA-1 or SHA-256 format. A tree selects itself, a
