@@ -961,6 +961,46 @@ mod tests {
     }
 
     #[test]
+    fn wide_page_restart_distinguishes_a_reinserted_cursor_name() {
+        let mut model = GigaFsNestedModel::<1, 8>::new(VolumeId::new([126; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        let mut expected = ["a", "b", "c", "d", "e", "f", "g", "h"].map(|label| {
+            let label = name(label);
+            (label, model.create(root, label, file).unwrap(), file)
+        });
+        let sentinel = (name("unused"), root, StorageObjectKind::Directory);
+        let mut page = [sentinel; 4];
+        let (written, cursor) = model.enumerate_page_typed(root, None, &mut page).unwrap();
+        assert_eq!(written, 4);
+        assert_eq!(page, expected[..4]);
+        let (label, removed, _) = page[3];
+
+        model.remove_empty_file(root, label, removed).unwrap();
+        let replacement = model.create(root, label, file).unwrap();
+        assert_ne!(replacement, removed);
+        assert_eq!(model.locate_binding_in_view(root, removed), Ok(None));
+        assert_eq!(model.locate_binding_in_view(root, replacement), Ok(Some((root, label, file))));
+
+        page.fill(sentinel);
+        assert_eq!(
+            model.enumerate_page_typed(root, Some(cursor.unwrap()), &mut page),
+            Err(GigaFsModelError::StaleCursor),
+        );
+        assert_eq!(page, [sentinel; 4]);
+
+        expected[3].1 = replacement;
+        let (written, fresh) = model.enumerate_page_typed(root, None, &mut page).unwrap();
+        assert_eq!(written, 4);
+        assert_eq!(page, expected[..4]);
+        assert_eq!(
+            model.enumerate_page_typed(root, Some(fresh.unwrap()), &mut page),
+            Ok((4, None)),
+        );
+        assert_eq!(page, expected[4..]);
+    }
+
+    #[test]
     fn inventory_walk_budget_is_independent_of_row_capacity() {
         let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([152; 16]).unwrap()).unwrap();
         let root = model.root();
