@@ -107,7 +107,7 @@ fn main() -> std::process::ExitCode {
     use std::{eprintln, println, process::ExitCode};
 
     let mut args = std::env::args().skip(1);
-    const HELP: &str = "usage: gigafs_extent_report --report | --range OFFSET LENGTH | --summary OFFSET LENGTH | --summary-all\nReports logical ranges from an in-memory fixture only.\n--summary prints logical, data and hole byte counts for the selected range.\n--summary-all prints the same counts for the whole fixture.";
+    const HELP: &str = "usage: gigafs_extent_report --report | --range OFFSET LENGTH | --summary OFFSET LENGTH | --summary-all | --summary-with-count OFFSET LENGTH\nReports logical ranges from an in-memory fixture only.\n--summary prints logical, data and hole byte counts for the selected range.\n--summary-all prints the same counts for the whole fixture.\n--summary-with-count adds the number of logical rows --range would print.";
     let mode = args.next();
     let (offset, length) = (args.next(), args.next());
     let map = synthetic_extent_map();
@@ -121,7 +121,7 @@ fn main() -> std::process::ExitCode {
             return ExitCode::SUCCESS;
         }
         (Some("--summary-all"), None, None) => ("--summary", 0, map.file_length()),
-        (Some(mode @ ("--range" | "--summary")), Some(offset), Some(length)) if args.next().is_none() => {
+        (Some(mode @ ("--range" | "--summary" | "--summary-with-count")), Some(offset), Some(length)) if args.next().is_none() => {
             let (Ok(offset), Ok(length)) = (offset.parse::<u64>(), length.parse::<u64>()) else {
                 eprintln!("{HELP}");
                 return ExitCode::FAILURE;
@@ -142,7 +142,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     let selected = &rows[..count];
-    if mode == "--summary" {
+    if mode != "--range" {
         let mut data_bytes = 0;
         let mut hole_bytes = 0;
         for row in selected {
@@ -151,10 +151,14 @@ fn main() -> std::process::ExitCode {
                 ExtentKind::Hole => hole_bytes += row.length,
             }
         }
-        println!(
-            "logical_bytes={} data_bytes={} hole_bytes={}",
-            data_bytes + hole_bytes, data_bytes, hole_bytes
-        );
+        let logical_bytes = data_bytes + hole_bytes;
+        if mode == "--summary-with-count" {
+            println!(
+                "logical_bytes={logical_bytes} data_bytes={data_bytes} hole_bytes={hole_bytes} logical_rows={count}"
+            );
+        } else {
+            println!("logical_bytes={logical_bytes} data_bytes={data_bytes} hole_bytes={hole_bytes}");
+        }
     } else {
         for row in selected {
             println!("offset={} length={} kind={:?}", row.offset, row.length, row.kind);
