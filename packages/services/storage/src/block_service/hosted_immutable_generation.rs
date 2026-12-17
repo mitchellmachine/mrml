@@ -9,6 +9,8 @@ use super::{
     StoragePrincipal, validate_transfer,
 };
 use crate::MAX_BLOCK_TRANSFER_BYTES;
+use crate::MetadataPointer;
+use crate::recovery::ExactMetadataReader;
 use core::{cell::RefCell, convert::Infallible};
 
 #[derive(Debug, Eq, PartialEq)]
@@ -18,6 +20,7 @@ enum PinError {
     Unsupported,
     Busy,
     InvalidRange,
+    WrongDigest,
     GenerationExhausted,
 }
 
@@ -203,10 +206,44 @@ impl<const N: usize, const DEVICES: usize, const SESSIONS: usize>
     }
 }
 
+/// Recovery reads metadata through the same pin that will later serve file
+/// extents. The recovered graph is an observation, not a mounted READ grant.
+impl<const N: usize, const DEVICES: usize, const SESSIONS: usize> ExactMetadataReader
+    for &HostedPin<'_, N, DEVICES, SESSIONS>
+{
+    type Error = PinError;
+
+    fn read_exact_metadata(
+        &mut self,
+        pointer: MetadataPointer,
+        output: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        let block_bytes = usize::try_from(self.provider.descriptor.block_size())
+            .map_err(|_| PinError::InvalidRange)?;
+        if usize::try_from(pointer.blocks())
+            .ok()
+            .and_then(|count| count.checked_mul(block_bytes))
+            != Some(output.len())
+        {
+            output.fill(0);
+            return Err(PinError::InvalidRange);
+        }
+        self.read(pointer.block(), output)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BlockDeviceId, StoragePrincipal};
+    use crate::recovery::recover_reachable_from_exact_reader;
+    use crate::{
+        AllocationImage, AllocationKind, AllocationRecord, BlockDeviceId, DIRECTORY_METADATA_BYTES,
+        DirectoryEntry, DirectoryImage, DirectoryMetadata, ExtentImage, ExtentRecord,
+        FILE_METADATA_BYTES, FileMetadata, ObjectIdAllocatorImage, SUPERBLOCK_BYTES, StorageName,
+        StorageObjectId, StorageObjectKind, StoragePrincipal, Superblock, VOLUME_HEADER_BYTES,
+        VolumeHeader, VolumeId,
+    };
+    use mrml_crypto::Sha3_256;
 
     const BLOCK_BYTES: usize = 4096;
     const IMAGE_BYTES: usize = BLOCK_BYTES * 2;
@@ -220,6 +257,107 @@ mod tests {
             BlockDeviceDescriptor::new(BlockDeviceId::new(17).unwrap(), BLOCK_BYTES as u32, 2)
                 .unwrap();
         HostedProvider::owned(descriptor, bytes).unwrap()
+    }
+
+    /// Valid hosted filesystem bytes. Digests describe this inert fixture;
+    /// they do not authenticate an installed image or signed package member.
+    fn recovered_file_image() -> [u8; 11 * BLOCK_BYTES] {
+        let volume = VolumeId::new([7; 16]).unwrap();
+        let header = VolumeHeader::new(volume, BLOCK_BYTES as u32, 11, 1, 2).unwrap();
+        let root = StorageObjectId::new(volume, 1).unwrap();
+        let file = StorageObjectId::new(volume, 7).unwrap();
+        let pointer = |block| MetadataPointer::new(block, 1).unwrap();
+        let mut image = [0; 11 * BLOCK_BYTES];
+        let mut blocks = image.chunks_exact_mut(BLOCK_BYTES);
+        header.encode(
+            blocks.next().unwrap()[..VOLUME_HEADER_BYTES]
+                .as_mut()
+                .try_into()
+                .unwrap(),
+        );
+        let superblock = Superblock::new(header, 5, 4, root, pointer(3), pointer(7)).unwrap();
+        for slot in blocks.by_ref().take(2) {
+            superblock.encode(slot[..SUPERBLOCK_BYTES].as_mut().try_into().unwrap());
+        }
+        DirectoryMetadata::new(header, root, 2, None, 1, pointer(4))
+            .unwrap()
+            .encode(
+                blocks.next().unwrap()[..DIRECTORY_METADATA_BYTES]
+                    .as_mut()
+                    .try_into()
+                    .unwrap(),
+            );
+        let entry = DirectoryEntry::new(
+            StorageName::new("sparse").unwrap(),
+            file,
+            StorageObjectKind::File,
+            3,
+        )
+        .unwrap();
+        DirectoryImage::<1>::build(header, root, 2, pointer(4), &[entry])
+            .unwrap()
+            .encode(blocks.next().unwrap())
+            .unwrap();
+        let mut logical = Sha3_256::new();
+        logical.update(&[b'A'; BLOCK_BYTES]);
+        logical.update(&[0; BLOCK_BYTES]);
+        logical.update(&[b'B'; 5]);
+        let extents = [
+            ExtentRecord::data(file, 3, 0, 1, 9, Sha3_256::digest(&[b'A'; BLOCK_BYTES])).unwrap(),
+            ExtentRecord::hole(file, 3, 1, 1).unwrap(),
+            ExtentRecord::data(file, 3, 2, 1, 10, Sha3_256::digest(&[b'B'; BLOCK_BYTES])).unwrap(),
+        ];
+        FileMetadata::new(
+            header,
+            file,
+            3,
+            2 * BLOCK_BYTES as u64 + 5,
+            3,
+            pointer(6),
+            logical.finalize(),
+        )
+        .unwrap()
+        .encode(
+            blocks.next().unwrap()[..FILE_METADATA_BYTES]
+                .as_mut()
+                .try_into()
+                .unwrap(),
+        );
+        ExtentImage::<3>::build(
+            header,
+            file,
+            3,
+            2 * BLOCK_BYTES as u64 + 5,
+            pointer(6),
+            &extents,
+        )
+        .unwrap()
+        .encode(blocks.next().unwrap())
+        .unwrap();
+        let records = [
+            (root, 2, 3, AllocationKind::ObjectMetadata),
+            (root, 2, 4, AllocationKind::DirectoryEntries),
+            (file, 3, 5, AllocationKind::ObjectMetadata),
+            (file, 3, 6, AllocationKind::FileExtents),
+            (root, 5, 7, AllocationKind::AllocationMetadata),
+            (root, 5, 8, AllocationKind::ObjectIdAllocatorMetadata),
+            (file, 3, 9, AllocationKind::FileData),
+            (file, 3, 10, AllocationKind::FileData),
+        ]
+        .map(|(id, generation, block, kind)| {
+            AllocationRecord::new(id, generation, block, 1, kind).unwrap()
+        });
+        AllocationImage::<8>::build(header, 5, pointer(7), &records)
+            .unwrap()
+            .encode(blocks.next().unwrap())
+            .unwrap();
+        ObjectIdAllocatorImage::build(header, 5, Some(8), pointer(8))
+            .unwrap()
+            .encode(blocks.next().unwrap())
+            .unwrap();
+        blocks.next().unwrap().fill(b'A');
+        blocks.next().unwrap().fill(b'B');
+        image
     }
 
     #[test]
@@ -301,5 +439,89 @@ mod tests {
         assert_eq!(pin.read(2, &mut output), Err(PinError::InvalidRange));
         assert_eq!(output, [0; BLOCK_BYTES]);
         assert!(pin.release().is_ok());
+    }
+
+    #[test]
+    fn original_session_pin_spans_recovery_verified_extent_and_bounded_copy() {
+        const N: usize = 11 * BLOCK_BYTES;
+        let image = recovered_file_image();
+        let descriptor =
+            BlockDeviceDescriptor::new(BlockDeviceId::new(29).unwrap(), BLOCK_BYTES as u32, 11)
+                .unwrap();
+        let provider = HostedProvider::<N>::owned(descriptor, image).unwrap();
+        let mut service = BlockService::<1, 2>::new();
+        service.register_device(provider.descriptor()).unwrap();
+        let reader = service
+            .grant(descriptor.id(), owner(7), BlockRights::READ)
+            .unwrap();
+        let writer = service
+            .grant(descriptor.id(), owner(8), BlockRights::WRITE)
+            .unwrap();
+        let pin = provider.issue(&service, reader, owner(7)).unwrap();
+
+        let mut header_block = [0; BLOCK_BYTES];
+        pin.read(0, &mut header_block).unwrap();
+        let header = VolumeHeader::decode(&header_block[..VOLUME_HEADER_BYTES]).unwrap();
+        let mut primary = [0; BLOCK_BYTES];
+        let mut secondary = [0; BLOCK_BYTES];
+        pin.read(header.primary_superblock(), &mut primary).unwrap();
+        pin.read(header.secondary_superblock(), &mut secondary)
+            .unwrap();
+        let mut metadata_scratch = [0; BLOCK_BYTES];
+        let recovered = recover_reachable_from_exact_reader::<_, 32, 16, 16, 16>(
+            header,
+            &primary[..SUPERBLOCK_BYTES],
+            &secondary[..SUPERBLOCK_BYTES],
+            &pin,
+            &mut metadata_scratch,
+        )
+        .unwrap();
+        let file = StorageObjectId::new(header.volume(), 7).unwrap();
+        let selected = recovered.select_file(file).unwrap();
+        assert_eq!(selected.root_generation(), 5);
+        assert_eq!(selected.generation(), 3);
+
+        let mut output = [0xa5; 5];
+        let copied = selected.file_state().read_verified_ranges(
+            2 * BLOCK_BYTES as u64,
+            &mut output,
+            |record, offset, destination| {
+                if record.block_count() != 1 {
+                    return Err(PinError::InvalidRange);
+                }
+                let mut complete = [0; BLOCK_BYTES];
+                pin.read(
+                    record.physical_block().ok_or(PinError::InvalidRange)?,
+                    &mut complete,
+                )?;
+                if Sha3_256::digest(&complete) != record.content_digest() {
+                    complete.fill(0);
+                    return Err(PinError::WrongDigest);
+                }
+                let start = usize::try_from(offset).map_err(|_| PinError::InvalidRange)?;
+                let source = complete
+                    .get(
+                        start
+                            ..start
+                                .checked_add(destination.len())
+                                .ok_or(PinError::InvalidRange)?,
+                    )
+                    .ok_or(PinError::InvalidRange)?;
+                destination.copy_from_slice(source);
+                complete.fill(0);
+                Ok(())
+            },
+        );
+        assert_eq!(copied, Ok(5));
+        assert_eq!(output, [b'B'; 5]);
+        assert_eq!(
+            provider.publish(&service, writer, owner(8), recovered_file_image()),
+            Err(PinError::Busy)
+        );
+        assert!(pin.release().is_ok());
+        assert_eq!(
+            provider.publish(&service, writer, owner(8), recovered_file_image()),
+            Ok(2)
+        );
     }
 }
