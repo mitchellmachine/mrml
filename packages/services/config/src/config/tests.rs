@@ -353,6 +353,101 @@ mod tests {
         service.commit(&caps, control, &tx).unwrap();
         assert!(service.recheck_statement_policy(&caps, control, read, &reported).is_err());
     }
+
+    mod offline_metadata_diagnostic {
+        use super::*;
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(super) struct Identity {
+            pub statement_digest: [u8; 64],
+            pub release_digest: [u8; 64],
+            pub config_revision: u64,
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(super) enum Freshness {
+            Unavailable,
+        }
+
+        // Private fixture evidence for owner review.
+        pub(super) struct DiagnosticV1 {
+            identity: Identity,
+        }
+
+        impl DiagnosticV1 {
+            pub(super) fn from_checked<const S: usize, const A: usize>(
+                config: &ConfigurationService<S, A>,
+                caps: &impl CapabilityAuthorizer,
+                control: Capability,
+                read: Capability,
+                checked: &CheckedOnlineStatement,
+                expected: Identity,
+            ) -> Option<Self> {
+                config.recheck_statement_policy(caps, control, read, checked).ok()?;
+                let identity = Identity {
+                    statement_digest: *checked.statement_digest(),
+                    release_digest: *checked.release_digest(),
+                    config_revision: checked.setting_revision(),
+                };
+                (identity == expected).then(|| Self { identity })
+            }
+
+            pub(super) fn owner_review(&self) -> (u8, Identity, Freshness) {
+                (1, self.identity, Freshness::Unavailable)
+            }
+        }
+    }
+
+    #[test]
+    fn offline_metadata_diagnostic_requires_exact_current_integrity() {
+        use offline_metadata_diagnostic::{DiagnosticV1, Freshness, Identity};
+
+        let (encoded, n, signer, _) = configuration_release_records();
+        let release = &encoded[..n];
+        let seed = [0x42; 32];
+        let public = mrml_crypto::ed25519_public(&seed);
+        let roles = OnlineUpdateKeyRoles::new(signer, Sha3_512::digest(&public)).unwrap();
+        let setting = SettingId::new(1).unwrap();
+        let root = ObjectId(700);
+        let object = ObjectId(701);
+        let schema = SettingSchema::bytes(setting, object, 64).unwrap();
+        let mut config = ConfigurationService::<1, 8>::new(root, &[schema]).unwrap();
+        let mut caps = CapabilitySpace::<3>::new();
+        let control = caps.insert(root, Rights::CONTROL).unwrap();
+        let write = caps.insert(object, Rights::WRITE).unwrap();
+        let read = caps.insert(object, Rights::READ).unwrap();
+        let mut tx = ConfigTransaction::<1>::new(config.revision());
+        tx.push(ConfigUpdate::new(setting, write, roles.policy_value().unwrap())).unwrap();
+        let revision = config.commit(&caps, control, &tx).unwrap();
+
+        let statement = configuration_online_statement(release);
+        let signature = mrml_crypto::ed25519_sign(&seed, &statement);
+        let checked = config.verify_online_statement(
+            &caps, control, read, setting, revision, roles, &public, release, &statement, &signature,
+        ).unwrap();
+        let matching = Identity {
+            statement_digest: Sha3_512::digest(&statement),
+            release_digest: Sha3_512::digest(release),
+            config_revision: revision,
+        };
+        let report = |read, expected| {
+            DiagnosticV1::from_checked(&config, &caps, control, read, &checked, expected)
+                .map(|diagnostic| diagnostic.owner_review())
+        };
+        let expected = Some((1, matching, Freshness::Unavailable));
+        assert_eq!(report(read, matching), expected);
+        for mismatched in [
+            Identity { statement_digest: [0; 64], ..matching },
+            Identity { release_digest: [0; 64], ..matching },
+            Identity { config_revision: revision + 1, ..matching },
+        ] {
+            assert_eq!(report(read, mismatched), None);
+        }
+        assert_eq!(report(write, matching), None);
+        assert_eq!(report(read, matching), expected);
+        assert_eq!(config.revision(), revision);
+    }
+
     fn activated_configuration_release(
         domain: ObjectId,
         policy_generation: u64,
