@@ -62,6 +62,87 @@ impl BufferedOutput<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadInterest {
+    Idle,
+    Armed,
+    Ready,
+    Eof,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ReadyRead {
+    Pending,
+    Bytes(usize),
+    Eof,
+}
+
+/// One caller owns both the queue and the writer's finish transition.
+struct ReadyOutput<'a> {
+    queue: BufferedOutput<'a>,
+    interest: ReadInterest,
+    finished: bool,
+}
+
+impl<'a> ReadyOutput<'a> {
+    fn new(storage: &'a mut [u8]) -> Self {
+        Self {
+            queue: BufferedOutput {
+                storage,
+                occupied: 0,
+            },
+            interest: ReadInterest::Idle,
+            finished: false,
+        }
+    }
+
+    fn arm_read(&mut self) {
+        if self.interest == ReadInterest::Idle {
+            self.interest = ReadInterest::Armed;
+            self.mark_readable();
+        }
+    }
+
+    fn offer_available(&mut self, bytes: &[u8]) -> Option<WriteByteCount> {
+        if self.finished {
+            return None;
+        }
+        let count = self.queue.offer_available(bytes)?;
+        self.mark_readable();
+        Some(count)
+    }
+
+    fn finish_with(&mut self, finish: impl FnOnce() -> ConsoleWriteFinish) -> ConsoleWriteFinish {
+        let result = finish();
+        if result == ConsoleWriteFinish::Finished {
+            self.finished = true;
+            self.mark_readable();
+        }
+        result
+    }
+
+    fn read_ready(&mut self, destination: &mut [u8]) -> ReadyRead {
+        if destination.is_empty() || self.interest != ReadInterest::Ready {
+            return ReadyRead::Pending;
+        }
+        let count = self.queue.drain_into(destination);
+        if count == 0 {
+            debug_assert!(self.finished);
+            self.interest = ReadInterest::Eof;
+            ReadyRead::Eof
+        } else {
+            self.interest = ReadInterest::Idle;
+            ReadyRead::Bytes(count)
+        }
+    }
+
+    fn mark_readable(&mut self) {
+        if self.interest == ReadInterest::Armed && (self.finished || self.queue.occupied != 0) {
+            self.interest = ReadInterest::Ready;
+        }
+    }
+}
+
 #[cfg(not(test))]
 struct Transfer {
     initially_offered: usize,
@@ -1151,20 +1232,17 @@ fn print_fair_view() -> Result<(), &'static str> {
 
     let [mut out_storage, mut err_storage] = [[0; 2]; 2];
     let mut sinks = [
-        BufferedOutput {
-            storage: &mut out_storage,
-            occupied: 0,
-        },
-        BufferedOutput {
-            storage: &mut err_storage,
-            occupied: 0,
-        },
+        ReadyOutput::new(&mut out_storage),
+        ReadyOutput::new(&mut err_storage),
     ];
     let mut received = [[b'.'; 7]; 2];
     let mut totals = [0; 2];
     let mut finished = [false; 2];
 
     for round in 1..=6 {
+        for sink in &mut sinks {
+            sink.arm_read();
+        }
         let leading = usize::from(round == 2);
         let mut blocked = "none";
         for channel in [leading, 1 - leading] {
@@ -1193,9 +1271,9 @@ fn print_fair_view() -> Result<(), &'static str> {
                 }
                 ConsoleDrive::Eof => {
                     let finish = if channel == 0 {
-                        job.finish_write()
+                        sink.finish_with(|| job.finish_write())
                     } else {
-                        diagnostics.finish_write()
+                        sink.finish_with(|| diagnostics.finish_write())
                     };
                     assert_eq!(finish, ConsoleWriteFinish::Finished);
                     finished[channel] = true;
@@ -1230,7 +1308,11 @@ fn print_fair_view() -> Result<(), &'static str> {
         let mut read = [0; 2];
         for (index, sink) in sinks.iter_mut().enumerate() {
             let offset = totals[index];
-            read[index] = sink.drain_into(&mut received[index][offset..offset + 1]);
+            if let ReadyRead::Bytes(count) =
+                sink.read_ready(&mut received[index][offset..offset + 1])
+            {
+                read[index] = count;
+            }
             totals[index] += read[index];
         }
         assert_eq!(read, [1, usize::from(round < 6)]);
@@ -1242,7 +1324,12 @@ fn print_fair_view() -> Result<(), &'static str> {
     }
 
     assert_eq!(finished, [true, true]);
-    assert!(sinks.iter().all(|sink| sink.bytes().is_empty()));
+    for sink in &mut sinks {
+        if sink.interest != ReadInterest::Eof {
+            sink.arm_read();
+            assert_eq!(sink.read_ready(&mut [0]), ReadyRead::Eof);
+        }
+    }
     assert_eq!(received, [*b"abcdef.", *b"12345.."]);
     assert_eq!(totals, [6, 5]);
     job.observe_terminal(|| LinuxWaitStatus::from_raw(7 << 8))
@@ -1318,6 +1405,83 @@ fn main() -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn armed_sinks_keep_ready_bytes_and_finished_eof_separate() {
+        let mut input = FiniteInput::new(b"");
+        let mut stdout = FiniteInput::new(b"ab");
+        let mut stderr = FiniteInput::new(b"!");
+        let mut stdout_scratch = [0; 2];
+        let mut stderr_scratch = [0; 1];
+        let mut job = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut input),
+            ConsoleSession::new(&mut stdout, &mut stdout_scratch).unwrap(),
+        );
+        let mut diagnostics = ConsoleSession::new(&mut stderr, &mut stderr_scratch).unwrap();
+        assert_eq!(job.close_read(), ConsoleReadClose::Closed);
+
+        let mut stdout_storage = [0; 2];
+        let mut stderr_storage = [0; 1];
+        let mut out = ReadyOutput::new(&mut stdout_storage);
+        let mut err = ReadyOutput::new(&mut stderr_storage);
+        let mut captures = [[b'.'; 3]; 2];
+
+        out.arm_read();
+        assert_eq!(out.read_ready(&mut captures[0][..1]), ReadyRead::Pending);
+        assert!(matches!(
+            job.drive_write(|pending| out.offer_available(pending)),
+            Ok(ConsoleDrive::Progress(count)) if count.get() == 2
+        ));
+        assert!(matches!(
+            diagnostics.drive(|pending| err.offer_available(pending)),
+            Ok(ConsoleDrive::Progress(count)) if count.get() == 1
+        ));
+        assert_eq!(err.read_ready(&mut captures[1][..1]), ReadyRead::Pending);
+        err.arm_read();
+
+        assert_eq!(out.read_ready(&mut []), ReadyRead::Pending);
+        assert_eq!(out.read_ready(&mut captures[0][..1]), ReadyRead::Bytes(1));
+        assert_eq!(err.read_ready(&mut captures[1][..1]), ReadyRead::Bytes(1));
+        assert_eq!(captures, [*b"a..", *b"!.."]);
+        assert_eq!(out.read_ready(&mut captures[0][1..2]), ReadyRead::Pending);
+        assert_eq!(job.terminal_status(), ConsoleTerminalState::PendingDrain);
+
+        err.arm_read();
+        assert_eq!(err.read_ready(&mut captures[1][1..2]), ReadyRead::Pending);
+        assert_eq!(diagnostics.drive(|_| None), Ok(ConsoleDrive::Eof));
+        assert_eq!(
+            err.finish_with(|| diagnostics.finish_write()),
+            ConsoleWriteFinish::Finished
+        );
+        assert_eq!(err.read_ready(&mut captures[1][1..2]), ReadyRead::Eof);
+        err.arm_read();
+        assert_eq!(err.read_ready(&mut captures[1][1..2]), ReadyRead::Pending);
+
+        assert_eq!(job.drive_write(|_| None), Ok(ConsoleDrive::Eof));
+        assert_eq!(
+            out.finish_with(|| job.finish_write()),
+            ConsoleWriteFinish::Finished
+        );
+        out.arm_read();
+        assert_eq!(out.read_ready(&mut captures[0][1..2]), ReadyRead::Bytes(1));
+        out.arm_read();
+        assert_eq!(out.read_ready(&mut captures[0][2..]), ReadyRead::Eof);
+        assert_eq!(captures, [*b"ab.", *b"!.."]);
+        out.arm_read();
+        assert_eq!(out.read_ready(&mut captures[0][2..]), ReadyRead::Pending);
+        assert_eq!(
+            job.terminal_status(),
+            ConsoleTerminalState::AwaitingObservation
+        );
+        assert_eq!(
+            job.observe_terminal(|| LinuxWaitStatus::from_raw(19 << 8)),
+            Ok(())
+        );
+        assert_eq!(
+            job.terminal_status(),
+            ConsoleTerminalState::Completed(LinuxTermination::Exited(19))
+        );
+    }
 
     #[test]
     fn worker_lines_drains_both_replies_before_taking_exit() {
