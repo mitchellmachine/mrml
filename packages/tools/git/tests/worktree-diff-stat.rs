@@ -4254,6 +4254,38 @@ fn staged_blob_bytes_fixture(stock: &Path, native: &Path, root: &Path, format: &
     println!("{format}: 4 staged blob stock comparisons; 5 empty-output refusals; metadata unchanged");
 }
 
+fn utf8_tree_text_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    fs::create_dir(&scope).unwrap();
+    let git = |args: &[&str]| checked(run(stock, &scope, &scope, args));
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    let name = "caf\u{e9} note.txt";
+    fs::write(scope.join(name), b"ordinary text\n").unwrap();
+    git(&["add", "--", name]);
+    let tree = String::from_utf8(git(&["write-tree"])).unwrap();
+    let tree = tree.trim_end();
+    let blob = String::from_utf8(git(&["rev-parse", ":caf\u{e9} note.txt"])).unwrap();
+    let blob = blob.trim_end();
+
+    for quote in [true, false] {
+        if !quote {
+            git(&["config", "--local", "core.quotePath", "false"]);
+        }
+        let before = ref_inventory_snapshot(&scope);
+        let text = if quote { r#""caf\303\251 note.txt""# } else { name };
+        let expected = format!("100644 blob {blob}\t{text}\n");
+        let args = ["ls-tree", tree];
+        for exe in [stock, native] {
+            let out = run(exe, &scope, &scope, &args);
+            assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {out:?}");
+            assert!(out.stderr.is_empty());
+            assert_eq!(out.stdout, expected.as_bytes(), "{format}: {exe:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+        }
+    }
+    println!("{format}: two UTF-8 tree text comparisons; fixture unchanged");
+}
+
 fn quoted_tree_name_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     use std::{io::Write, process::Stdio};
 
@@ -5896,6 +5928,15 @@ fn ordered_directory_pair_fixture(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--ls-tree-utf8-text" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            utf8_tree_text_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice()
         && matches!(mode.to_str(), Some("--short-history-dash-n" | "--short-history-compact-n" | "--short-history-long-n" | "--short-history-numeric"))
     {

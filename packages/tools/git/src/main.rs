@@ -2498,6 +2498,30 @@ enum ExactTreeOutput {
     Long { nul: bool },
 }
 
+fn text_tree_name(name: &str, quote_high: bool) -> Option<Text> {
+    if !name.contains('"') && (!quote_high || name.is_ascii()) {
+        return None;
+    }
+    let mut quoted = Text::from("\"");
+    for character in name.chars() {
+        match character {
+            '"' | '\\' => {
+                quoted.push('\\');
+                quoted.push(character);
+            }
+            character if quote_high && !character.is_ascii() => {
+                let mut bytes = [0; 4];
+                for byte in character.encode_utf8(&mut bytes).bytes() {
+                    quoted.push_str(&format!("\\{byte:03o}"));
+                }
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    Some(quoted)
+}
+
 fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput, selected: &[Text]) -> Result<()> {
     const MAX_DIRECT_SELECTIONS: usize = 64;
     if selected.len() > MAX_DIRECT_SELECTIONS {
@@ -4608,6 +4632,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 ),
                 _ => return Err(anyhow!("ls-tree requires a tree or commit")),
             };
+            let quote_high = repo.config_value("core", "quotepath")
+                .map_err(|error| anyhow!("{}", error))?
+                .is_none_or(|value| {
+                    let value = value.split(['#', ';']).next().unwrap_or("").trim();
+                    !["false", "no", "off", "0", ""].iter()
+                        .any(|word| value.trim_matches('"').eq_ignore_ascii_case(word))
+                });
             let object = repo
                 .read_object(tree)
                 .map_err(|error| anyhow!("{}", error))?;
@@ -4618,8 +4649,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     .read_object(entry.id)
                     .map_err(|error| anyhow!("{}", error))?
                     .kind;
-                let quoted_name = (entry.name.is_ascii() && entry.name.contains('"'))
-                    .then(|| format!("\"{}\"", entry.name.replace("\"", "\\\"")));
+                let quoted_name = text_tree_name(&entry.name, quote_high);
                 println!(
                     "{:06o} {} {}\t{}",
                     entry.mode,

@@ -794,7 +794,10 @@ selectors and custom formatting cannot be combined with this form.
 These forms accept trees up to 1 MiB. Commit and tag IDs, abbreviated
 IDs, ref names, links, submodules, nested working directories, pathspecs
 and recursive combinations are outside this profile. Existing text
-and recursive review forms are separate.
+and recursive review forms are separate. In the ordinary text `ls-tree`
+form, non-ASCII names use Git's quoted UTF-8 byte escapes by default.
+With `core.quotePath=false`, an ordinary UTF-8 name such as
+`café note.txt` is displayed literally.
 
 ## Reporting fixed Git metadata paths
 
