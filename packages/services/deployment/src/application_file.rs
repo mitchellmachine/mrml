@@ -8,8 +8,8 @@ use super::{
 use mrml_crypto::Sha3_512;
 use mrml_kernel::MAX_APPLICATION_IMAGE_BYTES;
 use mrml_storage::{
-    ApplicationFileReadError, CheckedOpenedFileSnapshot, FileReadBackend, RetainedFileVersion,
-    MAX_APPLICATION_FILE_READ,
+    ApplicationFileReadError, CheckedApplicationReadBackend, CheckedOpenedFileSnapshot,
+    MAX_APPLICATION_FILE_READ, RetainedFileVersion,
 };
 
 #[derive(Debug, Eq, PartialEq)]
@@ -115,14 +115,14 @@ pub struct ApplicationImageInstallation<
 }
 
 impl<
-        'a,
-        B: FileReadBackend,
-        const CANDIDATES: usize,
-        const CAPS: usize,
-        const OPENS: usize,
-        const AUTHORITIES: usize,
-        const EXTENTS: usize,
-    > ApplicationImageInstallation<'a, B, CANDIDATES, CAPS, OPENS, AUTHORITIES, EXTENTS>
+    'a,
+    B: CheckedApplicationReadBackend,
+    const CANDIDATES: usize,
+    const CAPS: usize,
+    const OPENS: usize,
+    const AUTHORITIES: usize,
+    const EXTENTS: usize,
+> ApplicationImageInstallation<'a, B, CANDIDATES, CAPS, OPENS, AUTHORITIES, EXTENTS>
 {
     pub const fn empty() -> Self {
         Self { loan: None }
@@ -164,7 +164,7 @@ impl<const CANDIDATES: usize> DeploymentService<CANDIDATES> {
     /// and COW generation are obtained only from the borrowed Storage owner.
     pub fn prepare_application_image_loan<
         'a,
-        B: FileReadBackend,
+        B: CheckedApplicationReadBackend,
         const CAPS: usize,
         const OPENS: usize,
         const AUTHORITIES: usize,
@@ -218,12 +218,12 @@ impl<const CANDIDATES: usize> DeploymentService<CANDIDATES> {
 }
 
 impl<
-        'a,
-        B: FileReadBackend,
-        const OPENS: usize,
-        const AUTHORITIES: usize,
-        const EXTENTS: usize,
-    > PreparedApplicationImageLoan<'a, B, OPENS, AUTHORITIES, EXTENTS>
+    'a,
+    B: CheckedApplicationReadBackend,
+    const OPENS: usize,
+    const AUTHORITIES: usize,
+    const EXTENTS: usize,
+> PreparedApplicationImageLoan<'a, B, OPENS, AUTHORITIES, EXTENTS>
 {
     pub fn seal<const CANDIDATES: usize, const CAPS: usize>(
         mut self,
@@ -259,13 +259,13 @@ impl<
 }
 
 impl<
-        B: FileReadBackend,
-        const CANDIDATES: usize,
-        const CAPS: usize,
-        const OPENS: usize,
-        const AUTHORITIES: usize,
-        const EXTENTS: usize,
-    > ApplicationImageLoan<'_, B, CANDIDATES, CAPS, OPENS, AUTHORITIES, EXTENTS>
+    B: CheckedApplicationReadBackend,
+    const CANDIDATES: usize,
+    const CAPS: usize,
+    const OPENS: usize,
+    const AUTHORITIES: usize,
+    const EXTENTS: usize,
+> ApplicationImageLoan<'_, B, CANDIDATES, CAPS, OPENS, AUTHORITIES, EXTENTS>
 {
     pub const fn member(&self) -> &SelectedApplicationMember<'_> {
         &self.selected
@@ -303,13 +303,13 @@ impl<
 }
 
 impl<
-        B,
-        const CANDIDATES: usize,
-        const CAPS: usize,
-        const OPENS: usize,
-        const AUTHORITIES: usize,
-        const EXTENTS: usize,
-    > Drop for ApplicationImageLoan<'_, B, CANDIDATES, CAPS, OPENS, AUTHORITIES, EXTENTS>
+    B,
+    const CANDIDATES: usize,
+    const CAPS: usize,
+    const OPENS: usize,
+    const AUTHORITIES: usize,
+    const EXTENTS: usize,
+> Drop for ApplicationImageLoan<'_, B, CANDIDATES, CAPS, OPENS, AUTHORITIES, EXTENTS>
 {
     fn drop(&mut self) {
         self.bytes.fill(0);

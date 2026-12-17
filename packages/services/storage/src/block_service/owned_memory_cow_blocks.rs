@@ -15,9 +15,12 @@ use super::{
 use crate::provider_owned_generation::MAX_PROVIDER_OWNED_BYTES;
 use crate::recovery::{ExactMetadataReader, recover_reachable_from_exact_reader};
 use crate::{
-    ExtentRecord, FileReadError, MAX_APPLICATION_FILE_READ, MetadataError, MetadataPointer,
-    RecoveredReachableState, RecoveryError, SUPERBLOCK_BYTES, StorageObjectId, VOLUME_HEADER_BYTES,
-    VolumeHeader,
+    ApplicationFileReadError, CheckedOpenedFileSnapshot, DIRECTORY_METADATA_BYTES, DirectoryError,
+    DirectoryImage, DirectoryImageError, DirectoryMetadata, ExtentRecord, FileReadError,
+    FilesystemOpenBroker, FilesystemOpenError, MAX_APPLICATION_FILE_READ, MetadataError,
+    MetadataPointer, RecoveredReachableState, RecoveryError, SUPERBLOCK_BYTES,
+    StorageAuthorityTable, StorageHandle, StorageName, StorageObjectId, StorageObjectKind,
+    StorageRights, VOLUME_HEADER_BYTES, VolumeHeader,
 };
 
 const MAX_TRACKED_BLOCKS: usize = 256;
@@ -48,6 +51,56 @@ pub enum OwnedCowFileError {
     Read(FileReadError<OwnedCowExtentError>),
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum OwnedCowCheckedOpenError {
+    Metadata(OwnedCowOpenError),
+    DirectoryImage(DirectoryImageError),
+    Directory(DirectoryError),
+    WrongSelection,
+    Broker(FilesystemOpenError),
+    File(ApplicationFileReadError<OwnedCowExtentError>),
+}
+
+/// Extent backend scoped to a checked in-memory read. Its private field is
+/// constructed only by the COW owner and cannot be rebound by a consumer.
+pub struct OwnedCowCheckedExtent<'pin> {
+    read: &'pin dyn Fn(ExtentRecord, u64, &mut [u8]) -> Result<(), OwnedCowExtentError>,
+}
+
+impl OwnedCowCheckedExtent<'_> {
+    /// Only Storage's sealed checked-application reader calls this method.
+    /// The private closure always verifies a complete extent through one pin.
+    pub(crate) fn read_scoped_extent(
+        &mut self,
+        record: ExtentRecord,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<(), OwnedCowExtentError> {
+        let result = (self.read)(record, offset, output);
+        if result.is_err() {
+            output.fill(0);
+        }
+        result
+    }
+}
+
+struct ScopedCowFileAuthority<'a, const A: usize> {
+    authorities: &'a mut RefCell<StorageAuthorityTable<A>>,
+    child: StorageHandle,
+    principal: StoragePrincipal,
+}
+
+impl<const A: usize> Drop for ScopedCowFileAuthority<'_, A> {
+    fn drop(&mut self) {
+        // The table is exclusively borrowed for this operation, and the
+        // callback receives only the checked read. It cannot leave a table
+        // borrow or modify the capability lineage.
+        let _ = self
+            .authorities
+            .get_mut()
+            .revoke(self.child, self.principal);
+    }
+}
 /// An offline recovered graph and the same original pinned block generation.
 /// It cannot be built from separately supplied file metadata or a fresh pin.
 /// Recovery checks local consistency, not signed-member or mounted authority.
@@ -63,6 +116,7 @@ pub struct OwnedCowRecoveredImage<
 > {
     pin: &'p OwnedMemoryCowBlocksRead<'a, N, BLOCK_BYTES, CHANGES, SESSIONS>,
     recovered: RecoveredReachableState<E, O>,
+    header: VolumeHeader,
 }
 
 #[derive(Clone, Copy)]
@@ -565,6 +619,7 @@ impl<'a, const N: usize, const BLOCK_BYTES: usize, const CHANGES: usize, const S
         .map_err(OwnedCowOpenError::Recovery)?;
         Ok(OwnedCowRecoveredImage {
             pin: self,
+            header,
             recovered,
         })
     }
@@ -579,6 +634,121 @@ impl<
     const O: usize,
 > OwnedCowRecoveredImage<'_, '_, N, BLOCK_BYTES, CHANGES, SESSIONS, E, O>
 {
+    /// Opens a named file in the recovered root under an independent directory
+    /// LOOKUP + OPEN_CHILD grant, then lends the original checked READ and exact
+    /// pinned extent backend together. Neither the file state nor its origin is
+    /// supplied by the caller. The derived grant is retired when the callback
+    /// returns; neither the borrow nor an application loan can escape it.
+    ///
+    /// This supports only an admitted offline image; no mounted or installed
+    /// file ownership is asserted.
+    pub fn with_checked_root_file<const D: usize, const A: usize, R>(
+        &self,
+        authorities: &mut RefCell<StorageAuthorityTable<A>>,
+        directory: StorageHandle,
+        owner: StoragePrincipal,
+        name: StorageName,
+        consume: impl for<'read> FnOnce(
+            CheckedOpenedFileSnapshot<'read, OwnedCowCheckedExtent<'read>, 1, A, E>,
+        ) -> R,
+    ) -> Result<R, OwnedCowCheckedOpenError> {
+        let selected = self.recovered.selected().superblock();
+        let mut scratch = [0; MAX_OFFLINE_FILE_BLOCK_BYTES];
+        let root = self.read_root_metadata(selected.root_metadata(), &mut scratch)?;
+        let metadata = DirectoryMetadata::decode(
+            root.get(..DIRECTORY_METADATA_BYTES)
+                .ok_or(OwnedCowCheckedOpenError::WrongSelection)?,
+            self.header,
+        )
+        .map_err(|error| OwnedCowCheckedOpenError::Metadata(OwnedCowOpenError::Header(error)))?;
+        if metadata.object() != selected.root() || metadata.parent().is_some() {
+            return Err(OwnedCowCheckedOpenError::WrongSelection);
+        }
+        let entries = self.read_root_metadata(metadata.entries(), &mut scratch)?;
+        let image = DirectoryImage::<D>::decode(
+            self.header,
+            metadata.object(),
+            metadata.generation(),
+            metadata.entries(),
+            entries,
+        )
+        .map_err(OwnedCowCheckedOpenError::DirectoryImage)?;
+        let root = image.state();
+        let entry = root
+            .lookup(authorities.get_mut(), directory, owner, name)
+            .map_err(OwnedCowCheckedOpenError::Directory)?;
+        if entry.kind() != StorageObjectKind::File {
+            return Err(OwnedCowCheckedOpenError::WrongSelection);
+        }
+        let file = self
+            .recovered
+            .select_file(entry.object())
+            .filter(|file| file.generation() == entry.metadata_generation())
+            .ok_or(OwnedCowCheckedOpenError::WrongSelection)?;
+        let (issued, child) = root
+            .open_child(
+                authorities.get_mut(),
+                directory,
+                owner,
+                name,
+                StorageRights::READ,
+            )
+            .map_err(OwnedCowCheckedOpenError::Directory)?;
+        let scope = ScopedCowFileAuthority {
+            authorities,
+            child,
+            principal: owner,
+        };
+        if issued.object() != entry.object()
+            || issued.metadata_generation() != entry.metadata_generation()
+        {
+            return Err(OwnedCowCheckedOpenError::WrongSelection);
+        }
+        let mut broker = FilesystemOpenBroker::<1>::new();
+        broker
+            .track_local_directory_file(
+                scope.authorities.get_mut(),
+                root,
+                directory,
+                owner,
+                name,
+                child,
+            )
+            .map_err(OwnedCowCheckedOpenError::Broker)?;
+        let read = |record: ExtentRecord, offset: u64, output: &mut [u8]| {
+            self.read_verified_extent(record, offset, output)
+        };
+        let mut backend = OwnedCowCheckedExtent { read: &read };
+        let live = || self.pin.owner.check_original_read().is_ok();
+        let checked = broker
+            .checked_owned_snapshot(
+                &*scope.authorities,
+                child,
+                owner,
+                file.file_state(),
+                &mut backend,
+            )
+            .and_then(|checked| checked.require_scoped_liveness(&live))
+            .map_err(OwnedCowCheckedOpenError::File)?;
+        Ok(consume(checked))
+    }
+
+    fn read_root_metadata<'s>(
+        &self,
+        pointer: MetadataPointer,
+        scratch: &'s mut [u8; MAX_OFFLINE_FILE_BLOCK_BYTES],
+    ) -> Result<&'s [u8], OwnedCowCheckedOpenError> {
+        let length = (pointer.blocks() as usize)
+            .checked_mul(BLOCK_BYTES)
+            .filter(|length| *length <= scratch.len())
+            .ok_or(OwnedCowCheckedOpenError::Metadata(
+                OwnedCowOpenError::Geometry,
+            ))?;
+        self.pin
+            .read(pointer.block(), &mut scratch[..length])
+            .map_err(|error| OwnedCowCheckedOpenError::Metadata(OwnedCowOpenError::Read(error)))?;
+        Ok(&scratch[..length])
+    }
     /// Copies from the exact selected file while the original generation pin
     /// remains borrowed. No output survives a digest, range, or session error.
     pub fn copy_file(

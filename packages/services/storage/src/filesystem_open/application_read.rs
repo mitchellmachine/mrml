@@ -3,8 +3,9 @@
 //! No projection, IPC endpoint or guest mapping is installed here.
 use super::{FilesystemOpenBroker, FilesystemOpenState};
 use crate::{
-    FileReadBackend, FileReadError, FileState, StorageAuthorityTable, StorageHandle,
-    StorageObjectId, StorageObjectKind, StoragePrincipal, StorageRights,
+    ExtentRecord, FileReadBackend, FileReadError, FileState, OwnedCowCheckedExtent,
+    OwnedCowExtentError, StorageAuthorityTable, StorageHandle, StorageObjectId, StorageObjectKind,
+    StoragePrincipal, StorageRights,
 };
 use core::cell::RefCell;
 use mrml_kernel::{
@@ -12,6 +13,52 @@ use mrml_kernel::{
     PreparedMicrovmApplicationBackend, RoutedIsolationApplication,
 };
 
+mod checked_application_backend {
+    pub trait Sealed {}
+    impl<B: super::FileReadBackend> Sealed for B {}
+    impl Sealed for crate::OwnedCowCheckedExtent<'_> {}
+}
+
+/// The only supported checked-application readers are the reviewed normal
+/// FileReadBackend and the Storage-owned, exact-pin offline extent reader.
+/// Downstream consumers cannot provide a substitute implementation.
+pub trait CheckedApplicationReadBackend: checked_application_backend::Sealed {
+    type Error;
+
+    #[doc(hidden)]
+    fn read_bound_extent(
+        &mut self,
+        record: ExtentRecord,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<(), Self::Error>;
+}
+
+impl<B: FileReadBackend> CheckedApplicationReadBackend for B {
+    type Error = B::Error;
+
+    fn read_bound_extent(
+        &mut self,
+        record: ExtentRecord,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        self.read_verified_extent(record, offset, output)
+    }
+}
+
+impl CheckedApplicationReadBackend for OwnedCowCheckedExtent<'_> {
+    type Error = OwnedCowExtentError;
+
+    fn read_bound_extent(
+        &mut self,
+        record: ExtentRecord,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<(), Self::Error> {
+        self.read_scoped_extent(record, offset, output)
+    }
+}
 pub const MAX_APPLICATION_FILE_READ: usize = 65536;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -84,12 +131,29 @@ pub struct CheckedOpenedFileSnapshot<'a, B, const N: usize, const A: usize, cons
     owner: StoragePrincipal,
     snapshot: &'a FileState<E>,
     backing: &'a mut B,
+    scoped_liveness: Option<&'a dyn Fn() -> bool>,
 }
 
 impl<const N: usize> FilesystemOpenBroker<N> {
     /// Checks the original active open and READ authority without constructing
     /// a recipient or an application byte loan.
     pub fn checked_opened_file<'a, B: FileReadBackend, const A: usize, const E: usize>(
+        &'a self,
+        authorities: &'a RefCell<StorageAuthorityTable<A>>,
+        opened: StorageHandle,
+        owner: StoragePrincipal,
+        snapshot: &'a FileState<E>,
+        backing: &'a mut B,
+    ) -> Result<CheckedOpenedFileSnapshot<'a, B, N, A, E>, ApplicationFileReadError<B::Error>> {
+        self.checked_owned_snapshot(authorities, opened, owner, snapshot, backing)
+    }
+
+    pub(crate) fn checked_owned_snapshot<
+        'a,
+        B: CheckedApplicationReadBackend,
+        const A: usize,
+        const E: usize,
+    >(
         &'a self,
         authorities: &'a RefCell<StorageAuthorityTable<A>>,
         opened: StorageHandle,
@@ -104,13 +168,14 @@ impl<const N: usize> FilesystemOpenBroker<N> {
             owner,
             snapshot,
             backing,
+            scoped_liveness: None,
         };
         checked.version()?;
         Ok(checked)
     }
 }
 
-impl<B: FileReadBackend, const N: usize, const A: usize, const E: usize>
+impl<B: CheckedApplicationReadBackend, const N: usize, const A: usize, const E: usize>
     CheckedOpenedFileSnapshot<'_, B, N, A, E>
 {
     /// Collects one complete file through the checked original open into
@@ -143,6 +208,9 @@ impl<B: FileReadBackend, const N: usize, const A: usize, const E: usize>
     /// Rechecks the same open and principal. A returned value is descriptive;
     /// it cannot by itself authorize a read or prove catalog provenance.
     pub fn version(&self) -> Result<RetainedFileVersion, ApplicationFileReadError<B::Error>> {
+        if self.scoped_liveness.is_some_and(|live| !live()) {
+            return Err(ApplicationFileReadError::Denied);
+        }
         if !self.broker.opened.iter().flatten().any(|record| {
             record.owner == self.owner
                 && record.state == FilesystemOpenState::Active(self.opened)
@@ -189,15 +257,23 @@ impl<B: FileReadBackend, const N: usize, const A: usize, const E: usize>
                 .authorities
                 .try_borrow()
                 .map_err(|_| ApplicationFileReadError::Busy)?;
-            self.snapshot
-                .read(
-                    &authorities,
+            // Hold and revalidate the independent file capability throughout
+            // the transfer, for either of the sealed exact readers.
+            let object = authorities
+                .authorize(
                     self.opened,
                     self.owner,
-                    offset,
-                    output,
-                    self.backing,
+                    StorageObjectKind::File,
+                    StorageRights::READ,
                 )
+                .map_err(|error| ApplicationFileReadError::File(FileReadError::Authority(error)))?;
+            if object != self.snapshot.object() {
+                return Err(ApplicationFileReadError::File(FileReadError::WrongFile));
+            }
+            self.snapshot
+                .read_verified_ranges(offset, output, |record, start, destination| {
+                    self.backing.read_bound_extent(record, start, destination)
+                })
                 .map_err(ApplicationFileReadError::File)?;
             Ok(())
         })();
@@ -208,6 +284,20 @@ impl<B: FileReadBackend, const N: usize, const A: usize, const E: usize>
     }
 }
 
+impl<'a, B: CheckedApplicationReadBackend, const N: usize, const A: usize, const E: usize>
+    CheckedOpenedFileSnapshot<'a, B, N, A, E>
+{
+    /// The provider may add a second required liveness check to its original
+    /// file open. It cannot use this to create or widen a file admission.
+    pub(crate) fn require_scoped_liveness(
+        mut self,
+        live: &'a dyn Fn() -> bool,
+    ) -> Result<Self, ApplicationFileReadError<B::Error>> {
+        self.scoped_liveness = Some(live);
+        self.version()?;
+        Ok(self)
+    }
+}
 /// The exact route and its authoritative, live supervisor state. These inputs
 /// come from the owner at installation, never from a guest request.
 pub struct ApplicationFileRecipient<'a, F: ApplicationMicrovmFactory, const D: usize> {

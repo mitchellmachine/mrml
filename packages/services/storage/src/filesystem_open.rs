@@ -5,7 +5,7 @@ pub use read_protocol::{ApplicationFileProtocol, ApplicationReadNames};
 mod application_read_tests;
 pub use application_read::{
     ApplicationFileRead, ApplicationFileReadError, ApplicationFileRecipient,
-    CheckedOpenedFileSnapshot, OwnedApplicationFile, RetainedFileVersion, MAX_APPLICATION_FILE_READ,
+    CheckedApplicationReadBackend, CheckedOpenedFileSnapshot, OwnedApplicationFile, RetainedFileVersion, MAX_APPLICATION_FILE_READ,
 };
 
 use crate::{

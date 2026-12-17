@@ -96,7 +96,7 @@ pub use block_service::{
     ExactNativeBlockCorrelationVerifier, InstalledRecoveryBlockSession,
     InstalledRecoverySessionError, MAX_CANONICAL_UEFI_BLOCK_DEVICE_PATH_BYTES,
     MAX_CANONICAL_UEFI_PCI_HOPS, NativeBlockCorrelationError, NativeBlockCorrelationVerifier,
-    NativeSataBlockRoute, NativeSataRouteError, OwnedCowExtentError, OwnedCowFileError,
+    NativeSataBlockRoute, NativeSataRouteError, OwnedCowCheckedExtent, OwnedCowCheckedOpenError, OwnedCowExtentError, OwnedCowFileError,
     OwnedCowOpenError, OwnedCowRecoveredImage, OwnedMemoryCowBlock, OwnedMemoryCowBlocks,
     OwnedMemoryCowBlocksRead, OwnedMemoryCowError,
     OwnedMemoryCowRead, PlatformBlockDeviceDescriptor,
@@ -142,7 +142,7 @@ pub use filesystem_mount::{
 };
 pub use filesystem_open::{
     ApplicationFileProtocol, ApplicationFileRead, ApplicationFileReadError, ApplicationFileRecipient,
-    ApplicationReadNames, CheckedOpenedFileSnapshot, OwnedApplicationFile, RetainedFileVersion,
+    ApplicationReadNames, CheckedApplicationReadBackend, CheckedOpenedFileSnapshot, OwnedApplicationFile, RetainedFileVersion,
     MAX_APPLICATION_FILE_READ,
     AuthenticatedFilesystemLookup, FilesystemOpenBroker, FilesystemOpenError, FilesystemOpenKind,
     FilesystemOpenReservation,

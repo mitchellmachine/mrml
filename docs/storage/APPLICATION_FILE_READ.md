@@ -16,6 +16,30 @@ The Windows and Arch Oracle 5 release tests exercise the real open broker, autho
 
 For each of mount revocation, admission retirement and backend retirement, the reader verified the full fixture and fetched its first resident page. A second read at offset 8,192 succeeded from that page. After retirement the same read failed, cleared all eight output bytes and left the total backing fetch count at two. Dropping the reader cleared the 65,536-byte scratch page. The hosted test allocates that page on its heap and uses one 32-byte index entry. The production storage library compiles for the native MRML target. These tests ran on the hosts.
 
+## Checked file reads on an owned offline COW image
+
+The offline COW provider can open a named file in its recovered root under
+an independently admitted directory capability. LOOKUP and OPEN_CHILD
+are both required. The provider derives the original file READ from the
+directory and supplies the file state and verified extent reader from its
+retained recovery. Callers cannot supply a replacement graph, file state
+or backing. The checked read stays within the provider's callback and
+does not keep the derived grant alive after it returns.
+
+Before each read and version observation the provider rechecks the
+original block session as well as the file open. Verification checks the
+complete extent before exposing its requested subrange. Revocation
+makes subsequent observations fail even while another pin or later
+generation remains available.
+
+Oracle 6 r2 tests passed on Windows and non-root Debian: an independent
+directory grant allowed the scoped read, a simultaneous successor changed
+only the new pin, and wrong principals, missing OPEN_CHILD and revoked
+block sessions were refused. The derived file READ was retired when the
+callback ended. This is an offline Storage issuance path. Deployment
+still needs its signed-member integration test. Mounted storage and
+installed Launcher are unchanged.
+
 ## Native handoff and scratch
 
 The ordinary WHP and KVM launchers on this base project only the application interface signal. A guest read still needs a supervisor-authorized `FilePortal` association for this opened file, authenticated IPC from the bound recipient and bounded private delivery with coordinated teardown. The storage slice supplies none of those guest rights. [Launcher trace](../gpu/graphics-api/SMOLLM2_STREAMED_CPU.md)

@@ -76,6 +76,7 @@ path	packages/tools/sign	Signing and release authority
 path	packages/tools/keygen	Signing and release authority
 path	packages/services/certificate	Signing and release authority
 path	packages/services/deployment	Signing and release authority
+path	packages/services/deployment/src/application_file.rs	Signing and release authority
 path	packages/services/git-authority	Signing and release authority
 path	packages/system/service-image	Signing and release authority
 path	packages/tools/git/src/protected_signer_main.rs	Signing and release authority
@@ -136,6 +137,8 @@ path	packages/libraries/storage-usb	Storage and devices
 path	packages/libraries/gigafs-namespace-order	Storage and devices
 path	packages/services/storage	Storage and devices
 path	packages/services/storage/src/directory	Storage and devices
+path	packages/services/storage/src/block_service/owned_memory_cow_blocks.rs	Storage and devices
+path	packages/services/storage/src/filesystem_open/application_read.rs	Storage and devices
 path	packages/services/storage/src/block_service/hosted_immutable_generation.rs	Test fixtures
 path	packages/services/fat32	Storage and devices
 path	packages/services/usb-storage	Storage and devices
