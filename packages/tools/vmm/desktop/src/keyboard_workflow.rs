@@ -858,3 +858,108 @@ fn later_page_routes_to_close_without_activating_it() {
         );
     });
 }
+
+#[test]
+#[ignore = "child of keyboard_workflow::workspace_tab_return_preserves_terminal_cursor"]
+fn workspace_tab_return_session() {
+    let peer = with_console(|peer| {
+        peer.refresh().unwrap();
+        for command in [
+            "workspace 2",
+            "open",
+            "type help",
+            "enter",
+            "type echo ambernotepeer",
+        ] {
+            peer.command(command).unwrap();
+        }
+        let peer_state = (peer.revision, peer.view, peer.braille.cells().to_vec());
+        let route = with_console(|console| {
+            console.refresh().unwrap();
+            for command in [
+                "events labeled",
+                "open",
+                "type status",
+                "enter",
+                "type echo ambernotehome",
+            ] {
+                console.command(command).unwrap();
+            }
+            let terminal = console.view;
+            assert_ne!(terminal.instance(), 0);
+            assert_eq!(terminal.output_cursor(), Some((1, 11)));
+
+            println!("BEGIN HOSTED TRANSCRIPT");
+            for (command, focused, selected, label) in [
+                ("workspace 2", 2, 2, "Workspace two tab selected focused"),
+                ("previous", 1, 2, "Workspace one tab focused"),
+                ("enter", 1, 1, "Workspace one tab selected focused"),
+            ] {
+                console.command(command).unwrap();
+                assert_eq!(console.view.focus(), Control::Workspace(focused));
+                assert!(console.view.selected(Control::Workspace(selected)));
+                assert_eq!(
+                    console.braille.cells(),
+                    &braille::preview_cells(label)[..40]
+                );
+                console.command("status").unwrap();
+                console.command("history").unwrap();
+                if selected == 2 {
+                    assert_eq!(console.view.instance(), 0);
+                    assert_eq!(console.view.output_cursor(), None);
+                    assert!(console.view.history().next().is_none());
+                }
+            }
+            assert_eq!(console.view.instance(), terminal.instance());
+            assert_eq!(console.view.output_cursor(), terminal.output_cursor());
+            console.command("open").unwrap();
+            assert_eq!(console.view, terminal);
+            println!("END HOSTED TRANSCRIPT");
+        });
+        assert!(
+            route
+                .shell
+                .unwrap()
+                .input()
+                .iter()
+                .copied()
+                .eq("echo ambernotehome".chars())
+        );
+        assert_eq!((peer.revision, peer.view), (peer_state.0, peer_state.1));
+        assert_eq!(peer.braille.cells(), peer_state.2);
+        assert!(peer.view.selected(Control::Workspace(2)));
+        assert_eq!(peer.view.focus(), Control::Terminal);
+        assert!(peer.view.output_cursor().is_some());
+    });
+    assert!(
+        peer.shell
+            .unwrap()
+            .input()
+            .iter()
+            .copied()
+            .eq("echo ambernotepeer".chars())
+    );
+}
+
+#[test]
+#[ignore = "opt-in hosted workspace tab navigation and activation"]
+fn workspace_tab_return_preserves_terminal_cursor() {
+    let text = captured_session("keyboard_workflow::workspace_tab_return_session");
+    assert_eq!(
+        text,
+        concat!(
+            "Keyboard focus: Workspace two tab selected\n",
+            "Virtual cells=40 | Keyboard focus=Workspace two (tab)\n",
+            "No public output cursor\n",
+            "Keyboard focus: Workspace one tab\n",
+            "Virtual cells=40 | Keyboard focus=Workspace one (tab)\n",
+            "No public output cursor\n",
+            "Keyboard focus: Workspace one tab selected\n",
+            "Virtual cells=40 | Keyboard focus=Workspace one (tab)\n",
+            "1 Shell ready\n",
+            "output cursor 1 column 11\n",
+            "Keyboard focus: CLISHELL terminal\n",
+        )
+    );
+    print!("{text}");
+}
