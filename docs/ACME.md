@@ -504,6 +504,12 @@ schedule and defaults to zero when the schedule is absent, and
 snapshot was read and rendered. Keep the snapshot's capture time and source
 with either text readout.
 
+The health label is the saved expiry assessment. A valid snapshot with
+`health=expired` still renders successfully and exits 0. When a schedule is
+present, use the structured `renew_at` field and a known observation time
+to tell whether the recorded deadline has been reached. The offline reader
+does not evaluate the clock or check current renewal authorization.
+
 Use `check-active` to compare a local snapshot with an expected active
 generation before relying on its readout.
 
