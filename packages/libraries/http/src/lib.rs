@@ -710,14 +710,8 @@ impl Client {
         let mut interim = 0;
         let (status, parsed, header_end) = loop {
             let header_end = loop {
-                if let Some(p) = received.windows(4).position(|w| w == b"\r\n\r\n") {
-                    if p + 4 > MAX_HEADER {
-                        return Err(HttpError::HeaderTooLarge);
-                    }
-                    break p + 4;
-                }
-                if received.len() >= MAX_HEADER {
-                    return Err(HttpError::HeaderTooLarge);
+                if let Some(end) = http1_head_end(&received)? {
+                    break end;
                 }
                 let mut buffer = [0u8; 4096];
                 let n = stream.read(&mut buffer).map_err(|_| HttpError::Tls)?;
@@ -790,6 +784,20 @@ impl Default for Client {
         Self::new()
     }
 }
+fn http1_head_end(received: &[u8]) -> Result<Option<usize>, HttpError> {
+    if let Some(position) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+        let end = position + 4;
+        if end > MAX_HEADER {
+            return Err(HttpError::HeaderTooLarge);
+        }
+        return Ok(Some(end));
+    }
+    if received.len() >= MAX_HEADER {
+        return Err(HttpError::HeaderTooLarge);
+    }
+    Ok(None)
+}
+
 fn parse_http1_head(head: &[u8]) -> Result<(u16, Vector<Header>), HttpError> {
     let head = core::str::from_utf8(head).map_err(|_| HttpError::InvalidResponse)?;
     let mut lines = head.split("\r\n");
@@ -966,6 +974,59 @@ mod tests {
             Err(HttpError::UnsupportedScheme)
         );
         assert!(Url::parse("https://192.0.2.10/").is_err());
+    }
+
+    #[test]
+    fn http1_redirect_head_preserves_relative_https_authority_at_the_header_limit() {
+        let base = Url::parse("https://origin.example:8443/a/current").unwrap();
+        let prefix = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: ../next?q=two#section\r\nX-Note: ";
+        let mut received = Vector::new();
+        received.try_extend_from_slice(prefix).unwrap();
+        while received.len() < MAX_HEADER - 4 {
+            received.try_push(b'x').unwrap();
+        }
+        received.try_extend_from_slice(b"\r\n\r\nbody").unwrap();
+
+        assert_eq!(http1_head_end(&received[..MAX_HEADER - 1]), Ok(None));
+        let end = http1_head_end(&received).unwrap().unwrap();
+        assert_eq!(end, MAX_HEADER);
+        assert_eq!(&received[end..], b"body");
+        let (status, headers) = parse_http1_head(&received[..end - 4]).unwrap();
+        assert_eq!(status, 307);
+        let location = headers.iter().find(|h| h.name == "location").unwrap();
+        let destination = base.resolve(&location.value).unwrap();
+        assert_eq!(destination.host, base.host);
+        assert_eq!(destination.port, base.port);
+        assert_eq!(destination.target, "/next?q=two");
+
+        // One additional byte of ordinary header metadata exceeds the same limit.
+        let mut oversized = Vector::new();
+        oversized.try_extend_from_slice(prefix).unwrap();
+        oversized.try_push(b'x').unwrap();
+        oversized.try_extend_from_slice(&received[prefix.len()..]).unwrap();
+        assert_eq!(http1_head_end(&oversized[..MAX_HEADER]), Err(HttpError::HeaderTooLarge));
+        assert_eq!(http1_head_end(&oversized), Err(HttpError::HeaderTooLarge));
+    }
+
+    #[test]
+    fn http1_redirect_head_rejects_unsupported_authority_forms_on_resolution() {
+        let base = Url::parse("https://origin.example:8443/current").unwrap();
+        for (head, expected) in [
+            (
+                &b"HTTP/1.1 302 Found\r\nLocation: http://other.example/next\r\n\r\n"[..],
+                HttpError::UnsupportedScheme,
+            ),
+            (
+                &b"HTTP/1.1 302 Found\r\nLocation: //[2001:db8::10]:8443/next\r\n\r\n"[..],
+                HttpError::InvalidUrl,
+            ),
+        ] {
+            let end = http1_head_end(head).unwrap().unwrap();
+            let (status, headers) = parse_http1_head(&head[..end - 4]).unwrap();
+            assert_eq!(status, 302);
+            let location = headers.iter().find(|h| h.name == "location").unwrap();
+            assert_eq!(base.resolve(&location.value), Err(expected));
+        }
     }
 
     #[test]
