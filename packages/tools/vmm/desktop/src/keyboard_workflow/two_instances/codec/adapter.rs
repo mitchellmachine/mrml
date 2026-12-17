@@ -45,17 +45,29 @@ impl LocalReader {
         self.read_view(&View::decode(wire)?)
     }
 
+    fn slices(&self, view: &View) -> Option<(Snapshot, Snapshot)> {
+        Some((
+            view.terminal_slice(view.focus)?,
+            view.terminal_slice(self.review)?,
+        ))
+    }
+
     fn read_view(&mut self, view: &View) -> Option<Reading> {
-        let focused = view.terminal_slice(view.focus)?;
-        let reviewed = view.terminal_slice(self.review)?;
-        let mut announcements = Vec::new();
+        let (focused, reviewed) = self.slices(view)?;
+        let mut reading = Reading::render(focused, reviewed);
         self.events
-            .update(focused, |event| announcements.push(event));
-        Some(Reading {
+            .update(focused, |event| reading.announcements.push(event));
+        Some(reading)
+    }
+}
+
+impl Reading {
+    fn render(focused: Snapshot, reviewed: Snapshot) -> Self {
+        Self {
             focused: public_terminal_fields(focused),
             reviewed: public_terminal_fields(reviewed),
-            announcements,
-        })
+            announcements: Vec::new(),
+        }
     }
 }
 
@@ -141,6 +153,17 @@ mod publisher_lifetime {
     }
 
     impl Source {
+        fn subscribe(&self, review: ControlKey) -> Owner {
+            Owner::Subscribed {
+                active: self.identity.clone(),
+                revisions: Subscription::default(),
+                reader: LocalReader {
+                    review,
+                    events: Reader::default(),
+                },
+            }
+        }
+
         fn capture(&mut self) -> Delivery {
             Delivery {
                 source: self.identity.clone(),
@@ -177,24 +200,13 @@ mod publisher_lifetime {
 
     impl Owner {
         fn attach(panes: Pair) -> (Self, Source) {
-            let active = Rc::new(());
-            let reader = LocalReader {
-                review: (panes.review.0, panes.review.1.get()),
-                events: Reader::default(),
-            };
+            let review = (panes.review.0, panes.review.1.get());
             let source = Source {
-                identity: active.clone(),
+                identity: Rc::new(()),
                 revisions: Publisher::default(),
                 desktop: panes,
             };
-            (
-                Self::Subscribed {
-                    active,
-                    revisions: Subscription::default(),
-                    reader,
-                },
-                source,
-            )
+            (source.subscribe(review), source)
         }
 
         fn replace(&mut self, panes: Pair) -> Source {
@@ -212,6 +224,24 @@ mod publisher_lifetime {
                 Self::Withdrawn => None,
                 Self::Subscribed { revisions, .. } => revisions.current(),
             }
+        }
+
+        // A redraw only formats this subscription's latest accepted public snapshot.
+        fn redraw(&self) -> Option<Observation> {
+            let Self::Subscribed {
+                revisions, reader, ..
+            } = self
+            else {
+                return None;
+            };
+            let view = revisions.current()?;
+            if view.histories.is_empty() {
+                return Some(Observation::NoTerminals {
+                    revision: view.revision,
+                });
+            }
+            let (focused, reviewed) = reader.slices(view)?;
+            Some(Observation::Terminals(Reading::render(focused, reviewed)))
         }
 
         fn receive(&mut self, delivery: &Delivery) -> Option<Observation> {
@@ -362,5 +392,74 @@ mod publisher_lifetime {
         owner.withdraw();
         assert!(owner.receive(&delivery).is_none());
         assert!(owner.current_view().is_none());
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted redraw across independent read subscriptions"]
+    fn redraw_keeps_each_subscribers_accepted_focus_and_review() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let (mut left, mut source) = Owner::attach(terminals(&status, &help));
+        let a = source.desktop.panes[0].instance;
+        let b = source.desktop.panes[1].instance;
+        let mut right = source.subscribe((Control::Terminal, a.get()));
+        let initial = source.capture();
+        left.receive(&initial).unwrap();
+        right.receive(&initial).unwrap();
+        source.desktop.panes[0].press(0x1b);
+        assert_eq!(
+            source.desktop.panes[0]
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        source.desktop.focus = (Control::Terminal, b);
+        let moved = source.capture();
+        let update = left.receive(&moved).unwrap().expect_terminals();
+        assert_eq!(
+            update.announcements,
+            [Announcement::Focus(Control::Terminal, false)]
+        );
+        assert!(left.receive(&initial).is_none());
+
+        let a_fields = public_terminal_fields(source.desktop.panes[0].view());
+        let b_fields = public_terminal_fields(source.desktop.panes[1].view());
+        assert_eq!(a_fields.1, "Shell ready");
+        assert_eq!(b_fields.1, "Commands: status, help, echo");
+        let l = left.redraw().unwrap().expect_terminals();
+        let r = right.redraw().unwrap().expect_terminals();
+        assert_eq!((&l.focused, &l.reviewed), (&b_fields, &b_fields));
+        assert_eq!((&r.focused, &r.reviewed), (&a_fields, &a_fields));
+        assert!(l.announcements.is_empty() && r.announcements.is_empty());
+        let catch_up = right.receive(&moved).unwrap().expect_terminals();
+        assert_eq!(
+            (&catch_up.focused, &catch_up.reviewed),
+            (&b_fields, &a_fields)
+        );
+        assert_eq!(
+            catch_up.announcements,
+            [Announcement::Focus(Control::Terminal, false)]
+        );
+
+        let desktop = Desktop::new(960, 520).unwrap();
+        let empty = Delivery {
+            source: source.identity.clone(),
+            frame: View::from_v1(desktop.public_snapshot(None), 3)
+                .encode()
+                .unwrap(),
+        };
+        left.withdraw();
+        assert!(left.redraw().is_none());
+        assert!(right.receive(&empty).is_some());
+        assert!(right.receive(&moved).is_none());
+        assert!(matches!(
+            right.redraw(),
+            Some(Observation::NoTerminals { revision: 3 })
+        ));
+        assert!(left.receive(&empty).is_none());
+        assert!(left.redraw().is_none());
     }
 }
