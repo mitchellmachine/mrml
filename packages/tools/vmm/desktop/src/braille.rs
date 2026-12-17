@@ -43,7 +43,16 @@ impl Braille {
         Ok(())
     }
 
-    pub fn update(&mut self, view: Snapshot, revision: u32) {
+    /// Returns true when eviction moved this reader to the oldest retained row.
+    pub fn update(&mut self, view: Snapshot, revision: u32) -> bool {
+        if self.revision.checked_add(1) == Some(revision)
+            && let Some(old) = self.drawn_view
+            && let Some((offset, evicted)) = self.rolled_history_position(old, view)
+        {
+            self.offset = offset;
+            self.draw(view, revision);
+            return evicted;
+        }
         let keep_page = self.revision.checked_add(1) == Some(revision)
             && self.drawn_view.is_some_and(|old| {
                 old == view || (self.offset != 0 && self.retains_focused_page(old, view))
@@ -53,7 +62,49 @@ impl Braille {
             self.offset = 0;
         }
         self.draw(view, revision);
+        false
     }
+
+    fn rolled_history_position(&self, old: Snapshot, current: Snapshot) -> Option<(usize, bool)> {
+        if self.offset == 0
+            || self.review != Control::Terminal
+            || old.instance() == 0
+            || old.instance() != current.instance()
+            || old.focus() != current.focus()
+        {
+            return None;
+        }
+        // Snapshot validation bounds the history and requires count <= sequence.
+        let count = old.history().count();
+        let old_base = old.sequence() - count as u64;
+        let new_base = current.sequence() - current.history().count() as u64;
+        if new_base <= old_base || count == 0 {
+            return None;
+        }
+        let first = self.label_prefix(old).len() + 1;
+        if self.offset < first {
+            return None;
+        }
+        let dropped = (new_base - old_base).min(count as u64) as usize;
+        let removed_cells: usize = old
+            .history()
+            .take(dropped)
+            .map(|row| row.text().len() + 1)
+            .sum();
+        if self.offset < first + removed_cells {
+            return Some((first, true));
+        }
+        // Carry the character offset only across the same retained public rows.
+        if !old
+            .history()
+            .skip(dropped)
+            .eq(current.history().take(count - dropped))
+        {
+            return None;
+        }
+        Some((self.offset - removed_cells, false))
+    }
+
     fn retains_focused_page(&self, old: Snapshot, current: Snapshot) -> bool {
         // A parsed snapshot's focus is visible. Terminal controls also carry
         // the application's incarnation; ordinary desktop slots are fixed.
@@ -82,8 +133,8 @@ impl Braille {
             && next.starts_with(&previous)
             && self.offset + self.cells.len() <= previous.len()
     }
-    fn label(&self, view: Snapshot) -> String {
-        let mut label = format!(
+    fn label_prefix(&self, view: Snapshot) -> String {
+        format!(
             "{} {}{}{}",
             self.review.accessible_name(),
             self.review.role(),
@@ -97,7 +148,11 @@ impl Braille {
             } else {
                 ""
             }
-        );
+        )
+    }
+
+    fn label(&self, view: Snapshot) -> String {
+        let mut label = self.label_prefix(view);
         if self.review == Control::Terminal {
             for line in view.history() {
                 label.push(' ');

@@ -383,8 +383,11 @@ impl Console<'_> {
                     reader.update(self.view, &events)?;
                 }
             }
-            self.braille.update(self.view, self.revision);
+            let review_evicted = self.braille.update(self.view, self.revision);
             self.last_announcement = self.revision;
+            if review_evicted {
+                checked(writeln!(output, "Review: earlier row expired; showing oldest retained row"))?;
+            }
         }
         presentation::announce(&events, |text, focus| {
             if self.labeled_events {

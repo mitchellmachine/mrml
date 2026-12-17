@@ -229,6 +229,74 @@ fn subscribe<'a>(link: &'a mut Exchange<'a>, width: usize) -> Console<'a> {
 }
 
 #[test]
+#[ignore = "opt-in hosted review across public row eviction"]
+fn evicted_review_reports_once_while_peer_reads_live_output() {
+    let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+    let mut pane = Pane::open(0);
+    for key in status.repeat(6) {
+        pane.press(key);
+    }
+    let before = pane.view();
+    let mut reader = Reader::default();
+    let current = Cell::new((1, before, event_batch(&mut reader, before, 1)));
+    let mut link = connection(&current);
+    let mut peer_link = connection(&current);
+    let mut review = subscribe(&mut link, 8);
+    let mut peer = subscribe(&mut peer_link, 20);
+    review.refresh_to(Vec::new()).unwrap();
+    peer.refresh_to(Vec::new()).unwrap();
+    for _ in 0..4 {
+        review.command("pan next").unwrap();
+    }
+    assert_eq!(review.braille.first_visible_cell(), 32);
+    assert_eq!(review.braille.description(before), "ready Sh");
+    peer.command("review latest").unwrap();
+    let old_peer_offset = peer.braille.first_visible_cell();
+    for key in status {
+        pane.press(key);
+    }
+    let after = pane.view();
+    assert!(before.history().eq(after.history()));
+    assert_eq!((before.sequence(), after.sequence()), (6, 7));
+    current.set((2, after, event_batch(&mut reader, after, 2)));
+    for (c, notice) in [
+        (
+            &mut review,
+            "Review: earlier row expired; showing oldest retained row\n",
+        ),
+        (&mut peer, ""),
+    ] {
+        c.revision = 2;
+        let mut output = Vec::new();
+        assert_eq!(
+            c.refresh_to(&mut output).unwrap(),
+            [Announcement::Line(mrml_terminal_probe::PublicLine::Ready)]
+        );
+        assert!(c.refresh_to(&mut output).unwrap().is_empty());
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!("{notice}Input submitted | Result ready: Shell ready\n")
+        );
+        assert_eq!(c.view.focus(), Control::Terminal);
+    }
+    assert_eq!(review.braille.first_visible_cell(), 26);
+    assert_eq!(
+        review.braille.cells(),
+        &braille::preview_cells("Shell re")[..8]
+    );
+    assert_eq!(peer.braille.first_visible_cell(), old_peer_offset - 12);
+    peer.command("review latest").unwrap();
+    let peer_epoch = peer.braille.epoch();
+    review.command("pan next").unwrap();
+    assert_eq!(review.braille.description(after), "ady Shel");
+    review.command("review latest").unwrap();
+    assert_eq!(review.braille.first_visible_cell(), old_peer_offset);
+    assert_eq!(review.braille.description(after), "Shell re");
+    assert_eq!(peer.braille.epoch(), peer_epoch);
+    assert_eq!(peer.braille.description(after), "Shell ready");
+}
+
+#[test]
 #[ignore = "opt-in public two-reader operator walkthrough"]
 fn public_review_walkthrough() {
     fn page(c: &Console<'_>, offset: usize, text: &str) {
