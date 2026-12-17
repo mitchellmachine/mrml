@@ -4,11 +4,15 @@ extern crate std;
 
 use core::cell::RefCell;
 use mrml_git_core::{ObjectIdMap, hash_object};
-use mrml_runtime::{File, FileAllocationError, Vector};
+use mrml_runtime::{File, Vector};
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+use mrml_runtime::FileAllocationError;
 use std::path::Path;
 
 use crate::pack_file::{ValidatedDirectPack, validate_open_pack_file_with_metered_bases};
-use crate::{FetchPackLimits, ObjectFormat, ObjectId, ObjectKind, PackError, RepositoryError};
+use crate::{FetchPackLimits, ObjectFormat, ObjectId, ObjectKind, PackError};
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+use crate::RepositoryError;
 
 #[derive(Clone, Copy)]
 struct Extent {
@@ -39,6 +43,7 @@ fn kind_byte(kind: ObjectKind) -> u8 {
 }
 
 const MAX_SCRATCH_FILES: usize = 16;
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
 const MAX_ALLOCATED_FIXTURE_BYTES: u64 = 4 * 1024 * 1024;
 
 struct ExtentSlot {
@@ -187,6 +192,7 @@ pub(crate) struct ScratchExtents<'a> {
 impl<'a> ScratchExtents<'a> {
     /// Require filesystem allocation for this bounded fixture. A partial
     /// pool is never returned after any allocation or ownership refusal.
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
     pub(crate) fn create_allocated(
         slots: &[(&'a Path, u64)],
         pack: &File,
@@ -215,7 +221,7 @@ impl<'a> ScratchExtents<'a> {
         Ok(scratch)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "gitd_offline_graph_fixture"))]
     fn create(
         slots: &[(&'a Path, u64)],
         pack: &File,
@@ -328,42 +334,14 @@ impl<'a> ScratchExtents<'a> {
         let Some(extent) = self.catalog.lookup(id)? else {
             return Ok(None);
         };
-        if extent.payload > max_bytes {
-            return Err(PackError::TooLarge);
-        }
-        // Read marker and body, then hash the canonical Git header and body.
-        // Check and debit both operations once in the caller's phase ledger.
-        let header = extent.kind.name().len() as u64
-            + 3
-            + u64::from(extent.payload.checked_ilog10().unwrap_or(0));
-        let work = extent
-            .payload
-            .checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(header + 1))
-            .ok_or(PackError::TooLarge)?;
-        *remaining_work = remaining_work
-            .checked_sub(work)
-            .ok_or(PackError::TooLarge)?;
-        let member = &mut self.members[extent.member];
-        member.check_length()?;
-        let size = usize::try_from(extent.payload).map_err(|_| PackError::TooLarge)?;
-        let mut body = Vector::new();
-        body.try_reserve_exact(size)
-            .map_err(|_| PackError::TooLarge)?;
-        body.resize(size, 0);
-        let mut marker = [0u8; 1];
-        member
-            .file
-            .seek(extent.offset)
-            .and_then(|_| member.file.read_exact(&mut marker))
-            .and_then(|_| member.file.read_exact(&mut body))
-            .map_err(|_| PackError::Truncated)?;
-        if marker != [kind_byte(extent.kind)]
-            || hash_object(self.catalog.format, extent.kind, &body) != id
-        {
-            return Err(PackError::ObjectId);
-        }
-        Ok(Some((extent.kind, body)))
+        read_metered_body(
+            extent, self.catalog.format, id, max_bytes, remaining_work,
+            || {
+                let member = &mut self.members[extent.member];
+                member.check_length()?;
+                Ok(&mut member.file)
+            },
+        ).map(Some)
     }
 
     pub(crate) fn validate_pack(
@@ -388,6 +366,116 @@ impl<'a> ScratchExtents<'a> {
             member.file.sync().map_err(|_| PackError::Truncated)?;
         }
         Ok(validated)
+    }
+}
+
+fn read_metered_body<'a>(
+    extent: Extent,
+    format: ObjectFormat,
+    id: ObjectId,
+    max_bytes: u64,
+    remaining_work: &mut u64,
+    member: impl FnOnce() -> Result<&'a mut File, PackError>,
+) -> Result<(ObjectKind, Vector<u8>), PackError> {
+    if extent.payload > max_bytes {
+        return Err(PackError::TooLarge);
+    }
+    // Read marker and body, then hash the canonical Git header and body.
+    // Check and debit both operations once in the caller's phase ledger.
+    let header = extent.kind.name().len() as u64
+        + 3
+        + u64::from(extent.payload.checked_ilog10().unwrap_or(0));
+    let work = extent
+        .payload
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(header + 1))
+        .ok_or(PackError::TooLarge)?;
+    *remaining_work = remaining_work
+        .checked_sub(work)
+        .ok_or(PackError::TooLarge)?;
+    let file = member()?;
+    let size = usize::try_from(extent.payload).map_err(|_| PackError::TooLarge)?;
+    let mut body = Vector::new();
+    body.try_reserve_exact(size)
+        .map_err(|_| PackError::TooLarge)?;
+    body.resize(size, 0);
+    let mut marker = [0u8; 1];
+    file.seek(extent.offset)
+        .and_then(|_| file.read_exact(&mut marker))
+        .and_then(|_| file.read_exact(&mut body))
+        .map_err(|_| PackError::Truncated)?;
+    if marker != [kind_byte(extent.kind)]
+        || hash_object(format, extent.kind, &body) != id
+    {
+        return Err(PackError::ObjectId);
+    }
+    Ok((extent.kind, body))
+}
+
+#[cfg(feature = "gitd_offline_graph_fixture")]
+const GRAPH_FIXTURE_EXTENT_BYTES: u64 = 4096;
+
+/// Body reads from one verified synthetic SHA-1 pack/index pair. The retained
+/// scratch handle stays private. This interface carries no Storage authority.
+#[cfg(feature = "gitd_offline_graph_fixture")]
+pub struct RetainedFixturePack {
+    catalog: ExtentCatalog,
+    file: File,
+}
+
+#[cfg(feature = "gitd_offline_graph_fixture")]
+impl RetainedFixturePack {
+    pub fn verify(
+        mut pack: File,
+        index: &[u8],
+        scratch_path: &Path,
+    ) -> Result<Self, PackError> {
+        let limits = FetchPackLimits {
+            max_pack_bytes: GRAPH_FIXTURE_EXTENT_BYTES,
+            max_objects: 16,
+            max_expanded_bytes: GRAPH_FIXTURE_EXTENT_BYTES,
+            max_individual_bytes: GRAPH_FIXTURE_EXTENT_BYTES,
+            max_work_units: 64 * 1024,
+        };
+        if index.len() > GRAPH_FIXTURE_EXTENT_BYTES as usize {
+            return Err(PackError::TooLarge);
+        }
+        let format = ObjectFormat::Sha1;
+        let mut scratch = ScratchExtents::create(
+            &[(scratch_path, GRAPH_FIXTURE_EXTENT_BYTES)], &pack, &[], format, limits,
+        )?;
+        let verified = scratch.validate_pack(&mut pack, limits)?;
+        let rebuilt = crate::build_pack_index_v2(format, &verified.entries, verified.checksum)
+            .map_err(|_| PackError::ObjectId)?;
+        if rebuilt.as_ref() != index {
+            return Err(PackError::ObjectId);
+        }
+        scratch.check_members()?;
+        let file = scratch.members.pop().ok_or(PackError::Truncated)?.file;
+        Ok(Self { catalog: scratch.catalog, file })
+    }
+
+    /// Charge a body read only for a member of this pair. Repeated hits cost
+    /// another read and rehash. No pathname is used after verification.
+    pub fn read(
+        &mut self,
+        id: ObjectId,
+        remaining_reads: &mut usize,
+        remaining_work: &mut u64,
+    ) -> Result<Option<(ObjectKind, Vector<u8>)>, PackError> {
+        let Some(extent) = self.catalog.lookup(id)? else {
+            return Ok(None);
+        };
+        *remaining_reads = remaining_reads.checked_sub(1).ok_or(PackError::TooLarge)?;
+        read_metered_body(
+            extent, self.catalog.format, id, GRAPH_FIXTURE_EXTENT_BYTES, remaining_work,
+            || {
+                if self.file.len().ok() != Some(GRAPH_FIXTURE_EXTENT_BYTES) {
+                    return Err(PackError::Truncated);
+                }
+                Ok(&mut self.file)
+            },
+        ).map(Some)
     }
 }
 

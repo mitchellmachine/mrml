@@ -358,7 +358,7 @@ where
 
 /// A staged base loader can charge its actual extra reads and hashing to the
 /// same remaining decoder allowance before accessing scratch.
-#[cfg(any(test, feature = "gitd_intake_fixture"))]
+#[cfg(any(test, feature = "gitd_intake_fixture", feature = "gitd_offline_graph_fixture"))]
 pub(crate) fn validate_open_pack_file_with_metered_bases<F, B>(
     file: &mut File,
     format: ObjectFormat,

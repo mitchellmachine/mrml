@@ -33,8 +33,10 @@ mod index;
 mod local_repack;
 mod openpgp_provider;
 mod pack_file;
-#[cfg(any(test, feature = "gitd_intake_fixture"))]
+#[cfg(any(test, feature = "gitd_intake_fixture", feature = "gitd_offline_graph_fixture"))]
 mod scratch_extents;
+#[cfg(feature = "gitd_offline_graph_fixture")]
+pub use scratch_extents::RetainedFixturePack;
 mod pack_set;
 mod pending_protected_push;
 mod protected_push;

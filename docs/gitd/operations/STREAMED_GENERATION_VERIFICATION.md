@@ -140,41 +140,32 @@ and durable activation remain separate integration gates.
 
 ### Retained body lookup
 
-The [extent reader](../../../packages/tools/git/src/scratch_extents.rs#L322)
-already debits the kind marker, body and object rehash before it reads.
-It reads through the same writable scratch members used for decoding
-and checks their path identity. The
-[single-pack fixture](../../../packages/tools/git/src/repository.rs#L2064)
-keeps those members private and returns the pack and index, with no
-retained body reader. The
-[pack index](../../../packages/libraries/git-core/src/pack_index.rs#L51)
-finds an entry by ID and gives its encoded offset. The
-[file decoder](../../../packages/tools/git/src/pack_file.rs#L362)
-checks and replays a whole pack. Neither provides a checked body lookup
-at that offset. The
-[selected-arrival reader](../../../packages/tools/git/src/arrival_pack.rs#L877)
-requires an activated arrival snapshot, which is outside this fixture.
+The [metered extent reader](../../../packages/tools/git/src/scratch_extents.rs#L372)
+charges the kind marker, body and object rehash before reading. The
+[fixture-only adapter](../../../packages/tools/git/src/scratch_extents.rs#L421)
+uses the [file decoder](../../../packages/tools/git/src/pack_file.rs#L362)
+and checks the exact rebuilt index before returning a reader. Each
+synthetic pair gets a separate 4 KiB scratch extent and a 16-entry cap.
+The decoder uses only its own pair's extents for delta bases.
 
-A test-only adapter can use the metered decoder to fill one
-fixture-owned extent file per verified pack. Keep a bounded
-ID-to-extent catalog in memory. Complete verification of both ordered
-pairs, including the exact rebuilt indexes and agreement for duplicate
-IDs, before exposing any body to traversal. Pin and check the
-read-only descriptors against the setup writers, then close the
-writers. Extract the extent read and metering logic so traversal
-uses those descriptors with no path lookup, ambient fallback, or
-pack replay. Debit the shared read-and-rehash budget before any
-body I/O. Check extent bounds, object ID and kind, including the
-expected kind of a repeated link. Only one decoded body needs to be
-resident during traversal.
+The [two-pack fixture](../../../packages/services/gitd/tests/mirror_file_frontier_fixture.rs#L187)
+keeps those handles private and reuses the same decoder-created
+descriptors for later reads. The in-memory comparator supplies the
+expected IDs and kinds and drops its decoded bodies before the
+file-backed traversal starts. The traversal reads and rehashes one
+body at a time, without replaying a pack or looking up a path. Scratch
+descriptors are fixture-owned and carry no Storage authority. Actual
+intake needs an authenticated owner to retain sealed member and index
+handles bound to the export, reservation, attempt, candidate generation,
+and manifest digest until durable settlement or reclamation.
 
-The next test can reuse the existing four reachable IDs and compare
-their kinds as well. Use the same frontier and visited limits for both
-runs, give the first run its exact body-read work budget, and reduce
-that budget by one for the refusal. Check the saved selection bytes
-after both runs. Read-only descriptors in this fixture belong to the
-test. Actual intake needs an authenticated Storage owner to retain
-sealed member and index handles bound to the export, reservation,
-attempt, candidate generation and manifest digest. The owner must
-keep the handles and backing valid until durable settlement or
-reclamation.
+Use the same harness and a fresh absolute `MRML_GITD_FRONTIER_ROOT` as
+above. Run the following selector with `--ignored --exact --nocapture`.
+
+```text
+mirror_multipack_candidate::mirror_file_frontier_fixture::retained_bodies_match_memory_and_refuse_short_read_budget
+```
+
+Six body reads reach the same four objects. Five reads refuse with the
+same frontier and visited limits. The saved generation-2 statement
+remains byte-identical after both runs.
