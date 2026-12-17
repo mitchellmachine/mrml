@@ -540,3 +540,33 @@ fn hosted_binding_refresh_recipe() {
     assert!(refused.stdout.is_empty());
     assert_eq!(refused.stderr, b"gigafs_child_inventory: binding view unavailable\n");
 }
+
+#[cfg(test)]
+#[test]
+fn fresh_child_pages_match_whole_listing_after_rename() {
+    let volume = mrml_storage::VolumeId::new([42; 16]).unwrap();
+    let mut model = GigaFsNestedModel::<2, 3>::new(volume).unwrap();
+    let root = model.root();
+    let name = |text| StorageName::new(text).unwrap();
+    let file = StorageObjectKind::File;
+    let parent = model.create(root, name("reports"), StorageObjectKind::Directory).unwrap();
+    let renamed = model.create(parent, name("alpha"), file).unwrap();
+    let first = model.create(parent, name("bravo"), file).unwrap();
+    let middle = model.create(parent, name("charlie"), file).unwrap();
+    model.rename(parent, name("alpha"), renamed, name("zulu")).unwrap();
+
+    let sentinel = (name("unused"), root, StorageObjectKind::Directory);
+    let mut whole = [sentinel; 3];
+    assert_eq!(model.enumerate_typed(parent, &mut whole), Ok(3));
+    assert_eq!(whole, [(name("bravo"), first, file), (name("charlie"), middle, file), (name("zulu"), renamed, file)]);
+
+    let mut cursor = None;
+    for (index, expected) in whole.iter().enumerate() {
+        let mut page = [sentinel];
+        let (written, next) = selected_children_page(&model, root, parent, cursor, &mut page).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(&page[0], expected);
+        assert_eq!(next.is_none(), index + 1 == whole.len());
+        cursor = next;
+    }
+}
