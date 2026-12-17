@@ -1703,6 +1703,31 @@ fn bare_tuple_alias_element_name(token: Token<'_>) -> bool {
             .is_some_and(|name| name.text != "_" && !is_primitive_type_name(name.text))
 }
 
+fn take_tuple_alias_element_name(
+    first: Token<'_>,
+    lexer: &mut Lexer<'_>,
+) -> Result<Option<Span>, LexError> {
+    if bare_tuple_alias_element_name(first) {
+        return Ok(Some(first.span));
+    }
+    if !matches!(first.text, "self" | "crate")
+        || !lexer.next_token()?.is_some_and(|token| token.kind == TokenKind::PathSeparator)
+    {
+        return Ok(None);
+    }
+    let Some(member) = lexer.next_token()?.and_then(Token::value_identifier) else {
+        return Ok(None);
+    };
+    if member.text == "_"
+        || lexer.clone().next_token().ok().flatten().is_some_and(|token| {
+            token.kind == TokenKind::PathSeparator || token.text == "<"
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(Span { start: first.span.start, end: member.span.end }))
+}
+
 pub(crate) struct CorePrimitivePath<'source> {
     pub(crate) member: Option<&'source str>,
     absolute: bool,
@@ -6790,14 +6815,16 @@ impl<'source> Parser<'source> {
                 }
             }
             let outer_tuple = tuple_open && delimiter_depth == 1;
-            // Two adjacent bare type names at the start of an element require a separator.
-            if outer_tuple
-                && tuple_element_start
-                && bare_tuple_alias_element_name(token)
-                && let Some(next) = self.lexer.clone().next_token().map_err(Self::lexical)?
-                && bare_tuple_alias_element_name(next)
-            {
-                return Err(self.error(ParseErrorKind::ExpectedTupleAliasSeparator, Some(next)));
+            if outer_tuple && tuple_element_start {
+                // Look ahead from the start of an element, keeping qualified names together.
+                let mut lexer = self.lexer.clone();
+                if take_tuple_alias_element_name(token, &mut lexer).map_err(Self::lexical)?.is_some()
+                    && let Some(next) = lexer.next_token().map_err(Self::lexical)?
+                    && let Some(span) =
+                        take_tuple_alias_element_name(next, &mut lexer).map_err(Self::lexical)?
+                {
+                    return Err(ParseError { kind: ParseErrorKind::ExpectedTupleAliasSeparator, span });
+                }
             }
             tuple_element_start = token.span.start == start
                 || (outer_tuple && token.kind == TokenKind::Comma);
