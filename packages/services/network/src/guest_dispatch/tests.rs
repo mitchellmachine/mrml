@@ -1986,6 +1986,7 @@ mod bridge {
         ReplyInboxFull,
         LauncherReleaseInboxFull,
         PacketJoinPaused,
+        ObservePacketReadiness,
         ReleaseWithoutPacketPort,
         PacketRetiresFirst,
         ObserveStreamDrain,
@@ -2016,6 +2017,11 @@ mod bridge {
     #[test]
     fn hosted_startup_resumes_paused_packet_join_with_same_offer() {
         exercise_hosted_kernel_startup(HostedKernelStartup::PacketJoinPaused);
+    }
+
+    #[test]
+    fn hosted_packet_readiness_report_keeps_authority_at_the_owner() {
+        exercise_hosted_kernel_startup(HostedKernelStartup::ObservePacketReadiness);
     }
 
     #[test]
@@ -2558,10 +2564,11 @@ mod bridge {
             let inert = Inert::default();
             let mut key = OwnerKey::new(binding.operation.provider_generation);
             let identity = Dispatcher::from_launch(updater.token()).unwrap().updater;
+            let now = Cell::new(2);
             let clock_reads = Cell::new(0);
             let (provider, admission) = Provider::bind(&mut key, identity, 10, &inert, || {
                 clock_reads.set(clock_reads.get() + 1);
-                2
+                now.get()
             });
             let selected = Selected::new(provider, admission)
                 .with_binding(binding)
@@ -2718,7 +2725,10 @@ mod bridge {
                 assert!(consumed.borrow().is_none());
                 return;
             }
-            if matches!(scenario, HostedKernelStartup::PacketJoinPaused) {
+            if matches!(
+                scenario,
+                HostedKernelStartup::PacketJoinPaused | HostedKernelStartup::ObservePacketReadiness
+            ) {
                 let Err((mut startup, error)) = service.with_packet_port(binding, &mut adapter)
                 else {
                     panic!("the installed startup joined before the updater acquired its lease");
@@ -2736,7 +2746,7 @@ mod bridge {
                 post(updater, updater_control, &acquire);
                 assert_eq!(startup.serve_once(), Ok(Step::UpdaterReply));
                 expect_reply(1, Status::Ready, binding);
-                let owner = startup
+                let mut owner = startup
                     .with_packet_port(binding, &mut adapter)
                     .ok()
                     .unwrap();
@@ -2747,6 +2757,39 @@ mod bridge {
                         delivery_pending: false,
                     }
                 );
+                if matches!(scenario, HostedKernelStartup::ObservePacketReadiness) {
+                    let report = |owner: Option<&PacketStartup<'_, _, _, _, _, _>>| {
+                        PacketLifecycleSnapshotReport::from_observation(
+                            owner.map(PacketStartup::lifecycle_snapshot),
+                        )
+                    };
+                    let known = report(Some(&owner));
+                    assert_eq!(
+                        report(None).to_string(),
+                        "phase=unavailable pending_delivery=unknown transport_drain_pending=unknown updater_retirement_reply_pending=unknown",
+                    );
+                    assert_eq!(
+                        known.to_string(),
+                        "phase=running pending_delivery=false transport_drain_pending=false updater_retirement_reply_pending=false",
+                    );
+
+                    // A read-only report still describes the local state at
+                    // the deadline. The send path checks the live lease.
+                    let before_expiry = clock_reads.get();
+                    now.set(10);
+                    assert_eq!(report(Some(&owner)), known);
+                    assert_eq!(clock_reads.get(), before_expiry);
+                    let send = [WIRE_VERSION, 1, 1, b'h', data];
+                    assert_eq!(owner.dispatch_packet(&send), Ok(PacketReply::Refused));
+                    assert_eq!(clock_reads.get(), before_expiry + 1);
+                    assert_eq!(report(Some(&owner)), known);
+                    assert!(consumed.borrow().is_none());
+                    assert!(matches!(
+                        runtime.borrow().peek_ipc_shape(updater),
+                        Err(mrml_kernel::TaskRuntimeError::InboxEmpty)
+                    ));
+                    assert_eq!((inert.calls.get(), inert.fences.get()), (0, 0));
+                }
                 assert_eq!((inert.calls.get(), inert.fences.get()), (0, 0));
                 return;
             }
