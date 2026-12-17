@@ -13,6 +13,7 @@ fn receive_replies(replies: &mut [[u8; 4]; 2], output: &mut [[u8; 4]; 2]) {
 
 #[cfg(not(any(target_os = "none", test)))]
 fn main() {
+    tor_bounded_consumer_loop::local_queue::run();
     let mut replies = [[0; 4]; 2];
     let mut output = [[0; 4]; 2];
     receive_replies(&mut replies, &mut output);

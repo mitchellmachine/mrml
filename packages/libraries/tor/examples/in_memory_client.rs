@@ -10,6 +10,9 @@
 /// A bounded caller loop over separately owned streams.
 pub mod consumer_loop;
 mod echo_exchange;
+/// A bounded hosted queue over independently owned fixture streams.
+#[cfg(not(target_os = "none"))]
+pub mod local_queue;
 
 use core::{
     cell::Cell,

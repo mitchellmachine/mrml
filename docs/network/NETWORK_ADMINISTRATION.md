@@ -444,6 +444,16 @@ for the later request, then admits it on its own slot. The later result
 arrives while the original reply is still pending.
 [Queued caller fixture](../../packages/tests/tor-protocol/src/cancelled_caller.rs)
 
+The hosted embedding executable also runs the
+[local queue example](../../packages/libraries/tor/examples/local_queue.rs).
+It has two caller-owned lanes, each holding at most one queued request,
+active exchange, or retirement. A full lane refuses submission before
+calling the allocator. The caller can withdraw a queued request immediately.
+An unavailable allocator leaves the request queued for a later provider
+opportunity. The scripted turns advance each lane once, so the second reply
+can be delivered after its own drain while the first is still waiting. A
+live embedding must obtain admission and drain from its transport owner.
+
 #### Retry a read-only fetch after temporary owner loss
 
 In the in-memory HTTPS/Git fixture, use the fake authority

@@ -191,6 +191,7 @@ path	packages/libraries/tor/examples/freestanding_consumer.rs	Test fixtures
 path	packages/libraries/tor/examples/deferred_delivery.rs	Test fixtures
 path	packages/libraries/tor/examples/initial_versions_handoff.rs	Test fixtures
 path	packages/libraries/tor/examples/in_memory_client.rs	Test fixtures
+path	packages/libraries/tor/examples/local_queue.rs	Test fixtures
 path	packages/tools/mrml/src/tests.rs	Test fixtures
 path	packages/tests	Test fixtures
 path	packages/system/kernel/src/microvm_projection/tests	Test fixtures
