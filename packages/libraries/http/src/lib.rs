@@ -502,21 +502,28 @@ impl Response {
         }
     }
     pub fn read_to_end(&mut self, limit: usize) -> Result<Vector<u8>, HttpError> {
-        let mut out = Vector::new();
-        let mut buffer = [0u8; 8192];
-        loop {
-            let n = self.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            if out.len().checked_add(n).is_none_or(|v| v > limit) {
-                return Err(HttpError::BodyTooLarge);
-            }
-            out.try_extend_from_slice(&buffer[..n])
-                .map_err(|_| HttpError::Allocation)?
-        }
-        Ok(out)
+        collect_response_body(limit, |out| self.read(out))
     }
+}
+
+fn collect_response_body(
+    limit: usize,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, HttpError>,
+) -> Result<Vector<u8>, HttpError> {
+    let mut out = Vector::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        if out.len().checked_add(n).is_none_or(|v| v > limit) {
+            return Err(HttpError::BodyTooLarge);
+        }
+        out.try_extend_from_slice(&buffer[..n])
+            .map_err(|_| HttpError::Allocation)?
+    }
+    Ok(out)
 }
 
 pub struct Client {
@@ -918,6 +925,29 @@ mod tests {
         assert!(Url::parse("https://bad_host.example/").is_err());
         assert!(Url::parse("https://-bad.example/").is_err());
     }
+    #[test]
+    fn response_body_at_the_exact_limit_still_checks_framed_completion() {
+        for terminal in [Ok(0), Err(HttpError::InvalidResponse)] {
+            let mut chunks = [b"abc".as_slice(), b"de".as_slice()].into_iter();
+            let mut reads = 0;
+            let result = collect_response_body(5, |output| {
+                reads += 1;
+                if let Some(bytes) = chunks.next() {
+                    output[..bytes.len()].copy_from_slice(bytes);
+                    Ok(bytes.len())
+                } else {
+                    terminal
+                }
+            });
+
+            assert_eq!(reads, 3);
+            match terminal {
+                Ok(_) => assert_eq!(&result.unwrap()[..], b"abcde"),
+                Err(error) => assert_eq!(result, Err(error)),
+            }
+        }
+    }
+
     #[test]
     fn informational_heads_are_bounded_and_never_exposed_as_final() {
         let mut interim = 0;
