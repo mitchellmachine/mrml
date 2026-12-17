@@ -673,6 +673,33 @@ fn hosted_read_refuses_incomplete_output_without_consuming_original_lease() {
 }
 
 #[test]
+fn independent_hosted_views_keep_original_backing_until_both_end() {
+    use offline_fixture::{BLOCK, hex, image};
+
+    const BYTES: usize = 11 * BLOCK;
+    let mut bytes = [0; BYTES];
+    bytes.copy_from_slice(&image());
+    let digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let mut fixture = HostedAdmittedImage::new(bytes, digest);
+    let first = fixture.acquire(fixture.original).unwrap();
+    let second = fixture.acquire(fixture.original).unwrap();
+    let mut failed_output = [0xff; 5];
+    assert_eq!(first.read_tail_with_injected_error(&mut failed_output, true), Err(()));
+    assert_eq!(failed_output, [0; 5]);
+    let mut second_output = [0; 5];
+    assert_eq!(second.read_tail(&mut second_output), Ok(()));
+    assert_eq!(second_output, [b'B'; 5]);
+    drop(first);
+    drop(second);
+
+    fixture.image.replace(bytes).unwrap();
+    let mut stale_output = [0xff; 5];
+    assert_eq!(fixture.read(fixture.original, &mut stale_output), Err(()));
+    assert_eq!(stale_output, [0; 5]);
+    assert_eq!(fixture.image_reads.get(), 0);
+}
+
+#[test]
 fn admitted_hosted_session_reads_only_its_original_owned_image() {
     use mrml_storage::BlockRights;
     use offline_fixture::{BLOCK, hex, image};
