@@ -728,27 +728,17 @@ fn direct_happy_eyeballs_get_negotiates_http2_when_configured() {
 
 #[test]
 fn direct_happy_eyeballs_discards_authenticated_connection_when_route_is_replaced() {
-    direct_happy_eyeballs_closes_before_dispatch(false);
-}
-
-#[test]
-fn direct_happy_eyeballs_observes_deadline_after_final_route_check() {
-    direct_happy_eyeballs_closes_before_dispatch(true);
-}
-
-fn direct_happy_eyeballs_closes_before_dispatch(verify_deadline: bool) {
     use crate::happy_eyeballs::{
         DirectRoutePolicy, DirectTransport, HappyEyeballsError, Nat64Prefix,
     };
 
     struct FinalRouteCheck {
         admissions: usize,
-        delay: Option<u32>,
     }
 
     impl DirectRoutePolicy for FinalRouteCheck {
         fn network_is_current(&mut self) -> bool {
-            self.delay.is_some() || self.admissions < 3
+            self.admissions < 3
         }
 
         fn permits_endpoint(
@@ -762,11 +752,6 @@ fn direct_happy_eyeballs_closes_before_dispatch(verify_deadline: bool) {
                 return false;
             }
             self.admissions += 1;
-            if self.admissions == 3
-                && let Some(delay) = self.delay
-            {
-                mrml_runtime::sleep_millis(delay);
-            }
             true
         }
 
@@ -803,17 +788,9 @@ fn direct_happy_eyeballs_closes_before_dispatch(verify_deadline: bool) {
 
     let url = mrml_runtime::mrml_format!("https://localhost:{port}/route-replaced");
     let timeout = core::time::Duration::from_secs(4);
-    let mut route = FinalRouteCheck {
-        admissions: 0,
-        delay: verify_deadline.then_some(4_050),
-    };
-    let expected = if verify_deadline {
-        HappyEyeballsError::Deadline
-    } else {
-        HappyEyeballsError::NetworkChanged
-    };
+    let mut route = FinalRouteCheck { admissions: 0 };
     let result = Client::new().get_happy_eyeballs(&url, &[], resolver, &mut route, timeout);
-    assert!(matches!(result, Err(error) if error == expected));
+    assert!(matches!(result, Err(HappyEyeballsError::NetworkChanged)));
     assert_eq!(route.admissions, 3);
     assert!(server.join());
     assert!(dns.join());

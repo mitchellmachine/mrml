@@ -5483,15 +5483,20 @@ mod tests {
             (timeout + Duration::from_millis(1), false),
         ] {
             let clock = Cell::new(before_deadline);
+            let route_checked = Cell::new(false);
             let dispatched = Cell::new(None);
             let result = dispatch_after_route_check(
                 || {
-                    // Revalidation still approves the already-selected endpoint,
-                    // but its completion may use up the original budget.
+                    assert!(!route_checked.replace(true));
+                    // Spend the simulated time in revalidation instead of a
+                    // wall-clock delay during a loopback DNS and TLS race.
                     clock.set(route_checked_at);
                     true
                 },
-                || clock.get(),
+                || {
+                    assert!(route_checked.get());
+                    clock.get()
+                },
                 timeout,
                 || {
                     assert!(dispatched.replace(Some(endpoint)).is_none());
@@ -5499,6 +5504,7 @@ mod tests {
                 },
             );
 
+            assert!(route_checked.get());
             if dispatch_expected {
                 assert_eq!(result, Ok(Text::from("origin.example:8443")));
                 assert_eq!(dispatched.get(), Some(endpoint));
