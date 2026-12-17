@@ -851,3 +851,148 @@ result is pre-write allocation and reclamation inside an unmounted
 image. Exact pre-write reservation through a Storage-owned runtime
 descriptor and durable settlement remain unverified. A live Gitd
 grant still requires that owner and settlement path.
+
+### Hosted COW producer and receiver replay
+
+From the worktree root on non-root Debian x86-64, use the following Bash
+recipe with an existing local `target` directory. Supply the verified Oracle
+6 r2 compiler and a single coherent Debian release provider directory
+including its transitive archives. The archive checks identify the exact
+retained Kernel, Storage and Crypto inputs. Mixing independently built
+provider sets can cause conflicting Crypto crate identities. The recipe
+rebuilds only the hosted fixture. It derives the exercise from the
+[Linux COW probe](../../packages/services/storage/examples/gigafs_linux_cow_probe.rs)
+and makes one substitution in the
+[hosted receiver](../../tools/ci/hosted-storage-result-endpoint.rs).
+
+~~~bash
+set -euo pipefail
+test "$(id -u)" -ne 0
+examples=packages/services/storage/examples
+out=$(mktemp -d ./target/gigafs-cow-replay.XXXXXXXX)
+tr -d '\r' < "$examples/gigafs_linux_cow_probe.rs" > "$out/linux-probe.rs"
+tr -d '\r' < "$examples/gigafs_pe_cow_result.rs" > "$out/report.rs"
+tr -d '\r' < tools/ci/hosted-storage-result-endpoint.rs > "$out/receiver.rs"
+{
+    printf '#![no_std]\n'
+    awk '!/^fn main\(\) \{ exercise_guest_local_cow\(\); println!\(/' "$out/linux-probe.rs"
+} > "$out/cow_exercise.rs"
+sed '/^    let record = valid.storage_message(&RECORD);$/c\
+    let mut sequence = None;\
+    cow_report::exercise_and_report(|record| {\
+        sequence = Some(valid.storage_message(\&record));\
+        Ok::<(), core::convert::Infallible>(())\
+    }).unwrap();\
+    let record = sequence.expect("COW producer must deliver a result");
+' "$out/receiver.rs" > "$out/combined.rs"
+(cd "$out" && sha256sum -c <<'HASHES'
+005ab8b0dd946acb61681290cb451fe289f11c49445a5dfbb0398dbe49839b2b  receiver.rs
+309e5518f1da44ed4fd19273da2598803ba07ffd709cf05609f5ec0f6c936d36  cow_exercise.rs
+6442e9873df5e9751f405840f7a9cf2891ce11fe4dae375a984088aec518adf2  combined.rs
+HASHES
+)
+printf 'Prepared fixture in %s\n' "$out"
+
+r=${ORACLE_RUSTC:?set the path to Oracle 6 r2 rustc}
+b=${PROVIDER_DIR:?set the path to the coherent Debian release archives}
+"$r" -vV | grep -Fx 'commit-hash: 725c06fe9f32c87125361fadd06faa19be82ee0a'
+(cd "$b" && sha256sum -c <<'HASHES'
+54acc060988a79dbccd1b500d3171e327b38bbb4eac6ba44743a7d3e068a6ea4  libmrml_kernel.rlib
+9b79d181becd41e98f0c981d64e72135959f359033373c58e00117ddf7564824  libmrml_storage.rlib
+05a61c712b21b7e778d24c275af6faafc213cc1eb2c0e6a7434428ce8984db6a  libmrml_crypto__core.rlib
+4acf49cd48e0e5af99f554d4a7e9370e75b9296c3101f09db45b56e21f6babf8  libmrml_crypto.rlib
+HASHES
+)
+sha256sum "$b"/libmrml_{kernel,storage,crypto__core,crypto}.rlib "$out"/{receiver,combined}.rs "$out/cow_exercise.rs"
+"$r" -vV
+"$r" --edition 2024 -D warnings -C panic=abort --crate-type rlib --crate-name cow_exercise -L "dependency=$b" --extern "mrml_storage=$b/libmrml_storage.rlib" --extern "mrml_crypto=$b/libmrml_crypto__core.rlib" "$out/cow_exercise.rs" -o "$out/libcow_exercise.rlib"
+e="$out/libcow_exercise.rlib"
+"$r" --edition 2024 -D warnings -C panic=abort --crate-type rlib --crate-name cow_report --cfg 'feature="cow-probe-entry"' -L "dependency=$b" --extern "cow_exercise=$e" "$out/report.rs" -o "$out/libcow_report.rlib"
+"$r" --edition 2024 -D warnings -C panic=abort -L "dependency=$b" -L "dependency=$out" --extern "cow_exercise=$e" --extern "cow_report=$out/libcow_report.rlib" --extern "mrml_kernel=$b/libmrml_kernel.rlib" "$out/combined.rs" -o "$out/combined"
+"$out/combined"
+sha256sum "$out/"*
+~~~
+
+The exact generated sources matched the passing hosted run. That run
+completed the COW assertions before delivering the 12-byte result and the
+consecutive terminal marker via the simulated Storage endpoint. The
+receiver refused a desktop sender, the wrong endpoint, missing completion
+and an overlong record. An independent later receiver control succeeded
+with its fixture literal. The retained executable SHA-256 was
+`94f9b43a6985f6cd9d29dae4996a8349699b550edf3c891b59ae0466ebe60af9`.
+A live same-guest producer admission and checked teardown remain
+unverified.
+
+#### Windows hosted replay
+
+Run this PowerShell block from the worktree root in a dedicated PowerShell
+process. Set `MRML_ORACLE6_ROOT` to the absolute Oracle 6 r2 Windows bundle
+root and `PROVIDER_DIR` to one coherent Windows release archive directory
+with its transitive dependencies. The named archive hashes are from the
+retained Windows build. Toolchain setup is process-local. The script retains
+its fresh output directory beneath `target` for inspection. After saving
+any desired receipts, remove only that generated directory.
+
+~~~powershell
+$ErrorActionPreference = 'Stop'
+$o = (New-Item -ItemType Directory (Join-Path (Resolve-Path ./target).Path ("gigafs-cow-windows-" + [guid]::NewGuid()))).FullName
+$src = $o
+$examples = 'packages/services/storage/examples'
+$lines = [IO.File]::ReadAllLines((Resolve-Path "$examples/gigafs_linux_cow_probe.rs"))
+$exercise = ($lines | Where-Object { $_ -cnotmatch '^fn main\(' }) -join "`n"
+$receiver = (Get-Content -Raw tools/ci/hosted-storage-result-endpoint.rs) -replace '\r\n', "`n"
+$replacement = @"
+    let mut sequence = None;
+    cow_report::exercise_and_report(|record| {
+        sequence = Some(valid.storage_message(&record));
+        Ok::<(), core::convert::Infallible>(())
+    }).unwrap();
+    let record = sequence.expect("COW producer must deliver a result");
+"@ -replace '\r\n', "`n"
+$enc = [Text.UTF8Encoding]::new($false)
+[IO.File]::WriteAllText("$o/cow_exercise.rs", "#![no_std]`n$exercise`n", $enc)
+[IO.File]::WriteAllText("$o/combined.rs", $receiver.Replace('    let record = valid.storage_message(&RECORD);', $replacement), $enc)
+[IO.File]::WriteAllText("$o/report.rs", ((Get-Content -Raw "$examples/gigafs_pe_cow_result.rs") -replace '\r\n', "`n"), $enc)
+if ((Get-FileHash "$o/report.rs").Hash -ne 'D5E8C8A9D59EA5E266A974F09E9A091CA76CC15D52F14251B1A793BE40511AFA') { throw 'Report source changed' }
+$b = (Resolve-Path -LiteralPath $env:PROVIDER_DIR).Path
+$ErrorActionPreference = 'Stop'
+. ./tools/toolchain/setup-oracle.ps1
+$r = Join-Path $env:MRML_ORACLE6_ROOT 'bin/rustc.exe'
+$link = Join-Path $env:MRML_ORACLE6_ROOT 'llvm-mingw/bin/x86_64-w64-mingw32-clang.exe'
+$version = & $r -vV
+$version
+if ($version -notcontains 'commit-hash: 725c06fe9f32c87125361fadd06faa19be82ee0a') { throw 'Wrong compiler' }
+$hashes=@{
+libmrml_kernel='F4AE2CC8F0DDF17FE4AD1F798F29DC927BFAFBDB2D55F39FE7A60A29F1CF0FD6'
+libmrml_storage='298016DC084440DEE8CDE22A0F4774E5B7A46FC3C0471475C1AF364631DAC823'
+libmrml_crypto__core='C0A47263FCDCF824C20668227F7FAECB37D914F9D4646EF08321FCB4AD30C6F2'
+libmrml_crypto='4A682ECA64ED594328C64088C62209DB9F7389D3D9876F3D93DBBCF17B342FB3'
+}
+foreach ($name in $hashes.Keys) {
+  $actual=(Get-FileHash "$b/$name.rlib").Hash
+  if ($actual -ne $hashes[$name]) { throw "Changed archive $name" }
+  "$actual $name"
+}
+$combined="$src/combined.rs"
+$exercise="$src/cow_exercise.rs"
+$report="$src/report.rs"
+Get-FileHash $combined,$exercise,$report | Format-List Hash,Path
+if ((Get-FileHash $combined).Hash -ne '6442e9873df5e9751f405840f7a9cf2891ce11fe4dae375a984088aec518adf2' -or (Get-FileHash $exercise).Hash -ne '309e5518f1da44ed4fd19273da2598803ba07ffd709cf05609f5ec0f6c936d36') { throw 'Source changed' }
+$f=@('--edition','2024','-D','warnings','-C','panic=abort','-L',"dependency=$b")
+& $r @f --crate-type rlib --crate-name cow_exercise --extern "mrml_storage=$b/libmrml_storage.rlib" --extern "mrml_crypto=$b/libmrml_crypto__core.rlib" $exercise -o "$o/libcow_exercise.rlib"
+if ($LASTEXITCODE) { throw 'Exercise compile failed' }
+& $r @f --crate-type rlib --crate-name cow_report --cfg 'feature="cow-probe-entry"' --extern "cow_exercise=$o/libcow_exercise.rlib" $report -o "$o/libcow_report.rlib"
+if ($LASTEXITCODE) { throw 'Report compile failed' }
+& $r @f -L "dependency=$o" -C "linker=$link" -C 'link-arg=-Wl,--stack,67108864' --extern "cow_exercise=$o/libcow_exercise.rlib" --extern "cow_report=$o/libcow_report.rlib" --extern "mrml_kernel=$b/libmrml_kernel.rlib" $combined -o "$o/combined.exe"
+if ($LASTEXITCODE) { throw 'Fixture link failed' }
+$result=& "$o/combined.exe"
+$result
+if ($LASTEXITCODE -or $result -cne 'hosted_storage_result=complete desktop=refused wrong_endpoint=refused missing_completion=refused overlong=refused later_run=complete native_teardown=not_checked') { throw 'Unexpected fixture result' }
+Get-ChildItem $o -File | Get-FileHash | Format-List Hash,Path
+~~~
+
+Windows passed with the same producer and receiver source hashes as Debian.
+The retained Windows executable SHA-256 was
+`839bf05908f68c1002dbc81227759f9dd335cbb2e1a8b37fb7b81bf6b0a2b3d6`.
+The terminal marker and signal revocation are hosted fixture behavior.
+Native same-guest admission and confirmed teardown remain unverified.
