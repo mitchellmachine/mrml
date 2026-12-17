@@ -210,6 +210,21 @@ ref inventory. Invalid arguments return `result=usage` and exit 64.
 The diagnostic reads only the named files. Object availability and
 publication eligibility still require the existing mirror admission check.
 
+To inspect a newly initialized local repository, capture its ref rows in a
+file and save its symbolic HEAD line separately. Keep the refs file even when
+it has zero bytes. With an unborn `refs/heads/main`, the supplied files report
+`symbolic-no-ref-row` and exit 0. A missing refs file gives `invalid-input`
+and exit 2. Capture the files again after the first commit creates the branch.
+The same HEAD line now gives `symbolic-declared` and the declared tip. Both
+successful reads leave the input unverified and the object unchecked.
+
+Use this diagnostic on each capture for the first-ref transition.
+[`mirror-ref-counts-v1`](#compare-two-exported-ref-inventories) requires the
+HEAD branch to have a row in both inventories. With an empty previous
+inventory it returns `invalid-previous` with exit 2, so there is no count
+record for this transition. These captures leave backing unverified and
+admission unassessed.
+
 ### Record metadata from a verified selection
 
 Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the
