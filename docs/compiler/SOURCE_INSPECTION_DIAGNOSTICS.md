@@ -235,5 +235,74 @@ MRML_GUEST_POWEROFF
 
 This receipt covers source inspection in the disposable TCG guest.
 
+### Replay the mixed batch
+
+Use the same pinned media, compiler, assembly commands and QEMU limits.
+Keep `mrml-rustc` in a fresh `$scratch/payload/mrml-smoke` and stage the
+three source inputs below in place of `--dash.rs`. These bytes match the
+driver test `source_inspection_batch_preserves_argument_order_for_distinct_errors`.
+The octal escapes encode UTF-8, and only `unicode.rs` uses CRLF.
+
+```sh
+(
+    cd "$scratch/payload/mrml-smoke" &&
+    printf 'struct Ready;\n' > valid.rs &&
+    printf '// caf\303\251\r\nstruct Entry \342\200\234\r\n' > unicode.rs &&
+    printf 'trait Width<T, U> {} trait Supported: Width<u8,, u16> {}\n' > generic.rs
+)
+```
+
+Generate the mixed-batch kernel argument from the existing reference. The
+guest still mounts procfs and verifies that `/proc/self/cmdline` is readable.
+The two substitutions change the guest hash check and the inspection
+arguments. The SHA-256 of `guest-append.txt` pins the entire resulting line,
+including request order. Use the checked file as the actual `-append` input.
+
+```sh
+sed \
+    -e 's|sha256sum \./mrml-rustc \./--dash\.rs;|sha256sum ./mrml-rustc ./valid.rs ./unicode.rs ./generic.rs;|' \
+    -e 's|--features trace -- --dash\.rs >|--features -- valid.rs unicode.rs generic.rs >|' \
+    docs/compiler/SOURCE_INSPECTION_QEMU_APPEND.txt > "$scratch/guest-append.txt"
+```
+
+Use this preflight in place of the leading-dash variant. Require exit `0`
+before assembling the overlay. Renaming or changing a fixture fails the
+payload digest check. Reordering the request fails the bootstrap digest
+check.
+
+```sh
+(
+    cd "$scratch" && sha256sum --check --strict <<'SHA256SUMS'
+83660b2657f8b866819acc3a902c1b9792e4d0bc016a96568c30402fdfd92254  guest-append.txt
+34924ddfac3b776ec64f104dc844458add8e7b2f5f27af5a3886f3023c9ccabc  payload/mrml-smoke/mrml-rustc
+492445c33316f69e84332357604e970e62824b9d2bf24da871be6856e548d6b4  payload/mrml-smoke/valid.rs
+6ce1267e970a69985bac5f66cb25efc9280e840f7703f4694709db1b2e45474c  payload/mrml-smoke/unicode.rs
+d3b2eff3423413f7f2bd5b910f160a67cad590677349f19348ebeb038fbbd2e2  payload/mrml-smoke/generic.rs
+SHA256SUMS
+)
+```
+
+Require the expected four payload hashes and clean guest power-off. The
+QEMU process exits `0` and the compiler exits `1`. Compare the exact
+compiler streams between the serial markers after normalizing serial CRLF
+to LF. The retained mixed-batch guest console (SHA-256
+`e1faf4575d8b3dd87ed56710f4547cc76821b44796c526397adad44d520d1a7f`)
+contains this result:
+
+```text
+MRML_PROCFS_READABLE
+MRML_INSPECT_EXIT 1
+MRML_STDOUT_BEGIN
+{"active_items":1,"path":"valid.rs","status":"ok"}
+{"diagnostic":{"message":"unexpected character `\\u{201c}`","span":{"byte_end":26,"byte_start":23,"column":14,"line":2}},"path":"unicode.rs","status":"error"}
+{"diagnostic":{"message":"source parsing failed","span":{"byte_end":48,"byte_start":47,"column":48,"line":1}},"path":"generic.rs","status":"error"}
+MRML_STDOUT_END
+MRML_STDERR_BEGIN
+error: source inspection failed for one or more files
+MRML_STDERR_END
+MRML_GUEST_POWEROFF
+```
+
+
 [installer-checksums]: https://deb.debian.org/debian/dists/trixie/main/installer-amd64/current/images/SHA256SUMS
 [oracle]: oracles/ORACLE-0006.md
