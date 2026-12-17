@@ -4362,6 +4362,7 @@ pub enum ParseErrorKind {
     ExpectedTypeAliasTarget,
     ExpectedTupleAliasClose,
     ExpectedTupleAliasSeparator,
+    ExpectedNestedTraitArgumentSeparator,
     CyclicLocalSignatureTypeAlias,
     ExpectedUseSeparator,
     UnsupportedVisibilityScope,
@@ -4477,6 +4478,9 @@ impl ParseErrorKind {
             Self::ExpectedEnumBody => Some("expected `{` after the enum name"),
             Self::ExpectedTupleAliasClose => Some("expected `)` to close the tuple type alias"),
             Self::ExpectedTupleAliasSeparator => Some("expected `,` after the tuple type element"),
+            Self::ExpectedNestedTraitArgumentSeparator => {
+                Some("expected `,` after the nested trait argument")
+            }
             Self::ExpectedLocalInitializer => {
                 Some("expected an initializer after `=` in the local binding")
             }
@@ -7026,6 +7030,7 @@ impl<'source> Parser<'source> {
 
     fn type_until_comma_or_generic_close(
         &mut self,
+        mut diagnose_trait_argument_separator: bool,
     ) -> Result<(TypeRef<'source>, bool), ParseError> {
         let Some(first) = self.peek()? else {
             return Err(self.error(ParseErrorKind::ExpectedType, None));
@@ -7039,6 +7044,8 @@ impl<'source> Parser<'source> {
         let mut delimiters = [TokenKind::OpenParen; MAX_DELIMITER_DEPTH];
         let mut delimiter_depth = 0usize;
         let mut consumed_generic_close = false;
+        let mut previous_is_type_name = false;
+        let mut inside_named_application = false;
         loop {
             let token = self
                 .peek()?
@@ -7053,9 +7060,24 @@ impl<'source> Parser<'source> {
                     consumed_generic_close = true;
                     break;
                 }
+                if diagnose_trait_argument_separator
+                    && inside_named_application
+                    && matches!((token.text, angle_depth), (">", 1) | (">>", 2))
+                    && let Some(next) = self.lexer.clone().next_token().map_err(Self::lexical)?
+                    && next.value_identifier().is_some()
+                {
+                    return Err(self.error(ParseErrorKind::ExpectedNestedTraitArgumentSeparator, Some(next)));
+                }
             }
             match token.text {
-                "<" => angle_depth += 1,
+                "<" => {
+                    if angle_depth == 0 {
+                        // A named application can end a type argument. A binder such as
+                        // for<'a> or the leading angle of a qualified type cannot.
+                        inside_named_application = delimiter_depth == 0 && previous_is_type_name;
+                    }
+                    angle_depth += 1;
+                }
                 ">" if angle_depth != 0 => angle_depth -= 1,
                 ">>" if angle_depth > 1 => angle_depth -= 2,
                 _ => {}
@@ -7083,6 +7105,11 @@ impl<'source> Parser<'source> {
                 }
                 _ => {}
             }
+            // Braced const arguments may contain comparison operators.
+            if token.kind == TokenKind::OpenBrace {
+                diagnose_trait_argument_separator = false;
+            }
+            previous_is_type_name = token.value_identifier().is_some_and(|name| name.text != "_");
             end = token.span.end;
             self.take()?;
         }
@@ -7130,7 +7157,7 @@ impl<'source> Parser<'source> {
             if next.is_none() {
                 return Err(self.error(ParseErrorKind::UnterminatedDelimiter, None));
             }
-            let (argument, consumed_generic_close) = self.type_until_comma_or_generic_close()?;
+            let (argument, consumed_generic_close) = self.type_until_comma_or_generic_close(true)?;
             arguments[count] = Some(argument);
             count += 1;
             if consumed_generic_close {
@@ -9444,7 +9471,7 @@ impl<'source> Parser<'source> {
                 }
                 if self.take_text("=")?.is_some() {
                     let (default, consumed_generic_close) =
-                        self.type_until_comma_or_generic_close()?;
+                        self.type_until_comma_or_generic_close(false)?;
                     generic_parameter_defaults[generic_parameter_count - 1] = Some(default);
                     if consumed_generic_close {
                         break;

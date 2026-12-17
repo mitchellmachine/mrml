@@ -272,6 +272,10 @@ When a field type is followed by another named field without a comma,
 the diagnostic highlights the next field name. This includes qualified
 and generic field types.
 
+In an impl such as `impl Marker<Option<u8> bool> for Host {}`,
+the missing-comma diagnostic highlights `bool`. An unclosed list still reports
+a missing closing delimiter.
+
 ### Check direct scalar returns
 
 Source inspection checks an active, safe, non-const, non-generic Rust
