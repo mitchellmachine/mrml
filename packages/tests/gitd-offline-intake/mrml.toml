@@ -83,17 +83,17 @@ path = "packages/tests/gitd-offline-intake/src/reopen.rs"
 reason = "Run the same offline test executable once to reopen private fixture data in a fresh process."
 
 [[build_input]]
-fingerprint = "fnv1a64:0d1a1a4554c2d68b"
+fingerprint = "fnv1a64:c2ad7d942b9d10ec"
 id = "external-command.offline-ref-counts-local-cli"
 kind = "external-command"
-line = 39
+line = 52
 path = "packages/tests/gitd-offline-intake/src/ref_counts_cli.rs"
-reason = "Run the caller-selected native Gitd executable with fixed offline inputs from the shared stock ref inventory."
+reason = "Run the caller-selected native Gitd executable on the shared stock-derived records or the five bounded synthetic capture files per format."
 
 [[build_input]]
-fingerprint = "fnv1a64:6715976dc4363f11"
+fingerprint = "fnv1a64:08e06e6b6c5aa48b"
 id = "external-command.offline-ref-counts-summary"
 kind = "external-command"
-line = 96
+line = 70
 path = "packages/tests/gitd-offline-intake/src/ref_counts_cli.rs"
 reason = "Pass the exact synthetic counts output to the standalone read-only summary executable."

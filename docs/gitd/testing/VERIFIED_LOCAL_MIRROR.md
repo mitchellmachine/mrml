@@ -225,6 +225,41 @@ has a valid symbolic HEAD, the comparison exits 2 with no stdout and points
 to `mirror-head-inventory-v1` on stderr. These captures leave backing
 unverified and admission unassessed.
 
+#### Check a fresh repository through its first ref move
+
+Use a new disposable stock Git repository for each format. Keep its data
+outside the capture directory. Capture the raw HEAD once and the ref rows
+before the first commit, after the first commit, and after its child commit.
+The following example uses a POSIX shell, including Git Bash on Windows.
+Repeat with `format=sha256` in the same scratch directory.
+
+    format=sha1
+    mkdir -p "captures/$format" empty-template
+    git init --initial-branch=main --object-format="$format" --template=empty-template "fixture-$format"
+    git -C "fixture-$format" for-each-ref --sort=refname --format='%(refname) %(objectname)' >"captures/$format/unborn.refs"
+    cp "fixture-$format/.git/HEAD" "captures/$format/stock.HEAD"
+    git -C "fixture-$format" symbolic-ref HEAD >"captures/$format/symbolic.HEAD"
+    git -C "fixture-$format" -c user.name='Gitd fixture' -c user.email=fixture@example.invalid -c commit.gpgsign=false commit --allow-empty -m first
+    git -C "fixture-$format" for-each-ref --sort=refname --format='%(refname) %(objectname)' >"captures/$format/first.refs"
+    git -C "fixture-$format" -c user.name='Gitd fixture' -c user.email=fixture@example.invalid -c commit.gpgsign=false commit --allow-empty -m next
+    git -C "fixture-$format" for-each-ref --sort=refname --format='%(refname) %(objectname)' >"captures/$format/moved.refs"
+
+Keep the five LF captures for each format together. On Linux, use the
+[existing manifest CLI fixture](#compare-two-exported-ref-inventories) and
+the [standalone summary](#summarize-captured-reports-offline):
+
+    mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH --first-ref-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES
+
+The inspector reports an unborn HEAD, then two different declared tips for
+the same branch. The first comparison refuses with empty stdout. The summary
+reports `inventory_input=missing` when it receives that empty stdout.
+The later comparison reports one moved ref with unchanged symbolic HEAD.
+The missing-file control reports `invalid-input` in the inspector and
+`inventory_input=unavailable` in the summary of the counts error. Supply
+only stdout to the summary. The fixture checks the original capture bytes
+after the reads. Object availability stays unchecked, backing unverified, and
+admission unassessed.
+
 ### Record metadata from a verified selection
 
 Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the

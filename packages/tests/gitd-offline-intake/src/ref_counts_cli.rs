@@ -5,14 +5,20 @@ mod stock;
 
 use std::{
     env, fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const COMMAND: &str = "mirror-ref-counts-v1";
+const HEAD_COMMAND: &str = "mirror-head-inventory-v1";
+const SUMMARY_UNAVAILABLE: &str = concat!(
+    "inventory_input=unavailable inventory_refs=unknown inventory_head=unknown ",
+    "inventory_format=unknown previous_generation=unknown candidate_generation=unknown ",
+    "previous_refs=unknown candidate_refs=unknown",
+);
 const CHANGED: &str =
     "previous_refs=3 candidate_refs=4 added=2 moved=1 removed=1 unchanged=1 head_changed=true";
 const UNCHANGED: &str =
@@ -36,23 +42,48 @@ fn assert_case(
     status: i32,
     record: &str,
 ) -> Result<Vec<u8>> {
-    let output = Command::new(cli)
+    let output = run_cli(cli, root, args)?;
+    verify_output(name, &output, status, &format!("{record}\n"), "")?;
+    println!("{name} exit={status} {record}");
+    Ok(output.stdout)
+}
+
+fn run_cli(cli: &Path, root: &Path, args: &[&str]) -> Result<Output> {
+    Ok(Command::new(cli)
         .current_dir(root)
         .env_clear()
         .args(args)
-        .output()?;
+        .output()?)
+}
+
+fn verify_output(name: &str, output: &Output, status: i32, stdout: &str, stderr: &str) -> Result<()> {
     if output.status.code() != Some(status)
-        || !output.stderr.is_empty()
-        || output.stdout != format!("{record}\n").as_bytes()
+        || output.stdout != stdout.as_bytes()
+        || output.stderr != stderr.as_bytes()
     {
-        return Err(format!(
-            "{name}: exit {}, expected exit {status}, one exact stdout record and empty stderr",
-            output.status
-        )
-        .into());
+        return Err(format!("{name}: unexpected exit {} or output, expected exit {status} and exact streams", output.status).into());
     }
-    println!("{name} exit={status} {record}");
-    Ok(output.stdout)
+    Ok(())
+}
+
+fn assert_summary(summary: &Path, root: &Path, label: &str, raw: &[u8], inventory: &str) -> Result<()> {
+    let mut child = Command::new(summary)
+        .current_dir(root)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().ok_or("missing summary stdin")?.write_all(raw)?;
+    let output = child.wait_with_output()?;
+    let expected = format!(
+        "mirror-readout-summary-v1 pointer=unknown pointer_generation=unknown \
+         pointer_format=unknown {inventory} preview_input=missing preview=unknown \
+         association=unchecked object=unchecked backing=unverified admission=not-assessed"
+    );
+    verify_output(label, &output, 0, &format!("{expected}\n"), "")?;
+    println!("{label} summary exit=0 {expected}");
+    Ok(())
 }
 
 /// Feed the actual counts record to the portable summary and keep both outputs visible.
@@ -72,15 +103,11 @@ fn counts_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
         "inventory_format=sha1 previous_generation=7 candidate_generation=9 ",
         "previous_refs=3 candidate_refs=3",
     );
-    let unavailable = concat!(
-        "inventory_input=unavailable inventory_refs=unknown inventory_head=unknown ",
-        "inventory_format=unknown previous_generation=unknown candidate_generation=unknown ",
-        "previous_refs=unknown candidate_refs=unknown",
-    );
+
     for (label, previous_refs, candidate_refs, status, report, inventory) in [
         ("same", "refs.txt", "refs.txt", 0, ok.as_str(), unchanged),
-        ("missing-previous", "missing.txt", "refs.txt", 2, "result=invalid-previous", unavailable),
-        ("missing-candidate", "refs.txt", "missing.txt", 2, "result=invalid-candidate", unavailable),
+        ("missing-previous", "missing.txt", "refs.txt", 2, "result=invalid-previous", SUMMARY_UNAVAILABLE),
+        ("missing-candidate", "refs.txt", "missing.txt", 2, "result=invalid-candidate", SUMMARY_UNAVAILABLE),
     ] {
         let raw = assert_case(
             cli,
@@ -93,37 +120,114 @@ fn counts_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
             status,
             &format!("{COMMAND} {report} input=unverified"),
         )?;
-        let mut child = Command::new(summary)
-            .current_dir(root)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        child.stdin.take().ok_or("missing summary stdin")?.write_all(&raw)?;
-        let output = child.wait_with_output()?;
-        let expected = format!(
-            "mirror-readout-summary-v1 pointer=unknown pointer_generation=unknown \
-             pointer_format=unknown {inventory} preview_input=missing preview=unknown \
-             association=unchecked object=unchecked backing=unverified admission=not-assessed"
-        );
-        if output.status.code() != Some(0)
-            || !output.stderr.is_empty()
-            || output.stdout != format!("{expected}\n").as_bytes()
-        {
-            return Err(format!("{label}: expected exit 0, exact summary stdout and empty stderr").into());
-        }
-        println!("{label} summary exit=0 {expected}");
+        assert_summary(summary, root, label, &raw, inventory)?;
     }
     assert_inventory_inputs(root, &files)
+}
+
+fn read_capture(root: &Path, name: &str) -> Result<String> {
+    const LIMIT: u64 = 1024;
+    let path = root.join(name);
+    if !fs::symlink_metadata(&path)?.is_file() {
+        return Err("expected a regular stock fixture capture".into());
+    }
+    let mut bytes = String::new();
+    fs::File::open(path)?.take(LIMIT + 1).read_to_string(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("stock fixture capture exceeds 1024 bytes".into());
+    }
+    Ok(bytes)
+}
+
+fn first_ref_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
+    if !root.is_absolute() {
+        return Err("expected an absolute stock fixture directory".into());
+    }
+    for (format, width) in [("sha1", 40), ("sha256", 64)] {
+        let dir = root.join(format);
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err("expected a local stock fixture subdirectory".into());
+        }
+        let names = ["unborn.refs", "first.refs", "moved.refs", "stock.HEAD", "symbolic.HEAD"];
+        let [unborn, first, moved, stock_head, symbolic_head] =
+            names.map(|name| read_capture(&dir, name));
+        let (unborn, first, moved, stock_head, symbolic_head) =
+            (unborn?, first?, moved?, stock_head?, symbolic_head?);
+        if !unborn.is_empty()
+            || stock_head != "ref: refs/heads/main\n"
+            || symbolic_head != stock::PREVIOUS_HEAD
+            || first == moved
+        {
+            return Err("expected an unborn main followed by two distinct first-branch tips".into());
+        }
+        let tip = |refs: &str| -> Result<String> {
+            let tip = refs.strip_prefix("refs/heads/main ")
+                .and_then(|row| row.strip_suffix('\n'))
+                .filter(|id| id.len() == width && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                .ok_or("expected one stock main ref row in the selected object format")?;
+            Ok(tip.to_owned())
+        };
+        let files = names.into_iter().zip([
+            unborn.as_str(), first.as_str(), moved.as_str(), stock_head.as_str(), symbolic_head.as_str(),
+        ]).collect::<Vec<_>>();
+        assert_inventory_inputs(&dir, &files)?;
+        let head_record = format!("{HEAD_COMMAND} result=ok input=unverified object=unchecked");
+        assert_case(cli, &dir, &format!("{format}-unborn"),
+            &[HEAD_COMMAND, format, "unborn.refs", "stock.HEAD"], 0,
+            &format!("{head_record} head_state=symbolic-no-ref-row head=refs/heads/main"))?;
+        for (state, refs) in [("first", first.as_str()), ("moved", moved.as_str())] {
+            assert_case(cli, &dir, &format!("{format}-{state}"),
+                &[HEAD_COMMAND, format, &format!("{state}.refs"), "stock.HEAD"], 0,
+                &format!("{head_record} head_state=symbolic-declared head=refs/heads/main tip={}", tip(refs)?))?;
+        }
+
+        let counts_args = |previous, candidate| [
+            COMMAND, "owner/fixture", format, "7", "9",
+            previous, "symbolic.HEAD", candidate, "symbolic.HEAD",
+        ];
+        let early = run_cli(cli, &dir, &counts_args("unborn.refs", "first.refs"))?;
+        let hint = concat!(
+            "mirror-ref-counts-v1: the supplied previous inventory has no ref rows and has a symbolic HEAD. ",
+            "Use mirror-head-inventory-v1 to inspect the supplied files.\n",
+        );
+        verify_output(&format!("{format}-unborn-counts"), &early, 2, "", hint)?;
+        println!("{format}-unborn-counts exit=2 stdout=empty stderr={}", hint.trim_end());
+        assert_summary(summary, &dir, &format!("{format}-unborn-counts"), &early.stdout, concat!(
+            "inventory_input=missing inventory_refs=unknown inventory_head=unknown ",
+            "inventory_format=unknown previous_generation=unknown candidate_generation=unknown ",
+            "previous_refs=unknown candidate_refs=unknown",
+        ))?;
+
+        let changed = assert_case(cli, &dir, &format!("{format}-moved-counts"),
+            &counts_args("first.refs", "moved.refs"), 0, &format!(
+                "{COMMAND} result=ok format={format} previous=7 candidate=9 previous_refs=1 \
+                 candidate_refs=1 added=0 moved=1 removed=0 unchanged=0 head_changed=false input=unverified"
+            ))?;
+        assert_summary(summary, &dir, &format!("{format}-moved-counts"), &changed, &format!(
+            "inventory_input=reported inventory_refs=changed inventory_head=unchanged \
+             inventory_format={format} previous_generation=7 candidate_generation=9 previous_refs=1 candidate_refs=1"
+        ))?;
+
+        assert_case(cli, &dir, &format!("{format}-missing-head-input"),
+            &[HEAD_COMMAND, format, "missing.refs", "stock.HEAD"], 2,
+            &format!("{HEAD_COMMAND} result=invalid-input input=unverified object=unchecked"))?;
+        let missing = assert_case(cli, &dir, &format!("{format}-missing-counts"),
+            &counts_args("missing.refs", "moved.refs"), 2,
+            &format!("{COMMAND} result=invalid-previous input=unverified"))?;
+        assert_summary(summary, &dir, &format!("{format}-missing-counts"), &missing, SUMMARY_UNAVAILABLE)?;
+        assert_inventory_inputs(&dir, &files)?;
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (cli, selector, smoke) = match args.as_slice() {
         [cli] => (cli, None, None),
-        [cli, selector, summary, root] if selector == "--summary-smoke" => {
-            (cli, None, Some((summary, root)))
+        [cli, selector, summary, root]
+            if selector == "--summary-smoke" || selector == "--first-ref-smoke" =>
+        {
+            (cli, selector.to_str(), Some((summary, root)))
         }
         [cli, selector]
             if selector == "--help-only"
@@ -138,7 +242,9 @@ fn main() -> Result<()> {
                 "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
                 "[--help-only|--scope-only|--head-only|--head-ref-only]",
                 "\n       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
-                "--summary-smoke ABSOLUTE_SUMMARY EMPTY_ABSOLUTE_DIR",
+                "--summary-smoke ABSOLUTE_SUMMARY EMPTY_ABSOLUTE_DIR\n",
+                "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
+                "--first-ref-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
             ).into(),
         ),
     };
@@ -155,7 +261,11 @@ fn main() -> Result<()> {
         if !summary.is_absolute() || !summary.is_file() {
             return Err("expected the absolute path to the standalone summary binary".into());
         }
-        return counts_to_summary(&cli, summary, Path::new(root));
+        return if selector == Some("--first-ref-smoke") {
+            first_ref_to_summary(&cli, summary, Path::new(root))
+        } else {
+            counts_to_summary(&cli, summary, Path::new(root))
+        };
     }
     let path = env::temp_dir()
         .canonicalize()?
