@@ -318,6 +318,13 @@ initial attempt with no elapsed deadline. Route withdrawal can return
 the accepted establishment budget elapsed. The client has no separate
 caller-cancellation result.
 
+The [socket-free operator example](src/operator_outcome_example.rs) pairs
+one returned result with its report. Before a result is available, show
+`NotObserved`. After it returns, show the response's address-source label,
+route withdrawal, elapsed deadline, rejected budget, or other failure.
+Keep the last started reason alongside the outcome as scheduling context.
+The view carries no peer address, origin, headers, or response body.
+
 `Client::get_happy_eyeballs_on_snapshot` also accepts a
 `DirectNetworkSnapshot` captured from one `DirectNetworkOwner`. The owner
 supplies the configured resolver for its active network and admission

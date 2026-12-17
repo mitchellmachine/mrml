@@ -5758,3 +5758,7 @@ mod tests {
         assert!(plan.next(Duration::from_millis(27), |_| None, |_| true).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "operator_outcome_example.rs"]
+mod operator_outcome_example;
