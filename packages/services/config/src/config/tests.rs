@@ -423,15 +423,24 @@ mod tests {
                 &self.0
             }
 
-            pub(super) fn read(&self) -> Option<(&'static str, &'static str, Option<u64>)> {
+            pub(super) fn read(
+                &self,
+                statement_interval: Option<(u64, u64)>,
+            ) -> Option<(&'static str, &'static str, Option<u64>)> {
                 let [REPORT_VERSION, integrity, 0, revision @ ..] = self.0 else {
                     return None;
                 };
                 let config_revision = u64::from_be_bytes(revision);
+                // The caller can supply the statement interval for display context.
+                // The reader has no freshness evaluator.
+                let freshness = match statement_interval {
+                    None => "Freshness: statement evidence not supplied",
+                    Some(_) => "Freshness: statement interval not evaluated",
+                };
                 match (integrity, config_revision) {
-                    (0, 0) => Some(("Integrity: unverified", "Freshness: unavailable", None)),
+                    (0, 0) => Some(("Integrity: unverified", freshness, None)),
                     (1, revision) if revision != 0 => {
-                        Some(("Integrity: verified", "Freshness: unavailable", Some(revision)))
+                        Some(("Integrity: verified", freshness, Some(revision)))
                     }
                     _ => None,
                 }
@@ -446,6 +455,7 @@ mod tests {
             Capability,
             Capability,
             offline_metadata_diagnostic::Identity,
+            &CheckedOnlineStatement,
         ),
     ) {
         use offline_metadata_diagnostic::{DiagnosticV1, Identity};
@@ -481,7 +491,7 @@ mod tests {
         let observe = |read, expected| {
             DiagnosticV1::from_checked(&config, &caps, control, read, &checked, expected)
         };
-        check(&observe, read, write, matching);
+        check(&observe, read, write, matching, &checked);
         assert_eq!(config.revision(), revision);
     }
 
@@ -489,7 +499,7 @@ mod tests {
     fn offline_metadata_diagnostic_requires_exact_current_integrity() {
         use offline_metadata_diagnostic::{Freshness, Identity};
 
-        with_offline_metadata_observation(|observe, read, write, matching| {
+        with_offline_metadata_observation(|observe, read, write, matching, _| {
             let report = |read, expected| {
                 observe(read, expected).map(|diagnostic| diagnostic.owner_review())
             };
@@ -511,20 +521,30 @@ mod tests {
     fn offline_report_distinguishes_integrity_from_freshness() {
         use offline_metadata_diagnostic::{Identity, ReportBytes};
 
-        with_offline_metadata_observation(|observe, read, _, matching| {
+        with_offline_metadata_observation(|observe, read, _, matching, checked| {
+            let interval = Some(checked.validity_interval());
             let verified = || ReportBytes::from_observation(observe(read, matching));
             let report = verified();
             assert_eq!(matching.config_revision, 1);
             assert_eq!(report.as_bytes(), &[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-            assert_eq!(report.read(), Some(("Integrity: verified", "Freshness: unavailable", Some(1))));
+            assert_eq!(
+                report.read(interval),
+                Some(("Integrity: verified", "Freshness: statement interval not evaluated", Some(1)))
+            );
 
             let mismatched = Identity { release_digest: [0; 64], ..matching };
             let refused = ReportBytes::from_observation(observe(read, mismatched));
             let missing = ReportBytes::from_observation(None);
-            for absent in [refused, missing] {
-                assert_eq!(absent.as_bytes(), &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-                assert_eq!(absent.read(), Some(("Integrity: unverified", "Freshness: unavailable", None)));
-            }
+            assert_eq!(refused.as_bytes(), &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(missing.as_bytes(), refused.as_bytes());
+            assert_eq!(
+                refused.read(interval),
+                Some(("Integrity: unverified", "Freshness: statement interval not evaluated", None))
+            );
+            assert_eq!(
+                missing.read(None),
+                Some(("Integrity: unverified", "Freshness: statement evidence not supplied", None))
+            );
             assert_eq!(verified().as_bytes(), report.as_bytes());
         });
     }
