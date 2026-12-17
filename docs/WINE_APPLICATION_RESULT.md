@@ -177,6 +177,12 @@ rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ART
 REPLAY console.exe stdout.bin 37
 ~~~
 
+Run `REPLAY --high-bit-result-control` for the synthetic high-bit check. It
+prints `native_host_control_status=0x01020325` on Windows or
+`native_host_control_status=0x00000025` on Debian, followed by
+`guest_exit_code=0x80000000 stdout_bytes=0`. The replay command itself exits
+with status zero. This mode takes no PE or capture file.
+
 ## Hosted stderr reference
 
 The result unit tests exercise a separate, bounded stderr grant in the

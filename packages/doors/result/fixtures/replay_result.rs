@@ -17,6 +17,7 @@ use mrml_kernel::{
 use mrml_windows_compat_result::{ApplicationResultCollector, ConsoleBudget, GuestResultEvent};
 
 const WIDE_EXIT: u32 = 0x0102_0325;
+const HIGH_BIT_EXIT: u32 = 0x8000_0000;
 const ORIGINAL_STDOUT: &[u8] = b"MRML PE console fixture\r\n";
 const ORIGINAL_PE_SHA3_512: &str = "15740ff6bed8744973b4e1d8004f12a83bbcf3e16dce71ab8f5ba93055e6591827d4cec2d49e610e554c0ee4dde48fa5affd58df3b075110c1c807615992d281";
 
@@ -31,7 +32,7 @@ fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     }
 }
 
-fn replay(digest: [u8; 64], stdout: &[u8], guest_exit_code: u32) -> Result<(), String> {
+fn replay(digest: [u8; 64], stdout: &[u8], guest_exit_code: u32) -> Result<String, String> {
     let spec = IsolationApplicationSpec::new(
         ObjectId(1),
         ObjectId(2),
@@ -84,12 +85,11 @@ fn replay(digest: [u8; 64], stdout: &[u8], guest_exit_code: u32) -> Result<(), S
     if validated.stdout() != stdout || validated.guest_exit_code() != guest_exit_code {
         return Err("the validated result differs from the source observation".into());
     }
-    println!(
+    Ok(format!(
         "guest_exit_code={:#010x} stdout_bytes={}",
         validated.guest_exit_code(),
         validated.stdout().len(),
-    );
-    Ok(())
+    ))
 }
 
 fn main() -> Result<(), String> {
@@ -97,24 +97,33 @@ fn main() -> Result<(), String> {
     if args.len() == 1 && args[0] == "--wide-exit-control" {
         process::exit(WIDE_EXIT as i32);
     }
-    let [pe_path, stdout_path, status] = args.as_slice() else {
-        return Err("expected original PE, captured stdout and decimal Windows exit code".into());
+    let guest_control = if args.len() == 1 && args[0] == "--high-bit-result-control" {
+        HIGH_BIT_EXIT
+    } else {
+        let [pe_path, stdout_path, status] = args.as_slice() else {
+            return Err(
+                "expected original PE, captured stdout and decimal Windows exit code".into(),
+            );
+        };
+        let pe = bounded_read(Path::new(pe_path), 64 * 1024)?;
+        let digest = Sha3_512::digest(&pe);
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        if hex != ORIGINAL_PE_SHA3_512 {
+            return Err("expected the exact original first-party PE".into());
+        }
+        let stdout = bounded_read(Path::new(stdout_path), ORIGINAL_STDOUT.len())?;
+        let status = status
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or("invalid native exit code")?;
+        if stdout != ORIGINAL_STDOUT || status != 37 {
+            return Err(
+                "native Windows reference differs from the original fixture receipt".into(),
+            );
+        }
+        println!("{}", replay(digest, &stdout, status)?);
+        WIDE_EXIT
     };
-    let pe = bounded_read(Path::new(pe_path), 64 * 1024)?;
-    let digest = Sha3_512::digest(&pe);
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    if hex != ORIGINAL_PE_SHA3_512 {
-        return Err("expected the exact original first-party PE".into());
-    }
-    let stdout = bounded_read(Path::new(stdout_path), ORIGINAL_STDOUT.len())?;
-    let status = status
-        .to_str()
-        .and_then(|value| value.parse::<u32>().ok())
-        .ok_or("invalid native exit code")?;
-    if stdout != ORIGINAL_STDOUT || status != 37 {
-        return Err("native Windows reference differs from the original fixture receipt".into());
-    }
-    replay(digest, &stdout, status)?;
 
     let host_status = Command::new(env::current_exe().map_err(|error| error.to_string())?)
         .arg("--wide-exit-control")
@@ -134,11 +143,15 @@ fn main() -> Result<(), String> {
 
     // Supply the full original value to the typed result rather than reading
     // it back from the host's wait status.
-    replay(
-        Sha3_512::digest(b"MRML first-party wide exit control"),
-        &[],
-        WIDE_EXIT,
-    )
+    println!(
+        "{}",
+        replay(
+            Sha3_512::digest(b"MRML first-party wide exit control"),
+            &[],
+            guest_control,
+        )?
+    );
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -168,6 +181,17 @@ fn read_owned_capture(input: impl Read, limit: usize) -> OwnedRead {
 mod tests {
     use super::*;
     use std::io::{Cursor, Error};
+
+    #[test]
+    fn replay_formats_the_high_bit_as_unsigned_guest_status() {
+        let report = replay(
+            Sha3_512::digest(b"MRML first-party wide exit control"),
+            &[],
+            HIGH_BIT_EXIT,
+        )
+        .unwrap();
+        assert_eq!(report, "guest_exit_code=0x80000000 stdout_bytes=0");
+    }
 
     struct HostedCase {
         endpoint: mrml_kernel::ApplicationMicrovmEndpoint,

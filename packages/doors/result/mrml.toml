@@ -55,6 +55,6 @@ targets = ["WINDOWS", "LINUX"]
 fingerprint = "fnv1a64:13fc3720054dbfd9"
 id = "external-command.replay-result.wide-exit-control"
 kind = "external-command"
-line = 119
+line = 128
 path = "packages/doors/result/fixtures/replay_result.rs"
 reason = "Hosted test replay invokes its own executable with the fixed wide-exit control argument to observe native process status width."
