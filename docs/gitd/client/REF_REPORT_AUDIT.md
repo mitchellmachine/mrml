@@ -88,6 +88,13 @@ Use a fully qualified shared branch or tag as the quiet lookup operand.
 An unsupported-layout error stops the audit. Preserve that diagnostic
 and leave the checkout's ownership and registration unchanged.
 
+Linked-checkout parity was observed on native Windows for SHA-1 and
+SHA-256. In the non-root Debian WSL fixture on the Windows-mounted 9p
+filesystem, stock Git completed the first listing and MRML refused the
+linked layout. Debian's primary-checkout empty-namespace controls passed.
+A Debian linked-checkout comparison needs a normally registered fixture
+on a native filesystem that both clients admit.
+
 The audit compares output within each command and keeps the documented
 LF framing. It reads local refs and their objects, and writes only the
 new output directory. It covers ordinary branch and tag reports within
