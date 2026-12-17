@@ -258,6 +258,11 @@ impl QuicConnection {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_unacknowledged_packets_for_test(&self) -> bool {
+        !self.sent.is_empty()
+    }
+
     pub fn state(&self) -> &QuicConnectionState {
         &self.state
     }

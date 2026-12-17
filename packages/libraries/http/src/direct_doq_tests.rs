@@ -32,7 +32,7 @@ struct LoopbackResolver {
     origin: Url,
     service_port: u16,
     started: Instant,
-    address_sessions_closed: AtomicUsize,
+    address_replies_acknowledged: AtomicUsize,
     stop: AtomicBool,
 }
 
@@ -129,10 +129,10 @@ impl LoopbackResolver {
             }
         }
         let (kind, reply) = self.response(query.contiguous());
-        // Complete both address exchanges before HTTPS can start the HTTP
-        // race. This keeps its normal loser cancellation out of this test.
+        // Let both address replies arrive before the HTTPS reply can start
+        // the race. A best-effort application close is not a delivery barrier.
         if kind == RecordType::Https {
-            while self.address_sessions_closed.load(Ordering::Acquire) < 2 {
+            while self.address_replies_acknowledged.load(Ordering::Acquire) < 2 {
                 if !self.running() {
                     return Err(QuicError::SocketTimeout);
                 }
@@ -145,27 +145,32 @@ impl LoopbackResolver {
             fin: true,
             data: reply,
         }])?;
-        loop {
-            if connection
-                .receive_frames()?
-                .iter()
-                .any(|frame| matches!(frame, QuicFrame::ApplicationClose { code: 0, .. }))
-            {
-                if kind != RecordType::Https {
-                    self.address_sessions_closed.fetch_add(1, Ordering::Release);
-                }
-                return Ok(kind);
+        while connection.has_unacknowledged_packets_for_test() {
+            if connection.receive_frames()?.iter().any(|frame| {
+                matches!(frame, QuicFrame::ApplicationClose { code, .. } if *code != 0)
+            }) {
+                return Err(QuicError::ProtocolViolation);
             }
         }
+        if kind != RecordType::Https {
+            self.address_replies_acknowledged.fetch_add(1, Ordering::Release);
+        }
+        Ok(kind)
     }
 }
 
-fn serve_doq(socket: UdpSocket, config: TlsServerConfig, resolver: Shared<LoopbackResolver>) {
+fn serve_doq(
+    socket: UdpSocket,
+    config: TlsServerConfig,
+    resolver: Shared<LoopbackResolver>,
+    ready: Sender<()>,
+) {
     let mut endpoint = QuicServerEndpoint::from_socket(socket, SESSION_COUNT, 4).unwrap();
     let (events, completions) = blocking_channel(2 * SESSION_COUNT);
     let config = Shared::new(config);
     let mut jobs = Vector::new();
     let mut completed = Vector::new();
+    ready.send(()).unwrap();
     while resolver.running() {
         while let Ok(event) = completions.try_recv() {
             match event {
@@ -415,7 +420,7 @@ fn exercise_routed_doq(owned: bool) {
         origin: Url::parse(&url).unwrap(),
         service_port,
         started: Instant::now(),
-        address_sessions_closed: AtomicUsize::new(0),
+        address_replies_acknowledged: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
     });
     let service_job = spawn_joinable(move || {
@@ -429,12 +434,15 @@ fn exercise_routed_doq(owned: bool) {
     })
     .ok()
     .unwrap();
+    let (ready, resolver_ready) = blocking_channel(1);
     let resolver_job = {
         let resolver = resolver.clone();
-        spawn_joinable(move || serve_doq(resolver_socket, dns_config, resolver))
+        spawn_joinable(move || serve_doq(resolver_socket, dns_config, resolver, ready))
             .ok()
             .unwrap()
     };
+
+    resolver_ready.recv().unwrap();
 
     let resolver_endpoint = SocketAddr::from((LOOPBACK, resolver_port));
     let service_endpoint = SocketAddr::from((LOOPBACK, service_port));
