@@ -5475,6 +5475,7 @@ fn exact_tree_nul_fixture(
     let expected_names = "a space.txt\0caf├⌐.txt\0dir.txt\0dir\0executable\0".as_bytes();
     assert_eq!(compare(&primary, &["ls-tree", "--name-only", "-z", &tree]), expected_names);
     assert_eq!(compare(&primary, &["ls-tree", "--name-only", "-z", &child]), b"child\0");
+    assert_eq!(compare(&primary, &["ls-tree", "--name-only", "-z", &tree, "--", "dir"]), b"dir\0");
     assert!(compare(&primary, &["ls-tree", "--name-only", "-z", empty]).is_empty());
     assert_eq!(
         compare(&scope, &["-C", "primary", "ls-tree", "--name-only", "-z", &tree]),
@@ -5483,7 +5484,6 @@ fn exact_tree_nul_fixture(
     for (cwd, args) in [
         (&primary, &["ls-tree", "--name-only", "-z", &commit][..]),
         (&primary, &["ls-tree", "--name-only", "-z", &unsupported_tree][..]),
-        (&primary, &["ls-tree", "--name-only", "-z", &tree, "--", "dir"][..]),
         (&primary, &["ls-tree", "-r", "--name-only", "-z", &tree][..]),
         (&nested, &["ls-tree", "--name-only", "-z", &tree][..]),
     ] {
@@ -5491,7 +5491,7 @@ fn exact_tree_nul_fixture(
         assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {args:?}: {actual:?}");
     }
     assert_eq!(ref_inventory_snapshot(&scope), before);
-    println!("{format}: 5 names-only NUL stock comparisons; 5 empty-output refusals; metadata unchanged");
+    println!("{format}: 6 names-only NUL stock comparisons; 4 empty-output refusals; metadata unchanged");
     if mode == "--ls-tree-names-nul" {
         return;
     }
