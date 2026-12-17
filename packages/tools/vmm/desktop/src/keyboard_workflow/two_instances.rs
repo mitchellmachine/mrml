@@ -229,6 +229,82 @@ fn subscribe<'a>(link: &'a mut Exchange<'a>, width: usize) -> Console<'a> {
 }
 
 #[test]
+#[ignore = "opt-in resized partial public row across append and expiry"]
+fn widened_partial_page_stays_anchored_until_its_row_expires() {
+    let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+    let mut pane = Pane::open(0);
+    for key in status {
+        pane.press(key);
+    }
+    let first = pane.view();
+    let mut events = Reader::default();
+    let current = Cell::new((1, first, event_batch(&mut events, first, 1)));
+    let mut link = connection(&current);
+    let mut peer_link = connection(&current);
+    let mut review = subscribe(&mut link, 4);
+    let mut peer = subscribe(&mut peer_link, 20);
+    for c in [&mut review, &mut peer] {
+        c.refresh_to(Vec::new()).unwrap();
+    }
+    review.command("review latest").unwrap();
+    review.command("pan next").unwrap();
+    assert_eq!(review.braille.description(first), "l re");
+    let peer_epoch = peer.braille.epoch();
+    review.command("cells 16").unwrap();
+    assert_eq!(review.braille.first_visible_cell(), 30);
+    assert_eq!(review.braille.description(first), "l ready");
+    assert_eq!(
+        review.braille.cells(),
+        &braille::preview_cells("l ready")[..16]
+    );
+    assert_eq!(peer.braille.epoch(), peer_epoch);
+    for revision in 2..=7 {
+        for key in status {
+            pane.press(key);
+        }
+        let view = pane.view();
+        assert_eq!(view.sequence(), u64::from(revision));
+        current.set((revision, view, event_batch(&mut events, view, revision)));
+        for (c, expired) in [(&mut review, revision == 7), (&mut peer, false)] {
+            c.revision = revision;
+            let mut text = Vec::new();
+            assert_eq!(
+                c.refresh_to(&mut text).unwrap(),
+                [Announcement::Line(mrml_terminal_probe::PublicLine::Ready)]
+            );
+            assert!(c.refresh_to(&mut text).unwrap().is_empty());
+            let result = "Input submitted | Result ready: Shell ready\n";
+            let notice = if expired {
+                "Review: earlier row expired; showing oldest retained row\n"
+            } else {
+                ""
+            };
+            assert_eq!(text, format!("{notice}{result}").as_bytes());
+            assert_eq!(c.view.focus(), Control::Terminal);
+            assert_eq!(c.view.instance(), first.instance());
+        }
+        let (offset, text) = if revision == 7 {
+            (26, "Shell ready Shel")
+        } else {
+            (30, "l ready Shell re")
+        };
+        assert_eq!(review.braille.first_visible_cell(), offset);
+        assert_eq!(review.braille.description(view), text);
+        assert_eq!(review.braille.cells(), &braille::preview_cells(text)[..16]);
+        assert_eq!(peer.braille.first_visible_cell(), 0);
+    }
+    let peer_epoch = peer.braille.epoch();
+    review.command("review latest").unwrap();
+    assert_eq!(review.braille.first_visible_cell(), 86);
+    assert_eq!(review.braille.description(review.view), "Shell ready");
+    assert_eq!(
+        review.braille.cells(),
+        &braille::preview_cells("Shell ready")[..16]
+    );
+    assert_eq!(peer.braille.epoch(), peer_epoch);
+}
+
+#[test]
 #[ignore = "opt-in hosted review across public row eviction"]
 fn evicted_review_reports_once_while_peer_reads_live_output() {
     let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];

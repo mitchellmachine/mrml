@@ -121,7 +121,7 @@ impl Braille {
             return true;
         }
 
-        // Keep a complete earlier page only when the retained history grew
+        // Keep the first visible character when the retained history grew
         // by every newly published row. A rolling window can reuse the same text.
         let added = current
             .history()
@@ -131,7 +131,7 @@ impl Braille {
             && added > 0
             && old.sequence().checked_add(added as u64) == Some(current.sequence())
             && next.starts_with(&previous)
-            && self.offset + self.cells.len() <= previous.len()
+            && self.offset < previous.len()
     }
     fn label_prefix(&self, view: Snapshot) -> String {
         format!(
