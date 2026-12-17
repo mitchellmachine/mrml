@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision f6d7dc4be5af50185cb500e884a0950462fc241a (committed 2026-12-17T17:46:57-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
+Source revision f8ab8ce58a980b8b46a357953b6bafb62435f910 (committed 2026-12-17T17:47:54-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,13 +28,13 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 239 | 224715 | 8202874 | 8202878 | 1640575–4101437 | 82.029–205.072 | Uncalibrated |
-| High | 722 | 550504 | 20964924 | 20965078 | 4192985–10482462 | 209.649–524.123 | Uncalibrated |
+| Critical | 239 | 224794 | 8206396 | 8206400 | 1641280–4103198 | 82.064–205.160 | Uncalibrated |
+| High | 722 | 550982 | 20983416 | 20983570 | 4196684–10491708 | 209.834–524.585 | Uncalibrated |
 | Medium | 221 | 111675 | 3987307 | 3987782 | 797462–1993654 | 39.873–99.683 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 255 | 80393 | 3264934 | 3265509 | 652987–1632467 | 32.649–81.623 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1443 | 968586 | 36461802 | 36463077 | 7292361–18230901 | 364.618–911.545 | Uncalibrated |
+| **Total** | 1443 | 969143 | 36483816 | 36485091 | 7296764–18241908 | 364.838–912.095 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -43,9 +43,9 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Boot trust and recovery | 32 | 33540 | 252874–632183 | 12.644–31.609 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
 | Critical | Hypervisor and platform execution | 38 | 39580 | 301512–753779 | 15.076–37.689 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 74 | 96093 | 681362–1703403 | 34.068–85.170 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
-| Critical | Signing and release authority | 95 | 55502 | 404829–1012073 | 20.241–50.604 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
+| Critical | Signing and release authority | 95 | 55581 | 405534–1013834 | 20.277–50.692 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 167613 | 1399825–3499563 | 69.991–174.978 | Uncalibrated | Generated code and build inputs shared by trusted software |
-| High | Cryptographic and identity primitives | 82 | 40240 | 285516–713789 | 14.276–35.689 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
+| High | Cryptographic and identity primitives | 82 | 40718 | 289214–723035 | 14.461–36.152 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 201 | 129054 | 976799–2441996 | 48.840–122.100 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 156 | 65237 | 464492–1161229 | 23.225–58.061 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 39847 | 303489–758721 | 15.174–37.936 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
