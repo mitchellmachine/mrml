@@ -1649,6 +1649,88 @@ mod publisher_lifetime {
     }
 
     #[test]
+    #[ignore = "opt-in hosted rejoin comparison on one owned publication"]
+    fn rejoined_reader_matches_fresh_reader_on_first_publication() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&[], &status));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let mut returning = SubscriberStrip::new(&source.identity, a, 80);
+        let mut peer = SubscriberStrip::new(&source.identity, b, 20);
+        returning.apply(source.connected());
+        peer.apply(source.connected());
+        let first = source.publish_current();
+        first.deliver_to(&mut returning).unwrap();
+        let mut peer_events = first
+            .deliver_to(&mut peer)
+            .unwrap()
+            .expect_terminals()
+            .announcements;
+        returning.apply(SubscriberInput::Disconnect);
+        assert_eq!(returning.pixels, expected_pixels("", 80));
+
+        for key in [0x0b, 0x08, 0x0f, 0x13, 0x28] {
+            source.desktop.focused().press(key);
+        }
+        let changed = source.publish_current();
+        peer_events.extend(
+            changed
+                .deliver_to(&mut peer)
+                .unwrap()
+                .expect_terminals()
+                .announcements,
+        );
+        assert!(changed.deliver_to(&mut returning).is_none());
+        let mut fresh = SubscriberStrip::new(&source.identity, a, 80);
+        fresh.apply(source.connected());
+        returning.apply(source.connected());
+        source.desktop.focused().press(0x1b); // Leave an unsent x in the focused shell.
+        let current = source.publish_current();
+        let peer_before = current.deliver_to(&mut peer).unwrap().expect_terminals();
+        assert!(peer_before.announcements.is_empty());
+        let peer_pixels = peer.pixels.clone();
+        let initial_focus = Announcement::Focus(Control::Terminal, false);
+        assert_eq!(
+            peer_events,
+            [initial_focus, Announcement::Line(PublicLine::Help)]
+        );
+
+        let resumed = current
+            .deliver_to(&mut returning)
+            .unwrap()
+            .expect_terminals();
+        let initial = current.deliver_to(&mut fresh).unwrap().expect_terminals();
+        assert_eq!(resumed.focused, initial.focused);
+        assert_eq!(resumed.reviewed, initial.reviewed);
+        assert_eq!(resumed.reviewed, Ok(resumed.focused.clone()));
+        assert_eq!(resumed.focused.1, "Commands: status, help, echo");
+        assert_eq!(resumed.focused.2, "Public output cursor, row 1, column 28");
+        assert_eq!(resumed.announcements, [initial_focus]);
+        assert_eq!(resumed.announcements, initial.announcements);
+        assert_eq!(returning.pixels, fresh.pixels);
+        assert_eq!(
+            returning.pixels,
+            expected_pixels("CLISHELL terminal focused Commands: status, help, echo", 80)
+        );
+
+        assert!(current.deliver_to(&mut peer).is_none());
+        let unchanged = peer.owner.redraw().unwrap().expect_terminals();
+        assert_eq!(unchanged.reviewed, peer_before.reviewed);
+        assert_eq!(unchanged.focused, peer_before.focused);
+        assert_eq!(
+            unchanged.reviewed.unwrap().2,
+            "Public output cursor, row 1, column 11"
+        );
+        peer_events.extend(unchanged.announcements);
+        assert_eq!(
+            peer_events,
+            [initial_focus, Announcement::Line(PublicLine::Help)]
+        );
+        assert_eq!(peer.owner.current_view().unwrap().revision, 3);
+        assert_eq!(peer.pixels, peer_pixels);
+    }
+
+    #[test]
     #[ignore = "opt-in private reconnect revision boundary"]
     fn reconnect_waits_for_a_publication_after_the_disconnect_gap() {
         let (_, mut source) = Owner::attach(terminals(&[], &[]));
