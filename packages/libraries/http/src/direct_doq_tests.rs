@@ -60,6 +60,68 @@ impl RoutedDoqProgress {
         ]
             [self.h3.load(Ordering::Acquire)]
     }
+
+    fn failure_message(&self, error: &HappyEyeballsError, approvals: usize) -> mrml_runtime::Text {
+        mrml_runtime::mrml_format!(
+            "routed DoQ fixture: {error:?}; resolver ready; authenticated DNS sessions {}/{}; \
+             A: {}; AAAA: {}; HTTPS: {}; H3: {}; route approvals: {approvals}; resolver finished: {}",
+            self.dns_sessions.load(Ordering::Acquire),
+            SESSION_COUNT,
+            self.dns_stage(RecordType::A),
+            self.dns_stage(RecordType::Aaaa),
+            self.dns_stage(RecordType::Https),
+            self.h3_stage(),
+            self.resolver_finished.load(Ordering::Acquire),
+        )
+    }
+}
+
+#[test]
+fn routed_doq_failure_report_distinguishes_milestones_before_cleanup() {
+    let progress = RoutedDoqProgress::default();
+    let error = HappyEyeballsError::Deadline;
+    let ready = progress.failure_message(&error, 0);
+    assert_eq!(
+        ready.as_str(),
+        concat!(
+            "routed DoQ fixture: Deadline; resolver ready; authenticated DNS sessions 0/3; ",
+            "A: query not received; AAAA: query not received; HTTPS: query not received; ",
+            "H3: accept not entered; route approvals: 0; resolver finished: false",
+        )
+    );
+
+    progress.dns_sessions.store(3, Ordering::Release);
+    progress.dns(RecordType::A).store(3, Ordering::Release);
+    progress.dns(RecordType::Aaaa).store(2, Ordering::Release);
+    progress.dns(RecordType::Https).store(1, Ordering::Release);
+    progress.h3.store(1, Ordering::Release);
+    let dns = progress.failure_message(&error, 0);
+    assert_eq!(
+        dns.as_str(),
+        concat!(
+            "routed DoQ fixture: Deadline; resolver ready; authenticated DNS sessions 3/3; ",
+            "A: reply acknowledged; AAAA: reply sent; HTTPS: query checked; ",
+            "H3: accept entered; route approvals: 0; resolver finished: false",
+        )
+    );
+
+    progress.dns(RecordType::Aaaa).store(3, Ordering::Release);
+    progress.dns(RecordType::Https).store(3, Ordering::Release);
+    progress.h3.store(4, Ordering::Release);
+    let response = progress.failure_message(&error, 2);
+    assert_eq!(
+        response.as_str(),
+        concat!(
+            "routed DoQ fixture: Deadline; resolver ready; authenticated DNS sessions 3/3; ",
+            "A: reply acknowledged; AAAA: reply acknowledged; HTTPS: reply acknowledged; ",
+            "H3: response sent; route approvals: 2; resolver finished: false",
+        )
+    );
+    for report in [ready, dns, response] {
+        assert!(report.len() <= 320);
+        assert!(!report.as_str().contains('\n'));
+    }
+    assert!(!progress.resolver_finished.load(Ordering::Acquire));
 }
 
 struct LoopbackResolver {
@@ -521,19 +583,7 @@ fn exercise_routed_doq(owned: bool) {
     };
     if let Err(error) = &response {
         resolver.stop.store(true, Ordering::Release);
-        let progress = &resolver.progress;
-        panic!(
-            "routed DoQ fixture: {error:?}; resolver ready; authenticated DNS sessions {}/{}; \
-             A: {}; AAAA: {}; HTTPS: {}; H3: {}; route approvals: {}; resolver finished: {}",
-            progress.dns_sessions.load(Ordering::Acquire),
-            SESSION_COUNT,
-            progress.dns_stage(RecordType::A),
-            progress.dns_stage(RecordType::Aaaa),
-            progress.dns_stage(RecordType::Https),
-            progress.h3_stage(),
-            route.approved,
-            progress.resolver_finished.load(Ordering::Acquire),
-        );
+        panic!("{}", resolver.progress.failure_message(error, route.approved));
     }
     let DirectResponse::Http3(response) = response.unwrap() else {
         panic!("expected HTTP/3");
