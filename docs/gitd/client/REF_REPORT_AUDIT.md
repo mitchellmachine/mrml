@@ -36,6 +36,8 @@ compare() {
     "$mrml" -C "$repo" "$@" >"$out/$label.mrml.stdout" 2>"$out/$label.mrml.stderr" ||
         mrml_status=$?
     printf '%s stock=%s mrml=%s\n' "$label" "$stock_status" "$mrml_status"
+    printf '%s\n' "$stock_status" >"$out/$label.stock.exit"
+    printf '%s\n' "$mrml_status" >"$out/$label.mrml.exit"
     case " $allowed " in
         *" $stock_status "*) ;;
         *) printf '%s: unexpected stock status\n' "$label" >&2; return 1 ;;
@@ -50,6 +52,20 @@ compare() {
 
 compare heads '0 1' show-ref --heads
 compare tags '0 1' show-ref --tags --dereference
+for namespace in heads tags; do
+    compare "$namespace-inventory" 0 for-each-ref '--format=%(refname) %(objectname)' "refs/$namespace/"
+    expected=1
+    if [ -s "$out/$namespace-inventory.stock.stdout" ]; then
+        expected=0
+    fi
+    if [ "$(cat "$out/$namespace.stock.exit")" -ne "$expected" ]; then
+        printf '%s: listing status disagrees with inventory presence\n' "$namespace" >&2
+        exit 1
+    fi
+    if [ "$expected" -eq 1 ]; then
+        test ! -s "$out/$namespace.stock.stdout"
+    fi
+done
 compare direct-ids 0 for-each-ref '--format=%(refname) %(objectname)' refs/heads/ refs/tags/
 compare direct-types 0 for-each-ref '--format=%(refname) %(objectname) %(objecttype)' refs/heads/ refs/tags/
 compare quiet-exact '0 1' show-ref --verify --quiet "$ref"
@@ -62,9 +78,15 @@ Refer to the two stdout files for each report. The typed inventory keeps
 an annotated tag's direct object ID and reports its type as `tag`.
 The dereferenced listing also emits the final target on a separate
 `^{}` row. Quiet exact verification emits no bytes and returns 0 for a
-present ref or 1 for an absent ref. Empty branch or tag listings may
-return 1. The fixed inventory succeeds with empty output on an empty
-selection.
+present ref or 1 for an absent ref. The namespace controls expect an
+empty branch or tag listing to return 1, and the matching fixed inventory
+to return 0. Both outputs must be empty in that case.
+
+To check a registered linked checkout that both clients admit, run the
+same command with its path as the checkout and a fresh output directory.
+Use a fully qualified shared branch or tag as the quiet lookup operand.
+An unsupported-layout error stops the audit. Preserve that diagnostic
+and leave the checkout's ownership and registration unchanged.
 
 The audit compares output within each command and keeps the documented
 LF framing. It reads local refs and their objects, and writes only the
