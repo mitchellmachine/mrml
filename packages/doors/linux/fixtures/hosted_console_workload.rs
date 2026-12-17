@@ -1478,6 +1478,148 @@ mod tests {
     }
 
     #[test]
+    fn hosted_jobs_keep_streams_and_exits_separate_in_both_orders() {
+        let one = ConsoleDrive::Progress(WriteByteCount::new(1).unwrap());
+        let two = ConsoleDrive::Progress(WriteByteCount::new(2).unwrap());
+        let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+        let exits = [7, 19];
+
+        for order in [[0, 1], [1, 0]] {
+            let [mut left_in, mut right_in] = [FiniteInput::new(b""), FiniteInput::new(b"")];
+            let [mut left_out, mut right_out] = [FiniteInput::new(b"ab"), FiniteInput::new(b"XY")];
+            let [mut left_scratch, mut right_scratch] = [[0; 2]; 2];
+            let mut jobs = [
+                HostedConsoleLifecycle::new(
+                    ConsoleReadSession::new(&mut left_in),
+                    ConsoleSession::new(&mut left_out, &mut left_scratch).unwrap(),
+                ),
+                HostedConsoleLifecycle::new(
+                    ConsoleReadSession::new(&mut right_in),
+                    ConsoleSession::new(&mut right_out, &mut right_scratch).unwrap(),
+                ),
+            ];
+            for job in &mut jobs {
+                let mut input_guard = [b'.'];
+                assert_eq!(job.read_into(&mut input_guard, ready), ConsoleRead::Eof);
+                assert_eq!(input_guard, [b'.']);
+                assert_eq!(job.close_read(), ConsoleReadClose::Closed);
+            }
+
+            let mut left_sink = [0; 1];
+            let mut right_sink = [0; 2];
+            let mut stdout = [
+                BufferedOutput {
+                    storage: &mut left_sink,
+                    occupied: 0,
+                },
+                BufferedOutput {
+                    storage: &mut right_sink,
+                    occupied: 0,
+                },
+            ];
+            assert_eq!(
+                jobs[0].drive_write(|pending| stdout[0].offer_available(pending)),
+                Ok(one)
+            );
+            assert_eq!(
+                jobs[0].drive_write(|pending| stdout[0].offer_available(pending)),
+                Ok(ConsoleDrive::WouldBlock)
+            );
+            let blocked = jobs[0].write_status();
+            assert_eq!(blocked.pending_bytes, 1);
+            assert_eq!(
+                jobs[1].drive_write(|pending| stdout[1].offer_available(pending)),
+                Ok(two)
+            );
+
+            let [mut left_error, mut right_error] =
+                [FiniteInput::new(b"!"), FiniteInput::new(b"?")];
+            let [mut left_err_scratch, mut right_err_scratch] = [[0; 1]; 2];
+            let [mut left_err_sink, mut right_err_sink] = [[0; 1]; 2];
+            let mut stderr = [
+                BufferedOutput {
+                    storage: &mut left_err_sink,
+                    occupied: 0,
+                },
+                BufferedOutput {
+                    storage: &mut right_err_sink,
+                    occupied: 0,
+                },
+            ];
+            drain_and_finish(
+                &mut ConsoleSession::new(&mut left_error, &mut left_err_scratch).unwrap(),
+                &mut stderr[0],
+            )
+            .unwrap();
+            drain_and_finish(
+                &mut ConsoleSession::new(&mut right_error, &mut right_err_scratch).unwrap(),
+                &mut stderr[1],
+            )
+            .unwrap();
+            assert_eq!(jobs[0].write_status(), blocked);
+            assert_eq!(stdout[0].bytes(), b"a");
+            assert_eq!(stdout[1].bytes(), b"XY");
+            assert!(
+                jobs.iter()
+                    .all(|job| job.terminal_status() == ConsoleTerminalState::PendingDrain)
+            );
+
+            let mut stdout_readers = [[b'.'; 3]; 2];
+            let mut stderr_readers = [[b'.'; 2]; 2];
+            for index in order {
+                let peer = 1 - index;
+                let peer_before = (jobs[peer].write_status(), jobs[peer].terminal_status());
+                let destination = &mut stdout_readers[index];
+                if index == 0 {
+                    assert_eq!(stdout[0].drain_into(&mut destination[..1]), 1);
+                    assert_eq!(
+                        jobs[0].drive_write(|pending| {
+                            assert_eq!(pending, b"b");
+                            stdout[0].offer_available(pending)
+                        }),
+                        Ok(one)
+                    );
+                    assert_eq!(stdout[0].drain_into(&mut destination[1..]), 1);
+                } else {
+                    assert_eq!(stdout[1].drain_into(destination), 2);
+                }
+                assert_eq!(stdout[index].drain_into(&mut [0]), 0);
+                assert_eq!(stderr[index].drain_into(&mut stderr_readers[index]), 1);
+                assert_eq!(stderr[index].drain_into(&mut [0]), 0);
+                assert_eq!(
+                    jobs[index].drive_write(|_| panic!("drained job offered output again")),
+                    Ok(ConsoleDrive::Eof)
+                );
+                assert_eq!(jobs[index].finish_write(), ConsoleWriteFinish::Finished);
+                assert_eq!(
+                    jobs[index].observe_terminal(|| LinuxWaitStatus::from_raw(
+                        i32::from(exits[index]) << 8
+                    )),
+                    Ok(())
+                );
+                assert_eq!(
+                    jobs[index].terminal_status(),
+                    ConsoleTerminalState::Completed(LinuxTermination::Exited(exits[index]))
+                );
+                assert_eq!(
+                    (jobs[peer].write_status(), jobs[peer].terminal_status()),
+                    peer_before
+                );
+            }
+
+            assert_eq!(stdout_readers, [*b"ab.", *b"XY."]);
+            assert_eq!(stderr_readers, [*b"!.", *b"?."]);
+            for (job, exit) in jobs.into_iter().zip(exits) {
+                assert_eq!(
+                    job.into_completion()
+                        .unwrap_or_else(|_| panic!("job was not completed")),
+                    LinuxTermination::Exited(exit)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn startup_to_result_completes_after_retry_and_cancels_only_its_peer() {
         assert_eq!(
             run_startup_to_result().unwrap(),
