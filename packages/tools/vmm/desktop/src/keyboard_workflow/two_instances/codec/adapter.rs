@@ -1360,6 +1360,7 @@ mod publisher_lifetime {
         publisher: Rc<()>,
         review: ControlKey,
         width: usize,
+        first_cell: usize,
         owner: Owner,
         pixels: Vec<u8>,
     }
@@ -1373,16 +1374,56 @@ mod publisher_lifetime {
                 publisher: publisher.clone(),
                 review,
                 width,
+                first_cell: 0,
                 owner,
                 pixels,
             }
+        }
+
+        fn current_page(&self) -> Option<ReviewPage> {
+            self.owner
+                .review_preview()?
+                .ok()?
+                .page_at(self.first_cell, self.width)
+        }
+
+        fn paint_page(&mut self) {
+            let cells = self
+                .current_page()
+                .map_or([0; 80], |page| crate::braille::preview_cells(&page.text));
+            crate::ui::paint_preview_strip(&cells[..self.width], &mut self.pixels);
+        }
+
+        fn next_review_page(&mut self) -> bool {
+            if !self.current_page().is_some_and(|page| page.continues) {
+                return false;
+            }
+            self.first_cell += self.width;
+            self.paint_page();
+            true
+        }
+
+        fn follow_focus(&mut self) -> Option<Observation> {
+            let focus = self.owner.current_view()?.focus;
+            let observation = self.owner.review_focus()?;
+            self.review = focus;
+            self.first_cell = 0;
+            self.paint_page();
+            Some(observation)
+        }
+
+        // Compare only the subscriber's accepted public presentation across updates.
+        fn reviewed_label(&self) -> Option<(ControlKey, String)> {
+            let preview = self.owner.review_preview()?.ok()?;
+            Some((preview.reviewed, preview.label()))
         }
 
         fn apply(&mut self, input: SubscriberInput<'_>) -> Option<Observation> {
             match input {
                 SubscriberInput::Disconnect => {
                     self.owner.withdraw();
-                    self.owner.paint_preview(self.width, &mut self.pixels);
+                    self.first_cell = 0;
+                    self.paint_page();
                 }
                 SubscriberInput::Reconnect(identity, clock) => {
                     if matches!(self.owner, Owner::Withdrawn)
@@ -1393,8 +1434,16 @@ mod publisher_lifetime {
                     }
                 }
                 SubscriberInput::Update(delivery) => {
+                    let previous = if self.first_cell == 0 {
+                        None
+                    } else {
+                        self.reviewed_label()
+                    };
                     let observation = self.owner.receive(delivery)?;
-                    self.owner.paint_preview(self.width, &mut self.pixels);
+                    if self.first_cell != 0 && previous != self.reviewed_label() {
+                        self.first_cell = 0;
+                    }
+                    self.paint_page();
                     return Some(observation);
                 }
             }
@@ -1509,5 +1558,85 @@ mod publisher_lifetime {
         let current = strip.owner.review_preview().unwrap().unwrap();
         assert_eq!((current.revision, current.reviewed), (3, a));
         assert!(strip.pixels == expected_pixels(&current.label(), 32));
+    }
+
+    #[test]
+    #[ignore = "opt-in subscriber-owned cursor with independent review and focus"]
+    fn subscriber_owns_review_position_until_explicit_follow_focus() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&[], &help.repeat(3)));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let mut narrow = SubscriberStrip::new(&source.identity, b, 20);
+        let mut wide = SubscriberStrip::new(&source.identity, b, 80);
+        let first = source.capture();
+        // Subscribe at the current publisher boundary. Only the next snapshot is delivered.
+        narrow.apply(source.connected());
+        wide.apply(source.connected());
+        source.desktop.panes[1].press(0x1b); // B's unsent x
+        assert_eq!(
+            source.desktop.panes[1]
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        assert_eq!(first.frame, source.desktop.public_frame(1).unwrap());
+        let shared = source.capture();
+        for subscriber in [&mut narrow, &mut wide] {
+            subscriber.apply(SubscriberInput::Update(&shared)).unwrap();
+            assert!(subscriber.next_review_page());
+        }
+        let narrow_text = "mmands: status, help";
+        let wide_text = "ands: status, help, echo";
+        assert!(narrow.pixels == expected_pixels(narrow_text, 20));
+        assert!(wide.pixels == expected_pixels(wide_text, 80));
+
+        for key in status {
+            source.desktop.focused().press(key);
+        }
+        let updated = source.capture();
+        for (subscriber, first_cell, text) in
+            [(&mut narrow, 20, narrow_text), (&mut wide, 80, wide_text)]
+        {
+            let reading = subscriber
+                .apply(SubscriberInput::Update(&updated))
+                .unwrap()
+                .expect_terminals();
+            assert_eq!(
+                reading.announcements,
+                [Announcement::Line(PublicLine::Ready)]
+            );
+            let page = subscriber.current_page().unwrap();
+            assert_eq!((page.revision, page.reviewed, page.focused), (3, b, a));
+            assert_eq!((page.first_cell, page.text.as_str()), (first_cell, text));
+            assert!(subscriber.pixels == expected_pixels(text, subscriber.width));
+        }
+
+        let recovered = narrow.follow_focus().unwrap().expect_terminals();
+        assert!(recovered.announcements.is_empty());
+        let page = narrow.current_page().unwrap();
+        assert_eq!((page.focused, page.reviewed, page.first_cell), (a, a, 0));
+        assert!(narrow.pixels == expected_pixels("CLISHELL terminal fo", 20));
+        let other = wide.current_page().unwrap();
+        assert_eq!(
+            (other.reviewed, other.focused, other.first_cell),
+            (b, a, 80)
+        );
+        assert!(wide.pixels == expected_pixels(wide_text, 80));
+
+        // New reviewed content starts at the beginning. The independent A reader stays put.
+        source.desktop.panes[1].press(0x2a); // erase private x before submitting help
+        for key in help {
+            source.desktop.panes[1].press(key);
+        }
+        let changed = source.capture();
+        wide.apply(SubscriberInput::Update(&changed)).unwrap();
+        let changed_page = wide.current_page().unwrap();
+        assert_eq!((changed_page.reviewed, changed_page.first_cell), (b, 0));
+        assert!(narrow.pixels == expected_pixels("CLISHELL terminal fo", 20));
     }
 }
