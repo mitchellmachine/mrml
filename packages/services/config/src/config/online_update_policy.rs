@@ -198,6 +198,155 @@ impl<const S: usize, const A: usize> ConfigurationService<S, A> {
     }
 }
 
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+mod hosted_statement_retention {
+    use super::*;
+
+    // One owner-local slot. Its populated state can only come from this
+    // Config instance's verifier, and observing it only returns status.
+    struct HostedStatementOwner<'a, C, const S: usize, const A: usize> {
+        config: &'a mut ConfigurationService<S, A>,
+        caps: &'a C,
+        control: Capability,
+        policy_read: Capability,
+        setting: SettingId,
+        retained: Option<CheckedOnlineStatement>,
+    }
+
+    impl<'a, C: CapabilityAuthorizer, const S: usize, const A: usize>
+        HostedStatementOwner<'a, C, S, A>
+    {
+        fn new(
+            config: &'a mut ConfigurationService<S, A>,
+            caps: &'a C,
+            control: Capability,
+            policy_read: Capability,
+            setting: SettingId,
+        ) -> Result<Self, ConfigError> {
+            config.observe_offline_statement(
+                caps,
+                control,
+                policy_read,
+                OfflineStatementInput::Absent(setting),
+            )?;
+            Ok(Self { config, caps, control, policy_read, setting, retained: None })
+        }
+
+        fn verify_and_retain(
+            &mut self,
+            roles: OnlineUpdateKeyRoles,
+            key: &[u8; 32],
+            release: &[u8],
+            statement: &[u8],
+            signature: &[u8; 64],
+        ) -> Result<(), ConfigError> {
+            let revision = self.config.read(self.caps, self.policy_read, self.setting)?.revision;
+            let checked = self.config.verify_online_statement(
+                self.caps,
+                self.control,
+                self.policy_read,
+                self.setting,
+                revision,
+                roles,
+                key,
+                release,
+                statement,
+                signature,
+            )?;
+            self.retained = Some(checked);
+            Ok(())
+        }
+
+        fn observe(&self, read: Capability) -> Result<OfflineStatementStatus, ConfigError> {
+            let input = match &self.retained {
+                None => OfflineStatementInput::Absent(self.setting),
+                Some(evidence) => OfflineStatementInput::Checked {
+                    evidence,
+                    expected: OfflineStatementIdentity {
+                        statement_digest: *evidence.statement_digest(),
+                        release_digest: *evidence.release_digest(),
+                        config_revision: evidence.setting_revision(),
+                    },
+                },
+            };
+            self.config.observe_offline_statement(self.caps, self.control, read, input)
+        }
+    }
+
+    #[test]
+    fn hosted_owner_observes_only_its_retained_verified_statement() {
+        let setting = SettingId::new(1).unwrap();
+        let unrelated = SettingId::new(2).unwrap();
+        let root = ObjectId(700);
+        let policy_object = ObjectId(701);
+        let other_object = ObjectId(702);
+        let schemas = [
+            SettingSchema::bytes(setting, policy_object, 64).unwrap(),
+            SettingSchema::boolean(unrelated, other_object).unwrap(),
+        ];
+        let mut config = ConfigurationService::<2, 8>::new(root, &schemas).unwrap();
+        let mut caps = CapabilitySpace::<5>::new();
+        let control = caps.insert(root, Rights::CONTROL).unwrap();
+        let read = caps.insert(policy_object, Rights::READ).unwrap();
+        let write = caps.insert(policy_object, Rights::WRITE).unwrap();
+        let other_read = caps.insert(other_object, Rights::READ).unwrap();
+        let other_write = caps.insert(other_object, Rights::WRITE).unwrap();
+
+        let (encoded, length, signer, _) = crate::tests::configuration_release_records();
+        let release = &encoded[..length];
+        let seed = [0x42; 32];
+        let key = mrml_crypto::ed25519_public(&seed);
+        let roles = || OnlineUpdateKeyRoles::new(signer, Sha3_512::digest(&key)).unwrap();
+        let policy = roles().policy_value().unwrap();
+        let statement = crate::tests::configuration_online_statement(release);
+        let signature = mrml_crypto::ed25519_sign(&seed, &statement);
+
+        let mut initial = ConfigTransaction::<1>::new(0);
+        initial.push(ConfigUpdate::new(setting, write, policy)).unwrap();
+        assert_eq!(config.commit(&caps, control, &initial), Ok(1));
+        let mut owner = HostedStatementOwner::new(&mut config, &caps, control, read, setting)
+            .unwrap();
+
+        assert_eq!(owner.observe(read).map(OfflineStatementStatus::policy_revision), Ok(None));
+        assert_eq!(owner.observe(other_read), Err(ConfigError::WrongObject));
+        owner.verify_and_retain(roles(), &key, release, &statement, &signature).unwrap();
+        assert_eq!(owner.observe(read).map(OfflineStatementStatus::policy_revision), Ok(Some(1)));
+        assert_eq!(owner.observe(other_read), Err(ConfigError::WrongObject));
+
+        let mut other = ConfigTransaction::<1>::new(1);
+        other.push(ConfigUpdate::new(unrelated, other_write, ConfigValue::boolean(true)))
+            .unwrap();
+        assert_eq!(owner.config.commit(&caps, control, &other), Ok(2));
+        assert_eq!(owner.observe(read).map(OfflineStatementStatus::policy_revision), Ok(Some(1)));
+
+        let mut same_policy = ConfigTransaction::<1>::new(2);
+        same_policy.push(ConfigUpdate::new(setting, write, policy)).unwrap();
+        assert_eq!(owner.config.commit(&caps, control, &same_policy), Ok(3));
+        assert_eq!(owner.observe(read), Err(ConfigError::RevisionConflict { current: 3 }));
+
+        // The failed selection cannot replace the retained statement.
+        let wrong_roles = OnlineUpdateKeyRoles::new([1; 64], [2; 64]).unwrap();
+        assert_eq!(
+            owner.verify_and_retain(wrong_roles, &key, release, &statement, &signature),
+            Err(ConfigError::InvalidValue)
+        );
+        assert_eq!(owner.observe(read), Err(ConfigError::RevisionConflict { current: 3 }));
+
+        owner.verify_and_retain(roles(), &key, release, &statement, &signature).unwrap();
+        assert_eq!(owner.observe(read).map(OfflineStatementStatus::policy_revision), Ok(Some(3)));
+
+        let mut disabled = ConfigTransaction::<1>::new(3);
+        let empty = ConfigValue::bytes(&[]).unwrap();
+        disabled.push(ConfigUpdate::new(setting, write, empty)).unwrap();
+        assert_eq!(owner.config.commit(&caps, control, &disabled), Ok(4));
+        assert_eq!(owner.observe(read), Err(ConfigError::RevisionConflict { current: 4 }));
+        assert_eq!(
+            owner.verify_and_retain(roles(), &key, release, &statement, &signature),
+            Err(ConfigError::InvalidValue)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
