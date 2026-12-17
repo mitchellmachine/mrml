@@ -408,6 +408,72 @@ pub(super) fn sampled_strip_cells(cells: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "opt-in hosted viewer retention with an active peer"]
+    fn unavailable_width_retains_the_current_virtual_strip_while_a_peer_updates() {
+        use crate::keyboard_workflow::with_console;
+
+        with_console(|local| {
+            local.refresh().unwrap();
+            for command in ["open", "type status", "enter", "type echo ambernote"] {
+                local.command(command).unwrap();
+            }
+            let local_view = local.view;
+            let local_revision = local.revision;
+            let local_epoch = local.braille.epoch();
+            let local_cells = local.braille.cells().to_vec();
+            assert_eq!(local_cells.len(), 40);
+            assert_eq!(
+                local.braille.description(local_view),
+                "CLISHELL terminal focused Shell ready"
+            );
+            let mut retained = vec![0; WIDTH * STRIP_HEIGHT * 4];
+            render_cells(&local_cells, &mut retained).unwrap();
+            let expected = retained.clone();
+
+            with_console(|peer| {
+                peer.refresh().unwrap();
+                peer.command("cells 80").unwrap();
+                let mut peer_pixels = vec![0; WIDTH * STRIP_HEIGHT * 4];
+                render_cells(peer.braille.cells(), &mut peer_pixels).unwrap();
+                let peer_before = peer_pixels.clone();
+
+                assert!(local.command("cells 0").unwrap());
+                assert!(render_cells(&[], &mut retained).is_err());
+                assert!(retained == expected && peer_pixels == peer_before);
+
+                for command in ["open", "type help", "enter"] {
+                    peer.command(command).unwrap();
+                }
+                assert_eq!(
+                    peer.braille.description(peer.view),
+                    "CLISHELL terminal focused Commands: status, help, echo"
+                );
+                render_cells(peer.braille.cells(), &mut peer_pixels).unwrap();
+                assert!(peer_pixels != peer_before && peer_pixels != retained);
+            });
+
+            assert_eq!(
+                (local.view, local.revision, local.braille.epoch()),
+                (local_view, local_revision, local_epoch)
+            );
+            assert_eq!(local.braille.cells(), local_cells);
+            assert!(retained == expected);
+            render_cells(local.braille.cells(), &mut retained).unwrap();
+            assert!(retained == expected);
+            // The console fixture checks the private echo result inside its shell.
+            local.command("enter").unwrap();
+            assert!(
+                local
+                    .view
+                    .history()
+                    .map(|line| line.text())
+                    .eq(["Shell ready", "Private output"])
+            );
+        });
+    }
+
     #[test]
     fn check_tile_tracks_host_extent_with_the_strip_included() {
         for (width, height, expected) in [
