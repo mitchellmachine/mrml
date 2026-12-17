@@ -2323,6 +2323,113 @@ mod tests {
         (candidate, parsed.identity(), release, release_length)
     }
 
+    /// Inert recovered root and file data for the original Storage-owned COW
+    /// read callback. The signed application identity is issued separately.
+    fn owned_cow_application_image() -> [u8; 11 * BLOCK_BYTES] {
+        use mrml_storage::{
+            AllocationImage, AllocationKind, AllocationRecord, DirectoryImage, DirectoryMetadata,
+            ExtentImage, FileMetadata, MetadataPointer, ObjectIdAllocatorImage, StorageName,
+            DIRECTORY_METADATA_BYTES, FILE_METADATA_BYTES, SUPERBLOCK_BYTES, VOLUME_HEADER_BYTES,
+        };
+
+        let volume = VolumeId::new([7; 16]).unwrap();
+        let header = VolumeHeader::new(volume, BLOCK_BYTES as u32, 11, 1, 2).unwrap();
+        let root = StorageObjectId::new(volume, 1).unwrap();
+        let file = StorageObjectId::new(volume, 7).unwrap();
+        let pointer = |block| MetadataPointer::new(block, 1).unwrap();
+        let mut image = [0; 11 * BLOCK_BYTES];
+        let mut blocks = image.chunks_exact_mut(BLOCK_BYTES);
+        header.encode(
+            blocks.next().unwrap()[..VOLUME_HEADER_BYTES]
+                .as_mut()
+                .try_into()
+                .unwrap(),
+        );
+        let superblock = Superblock::new(header, 5, 4, root, pointer(3), pointer(7)).unwrap();
+        for slot in blocks.by_ref().take(2) {
+            superblock.encode(slot[..SUPERBLOCK_BYTES].as_mut().try_into().unwrap());
+        }
+        DirectoryMetadata::new(header, root, 2, None, 1, pointer(4))
+            .unwrap()
+            .encode(
+                blocks.next().unwrap()[..DIRECTORY_METADATA_BYTES]
+                    .as_mut()
+                    .try_into()
+                    .unwrap(),
+            );
+        let entry = mrml_storage::DirectoryEntry::new(
+            StorageName::new("sparse").unwrap(),
+            file,
+            StorageObjectKind::File,
+            3,
+        )
+        .unwrap();
+        DirectoryImage::<1>::build(header, root, 2, pointer(4), &[entry])
+            .unwrap()
+            .encode(blocks.next().unwrap())
+            .unwrap();
+        let mut logical = Sha3_256::new();
+        logical.update(&[b'A'; BLOCK_BYTES]);
+        logical.update(&[0; BLOCK_BYTES]);
+        logical.update(&[b'B'; 5]);
+        let extents = [
+            ExtentRecord::data(file, 3, 0, 1, 9, digest(&[b'A'; BLOCK_BYTES])).unwrap(),
+            ExtentRecord::hole(file, 3, 1, 1).unwrap(),
+            ExtentRecord::data(file, 3, 2, 1, 10, digest(&[b'B'; BLOCK_BYTES])).unwrap(),
+        ];
+        FileMetadata::new(
+            header,
+            file,
+            3,
+            2 * BLOCK_BYTES as u64 + 5,
+            3,
+            pointer(6),
+            logical.finalize(),
+        )
+        .unwrap()
+        .encode(
+            blocks.next().unwrap()[..FILE_METADATA_BYTES]
+                .as_mut()
+                .try_into()
+                .unwrap(),
+        );
+        ExtentImage::<3>::build(
+            header,
+            file,
+            3,
+            2 * BLOCK_BYTES as u64 + 5,
+            pointer(6),
+            &extents,
+        )
+        .unwrap()
+        .encode(blocks.next().unwrap())
+        .unwrap();
+        let records = [
+            (root, 2, 3, AllocationKind::ObjectMetadata),
+            (root, 2, 4, AllocationKind::DirectoryEntries),
+            (file, 3, 5, AllocationKind::ObjectMetadata),
+            (file, 3, 6, AllocationKind::FileExtents),
+            (root, 5, 7, AllocationKind::AllocationMetadata),
+            (root, 5, 8, AllocationKind::ObjectIdAllocatorMetadata),
+            (file, 3, 9, AllocationKind::FileData),
+            (file, 3, 10, AllocationKind::FileData),
+        ]
+        .map(|(id, generation, block, kind)| {
+            AllocationRecord::new(id, generation, block, 1, kind).unwrap()
+        });
+        AllocationImage::<8>::build(header, 5, pointer(7), &records)
+            .unwrap()
+            .encode(blocks.next().unwrap())
+            .unwrap();
+        ObjectIdAllocatorImage::build(header, 5, Some(8), pointer(8))
+            .unwrap()
+            .encode(blocks.next().unwrap())
+            .unwrap();
+        blocks.next().unwrap().fill(b'A');
+        blocks.next().unwrap().fill(b'B');
+        image
+    }
+
     fn signed_runtime_candidate() -> (
         GenerationCandidate,
         SystemReleaseIdentity,
@@ -2432,6 +2539,218 @@ mod tests {
             ),
             Err(DeploymentError::MissingActiveRelease)
         ));
+    }
+
+    #[test]
+    fn signed_member_uses_the_original_checked_cow_file_only_inside_storage_borrow() {
+        use core::cell::RefCell;
+        use mrml_kernel::{artifact_statement, ArtifactKind, TrustRoot};
+        use mrml_storage::{
+            BlockDeviceDescriptor, BlockDeviceId, BlockRights, BlockService, OwnedMemoryCowBlocks,
+            StorageName,
+        };
+
+        const IMAGE_BLOCKS: usize = 11;
+        const FILE_BYTES: usize = 2 * BLOCK_BYTES + 5;
+        let mut image_bytes = [0; FILE_BYTES];
+        image_bytes[..BLOCK_BYTES].fill(b'A');
+        image_bytes[2 * BLOCK_BYTES..].fill(b'B');
+        let image_digest = Sha3_512::digest(&image_bytes);
+        // The same inert signing fixture as the existing application loan test.
+        let private = [0x39; LAMPORT_PRIVATE_KEY_BYTES];
+        let mut public = [0; LAMPORT_PUBLIC_KEY_BYTES];
+        lamport_public_key(&private, &mut public).unwrap();
+        let mut signature = [0; LAMPORT_SIGNATURE_BYTES];
+        lamport_sign(
+            &private,
+            &artifact_statement(
+                ArtifactKind::ApplicationImage,
+                3,
+                FILE_BYTES as u64,
+                image_digest,
+            ),
+            &mut signature,
+        )
+        .unwrap();
+        let verified = TrustRoot::new(ArtifactKind::ApplicationImage, Sha3_512::digest(&public), 3)
+            .verify(3, &image_bytes, &public, &signature)
+            .unwrap();
+        let (candidate, _, release, release_length) = signed_runtime_candidate_with_digest(
+            "org.mrml.app.fixture",
+            image_digest,
+            &[0x3a; LAMPORT_PRIVATE_KEY_BYTES],
+        );
+        let (capabilities, control, inspect) = authority();
+        let mut deployment = DeploymentService::<1>::new(ObjectId(0x4445_504c_4f59)).unwrap();
+        let id = deployment.stage(&capabilities, control, candidate).unwrap();
+        let activation = deployment
+            .prepare_activation(&capabilities, control, id, None)
+            .unwrap();
+        deployment
+            .commit_activation(&capabilities, control, activation)
+            .unwrap();
+
+        let descriptor = BlockDeviceDescriptor::new(
+            BlockDeviceId::new(39).unwrap(),
+            BLOCK_BYTES as u32,
+            IMAGE_BLOCKS as u64,
+        )
+        .unwrap();
+        let mut blocks = BlockService::<1, 2>::new();
+        blocks.register_device(descriptor).unwrap();
+        let owner = principal();
+        let reader = blocks
+            .grant(descriptor.id(), owner, BlockRights::READ)
+            .unwrap();
+        let writer_owner = StoragePrincipal::new(8).unwrap();
+        let writer = blocks
+            .grant(descriptor.id(), writer_owner, BlockRights::WRITE)
+            .unwrap();
+        let backing = OwnedMemoryCowBlocks::<{ IMAGE_BLOCKS * BLOCK_BYTES }, BLOCK_BYTES, 2, 2>
+            ::from_admitted(blocks, reader, owner, owned_cow_application_image())
+            .ok().unwrap();
+        let pin = backing.pin().unwrap();
+        let recovered = pin.recover_image::<32, 16, 16, 16>().unwrap();
+        let mut authorities = RefCell::new(StorageAuthorityTable::<4>::new());
+        let root = StorageObjectId::new(VolumeId::new([7; 16]).unwrap(), 1).unwrap();
+        let directory = authorities
+            .get_mut()
+            .insert(
+                root,
+                StorageObjectKind::Directory,
+                StorageRights::LOOKUP.union(StorageRights::OPEN_CHILD),
+                owner,
+            )
+            .unwrap();
+        let mut output = [0xff; FILE_BYTES];
+
+        recovered
+            .with_checked_root_file::<16, _, _>(
+                &mut authorities,
+                directory,
+                owner,
+                StorageName::new("sparse").unwrap(),
+                |checked| {
+                    let wrong = b"another-inert-app-data";
+                    let wrong_digest = Sha3_512::digest(wrong);
+                    lamport_sign(
+                        &private,
+                        &artifact_statement(
+                            ArtifactKind::ApplicationImage,
+                            3,
+                            wrong.len() as u64,
+                            wrong_digest,
+                        ),
+                        &mut signature,
+                    )
+                    .unwrap();
+                    let wrong_verified = TrustRoot::new(
+                        ArtifactKind::ApplicationImage,
+                        Sha3_512::digest(&public),
+                        3,
+                    )
+                    .verify(3, wrong, &public, &signature)
+                    .unwrap();
+                    assert!(matches!(
+                        deployment.prepare_application_image_loan(
+                            ApplicationMemberRequest::new(
+                                &capabilities,
+                                inspect,
+                                &release[..release_length],
+                                "org.mrml.app.fixture",
+                                &wrong_verified,
+                            ),
+                            checked,
+                            &mut output,
+                        ),
+                        Err(ApplicationImageLoanError::Member(_))
+                    ));
+                },
+            )
+            .unwrap();
+        assert_eq!(output, [0; FILE_BYTES]);
+
+        output.fill(0xff);
+        recovered
+            .with_checked_root_file::<16, _, _>(
+                &mut authorities,
+                directory,
+                owner,
+                StorageName::new("sparse").unwrap(),
+                |checked| {
+                    let version = checked.version().unwrap();
+                    assert_eq!(
+                        version.object(),
+                        StorageObjectId::new(VolumeId::new([7; 16]).unwrap(), 7).unwrap()
+                    );
+                    assert_eq!(version.generation(), 3);
+                    // A writer publishes across the two selected data blocks after
+                    // the checked open; the original owner still verifies its pin.
+                    assert_eq!(
+                        backing.publish_range(
+                            writer,
+                            writer_owner,
+                            (10 * BLOCK_BYTES - 2) as u64,
+                            &[b'C'; 4]
+                        ),
+                        Ok(2),
+                    );
+                    let prepared = deployment
+                        .prepare_application_image_loan(
+                            ApplicationMemberRequest::new(
+                                &capabilities,
+                                inspect,
+                                &release[..release_length],
+                                "org.mrml.app.fixture",
+                                &verified,
+                            ),
+                            checked,
+                            &mut output,
+                        )
+                        .unwrap();
+                    let loan = prepared.seal(&deployment, &capabilities).unwrap();
+                    assert_eq!(loan.version(), version);
+                    loan.with_bytes(|bytes| assert_eq!(bytes, image_bytes))
+                        .unwrap();
+                    drop(loan);
+                },
+            )
+            .unwrap();
+        assert_eq!(output, [0; FILE_BYTES]);
+
+        output.fill(0xff);
+        recovered
+            .with_checked_root_file::<16, _, _>(
+                &mut authorities,
+                directory,
+                owner,
+                StorageName::new("sparse").unwrap(),
+                |checked| {
+                    let prepared = deployment
+                        .prepare_application_image_loan(
+                            ApplicationMemberRequest::new(
+                                &capabilities,
+                                inspect,
+                                &release[..release_length],
+                                "org.mrml.app.fixture",
+                                &verified,
+                            ),
+                            checked,
+                            &mut output,
+                        )
+                        .unwrap();
+                    backing.revoke_original_read().unwrap();
+                    assert!(matches!(
+                        prepared.seal(&deployment, &capabilities),
+                        Err(ApplicationImageLoanError::File(_))
+                    ));
+                },
+            )
+            .unwrap();
+        assert_eq!(output, [0; FILE_BYTES]);
+        drop(recovered);
+        pin.release();
+        assert_eq!(backing.reclaim_inactive(), Ok(true));
     }
 
     #[test]
