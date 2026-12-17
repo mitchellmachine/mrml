@@ -474,7 +474,14 @@ mod tests {
         }
     }
 
+    enum OfflineMetadataCommit {
+        None,
+        Unrelated,
+        Policy,
+    }
+
     fn with_offline_metadata_observation(
+        after_check: OfflineMetadataCommit,
         check: impl FnOnce(
             &dyn Fn(Capability, offline_metadata_diagnostic::Identity)
                 -> Option<offline_metadata_diagnostic::DiagnosticV1>,
@@ -494,14 +501,21 @@ mod tests {
         let setting = SettingId::new(1).unwrap();
         let root = ObjectId(700);
         let object = ObjectId(701);
-        let schema = SettingSchema::bytes(setting, object, 64).unwrap();
-        let mut config = ConfigurationService::<1, 8>::new(root, &[schema]).unwrap();
-        let mut caps = CapabilitySpace::<3>::new();
+        let unrelated_setting = SettingId::new(2).unwrap();
+        let unrelated_object = ObjectId(702);
+        let schemas = [
+            SettingSchema::bytes(setting, object, 64).unwrap(),
+            SettingSchema::boolean(unrelated_setting, unrelated_object).unwrap(),
+        ];
+        let mut config = ConfigurationService::<2, 8>::new(root, &schemas).unwrap();
+        let mut caps = CapabilitySpace::<4>::new();
         let control = caps.insert(root, Rights::CONTROL).unwrap();
         let write = caps.insert(object, Rights::WRITE).unwrap();
         let read = caps.insert(object, Rights::READ).unwrap();
+        let unrelated_write = caps.insert(unrelated_object, Rights::WRITE).unwrap();
+        let policy = roles.policy_value().unwrap();
         let mut tx = ConfigTransaction::<1>::new(config.revision());
-        tx.push(ConfigUpdate::new(setting, write, roles.policy_value().unwrap())).unwrap();
+        tx.push(ConfigUpdate::new(setting, write, policy)).unwrap();
         let revision = config.commit(&caps, control, &tx).unwrap();
 
         let statement = configuration_online_statement(release);
@@ -514,18 +528,45 @@ mod tests {
             release_digest: Sha3_512::digest(release),
             config_revision: revision,
         };
+        let update = match after_check {
+            OfflineMetadataCommit::None => None,
+            OfflineMetadataCommit::Unrelated => Some(ConfigUpdate::new(
+                unrelated_setting,
+                unrelated_write,
+                ConfigValue::boolean(true),
+            )),
+            OfflineMetadataCommit::Policy => Some(ConfigUpdate::new(setting, write, policy)),
+        };
+        let service_revision = if let Some(update) = update {
+            let mut tx = ConfigTransaction::<1>::new(config.revision());
+            tx.push(update).unwrap();
+            let committed = config.commit(&caps, control, &tx).unwrap();
+            assert_eq!(committed, revision + 1);
+            committed
+        } else {
+            revision
+        };
+        let expected_setting_revision = match after_check {
+            OfflineMetadataCommit::Policy => service_revision,
+            _ => revision,
+        };
+        assert_eq!(
+            config.read(&caps, read, setting).unwrap().revision,
+            expected_setting_revision
+        );
+
         let observe = |read, expected| {
             DiagnosticV1::from_checked(&config, &caps, control, read, &checked, expected)
         };
         check(&observe, read, write, matching, &checked);
-        assert_eq!(config.revision(), revision);
+        assert_eq!(config.revision(), service_revision);
     }
 
     #[test]
     fn offline_metadata_diagnostic_requires_exact_current_integrity() {
         use offline_metadata_diagnostic::{Freshness, Identity};
 
-        with_offline_metadata_observation(|observe, read, write, matching, _| {
+        with_offline_metadata_observation(OfflineMetadataCommit::None, |observe, read, write, matching, _| {
             let report = |read, expected| {
                 observe(read, expected).map(|diagnostic| diagnostic.owner_review())
             };
@@ -547,7 +588,7 @@ mod tests {
     fn offline_report_distinguishes_integrity_from_freshness() {
         use offline_metadata_diagnostic::{Identity, ReportBytes};
 
-        with_offline_metadata_observation(|observe, read, _, matching, checked| {
+        with_offline_metadata_observation(OfflineMetadataCommit::None, |observe, read, _, matching, checked| {
             let interval = Some(checked.validity_interval());
             let verified = || ReportBytes::from_observation(observe(read, matching));
             let report = verified();
@@ -585,6 +626,29 @@ mod tests {
             );
             assert_eq!(verified().as_bytes(), report.as_bytes());
         });
+    }
+
+    #[test]
+    fn offline_report_tracks_the_selected_policy_revision() {
+        use offline_metadata_diagnostic::ReportBytes;
+
+        for (commit, integrity, observed_revision) in [
+            (OfflineMetadataCommit::Unrelated, "Integrity: verified", Some(1)),
+            (OfflineMetadataCommit::Policy, "Integrity: unverified", None),
+        ] {
+            with_offline_metadata_observation(commit, |observe, read, _, matching, checked| {
+                assert_eq!(matching.config_revision, 1);
+                let report = ReportBytes::from_observation(observe(read, matching));
+                assert_eq!(
+                    report.read(Some(checked.validity_interval())),
+                    Ok((
+                        integrity,
+                        "Freshness: statement interval not evaluated",
+                        observed_revision,
+                    ))
+                );
+            });
+        }
     }
 
     fn activated_configuration_release(
