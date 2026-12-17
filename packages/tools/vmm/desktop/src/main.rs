@@ -444,7 +444,10 @@ impl Console<'_> {
         };
         match line {
             "quit" => return Ok(false),
-            "review help" => println!("{REVIEW_HINT}"),
+            "review help" => {
+                println!("{REVIEW_HINT}");
+                println!("{}", self.braille.review_context());
+            }
             "events labeled" => self.labeled_events = true,
             "events plain" => self.labeled_events = false,
             "status" => {

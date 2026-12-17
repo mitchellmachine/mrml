@@ -610,6 +610,55 @@ fn task_panel_review_and_traversal() {
 }
 
 #[test]
+#[ignore = "opt-in hosted review help at three widths"]
+fn review_help_context() {
+    let text = captured_session("keyboard_workflow::review_help_context_session");
+    for width in [8, 16, 20] {
+        let line = "Commands: status, help, echo";
+        let visible = &line[..width];
+        let expected = format!(
+            "{width} cells\n{REVIEW_HINT}\nReviewing CLISHELL (terminal) | Keyboard focus=Close terminal (button)\nVisible page: {visible}\nFirst cell in public row 2: {line}\n"
+        );
+        assert!(text.contains(&expected), "{text}");
+    }
+    assert_eq!(text.matches(REVIEW_HINT).count(), 3);
+    print!("{text}");
+}
+
+#[test]
+#[ignore = "child of review_help_context"]
+fn review_help_context_session() {
+    with_console(|c| {
+        c.refresh().unwrap();
+        for cmd in ["open", "type status", "enter", "type help", "enter", "next", "review latest"] {
+            c.command(cmd).unwrap();
+        }
+        assert_eq!(c.view.focus(), Control::CloseTerminal);
+        println!("BEGIN HOSTED TRANSCRIPT");
+        for width in [8, 16, 20] {
+            c.command(&format!("cells {width}")).unwrap();
+            let epoch = c.braille.epoch();
+            let cells = c.braille.cells().to_vec();
+            let revision = c.revision;
+            println!("{width} cells");
+            c.command("review help").unwrap();
+            assert_eq!(c.braille.cells(), cells);
+            assert_eq!(c.braille.epoch(), epoch);
+            assert_eq!(c.revision, revision);
+            let mut quiet = Vec::new();
+            assert!(c.refresh_to(&mut quiet).unwrap().is_empty());
+            assert!(quiet.is_empty());
+        }
+        println!("END HOSTED TRANSCRIPT");
+        c.command("previous").unwrap();
+        assert_eq!(c.view.focus(), Control::Terminal);
+        assert_eq!(c.braille.first_visible_cell(), 0);
+        assert_eq!(c.braille.review_context(),
+            "Reviewing CLISHELL (terminal) | Keyboard focus=CLISHELL (terminal)\nVisible page: CLISHELL terminal fo");
+    });
+}
+
+#[test]
 #[ignore = "opt-in hosted review across a pending terminal edit"]
 fn reviewing_close_survives_a_pending_terminal_edit() {
     with_console(|console| {

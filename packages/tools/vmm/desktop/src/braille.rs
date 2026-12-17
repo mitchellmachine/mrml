@@ -248,6 +248,31 @@ impl Braille {
         }
         Ok([4, self.review.slot(), 0, 0])
     }
+    /// Describe the retained page using the same public snapshot that drew it.
+    pub(super) fn review_context(&self) -> String {
+        let Some(view) = self.drawn_view else {
+            return "No review page yet".into();
+        };
+        let mut context = format!(
+            "Reviewing {} ({}) | Keyboard focus={} ({})\nVisible page: {}",
+            self.review.accessible_name(), self.review.role(),
+            view.focus().accessible_name(), view.focus().role(), self.description(view)
+        );
+        if self.review == Control::Terminal {
+            let mut start = self.label_prefix(view).len() + 1;
+            let base = view.sequence() - view.history().count() as u64;
+            for (index, row) in view.history().enumerate() {
+                let end = start + row.text().len();
+                if (start..end).contains(&self.offset) {
+                    context.push_str(&format!("\nFirst cell in public row {}: {}", base + index as u64 + 1, row.text()));
+                    break;
+                }
+                start = end + 1;
+            }
+        }
+        context
+    }
+
     pub fn description(&self, view: Snapshot) -> String {
         let label = self.label(view);
         label[self.offset..(self.offset + self.cells.len()).min(label.len())].into()
