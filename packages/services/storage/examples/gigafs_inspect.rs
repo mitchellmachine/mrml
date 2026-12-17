@@ -1103,3 +1103,54 @@ fn write_single_file_offline_image() {
     file.sync_all().unwrap();
     println!("{}", output.display());
 }
+
+#[test]
+fn pinned_root_selects_only_exact_name_and_kind() {
+    use mrml_storage::{DirectoryEntry, StorageName, StorageObjectId, StorageObjectKind, VolumeId};
+
+    let volume = VolumeId::new([42; 16]).unwrap();
+    let names = ["candidate.bin", "candidate.bak"].map(|name| StorageName::new(name).unwrap());
+    let objects = [7, 8].map(|local| StorageObjectId::new(volume, local).unwrap());
+    let rows = std::array::from_fn::<_, 2, _>(|index| {
+        DirectoryEntry::new(names[index], objects[index], StorageObjectKind::File, 2).unwrap()
+    });
+    let bytes = root_fixture(&rows);
+    let pin = Sha3_256::digest(&bytes);
+
+    // The caller provides the pin and explicit root copy. This diagnostic
+    // selects a directory row only, without opening file data.
+    let select = |snapshot: &[u8], expected_digest, name, kind| {
+        if Sha3_256::digest(snapshot) != expected_digest {
+            return Err("snapshot digest differs");
+        }
+        let mut source = SeekSource(Cursor::new(snapshot));
+        let mut reader = GigaFsImageReader::new(&mut source, snapshot.len() as u64)
+            .map_err(|_| "invalid snapshot")?;
+        let mut scratch = [0; 4096];
+        let entries = reader.inspect_root_entries::<2>(false, &mut scratch)
+            .map_err(|_| "invalid pinned root")?;
+        let state = entries.state();
+        let mut matches = (0..state.len()).filter_map(|index| state.entry(index))
+            .filter(|entry| entry.name() == name);
+        let entry = matches.next().ok_or("exact name absent")?;
+        if matches.next().is_some() || entry.kind() != kind {
+            return Err("name is ambiguous or kind differs");
+        }
+        Ok(entry.object())
+    };
+
+    assert_eq!(select(&bytes, pin, names[0], StorageObjectKind::File), Ok(objects[0]));
+    assert_eq!(select(&bytes, pin, names[1], StorageObjectKind::File), Ok(objects[1]));
+    assert_eq!(
+        select(&bytes, pin, StorageName::new("Candidate.bin").unwrap(), StorageObjectKind::File),
+        Err("exact name absent"),
+    );
+    assert_eq!(
+        select(&bytes, pin, names[0], StorageObjectKind::Directory),
+        Err("name is ambiguous or kind differs"),
+    );
+    assert_eq!(
+        select(&bytes, [0; 32], names[0], StorageObjectKind::File),
+        Err("snapshot digest differs"),
+    );
+}
