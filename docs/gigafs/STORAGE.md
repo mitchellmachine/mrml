@@ -547,3 +547,23 @@ Capacity includes both the root and selected object. The root query
 To check the recipe, set `GIGAFS_CHILD_INVENTORY_BIN` to the hosted
 executable and run the example's Rust test harness with
 `--ignored --exact hosted_navigation_recipe`.
+
+For multiple saved selections, get the sibling's `alpha` ID and
+resolve both objects in one call after the fixture move:
+
+~~~sh
+gigafs_child_inventory --lookup-name 3 alpha
+gigafs_child_inventory --bindings-after-move 1 6 7 6 99
+~~~
+
+The four results follow request order. Object `6` appears twice with
+parent `8`, object `7` stays under parent `3`, and object `99` is marked
+`missing`. Each successful row reports the requested ID, current parent,
+and kind. A missing row covers absent objects and objects outside the
+selected directory view. The command accepts one to four IDs and supplies
+one caller-owned result slot per ID.
+
+The existing [batch lookup model check](../../packages/services/storage/examples/gigafs_in_memory.rs#L656)
+counts 11 visited rows for three individual lookups and four rows for the
+shared walk on its synthetic fixture. These are row visits, not timings
+or a count of ID comparisons.

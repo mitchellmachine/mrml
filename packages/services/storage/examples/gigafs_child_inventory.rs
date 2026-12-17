@@ -109,23 +109,37 @@ fn main() -> std::process::ExitCode {
 
     let mut args = std::env::args().skip(1);
     let selection = args.next();
-    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\n       gigafs_child_inventory --ancestry OBJECT_ID CAPACITY\n       gigafs_child_inventory --ancestry-after-move OBJECT_ID CAPACITY\nAncestry lists root through object, with capacity 0 through 4. The after-move mode relocates reports/alpha within the fixture.\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
+    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\n       gigafs_child_inventory --ancestry OBJECT_ID CAPACITY\n       gigafs_child_inventory --ancestry-after-move OBJECT_ID CAPACITY\n       gigafs_child_inventory --bindings-after-move VIEW_ID OBJECT_ID [OBJECT_ID ...]\nBindings accepts one to four IDs and reports results in request order.\nAncestry lists root through object, with capacity 0 through 4. The after-move mode relocates reports/alpha within the fixture.\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
     if selection.as_deref() == Some("--help") && args.next().is_none() {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
 
     let volume = VolumeId::new([42; 16]).unwrap();
-    let mut parse_id = || {
-        args.next()
+    let parse_id = |arg: Option<std::string::String>| {
+        arg
             .and_then(|value| value.parse().ok())
             .and_then(|id| StorageObjectId::new(volume, id).ok())
     };
-    let selected = parse_id();
+    let selected = parse_id(args.next());
     let mut requested_name = None;
     let mut capacity = None;
+    const MAX_BINDINGS: usize = 4;
+    let mut targets = [StorageObjectId::new(volume, 1).unwrap(); MAX_BINDINGS];
+    let mut target_count = 0;
     let (mode, child) = match selection.as_deref() {
         Some("--select") => (true, None),
+        Some("--bindings-after-move") => {
+            for arg in args.by_ref() {
+                let (Some(slot), Some(id)) = (targets.get_mut(target_count), parse_id(Some(arg))) else {
+                    eprintln!("{HELP}");
+                    return ExitCode::FAILURE;
+                };
+                *slot = id;
+                target_count += 1;
+            }
+            (target_count != 0, None)
+        }
         Some("--ancestry" | "--ancestry-after-move") => {
             capacity = args.next().and_then(|value| value.parse::<usize>().ok());
             (capacity.is_some(), None)
@@ -135,7 +149,7 @@ fn main() -> std::process::ExitCode {
             (requested_name.is_some(), None)
         }
         Some("--profile" | "--lookup") => {
-            let child = parse_id();
+            let child = parse_id(args.next());
             (child.is_some(), child)
         }
         _ => (false, None),
@@ -156,15 +170,33 @@ fn main() -> std::process::ExitCode {
     let alpha = model.create(reports, name("alpha"), file).unwrap();
     model.create(sibling, name("alpha"), file).unwrap();
 
+    if matches!(selection.as_deref(), Some("--ancestry-after-move" | "--bindings-after-move")) {
+        let archive = model.create(sibling, name("archive"), directory).unwrap();
+        model.move_empty_file(reports, name("alpha"), alpha, archive, name("revised")).unwrap();
+    }
+
+    if matches!(selection.as_deref(), Some("--bindings-after-move")) {
+        let mut results = [None; MAX_BINDINGS];
+        if model.locate_bindings_in_view(selected, &targets[..target_count], &mut results[..target_count]).is_err() {
+            eprintln!("gigafs_child_inventory: binding view unavailable");
+            return ExitCode::FAILURE;
+        }
+        for (index, (target, result)) in targets[..target_count].iter().zip(results).enumerate() {
+            if let Some((parent, _, kind)) = result {
+                println!("request={index} object={} parent={} kind={kind:?}", target.local(), parent.local());
+            } else {
+                println!("request={index} object={} missing", target.local());
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+
     if matches!(selection.as_deref(), Some("--ancestry" | "--ancestry-after-move")) {
         let Some(capacity) = capacity.filter(|capacity| *capacity <= 4) else {
             eprintln!("{HELP}");
             return ExitCode::FAILURE;
         };
-        if selection.as_deref() == Some("--ancestry-after-move") {
-            let archive = model.create(sibling, name("archive"), directory).unwrap();
-            model.move_empty_file(reports, name("alpha"), alpha, archive, name("revised")).unwrap();
-        }
         let mut ids = [root; 4];
         return match ancestry_ids(&model, selected, &mut ids[..capacity]) {
             Ok(count) => {
@@ -425,6 +457,21 @@ fn hosted_navigation_recipe() {
         assert_eq!(result.stdout, expected.as_bytes(), "{args:?}");
         assert!(result.stderr.is_empty(), "{args:?}");
     }
+
+    let sibling = run(&["--lookup-name", "3", "alpha"]);
+    assert!(sibling.status.success());
+    assert_eq!(sibling.stdout, b"in-memory fixture: parent=3 object=7 kind=File\n");
+    let batch = run(&["--bindings-after-move", "1", id, "7", id, "99"]);
+    assert!(batch.status.success());
+    assert!(batch.stderr.is_empty());
+    assert_eq!(
+        batch.stdout,
+        b"request=0 object=6 parent=8 kind=File\nrequest=1 object=7 parent=3 kind=File\nrequest=2 object=6 parent=8 kind=File\nrequest=3 object=99 missing\n"
+    );
+    let scoped = run(&["--bindings-after-move", "2", id, "7"]);
+    assert!(scoped.status.success());
+    assert_eq!(scoped.stdout, b"request=0 object=6 missing\nrequest=1 object=7 missing\n");
+
 
     for (args, diagnostic) in [
         (["--lookup", "3", id], "child lookup unavailable"),
