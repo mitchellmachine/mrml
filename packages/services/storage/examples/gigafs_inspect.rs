@@ -475,6 +475,18 @@ fn root_prefix_walk_checks_scratch_and_reads_only_explicit_slot_and_root() {
 mod offline_fixture;
 
 #[cfg(test)]
+struct HostedImageRead<'a, const N: usize> {
+    service: &'a mrml_storage::BlockService<1, 2>,
+    image: &'a mrml_storage::OwnedOfflineImage<N>,
+    guard: mrml_storage::OwnedOfflineRead<'a, N>,
+    original: mrml_storage::BlockSessionHandle,
+    owner: mrml_storage::StoragePrincipal,
+    device: mrml_storage::BlockDeviceId,
+    generation: u64,
+    digest: [u8; 32],
+}
+
+#[cfg(test)]
 struct HostedAdmittedImage<const N: usize> {
     service: mrml_storage::BlockService<1, 2>,
     image: mrml_storage::OwnedOfflineImage<N>,
@@ -483,7 +495,37 @@ struct HostedAdmittedImage<const N: usize> {
     original: mrml_storage::BlockSessionHandle,
     generation: u64,
     digest: [u8; 32],
-    image_reads: usize,
+    image_reads: std::cell::Cell<usize>,
+}
+
+#[cfg(test)]
+impl<const N: usize> HostedImageRead<'_, N> {
+    fn read_tail(&self, output: &mut [u8]) -> Result<(), ()> {
+        let result = (|| {
+            if output.len() != 5
+                || !self.service.session_descriptor(self.original, self.owner)
+                    .is_ok_and(|current| current.id() == self.device)
+            {
+                return Err(());
+            }
+            let mut scratch = [0; offline_fixture::BLOCK];
+            let recovered = self.guard.open_recovered::<16, 16, 32, 16>(
+                self.image, self.generation, self.digest, &mut scratch,
+            ).map_err(|_| ())?;
+            let mut staged = [0; 5];
+            recovered.read_file(
+                offline_fixture::FILE_ID,
+                offline_fixture::LOGICAL_EOF - 5,
+                &mut staged,
+            ).map_err(|_| ())?;
+            output.copy_from_slice(&staged);
+            Ok(())
+        })();
+        if result.is_err() {
+            output.fill(0);
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -503,46 +545,38 @@ impl<const N: usize> HostedAdmittedImage<N> {
         service.register_device(descriptor).unwrap();
         let original = service.grant(device, owner, BlockRights::READ).unwrap();
         let image = mrml_storage::OwnedOfflineImage::new(bytes).unwrap_or_else(|_| panic!("bounded image"));
-        Self { service, image, device, owner, original, generation: 1, digest, image_reads: 0 }
+        Self { service, image, device, owner, original, generation: 1, digest, image_reads: std::cell::Cell::new(0) }
     }
 
-    fn read(&mut self, offered: mrml_storage::BlockSessionHandle, output: &mut [u8]) -> Result<(), ()> {
-        // The original admitted session and immutable image guard must cover
-        // recovery, extent verification and the final bounded copy together.
-        // A failed read never exposes a partially populated destination.
-        let result = (|| {
-            if output.len() != 5 {
-                return Err(());
-            }
-            let descriptor = self.service.session_descriptor(offered, self.owner);
-            if offered != self.original
-                || !descriptor.is_ok_and(|current| current.id() == self.device
-                    && current.block_count() == (N / offline_fixture::BLOCK) as u64)
-            {
-                return Err(());
-            }
-            let guard = self.image.read_guard();
-            if guard.generation() != self.generation {
-                return Err(());
-            }
-            self.image_reads += 1;
-            let mut scratch = [0; offline_fixture::BLOCK];
-            let recovered = guard.open_recovered::<16, 16, 32, 16>(
-                &self.image, self.generation, self.digest, &mut scratch,
-            ).map_err(|_| ())?;
-            let mut staged = [0; 5];
-            recovered.read_file(
-                offline_fixture::FILE_ID,
-                offline_fixture::LOGICAL_EOF - 5,
-                &mut staged,
-            ).map_err(|_| ())?;
-            output.copy_from_slice(&staged);
-            Ok(())
-        })();
-        if result.is_err() {
-            output.fill(0);
+    fn acquire(&self, offered: mrml_storage::BlockSessionHandle) -> Result<HostedImageRead<'_, N>, ()> {
+        let descriptor = self.service.session_descriptor(offered, self.owner);
+        if offered != self.original
+            || !descriptor.is_ok_and(|current| current.id() == self.device
+                && current.block_count() == (N / offline_fixture::BLOCK) as u64)
+        {
+            return Err(());
         }
-        result
+        let guard = self.image.read_guard();
+        if guard.generation() != self.generation {
+            return Err(());
+        }
+        Ok(HostedImageRead {
+            service: &self.service, image: &self.image, guard,
+            original: self.original, owner: self.owner, device: self.device,
+            generation: self.generation, digest: self.digest,
+        })
+    }
+
+    fn read(&self, offered: mrml_storage::BlockSessionHandle, output: &mut [u8]) -> Result<(), ()> {
+        let lease = match self.acquire(offered) {
+            Ok(lease) => lease,
+            Err(()) => {
+                output.fill(0);
+                return Err(());
+            }
+        };
+        self.image_reads.set(self.image_reads.get() + 1);
+        lease.read_tail(output)
     }
 }
 
@@ -560,23 +594,28 @@ fn admitted_hosted_session_reads_only_its_original_owned_image() {
     let mut output = [0xff; 5];
 
     assert_eq!(fixture.read(foreign, &mut output), Err(()));
-    assert_eq!(fixture.image_reads, 0);
+    assert_eq!(fixture.image_reads.get(), 0);
     assert_eq!(output, [0; 5]);
     assert_eq!(fixture.read(fixture.original, &mut output), Ok(()));
-    assert_eq!(fixture.image_reads, 1);
+    assert_eq!(fixture.image_reads.get(), 1);
     assert_eq!(output, [b'B'; 5]);
 
     // Replacement with identical bytes is still a new retained generation.
     let mut replacement = [0; BYTES];
     replacement.copy_from_slice(&image());
+    let lease = fixture.acquire(fixture.original).unwrap();
+    let mut held = [0; 5];
+    assert_eq!(lease.read_tail(&mut held), Ok(()));
+    assert_eq!(held, [b'B'; 5]);
+    drop(lease);
     fixture.image.replace(replacement).unwrap();
     output.fill(0xff);
     assert_eq!(fixture.read(fixture.original, &mut output), Err(()));
     assert_eq!(output, [0; 5]);
-    assert_eq!(fixture.image_reads, 1);
+    assert_eq!(fixture.image_reads.get(), 1);
 
     // The independently pinned digest is checked before a file copy escapes.
-    let mut original = HostedAdmittedImage::new(bytes, [0; 32]);
+    let original = HostedAdmittedImage::new(bytes, [0; 32]);
     output.fill(0xff);
     assert_eq!(original.read(original.original, &mut output), Err(()));
     assert_eq!(output, [0; 5]);
