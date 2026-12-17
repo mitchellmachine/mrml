@@ -592,6 +592,62 @@ impl<const N: usize> HostedAdmittedImage<N> {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+enum HostedReadStatus {
+    WrongOwnerOrGeneration,
+    DestinationRefused,
+    ReadFailed,
+    Complete,
+}
+
+#[cfg(test)]
+impl<const N: usize> HostedAdmittedImage<N> {
+    // Private diagnostic for this fixture. A status never grants a session or bytes.
+    fn describe_read(
+        &self,
+        offered: mrml_storage::BlockSessionHandle,
+        output: &mut [u8],
+        inject_read_error: bool,
+    ) -> HostedReadStatus {
+        let Ok(lease) = self.acquire(offered) else {
+            output.fill(0);
+            return HostedReadStatus::WrongOwnerOrGeneration;
+        };
+        if output.len() != 5 {
+            let _ = lease.read_tail(output);
+            return HostedReadStatus::DestinationRefused;
+        }
+        match lease.read_tail_with_injected_error(output, inject_read_error) {
+            Ok(()) => HostedReadStatus::Complete,
+            Err(()) => HostedReadStatus::ReadFailed,
+        }
+    }
+}
+
+#[test]
+fn hosted_read_status_keeps_refusal_failure_and_complete_separate() {
+    use mrml_storage::BlockRights;
+    use offline_fixture::{BLOCK, hex, image};
+
+    const BYTES: usize = 11 * BLOCK;
+    let mut bytes = [0; BYTES];
+    bytes.copy_from_slice(&image());
+    let digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let mut fixture = HostedAdmittedImage::new(bytes, digest);
+    let peer = fixture.service.grant(fixture.device, fixture.owner, BlockRights::READ).unwrap();
+    let mut output = [0xff; 5];
+    assert_eq!(fixture.describe_read(peer, &mut output, false), HostedReadStatus::WrongOwnerOrGeneration);
+    assert_eq!(output, [0; 5]);
+    let mut short = [0xff; 4];
+    assert_eq!(fixture.describe_read(fixture.original, &mut short, false), HostedReadStatus::DestinationRefused);
+    assert_eq!(short, [0; 4]);
+    assert_eq!(fixture.describe_read(fixture.original, &mut output, true), HostedReadStatus::ReadFailed);
+    assert_eq!(output, [0; 5]);
+    assert_eq!(fixture.describe_read(fixture.original, &mut output, false), HostedReadStatus::Complete);
+    assert_eq!(output, [b'B'; 5]);
+}
+
 #[test]
 fn hosted_original_session_withdrawal_cannot_substitute_equal_generation_peer() {
     use mrml_storage::BlockRights;
