@@ -4502,6 +4502,68 @@ mod tests {
     }
 
     #[test]
+    fn body_parser_keeps_named_binding_separate_from_initializer_expression() {
+        use mrml_rustc::{BinaryOperator, ExprKind, ExpressionParser, Item, Parser};
+
+        let source = "fn sample(input: u32) -> u32 { let r#type: u32 = (input + 1) * 2; r#type + 3 }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let [Some(Item::Function(function))] = module.items() else {
+            panic!("expected one function");
+        };
+        let body = function.parse_body::<1>().unwrap();
+        let [Some(local)] = body.locals() else {
+            panic!("expected one named binding");
+        };
+        assert_eq!(local.name, "type");
+        assert_eq!(local.ty.unwrap().text, "u32");
+        assert!(local.initialized);
+        let body_source = function.body_expression;
+        assert_eq!(
+            &body_source[local.name_span.start..local.name_span.end],
+            "r#type",
+        );
+        assert_eq!(
+            &body_source[local.initializer_span.start..local.initializer_span.end],
+            "(input + 1) * 2",
+        );
+        assert_eq!(local.initializer, "(input + 1) * 2");
+        assert_eq!(body.tail_expression, "r#type + 3");
+
+        let expression = ExpressionParser::<8>::new(local.initializer).parse().unwrap();
+        let ExprKind::Binary { operator: BinaryOperator::Multiply, left, .. } =
+            expression.expression(expression.root()).unwrap().kind
+        else {
+            panic!("expected multiplication in the initializer");
+        };
+        assert!(matches!(
+            expression.expression(left).unwrap().kind,
+            ExprKind::Binary { operator: BinaryOperator::Add, .. }
+        ));
+    }
+
+    #[test]
+    fn source_inspection_reports_missing_type_alias_equals() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, byte_start) in [("\n", 25), ("\r\n", 26)] {
+            let source = std::format!("// caf\u{e9} \u{1f980}{newline}type Count u32;{newline}");
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "u32",
+                (2, 12),
+                byte_start..byte_start + 3,
+                "expected `=` after the type alias name",
+            );
+            let valid = source.replace("Count u32", "Count = u32");
+            assert_eq!(parse_inspected_source::<1, 1>(&request, &valid), Ok(1));
+        }
+    }
+
+    #[test]
     fn source_inspection_rejects_missing_and_invalid_feature_arguments() {
         let prefix = ["input.rs", "--target-os", "linux"];
         for suffix in [&[][..], &["--features", "--emit"][..], &["--features", ""][..]] {

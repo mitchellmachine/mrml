@@ -4325,6 +4325,7 @@ pub enum ParseErrorKind {
     TooManyFunctionGenericParameters,
     UnsupportedPublicUseTarget,
     UnsupportedScalarTypeAlias,
+    ExpectedTypeAliasEquals,
     CyclicLocalSignatureTypeAlias,
     ExpectedUseSeparator,
     UnsupportedVisibilityScope,
@@ -7953,7 +7954,7 @@ impl<'source> Parser<'source> {
         }
         if self.take_text("=")?.is_none() {
             let token = self.peek()?;
-            return Err(self.error(ParseErrorKind::ExpectedEquals, token));
+            return Err(self.error(ParseErrorKind::ExpectedTypeAliasEquals, token));
         }
         let target = self.type_until(&[TokenKind::Semicolon])?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;

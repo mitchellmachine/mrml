@@ -362,6 +362,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::DuplicateDefaultMethodParameter) => {
                 "this parameter name is already bound in the method"
             }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedTypeAliasEquals) => {
+                "expected `=` after the type alias name"
+            }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedScalarTypeAlias) => {
                 "expected a simple type alias with a non-primitive name"
             }
