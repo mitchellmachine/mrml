@@ -295,6 +295,118 @@ mod hosted_statement_retention {
     }
 
     #[test]
+    fn switched_policy_displays_only_the_new_owner_observation() {
+        let setting = SettingId::new(1).unwrap();
+        let root = ObjectId(700);
+        let policy_object = ObjectId(701);
+        let schema = SettingSchema::bytes(setting, policy_object, 64).unwrap();
+        let mut config = ConfigurationService::<1, 8>::new(root, &[schema]).unwrap();
+        let mut caps = CapabilitySpace::<3>::new();
+        let control = caps.insert(root, Rights::CONTROL).unwrap();
+        let read = caps.insert(policy_object, Rights::READ).unwrap();
+        let write = caps.insert(policy_object, Rights::WRITE).unwrap();
+
+        let (encoded, length, signer, _) = crate::tests::configuration_release_records();
+        let release = &encoded[..length];
+        let statement = crate::tests::configuration_online_statement(release);
+        let first_seed = [0x42; 32];
+        let second_seed = [0x43; 32];
+        let first_key = mrml_crypto::ed25519_public(&first_seed);
+        let second_key = mrml_crypto::ed25519_public(&second_seed);
+        let first_roles =
+            || OnlineUpdateKeyRoles::new(signer, Sha3_512::digest(&first_key)).unwrap();
+        let second_roles =
+            || OnlineUpdateKeyRoles::new(signer, Sha3_512::digest(&second_key)).unwrap();
+        let first_signature = mrml_crypto::ed25519_sign(&first_seed, &statement);
+        let second_signature = mrml_crypto::ed25519_sign(&second_seed, &statement);
+        let first_policy = first_roles().policy_value().unwrap();
+        let second_policy = second_roles().policy_value().unwrap();
+        assert_ne!(first_policy, second_policy);
+
+        let mut initial = ConfigTransaction::<1>::new(0);
+        initial
+            .push(ConfigUpdate::new(setting, write, first_policy))
+            .unwrap();
+        assert_eq!(config.commit(&caps, control, &initial), Ok(1));
+        let mut owner =
+            HostedStatementOwner::new(&mut config, &caps, control, read, setting).unwrap();
+        owner
+            .verify_and_retain(
+                first_roles(),
+                &first_key,
+                release,
+                &statement,
+                &first_signature,
+            )
+            .unwrap();
+
+        let first = owner.observe(read).unwrap();
+        let mut consumer =
+            RestartedReportConsumer::from_history(ReportBytes::from_observation(first));
+        assert_eq!(consumer.apply_observation(Ok(first)), Ok(()));
+        let first_bytes = *consumer.historical.as_bytes();
+        let interval = Some((10, 20)); // Declared by the synthetic statement.
+        let first_display = Ok((
+            "Integrity: verified",
+            "Freshness: statement interval not evaluated",
+            Some(1),
+        ));
+
+        let mut change = ConfigTransaction::<1>::new(1);
+        change
+            .push(ConfigUpdate::new(setting, write, second_policy))
+            .unwrap();
+        assert_eq!(owner.config.commit(&caps, control, &change), Ok(2));
+        assert_eq!(
+            consumer.apply_observation(owner.observe(read)),
+            Err(ConfigError::RevisionConflict { current: 2 })
+        );
+        assert!(consumer.current.is_none());
+        assert_eq!(consumer.historical.read(interval), first_display);
+        assert_eq!(
+            owner.verify_and_retain(
+                first_roles(),
+                &first_key,
+                release,
+                &statement,
+                &first_signature
+            ),
+            Err(ConfigError::InvalidValue)
+        );
+        assert_eq!(
+            consumer.apply_observation(owner.observe(read)),
+            Err(ConfigError::RevisionConflict { current: 2 })
+        );
+        assert!(consumer.current.is_none());
+
+        owner
+            .verify_and_retain(
+                second_roles(),
+                &second_key,
+                release,
+                &statement,
+                &second_signature,
+            )
+            .unwrap();
+        let second = owner.observe(read).unwrap();
+        let second_saved = ReportBytes::from_observation(second);
+        assert_eq!(consumer.apply_observation(Ok(second)), Ok(()));
+        let second_display = Ok((
+            "Integrity: verified",
+            "Freshness: statement interval not evaluated",
+            Some(2),
+        ));
+
+        assert_eq!(consumer.historical.as_bytes(), &first_bytes);
+        assert_eq!(consumer.historical.read(interval), first_display);
+        assert_eq!(second_saved.read(interval), second_display);
+        let current = consumer.current.as_ref().unwrap();
+        assert_ne!(current.as_bytes(), &first_bytes);
+        assert_eq!(current.as_bytes(), second_saved.as_bytes());
+        assert_eq!(current.read(interval), second_display);
+    }
+
+    #[test]
     fn hosted_owner_observes_only_its_retained_verified_statement() {
         let setting = SettingId::new(1).unwrap();
         let unrelated = SettingId::new(2).unwrap();
