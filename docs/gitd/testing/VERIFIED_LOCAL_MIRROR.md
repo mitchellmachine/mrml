@@ -220,10 +220,10 @@ successful reads leave the input unverified and the object unchecked.
 
 Use this diagnostic on each capture for the first-ref transition.
 [`mirror-ref-counts-v1`](#compare-two-exported-ref-inventories) requires the
-HEAD branch to have a row in both inventories. With an empty previous
-inventory it returns `invalid-previous` with exit 2, so there is no count
-record for this transition. These captures leave backing unverified and
-admission unassessed.
+HEAD branch to have a row in both inventories. When an empty inventory
+has a valid symbolic HEAD, the comparison exits 2 with no stdout and points
+to `mirror-head-inventory-v1` on stderr. These captures leave backing
+unverified and admission unassessed.
 
 ### Record metadata from a verified selection
 
@@ -347,8 +347,11 @@ with `result=ok`, the format and generations, accepted row totals `previous_refs
 `candidate_refs`, `added`, `moved`, `removed`, `unchanged`, and
 `head_changed`. Identical refs can still report a symbolic HEAD change.
 Exit 2 reports `invalid-previous` or `invalid-candidate` for unreadable or
-invalid inventory files. Exit 64 reports `usage` for invalid arguments.
-Every result includes `input=unverified`. The comparison opens only the four
+invalid inventory files. For an empty inventory with a valid symbolic HEAD,
+exit 2 instead leaves stdout empty and suggests the
+[HEAD diagnostic](#inspect-supplied-head-metadata) on stderr.
+Exit 64 reports `usage` for invalid arguments.
+Every result record includes `input=unverified`. The comparison opens only the four
 supplied input files and grants no storage lease or publication authority.
 
 To check a particular ref, place `--show-ref FULL_REF` before `REPOSITORY`.

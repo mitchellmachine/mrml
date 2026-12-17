@@ -87,13 +87,23 @@ fn main() {
             );
             return;
         }
-        let (report, status) = match mirror_ref_counts(&options) {
-            Ok(report) => (report, 0),
-            Err((result, status)) => (format!("result={result}"), status),
-        };
-        println!("mirror-ref-counts-v1 {report} input=unverified");
-        if status != 0 {
-            std::process::exit(status);
+        match mirror_ref_counts(&options) {
+            Ok(report) => println!("mirror-ref-counts-v1 {report} input=unverified"),
+            Err(RefCountsError::Usage) => {
+                println!("mirror-ref-counts-v1 result=usage input=unverified");
+                std::process::exit(64);
+            }
+            Err(RefCountsError::Invalid(side)) => {
+                println!("mirror-ref-counts-v1 result=invalid-{side} input=unverified");
+                std::process::exit(2);
+            }
+            Err(RefCountsError::EmptyWithSymbolicHead(side)) => {
+                eprintln!(
+                    "mirror-ref-counts-v1: the supplied {side} inventory has no ref rows and has a symbolic HEAD. \
+                     Use mirror-head-inventory-v1 to inspect the supplied files."
+                );
+                std::process::exit(2);
+            }
         }
         return;
     }
@@ -269,9 +279,13 @@ fn mirror_head_inventory(
     mrml_gitd::inspect_declared_head(format, &refs, head.as_deref()).map_err(|_| INVALID)
 }
 
-fn mirror_ref_counts(
-    options: &[std::ffi::OsString],
-) -> Result<String, (&'static str, i32)> {
+enum RefCountsError {
+    Usage,
+    Invalid(&'static str),
+    EmptyWithSymbolicHead(&'static str),
+}
+
+fn mirror_ref_counts(options: &[std::ffi::OsString]) -> Result<String, RefCountsError> {
     use mrml_git::FullRefName;
     use mrml_git_core::ObjectFormat;
     use mrml_gitd::{
@@ -279,27 +293,26 @@ fn mirror_ref_counts(
         compare_snapshot_inventories,
     };
 
-    const USAGE: (&str, i32) = ("usage", 64);
     let (options, show_ref) = match options {
         [flag, name, rest @ ..] if flag == "--show-ref" => {
-            let name = FullRefName::parse(name.to_str().ok_or(USAGE)?).map_err(|_| USAGE)?;
+            let name = FullRefName::parse(name.to_str().ok_or(RefCountsError::Usage)?).map_err(|_| RefCountsError::Usage)?;
             (rest, Some(name))
         }
         _ => (options, None),
     };
     let [repository, format, previous, candidate, previous_refs, previous_head, candidate_refs, candidate_head] =
         options else {
-            return Err(USAGE);
+            return Err(RefCountsError::Usage);
         };
-    let repository = RepositoryIdentity::parse(repository.to_str().ok_or(USAGE)?)
-        .map_err(|_| USAGE)?;
+    let repository = RepositoryIdentity::parse(repository.to_str().ok_or(RefCountsError::Usage)?)
+        .map_err(|_| RefCountsError::Usage)?;
     let format = match format.to_str() {
         Some("sha1") => ObjectFormat::Sha1,
         Some("sha256") => ObjectFormat::Sha256,
-        _ => return Err(USAGE),
+        _ => return Err(RefCountsError::Usage),
     };
     let transition = mirror_observation::ExpectedTransition::parse(previous, candidate)
-        .ok_or(USAGE)?;
+        .ok_or(RefCountsError::Usage)?;
     let expected = ExpectedSnapshotTransition {
         repository: &repository,
         format,
@@ -310,13 +323,25 @@ fn mirror_ref_counts(
         String::from_utf8(mirror_ingest::read_bytes(Path::new(path), limit).ok()?).ok()
     };
     let old_refs = read(previous_refs, mirror_ingest::MAX_REFS_BYTES)
-        .ok_or(("invalid-previous", 2))?;
+        .ok_or(RefCountsError::Invalid("previous"))?;
     let old_head = read(previous_head, mirror_ingest::MAX_HEAD_BYTES)
-        .ok_or(("invalid-previous", 2))?;
+        .ok_or(RefCountsError::Invalid("previous"))?;
     let new_refs = read(candidate_refs, mirror_ingest::MAX_REFS_BYTES)
-        .ok_or(("invalid-candidate", 2))?;
+        .ok_or(RefCountsError::Invalid("candidate"))?;
     let new_head = read(candidate_head, mirror_ingest::MAX_HEAD_BYTES)
-        .ok_or(("invalid-candidate", 2))?;
+        .ok_or(RefCountsError::Invalid("candidate"))?;
+    let invalid_inventory = |side, refs: &str, head| {
+        if refs.is_empty()
+            && matches!(
+                mrml_gitd::inspect_declared_head(format, refs, Some(head)),
+                Ok(mrml_gitd::DeclaredHead::SymbolicWithoutRef { .. }),
+            )
+        {
+            RefCountsError::EmptyWithSymbolicHead(side)
+        } else {
+            RefCountsError::Invalid(side)
+        }
+    };
     let report = compare_snapshot_inventories(
         expected,
         SnapshotInventory {
@@ -328,9 +353,13 @@ fn mirror_ref_counts(
             refs: &new_refs, head: &new_head,
         },
     ).map_err(|error| match error {
-        SnapshotComparisonError::InvalidPreviousInventory => ("invalid-previous", 2),
-        SnapshotComparisonError::InvalidCandidateInventory => ("invalid-candidate", 2),
-        SnapshotComparisonError::ScopeMismatch | SnapshotComparisonError::GenerationMismatch => USAGE,
+        SnapshotComparisonError::InvalidPreviousInventory => {
+            invalid_inventory("previous", &old_refs, &old_head)
+        }
+        SnapshotComparisonError::InvalidCandidateInventory => {
+            invalid_inventory("candidate", &new_refs, &new_head)
+        }
+        SnapshotComparisonError::ScopeMismatch | SnapshotComparisonError::GenerationMismatch => RefCountsError::Usage,
     })?;
     let summary = format!(
         "result=ok format={} previous={} candidate={} {} head_changed={}",
