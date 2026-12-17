@@ -3982,37 +3982,53 @@ mod tests {
 
     #[test]
     fn source_inspection_batch_preserves_argument_order_for_distinct_errors() {
-        let arguments =
-            ["--target-os", "linux", "--features", "--", "zeta.rs", "alpha.rs"].map(Text::from);
-        let mut output = std::vec::Vec::new();
-        let result = inspect_sources_json(
-            &arguments,
-            |request| {
-                let source = match request.input {
-                    "zeta.rs" => "// example\n\nstruct ;\n",
-                    "alpha.rs" => "enum ;\n",
-                    other => panic!("unexpected input path: {other}"),
-                };
-                let result = parse_inspected_source::<1, 1>(request, source);
-                let record = source_inspection_json(request.input, source, &result);
-                (record, result.map(|_| ()).map_err(|_| anyhow!("source inspection failed")))
-            },
-            |record| {
-                output.push(mrml_json::stringify(record));
-                Ok(())
-            },
-        );
-        assert_eq!(
-            result.unwrap_err().as_str(),
-            "source inspection failed for one or more files",
-        );
-
-        let records = output.iter().map(|record| record.as_str()).collect::<std::vec::Vec<_>>();
-        assert_eq!(
-            records,
-            [
+        let check_order = |inputs: &[&str], expected: &[&str]| {
+            let arguments = ["--target-os", "linux", "--features", "--"]
+                .into_iter()
+                .chain(inputs.iter().copied())
+                .map(Text::from)
+                .collect::<std::vec::Vec<_>>();
+            let mut output = std::vec::Vec::new();
+            let result = inspect_sources_json(
+                &arguments,
+                |request| {
+                    let source = match request.input {
+                        "zeta.rs" => "// example\n\nstruct ;\n",
+                        "alpha.rs" => "enum ;\n",
+                        "valid.rs" => "struct Ready;\n",
+                        "unicode.rs" => "// caf\u{e9}\r\nstruct Entry \u{201c}\r\n",
+                        "generic.rs" => "trait Width<T, U> {} trait Supported: Width<u8,, u16> {}\n",
+                        other => panic!("unexpected input path: {other}"),
+                    };
+                    let result = parse_inspected_source::<3, 1>(request, source);
+                    let record = source_inspection_json(request.input, source, &result);
+                    (record, result.map(|_| ()).map_err(|_| anyhow!("source inspection failed")))
+                },
+                |record| {
+                    output.push(mrml_json::stringify(record));
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                result.unwrap_err().as_str(),
+                "source inspection failed for one or more files",
+            );
+            let records = output.iter().map(|record| record.as_str()).collect::<std::vec::Vec<_>>();
+            assert_eq!(records.as_slice(), expected);
+        };
+        check_order(
+            &["zeta.rs", "alpha.rs"],
+            &[
                 r#"{"diagnostic":{"message":"expected a name after `struct`","span":{"byte_end":20,"byte_start":19,"column":8,"line":3}},"path":"zeta.rs","status":"error"}"#,
                 r#"{"diagnostic":{"message":"expected a name after `enum`","span":{"byte_end":6,"byte_start":5,"column":6,"line":1}},"path":"alpha.rs","status":"error"}"#,
+            ],
+        );
+        check_order(
+            &["valid.rs", "unicode.rs", "generic.rs"],
+            &[
+                r#"{"active_items":1,"path":"valid.rs","status":"ok"}"#,
+                r#"{"diagnostic":{"message":"unexpected character `\\u{201c}`","span":{"byte_end":26,"byte_start":23,"column":14,"line":2}},"path":"unicode.rs","status":"error"}"#,
+                r#"{"diagnostic":{"message":"source parsing failed","span":{"byte_end":48,"byte_start":47,"column":48,"line":1}},"path":"generic.rs","status":"error"}"#,
             ],
         );
     }
