@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 4fdad1025c240ef8c3a3f46360d4103d6fdf8f5b (committed 2026-12-17T18:25:03-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
+Source revision 4022616d2aa2acdbf23b92f347956479e3d8da4b (committed 2026-12-17T18:33:53-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,13 +28,13 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 239 | 224794 | 8206396 | 8206400 | 1641280–4103198 | 82.064–205.160 | Uncalibrated |
-| High | 722 | 551168 | 20990015 | 20990169 | 4198003–10495008 | 209.900–524.750 | Uncalibrated |
+| Critical | 240 | 224921 | 8214281 | 8214285 | 1642857–4107141 | 82.143–205.357 | Uncalibrated |
+| High | 723 | 551561 | 21005716 | 21005870 | 4201144–10502858 | 210.057–525.143 | Uncalibrated |
 | Medium | 221 | 111675 | 3987307 | 3987782 | 797462–1993654 | 39.873–99.683 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 258 | 81066 | 3293882 | 3294457 | 658777–1646941 | 32.939–82.347 | Uncalibrated |
+| Very Low | 258 | 80949 | 3286257 | 3286832 | 657252–1643129 | 32.863–82.156 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1446 | 970002 | 36519363 | 36520638 | 7303873–18259682 | 365.194–912.984 | Uncalibrated |
+| **Total** | 1448 | 970405 | 36535324 | 36536599 | 7307065–18267662 | 365.353–913.383 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -43,9 +43,9 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Boot trust and recovery | 32 | 33540 | 252874–632183 | 12.644–31.609 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
 | Critical | Hypervisor and platform execution | 38 | 39580 | 301512–753779 | 15.076–37.689 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 74 | 96093 | 681362–1703403 | 34.068–85.170 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
-| Critical | Signing and release authority | 95 | 55581 | 405534–1013834 | 20.277–50.692 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
+| Critical | Signing and release authority | 96 | 55708 | 407111–1017776 | 20.356–50.889 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 167613 | 1399825–3499563 | 69.991–174.978 | Uncalibrated | Generated code and build inputs shared by trusted software |
-| High | Cryptographic and identity primitives | 82 | 40718 | 289214–723035 | 14.461–36.152 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
+| High | Cryptographic and identity primitives | 83 | 41111 | 292355–730886 | 14.618–36.544 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 201 | 129054 | 976799–2441996 | 48.840–122.100 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 156 | 65237 | 464492–1161229 | 23.225–58.061 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 40033 | 304809–762021 | 15.240–38.101 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 88 | 69590 | 503424–1258558 | 25.171–62.928 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 255 | 80089 | 651686–1629214 | 32.584–81.461 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 255 | 79972 | 650161–1625401 | 32.508–81.270 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -275,6 +275,7 @@ None.
 - <code>packages/libraries/zstd-core/src/reverse_bits.rs</code>
 - <code>packages/libraries/zstd-core/src/sequence_command.rs</code>
 - <code>packages/libraries/zstd-core/src/sequences.rs</code>
+- <code>packages/services/acme-worker/src/http01_provisioning_tests.rs</code>
 - <code>packages/services/certificate/src/certd_hosted_p384.rs</code>
 - <code>packages/services/certificate/src/certd_hosted_signers.rs</code>
 - <code>packages/services/certificate/src/certd_rsa_hosted_tests.rs</code>
@@ -284,6 +285,7 @@ None.
 - <code>packages/services/certificate/src/rsa_provider.rs</code>
 - <code>packages/services/certificate/src/rsa_provider/hosted.rs</code>
 - <code>packages/services/certificate/src/rsa_signer.rs</code>
+- <code>packages/services/certificate/src/rsa_signer/test_key.rs</code>
 - <code>packages/services/certificate/src/rsa_signer/tests.rs</code>
 - <code>packages/services/compositor/src/hosted_readout.rs</code>
 - <code>packages/services/compositor/src/scanout_readback.rs</code>
