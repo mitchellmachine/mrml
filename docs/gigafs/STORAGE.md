@@ -996,3 +996,134 @@ The retained Windows executable SHA-256 was
 `839bf05908f68c1002dbc81227759f9dd335cbb2e1a8b37fb7b81bf6b0a2b3d6`.
 The terminal marker and signal revocation are hosted fixture behavior.
 Native same-guest admission and confirmed teardown remain unverified.
+
+### Mounted ext4 reservation in the disposable Debian guest
+
+This Gitd prerequisite used one offline QEMU TCG guest and one fresh 8 MiB
+regular image with 1 KiB ext4 blocks. It supplements the unmounted image
+fixture with evidence from a live Linux file descriptor.
+
+APT downloaded the signed Debian trixie/main amd64 package
+`linux-image-6.12.117+deb13-amd64=6.12.117-1` through the existing Debian
+trust configuration. The downloaded package matched the authenticated
+Packages SHA-256
+`ca712d36790184f6ac125ce2b20ea4e2202ae6bb7817b7de268f1f0115ccda73`.
+Its extracted kernel matched the retained kernel SHA-256
+`14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed`.
+Only package data was extracted. The five modules below came from that
+same package and reported release `6.12.117+deb13-amd64`. Virtio PCI and
+the virtio core were built into the kernel. Load `virtio_blk`, `mbcache`,
+`crc16`, and `jbd2` before `ext4`.
+
+The original initramfs SHA-256 was
+`8931fe75c6fefc90009f833afd6bb52d10e6f30d9723664eeee5f4258a7eabc3`.
+It supplied BusyBox, `fallocate`, and `df`. The overlay used Debian
+`coreutils 9.7-3` for `stat` and `kmod 34.2-2` invoked with argv0
+`insmod`. Package verification and an ELF loader dependency check
+preceded boot. These are the exact accepted overlay payload hashes.
+
+~~~text
+0c7d16c4aea278171792ed78d0dbd8715d8e31f1e03850863e4b744eaaac4101  guest-init
+128754b37ab743a539d889a91441c440f9b52df77f4e008b345ff221ce1daeaa  stat
+a775c12b9d71d9548654ff98ecc0e5e3378bdaccd52ccb62fa80a5f41e849caf  insmod
+b2df024c2ba0a5885e975534a53531a4af5294a1427deb5518ceea2280e8fdd5  ld-linux-x86-64.so.2
+95b6c56e628dbd98abd9b4a3c1b1e9784352d9209a05d29eb31e11aeb20178ab  libcrypto.so.3
+c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde  libc.so.6
+92e9b4167f9bbc237ca8f5526d82ee99ec9f8dbd0270ef1dd0ab24e2217f48e3  libpcre2-8.so.0
+5cb5293b4e7590463b94f7b23152d54807a6a2ccaf8cac9e343908c6692c086c  libselinux.so.1
+6c13931760210e8b391b63a337dfe4071346c4ad6e3827694edb7b6989bb16dd  libz.so.1
+2b6086dc619ad12d716a5a6a6cec162b7ff9a71bd772b1d07b51751c503afefd  libzstd.so.1
+d8340c9dcf0f8d464bca4dd1d058a904130a4e29aa8ebaf01d5cfc194e328b2b  crc16.ko
+9631e2f342929a407ee3d561827689822f242427e27717eee82e6747c42b5625  ext4.ko
+5074e359b363d243903a3a54df950ee8556f5c7f5790408c2550ab5ad2382f11  jbd2.ko
+1ee0fabfb3058995635c6cdc45b459a78bce5930289a763e70cef523351bff1e  mbcache.ko
+221b3f4f2c3bd513122527a5b6c3a81462fcbb5a179a07d47cb068b416c819b2  virtio_blk.ko
+~~~
+
+For a replay, use a new private directory beneath the caller's worktree
+`target`. Refuse an existing directory or image, including a symlink.
+Create the regular image exclusively in that directory, verify owner,
+type and resolved path, then format only that image with
+`truncate -s 8M` and `mke2fs -t ext4 -O ^has_journal -F -b 1024 -m 0 -N 64`.
+Package only the verified payload under `ext4-test/` into a gzip-compressed
+newc overlay and append it to a scratch copy of the original initramfs.
+Supply one raw drive and one virtio-blk PCI frontend. Use Q35, single-thread
+TCG, one vCPU, 384 MiB, a 120-second timeout with a five-second kill grace,
+and `-no-user-config -nodefaults -display none -monitor none -serial stdio
+-nic none -no-reboot`. Boot the verified kernel with
+`console=ttyS0,115200n8 quiet loglevel=3 panic=1 rdinit=/bin/sh --
+/ext4-test/guest-init`. Retain the console and run `e2fsck -fn` on the
+regular image after shutdown.
+
+The accepted guest script follows. It expects only the isolated guest
+disk and verifies the payload manifest before loading modules.
+
+~~~sh
+set -eu
+bb=/bin/busybox
+finish() { echo "EXT4_RESULT $1"; exec "$bb" poweroff -f; }
+trap 'finish failed' EXIT
+"$bb" mount -t proc proc /proc
+"$bb" mount -t devtmpfs devtmpfs /dev
+test "$(uname -r)" = 6.12.117+deb13-amd64
+test "$("$bb" grep -c ':' /proc/net/dev)" -eq 1
+cd /ext4-test
+"$bb" sha256sum -c payload.sha256
+for module in virtio_blk mbcache crc16 jbd2 ext4; do ./ld-linux-x86-64.so.2 --library-path . --argv0 insmod ./insmod "$module.ko"; done
+set -- /dev/vd?
+test "$#" -eq 1 && test "$1" = /dev/vda && test -b "$1"
+"$bb" mkdir /mnt/ext4
+"$bb" mount -t ext4 -o nodev,nosuid,noexec /dev/vda /mnt/ext4
+stats() { /ext4-test/ld-linux-x86-64.so.2 --library-path /ext4-test /ext4-test/stat "$@"; }
+counts() { stats -f -c '%f %d' /mnt/ext4; }
+cd /mnt/ext4
+set -- $(counts)
+blocks=$1 inodes=$2
+echo "baseline $(counts)"
+set -C
+exec 3>held
+set +C
+id=$(stats -Lc '%i' /proc/self/fd/3)
+test "$(stats -Lc '%s %b' /proc/self/fd/3)" = '0 0'
+echo "created inode=$id $(counts)"
+/usr/bin/fallocate --keep-size --length 4096 /proc/self/fd/3
+test "$(stats -Lc '%i %s %b' /proc/self/fd/3)" = "$id 0 8"
+# The fixture uses 1 KiB filesystem blocks.
+test "$(counts)" = "$((blocks-4)) $((inodes-1))"
+echo "held inode=$id size=0 sectors=8 $(counts)"
+exec 3>&-
+exec 3<held
+test "$(stats -Lc '%i %s %b' /proc/self/fd/3)" = "$id 0 8"
+test "$(counts)" = "$((blocks-4)) $((inodes-1))"
+echo "reopened inode=$id size=0 sectors=8 $(counts)"
+exec 3<&-
+"$bb" rm held
+test ! -e held
+test "$(counts)" = "$blocks $inodes"
+echo "reclaimed $(counts)"
+cd /
+"$bb" umount /mnt/ext4
+finish pass
+~~~
+
+| Stage | Free 1 KiB blocks | Free inodes | File observation |
+| --- | ---: | ---: | --- |
+| Baseline | 8,094 | 53 | Fresh filesystem |
+| Exclusive creation | 8,094 | 52 | Inode 12, length 0, zero 512-byte sectors |
+| Held descriptor | 8,090 | 52 | Inode 12, length 0, eight 512-byte sectors |
+| Close and reopen | 8,090 | 52 | Inode 12, length 0, eight 512-byte sectors |
+| Unlinked after close | 8,094 | 53 | Path absent |
+
+The guest printed `EXT4_RESULT pass` and powered down. Read-only
+`e2fsck` completed all five passes. The cleaned image SHA-256 was
+`4d57186f7d6164c7a9aea74e5ee35ba8067ef3c87b9a3adb1263f398cbcf6a5a`.
+The retained preflight and combined console/e2fsck receipts have SHA-256
+`c6786400bfd4c59f7e672e478532681b57f2a83b2ea0b4f4d5ff094f4131e211` and
+`dc2be561ff46cfd8cd4c4f0faca8f710dad5cf01d6c903cfe1b50130e0537906`.
+
+For Gitd, the next distinct isolated check is to write a known small
+payload through the reserved descriptor and verify exact readback and
+block accounting while an independently bounded allocation competes for
+remaining space. The current receipt establishes pre-write allocation,
+ordinary reopen and exact reclamation. Power-loss behavior, durable
+settlement and Storage-owner authorization remain unverified.
