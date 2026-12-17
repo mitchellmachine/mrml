@@ -1117,40 +1117,71 @@ fn pinned_root_selects_only_exact_name_and_kind() {
     let bytes = root_fixture(&rows);
     let pin = Sha3_256::digest(&bytes);
 
-    // The caller provides the pin and explicit root copy. This diagnostic
-    // selects a directory row only, without opening file data.
-    let select = |snapshot: &[u8], expected_digest, name, kind| {
-        if Sha3_256::digest(snapshot) != expected_digest {
-            return Err("snapshot digest differs");
-        }
-        let mut source = SeekSource(Cursor::new(snapshot));
-        let mut reader = GigaFsImageReader::new(&mut source, snapshot.len() as u64)
-            .map_err(|_| "invalid snapshot")?;
-        let mut scratch = [0; 4096];
-        let entries = reader.inspect_root_entries::<2>(false, &mut scratch)
-            .map_err(|_| "invalid pinned root")?;
-        let state = entries.state();
-        let mut matches = (0..state.len()).filter_map(|index| state.entry(index))
-            .filter(|entry| entry.name() == name);
-        let entry = matches.next().ok_or("exact name absent")?;
-        if matches.next().is_some() || entry.kind() != kind {
-            return Err("name is ambiguous or kind differs");
-        }
-        Ok(entry.object())
-    };
-
-    assert_eq!(select(&bytes, pin, names[0], StorageObjectKind::File), Ok(objects[0]));
-    assert_eq!(select(&bytes, pin, names[1], StorageObjectKind::File), Ok(objects[1]));
+    assert_eq!(select_pinned_root(&bytes, pin, names[0], StorageObjectKind::File), Ok(objects[0]));
+    assert_eq!(select_pinned_root(&bytes, pin, names[1], StorageObjectKind::File), Ok(objects[1]));
     assert_eq!(
-        select(&bytes, pin, StorageName::new("Candidate.bin").unwrap(), StorageObjectKind::File),
+        select_pinned_root(&bytes, pin, StorageName::new("Candidate.bin").unwrap(), StorageObjectKind::File),
         Err("exact name absent"),
     );
     assert_eq!(
-        select(&bytes, pin, names[0], StorageObjectKind::Directory),
+        select_pinned_root(&bytes, pin, names[0], StorageObjectKind::Directory),
         Err("name is ambiguous or kind differs"),
     );
     assert_eq!(
-        select(&bytes, [0; 32], names[0], StorageObjectKind::File),
+        select_pinned_root(&bytes, [0; 32], names[0], StorageObjectKind::File),
         Err("snapshot digest differs"),
     );
+}
+
+#[cfg(test)]
+fn select_pinned_root(
+    snapshot: &[u8],
+    expected_digest: [u8; 32],
+    name: mrml_storage::StorageName,
+    kind: mrml_storage::StorageObjectKind,
+) -> Result<mrml_storage::StorageObjectId, &'static str> {
+    if Sha3_256::digest(snapshot) != expected_digest {
+        return Err("snapshot digest differs");
+    }
+    let mut source = SeekSource(Cursor::new(snapshot));
+    let mut reader = GigaFsImageReader::new(&mut source, snapshot.len() as u64)
+        .map_err(|_| "invalid snapshot")?;
+    let mut scratch = [0; 4096];
+    let entries = reader.inspect_root_entries::<2>(false, &mut scratch)
+        .map_err(|_| "invalid pinned root")?;
+    let state = entries.state();
+    let mut matches = (0..state.len()).filter_map(|index| state.entry(index))
+        .filter(|entry| entry.name() == name);
+    let entry = matches.next().ok_or("exact name absent")?;
+    if matches.next().is_some() || entry.kind() != kind {
+        return Err("name is ambiguous or kind differs");
+    }
+    Ok(entry.object())
+}
+
+#[test]
+fn selected_pinned_name_reads_exact_recovered_file() {
+    use mrml_storage::{OfflineGigaFsImage, StorageName, StorageObjectKind};
+
+    let bytes = offline_fixture::two_named_files_image();
+    let pin = offline_fixture::hex("bdb626fd0c4015c213b4c3a6fb10f8329b34790415afa39e8aea8f67033bf437");
+    let mut scratch = [0; 13 * offline_fixture::BLOCK];
+    let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(&bytes, pin, &mut scratch).unwrap();
+
+    let mut ids = [0; 2];
+    let fixtures: [(&str, &[u8; 7]); 2] = [
+        ("candidate.bin", b"chosen!"),
+        ("candidate.bak", b"sibling"),
+    ];
+    for (index, (name, expected)) in fixtures.into_iter().enumerate() {
+        let selected = select_pinned_root(
+            &bytes, pin, StorageName::new(name).unwrap(), StorageObjectKind::File,
+        ).unwrap();
+        ids[index] = selected.local();
+        let mut output = [0; 7];
+        assert_eq!(image.read_file(selected.local(), 0, &mut output).unwrap(), output.len());
+        assert_eq!(&output, expected);
+    }
+    assert_ne!(ids[0], ids[1]);
+    println!("image bytes={} sha3-256={pin:02x?}; selected={ids:?}; payloads=chosen!,sibling", bytes.len());
 }

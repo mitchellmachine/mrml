@@ -28,11 +28,11 @@ pub(super) fn range_cap_image() -> Vec<u8> {
 
 pub(super) fn single_file_image(payload: &[u8]) -> Vec<u8> {
     assert!(!payload.is_empty() && payload.len() <= BLOCK);
-    build_image(Layout::SingleFile(payload))
+    build_image(Layout::SingleFile(payload, None))
 }
 
 enum Layout<'a> {
-    SingleFile(&'a [u8]),
+    SingleFile(&'a [u8], Option<&'a [u8]>),
     RangeCap,
     InteriorHole,
     TrailingHole,
@@ -42,12 +42,12 @@ enum Layout<'a> {
 fn build_image(layout: Layout<'_>) -> Vec<u8> {
     let trailing_hole = matches!(layout, Layout::TrailingHole | Layout::RangeCap);
     let range_cap = matches!(layout, Layout::RangeCap);
-    let single_file = match layout {
-        Layout::SingleFile(payload) => Some(payload),
-        _ => None,
+    let (single_file, sibling) = match layout {
+        Layout::SingleFile(payload, sibling) => (Some(payload), sibling),
+        _ => (None, None),
     };
     let data_blocks = single_file.map_or(1, |payload| payload.len().div_ceil(BLOCK));
-    let blocks_count = if range_cap { 17 } else if single_file.is_some() { 9 + data_blocks as u64 } else { 11 };
+    let blocks_count = if sibling.is_some() { 13 } else if range_cap { 17 } else if single_file.is_some() { 9 + data_blocks as u64 } else { 11 };
     let logical_eof = if let Some(payload) = single_file {
         payload.len() as u64
     } else if range_cap {
@@ -67,13 +67,19 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
     for slot in blocks.by_ref().take(2) {
         superblock.encode(slot[..SUPERBLOCK_BYTES].as_mut().try_into().unwrap());
     }
-    DirectoryMetadata::new(header, root, 2, None, 1, pointer(4))
+    DirectoryMetadata::new(header, root, 2, None, 1 + u32::from(sibling.is_some()), pointer(4))
         .unwrap()
         .encode(blocks.next().unwrap()[..DIRECTORY_METADATA_BYTES].as_mut().try_into().unwrap());
     let entry = DirectoryEntry::new(
         StorageName::new(if single_file.is_some() { "candidate.bin" } else { "sparse" }).unwrap(), file, StorageObjectKind::File, 3,
     ).unwrap();
-    DirectoryImage::<1>::build(header, root, 2, pointer(4), &[entry])
+    let other = StorageObjectId::new(volume, 8).unwrap();
+    let other_entry = DirectoryEntry::new(
+        StorageName::new("candidate.bak").unwrap(), other, StorageObjectKind::File, 3,
+    ).unwrap();
+    let entries = [entry, other_entry];
+    let entry_count = 1 + usize::from(sibling.is_some());
+    DirectoryImage::<2>::build(header, root, 2, pointer(4), &entries[..entry_count])
         .unwrap().encode(blocks.next().unwrap()).unwrap();
     let mut single_extent_bytes = [0; 2 * BLOCK];
     let first_digest = if let Some(payload) = single_file {
@@ -97,7 +103,7 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
     ];
     let long_hole = [first, ExtentRecord::hole(file, 3, 1, 16).unwrap()];
     let (extents, logical_digest): (&[ExtentRecord], [u8; 32]) = match layout {
-        Layout::SingleFile(payload) => (&single_extent, digest(payload)),
+        Layout::SingleFile(payload, _) => (&single_extent, digest(payload)),
         Layout::RangeCap => (&long_hole, hex(RANGE_CAP_DIGEST)),
         Layout::InteriorHole => (&interior_hole, hex(LOGICAL_DIGEST)),
         Layout::TrailingHole => (&final_hole, hex(TRAILING_HOLE_DIGEST)),
@@ -124,12 +130,22 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
         AllocationRecord::new(id, generation, block, count, kind).unwrap()
     });
     let record_count = if trailing_hole || single_file.is_some() { 7 } else { 8 };
-    AllocationImage::<8>::build(header, 5, pointer(7), &records[..record_count])
+    let mut records = records[..record_count].to_vec();
+    if sibling.is_some() {
+        for (block, kind) in [
+            (10, AllocationKind::ObjectMetadata),
+            (11, AllocationKind::FileExtents),
+            (12, AllocationKind::FileData),
+        ] {
+            records.push(AllocationRecord::new(other, 3, block, 1, kind).unwrap());
+        }
+    }
+    AllocationImage::<10>::build(header, 5, pointer(7), &records)
         .unwrap().encode(blocks.next().unwrap()).unwrap();
-    ObjectIdAllocatorImage::build(header, 5, Some(8), pointer(8))
+    ObjectIdAllocatorImage::build(header, 5, Some(if sibling.is_some() { 9 } else { 8 }), pointer(8))
         .unwrap().encode(blocks.next().unwrap()).unwrap();
     if single_file.is_some() {
-        for (target, source) in blocks.zip(single_extent_bytes.chunks_exact(BLOCK)) {
+        for (target, source) in blocks.by_ref().take(data_blocks).zip(single_extent_bytes.chunks_exact(BLOCK)) {
             target.copy_from_slice(source);
         }
     } else {
@@ -138,7 +154,23 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
             blocks.next().unwrap().fill(b'B');
         }
     }
+    if let Some(payload) = sibling {
+        let mut padded = [0; BLOCK];
+        padded[..payload.len()].copy_from_slice(payload);
+        let length = payload.len() as u64;
+        FileMetadata::new(header, other, 3, length, 1, pointer(11), digest(payload))
+            .unwrap()
+            .encode(blocks.next().unwrap()[..FILE_METADATA_BYTES].as_mut().try_into().unwrap());
+        let extent = ExtentRecord::data(other, 3, 0, 1, 12, digest(&padded)).unwrap();
+        ExtentImage::<1>::build(header, other, 3, length, pointer(11), &[extent])
+            .unwrap().encode(blocks.next().unwrap()).unwrap();
+        blocks.next().unwrap().copy_from_slice(&padded);
+    }
     image
+}
+
+pub(super) fn two_named_files_image() -> Vec<u8> {
+    build_image(Layout::SingleFile(b"chosen!", Some(b"sibling")))
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -165,7 +197,7 @@ fn contiguous_two_block_offline_read() {
     let mut payload = [b'A'; BLOCK + 1];
     payload[BLOCK - 1] = b'B';
     payload[BLOCK] = b'C';
-    let bytes = build_image(Layout::SingleFile(&payload));
+    let bytes = build_image(Layout::SingleFile(&payload, None));
     let pin = hex("64adfc4e4ee0ba690044df44eae1078ccc0ffa956e574ab1288790baf20cee4f");
     let mut scratch = [0; 11 * BLOCK];
     let image = mrml_storage::OfflineGigaFsImage::<16, 16>::open::<32, 16>(
