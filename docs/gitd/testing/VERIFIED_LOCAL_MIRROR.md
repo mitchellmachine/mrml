@@ -210,6 +210,21 @@ ref inventory. Invalid arguments return `result=usage` and exit 64.
 The diagnostic reads only the named files. Object availability and
 publication eligibility still require the existing mirror admission check.
 
+Add `--show-ref-count` before the format to distinguish a missing symbolic
+target in a nonempty capture from an empty capture:
+
+    mrml-gitd mirror-head-inventory-v1 --show-ref-count sha256 refs.txt HEAD
+
+| Result | Meaning |
+| --- | --- |
+| Exit 0, `symbolic-no-ref-row` with `ref_rows` greater than zero | Other rows are present in the supplied capture, and the named HEAD branch has no row. |
+| Exit 0, `symbolic-no-ref-row ref_rows=0` | The supplied inventory has zero rows and names a symbolic branch. A stock unborn HEAD is one example. |
+| Exit 2, `invalid-input` with no `ref_rows` | The input could not be read or validated. |
+
+The optional field follows the existing success fields and counts the
+supplied canonical rows. A capture can be filtered or incomplete. Object
+availability remains unchecked, backing unverified, and admission unassessed.
+
 To inspect a newly initialized local repository, capture its ref rows in a
 file and save its symbolic HEAD line separately. Keep the refs file even when
 it has zero bytes. With an unborn `refs/heads/main`, the supplied files report
@@ -902,7 +917,10 @@ Read the two dispositions together when `inventory_input=reported`.
 An absent counts record is `inventory_input=missing`. A supplied failure
 or usage record is `inventory_input=unavailable`. Both leave the ref and HEAD
 comparison unknown. Use [the declaration comparison](#summarize-inventory-counts-alongside-declared-digests)
-when you also have the previous and candidate binding records.
+when you also have the previous and candidate binding records. If a counts
+failure leaves a symbolic HEAD target in doubt, use
+[the HEAD inspector's ref count](#inspect-supplied-head-metadata) on the
+original capture.
 
 ```sh
 rustc --edition 2024 -D warnings packages/services/gitd/tests/mirror_readout_summary_example.rs -o mirror-readout-summary

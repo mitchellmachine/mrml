@@ -63,7 +63,8 @@ fn main() {
     if command.as_deref() == Some(OsStr::new("mirror-head-inventory-v1")) {
         let options: Vec<_> = probe_args.collect();
         match mirror_head_inventory(&options) {
-            Ok(report) => println!("{report}"),
+            Ok((report, Some(ref_rows))) => println!("{report} ref_rows={ref_rows}"),
+            Ok((report, None)) => println!("{report}"),
             Err((result, status)) => {
                 println!("mirror-head-inventory-v1 result={result} input=unverified object=unchecked");
                 std::process::exit(status);
@@ -256,11 +257,15 @@ fn mirror_compare_exit_code(config: &Path, options: &[std::ffi::OsString]) -> i3
 
 fn mirror_head_inventory(
     options: &[std::ffi::OsString],
-) -> Result<mrml_gitd::DeclaredHead, (&'static str, i32)> {
+) -> Result<(mrml_gitd::DeclaredHead, Option<usize>), (&'static str, i32)> {
     use mrml_git_core::ObjectFormat;
 
     const USAGE: (&str, i32) = ("usage", 64);
     const INVALID: (&str, i32) = ("invalid-input", 2);
+    let (options, show_ref_count) = match options {
+        [flag, rest @ ..] if flag == "--show-ref-count" => (rest, true),
+        _ => (options, false),
+    };
     let (format, refs, head) = match options {
         [format, refs] => (format, refs, None),
         [format, refs, head] => (format, refs, Some(head)),
@@ -276,7 +281,10 @@ fn mirror_head_inventory(
     };
     let refs = read(refs, mirror_ingest::MAX_REFS_BYTES).ok_or(INVALID)?;
     let head = head.map(|path| read(path, mirror_ingest::MAX_HEAD_BYTES).ok_or(INVALID)).transpose()?;
-    mrml_gitd::inspect_declared_head(format, &refs, head.as_deref()).map_err(|_| INVALID)
+    let declared = mrml_gitd::inspect_declared_head(format, &refs, head.as_deref())
+        .map_err(|_| INVALID)?;
+    let ref_rows = show_ref_count.then(|| refs.lines().count());
+    Ok((declared, ref_rows))
 }
 
 enum RefCountsError {
