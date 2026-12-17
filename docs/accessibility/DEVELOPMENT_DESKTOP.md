@@ -338,6 +338,24 @@ Immediately before `enter`, the tree still contained **CLISHELL** (`7.1`) and sh
 
 The runner exited 0 with empty stderr. This check covers keyboard activation after emulated cell routing. Native teardown and physical Braille or GPU output remain unverified.
 
+#### Reopen the terminal and identify the new session
+
+Use the same 40-cell route and close sequence. The captured setup used `events labeled`, `open`, `tree`, `pan next`, `route 1`, `enter`, `status` and `tree`, in that order. With **Open terminal** (`4.0`) focused, send these final lines:
+
+```text
+enter
+status
+tree
+cells
+review help
+history
+quit
+```
+
+The second Enter opened **CLISHELL** (`7.2`) with sole keyboard focus. Its **Close terminal** button was `8.2`. Neither `7.1` nor `8.1` appeared in the new tree. The terminal value was `Empty`, and `history` reported `No public output cursor`. Review and keyboard focus both named CLISHELL. The 40 emulated six-dot cells spelled `CLISHELL terminal focused` followed by 15 blank cells.
+
+Raw stdout SHA-256 was `21b8139015cd1b3d4b8a53da5e345a99a6007477a2e4920d7926fc5deef84f6e`. The offline checker verified all three trees and all 40 cells. The runner exited 0 with empty stderr. Native teardown and physical output were outside this check.
+
 ### Recorded development run, 2026-12-01
 
 The base was GitHub main `fc8f8115af3c01939284a44edb7a0197cd783531`. Oracle 5 built the guest against the CPU Graphics API. Its SHA-256 was `3359bca919f53b98196085fc2144536c8e7e8e8c08235260ee919de553e08f1f`. Both native backends loaded the same independently verified development envelope, SHA-256 `7eca60f9103cb33a9ee7d4f192e3c130cea2d850ddcba3499b4a082f629b7673`.
