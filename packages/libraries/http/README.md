@@ -285,6 +285,19 @@ with an A lookup returning SERVFAIL and an independently observed AAAA reply,
 report `a=server-failure|aaaa=records-present`. This describes the two results
 without promising retryability or reachability.
 
+For a current batch, start with `AddressFamilyStatus::new(prefer_ipv6)` in
+the example. Pass each `poll_answer` observation to `observe` with the
+expected name and render `line` for the view. A pending poll leaves the
+existing view intact. HTTPS and other names leave the address outcomes
+alone. An unobserved family stays `not-observed` and observations may arrive
+in either order. Use `Finished` from the batch to end the readout.
+
+```text
+dns-address-report|preferred-family=ipv6|a=not-observed|aaaa=not-observed
+dns-address-report|preferred-family=ipv6|a=records-present|aaaa=not-observed
+dns-address-report|preferred-family=ipv6|a=records-present|aaaa=name-not-found
+```
+
 ## HTTPS ServiceMode compatibility checkpoint
 
 `service_binding::ServiceBinding::https_service_protocols` checks one parsed

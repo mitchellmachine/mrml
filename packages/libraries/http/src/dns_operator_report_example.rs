@@ -4,25 +4,52 @@ use crate::QuicError;
 use crate::dns::{DiscoveryAnswer, DnsError, DnsName, DnsObservation, RecordType};
 use mrml_runtime::{Text, mrml_format};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AddressOutcome {
+    NotObserved,
+    NameNotFound,
+    NoRecords,
+    RecordsPresent,
+    TransportTimeout,
+    ServerFailure,
+    LookupFailed,
+}
+
+impl AddressOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotObserved => "not-observed",
+            Self::NameNotFound => "name-not-found",
+            Self::NoRecords => "no-records",
+            Self::RecordsPresent => "records-present",
+            Self::TransportTimeout => "transport-timeout",
+            Self::ServerFailure => "server-failure",
+            Self::LookupFailed => "lookup-failed",
+        }
+    }
+}
+
 /// Read only observations from the caller's current batch. The question
 /// check keeps results for other names and record types out of a report.
 fn address_outcome(
     expected_name: &DnsName,
     record_type: RecordType,
     observation: Option<&DnsObservation>,
-) -> &'static str {
+) -> AddressOutcome {
     let matching = observation.filter(|observation| {
         observation.question.record_type() == record_type
             && observation.question.name() == expected_name
     });
     match matching.map(|observation| &observation.answer) {
-        None => "not-observed",
-        Some(Ok(DiscoveryAnswer::Reply(reply))) if reply.is_nxdomain() => "name-not-found",
-        Some(Ok(DiscoveryAnswer::Reply(reply))) if reply.records().next().is_none() => "no-records",
-        Some(Ok(DiscoveryAnswer::Reply(_))) => "records-present",
-        Some(Err(DnsError::Quic(QuicError::SocketTimeout))) => "transport-timeout",
-        Some(Err(DnsError::DnsFailure(2))) => "server-failure",
-        Some(_) => "lookup-failed",
+        None => AddressOutcome::NotObserved,
+        Some(Ok(DiscoveryAnswer::Reply(reply))) if reply.is_nxdomain() => AddressOutcome::NameNotFound,
+        Some(Ok(DiscoveryAnswer::Reply(reply))) if reply.records().next().is_none() => {
+            AddressOutcome::NoRecords
+        }
+        Some(Ok(DiscoveryAnswer::Reply(_))) => AddressOutcome::RecordsPresent,
+        Some(Err(DnsError::Quic(QuicError::SocketTimeout))) => AddressOutcome::TransportTimeout,
+        Some(Err(DnsError::DnsFailure(2))) => AddressOutcome::ServerFailure,
+        Some(_) => AddressOutcome::LookupFailed,
     }
 }
 
@@ -31,10 +58,43 @@ fn aaaa_report(
     observation: Option<&DnsObservation>,
     resolver_ipv6_expected: bool,
 ) -> Text {
-    let outcome = address_outcome(expected_name, RecordType::Aaaa, observation);
+    let outcome = address_outcome(expected_name, RecordType::Aaaa, observation).label();
     mrml_format!(
         "dns-observation|question=AAAA|resolver-ipv6-expected={resolver_ipv6_expected}|outcome={outcome}"
     )
+}
+
+/// One status per address family for a single caller-owned discovery batch.
+struct AddressFamilyStatus {
+    prefer_ipv6: bool,
+    a: AddressOutcome,
+    aaaa: AddressOutcome,
+}
+
+impl AddressFamilyStatus {
+    fn new(prefer_ipv6: bool) -> Self {
+        Self { prefer_ipv6, a: AddressOutcome::NotObserved, aaaa: AddressOutcome::NotObserved }
+    }
+
+    fn observe(&mut self, expected_name: &DnsName, observation: &DnsObservation) {
+        let record_type = observation.question.record_type();
+        let slot = match record_type {
+            RecordType::A => &mut self.a,
+            RecordType::Aaaa => &mut self.aaaa,
+            RecordType::Https => return,
+        };
+        let outcome = address_outcome(expected_name, record_type, Some(observation));
+        if outcome != AddressOutcome::NotObserved {
+            *slot = outcome;
+        }
+    }
+
+    fn line(&self) -> Text {
+        let preferred = if self.prefer_ipv6 { "ipv6" } else { "ipv4" };
+        let a = self.a.label();
+        let aaaa = self.aaaa.label();
+        mrml_format!("dns-address-report|preferred-family={preferred}|a={a}|aaaa={aaaa}")
+    }
 }
 
 pub(super) fn address_family_report(
@@ -43,10 +103,12 @@ pub(super) fn address_family_report(
     aaaa: Option<&DnsObservation>,
     prefer_ipv6: bool,
 ) -> Text {
-    let preferred = if prefer_ipv6 { "ipv6" } else { "ipv4" };
-    let a = address_outcome(expected_name, RecordType::A, a);
-    let aaaa = address_outcome(expected_name, RecordType::Aaaa, aaaa);
-    mrml_format!("dns-address-report|preferred-family={preferred}|a={a}|aaaa={aaaa}")
+    AddressFamilyStatus {
+        prefer_ipv6,
+        a: address_outcome(expected_name, RecordType::A, a),
+        aaaa: address_outcome(expected_name, RecordType::Aaaa, aaaa),
+    }
+    .line()
 }
 
 #[test]
@@ -229,6 +291,68 @@ fn operator_family_report_preserves_aaaa_alongside_a_servfail() {
         assert_eq!(
             address_family_report(a.name(), Some(failed), Some(positive), false).as_str(),
             "dns-address-report|preferred-family=ipv4|a=server-failure|aaaa=records-present"
+        );
+    }
+}
+
+#[test]
+fn operator_status_advances_from_pending_to_final_in_either_reply_order() {
+    use super::{
+        DnsDiscovery, DnsDiscoveryPoll, DnsDiscoveryStatus, DnsQuestion, reply_from_answers,
+        tests::authoritative_example_nxdomain,
+    };
+
+    let a = DnsQuestion::new("origin.example", RecordType::A).unwrap();
+    let aaaa = DnsQuestion::new("origin.example", RecordType::Aaaa).unwrap();
+    let https = DnsQuestion::new("origin.example", RecordType::Https).unwrap();
+
+    for aaaa_first in [false, true] {
+        let a_reply = DnsObservation {
+            question: a.clone(),
+            answer: Ok(DiscoveryAnswer::Reply(reply_from_answers(&a, &[&[192, 0, 2, 9]]))),
+        };
+        let aaaa_reply = DnsObservation {
+            question: aaaa.clone(),
+            answer: Ok(DiscoveryAnswer::Reply(authoritative_example_nxdomain(&aaaa))),
+        };
+        let https_reply = DnsObservation {
+            question: https.clone(),
+            answer: Ok(DiscoveryAnswer::Reply(reply_from_answers(&https, &[]))),
+        };
+        let (send, receive) = mrml_runtime::blocking_channel(1);
+        let mut batch = DnsDiscovery::with_queued_answers_for_test(receive);
+        let mut report = AddressFamilyStatus::new(true);
+        assert!(matches!(batch.poll_answer().unwrap(), DnsDiscoveryPoll::Pending));
+        assert_eq!(
+            report.line().as_str(),
+            "dns-address-report|preferred-family=ipv6|a=not-observed|aaaa=not-observed"
+        );
+
+        let expected_partial = if aaaa_first {
+            "dns-address-report|preferred-family=ipv6|a=not-observed|aaaa=name-not-found"
+        } else {
+            "dns-address-report|preferred-family=ipv6|a=records-present|aaaa=not-observed"
+        };
+        let (first, second) = if aaaa_first { (aaaa_reply, a_reply) } else { (a_reply, aaaa_reply) };
+        let expected_final =
+            "dns-address-report|preferred-family=ipv6|a=records-present|aaaa=name-not-found";
+        for (observation, expected) in [
+            (first, expected_partial),
+            (https_reply, expected_partial),
+            (second, expected_final),
+        ] {
+            assert!(send.try_send(observation).is_ok());
+            let DnsDiscoveryPoll::Answer(observed) = batch.poll_answer().unwrap() else {
+                panic!("expected a queued observation");
+            };
+            report.observe(a.name(), &observed);
+            assert_eq!(report.line().as_str(), expected);
+        }
+        assert!(matches!(batch.poll_answer().unwrap(), DnsDiscoveryPoll::Finished));
+        assert_eq!(batch.status(), DnsDiscoveryStatus::Exhausted);
+        assert_eq!(
+            (report.a, report.aaaa),
+            (AddressOutcome::RecordsPresent, AddressOutcome::NameNotFound)
         );
     }
 }
