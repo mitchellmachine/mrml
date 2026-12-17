@@ -21,3 +21,50 @@ fn preview_manual_is_in_the_read_only_release_payload() {
     assert!(manual.starts_with(".TH MRML-GITD-MIRROR-INTAKE-PREVIEW 1 "));
     assert!(manual.contains("admission=not-assessed"));
 }
+
+
+#[test]
+fn endpoint_preflight_reports_template_declarations() {
+    let config = include_str!("../gitd.example.conf");
+    let field = |key| {
+        let mut matches = config
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .filter_map(|(name, value)| (name == key).then_some(value));
+        let value = matches.next().expect("declared config field");
+        assert!(matches.next().is_none(), "duplicate config field {key}");
+        value
+    };
+    let intended_tls_name = field("server_name");
+    let listener_port: u16 = field("listen_port").parse().expect("template listener port");
+    assert_eq!(intended_tls_name, "git.example.invalid");
+
+    let compose = include_str!("../compose.git.yaml");
+    let mut gitd = compose.lines()
+        .skip_while(|line| *line != "  gitd:")
+        .skip(1)
+        .take_while(|line| line.is_empty() || line.starts_with("    "));
+    let publication = gitd
+        .find_map(|line| line.trim().strip_prefix(r#"- "${MRML_GIT_BIND_IP:-0.0.0.0}:"#))
+        .and_then(|line| line.strip_suffix(r#"/tcp""#))
+        .expect("Gitd TCP publication");
+    let (published, container) = publication.split_once(':').expect("host and container ports");
+    let published_port: u16 = published.parse().expect("template published port");
+    assert_eq!(published_port, 443);
+    assert_eq!(container.parse::<u16>().expect("template container port"), listener_port);
+    assert!(gitd.any(|line| line.trim().starts_with("command: [serve-h2,")));
+
+    let overlay = include_str!("../compose.git.acceptance.yaml");
+    assert!(overlay.lines().map(str::trim).any(|line| line == "ports: !override"));
+    let loopback_override = format!(r#"- "127.0.0.1:32443:{listener_port}/tcp""#);
+    assert!(overlay.lines().map(str::trim).any(|line| line == loopback_override));
+
+    let record = format!(
+        "repository=example/project repository_source=synthetic compose_profile=compose.git.yaml \
+         transport=h2 published_port={published_port} listener_port={listener_port} \
+         intended_tls_name={intended_tls_name} admission=not-assessed live_status=unknown"
+    );
+    let guide = include_str!("../../../docs/gitd/edge/LINUX_DEPLOYMENT.md");
+    assert!(guide.lines().any(|line| line == record));
+    println!("{record}");
+}

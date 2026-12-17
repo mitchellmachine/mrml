@@ -124,6 +124,54 @@ Patent review: **NOT_TRIGGERED**. Digest-pinned multistage containers,
 unprivileged users, minimal copied artifacts, and static image-policy checks are
 conventional deployment hardening. See `docs/patents/REVIEW_LOG.md`.
 
+## Offline endpoint preflight for mirror migration
+
+Use the tracked templates for this check. Record the intended deployment
+profile and the exact revision of each declaration. Keep live status unknown
+until the deployment owner supplies evidence for that same endpoint.
+
+1. Record the intended repository identity and profile from the proposed
+   [deployment catalogs](DEPLOYMENT_CATALOGS.md). Catalog admission checks the
+   repository and its generations. For this preflight, use an approved
+   non-secret extract or a synthetic record.
+2. Read `server_name` and `listen_port` from the
+   [Gitd example config](../../../deploy/compose/gitd.example.conf). The former
+   is the intended TLS name and the latter is the service's listener port.
+   Use the operator's approved non-secret declaration for the corresponding
+   values in the planned deployment.
+3. Match the listener port to the container side of the chosen Compose
+   mapping. Record the host-side port and transport separately. The base
+   [Git Compose profile](../../../deploy/compose/compose.git.yaml) declares
+   TCP `443` to `8443` with `serve-h2`. The disposable
+   [acceptance overlay](../../../deploy/compose/compose.git.acceptance.yaml)
+   replaces that publication with loopback TCP `32443` to `8443`. Its
+   service alias is separate from the TLS name.
+4. Resolve any missing declaration or port mismatch with the deployment
+   owner before approving a cutover. Keep repository admission and live
+   endpoint status pending. `mirror-intake-preview --help` describes the
+   offline HEAD and capacity preview. `listener-health` performs a live
+   loopback TLS handshake and belongs to the later deployed-host check.
+
+The template check below uses a synthetic repository identity and records the
+base profile only. Run from the source root with the pinned host Rust compiler
+and a `TEST_BIN` in the developer output directory.
+
+```sh
+rustc --edition 2024 -D warnings --test --crate-name gitd_preview_metadata \
+  deploy/compose/tests/gitd_preview_metadata.rs -o "$TEST_BIN"
+"$TEST_BIN" --exact endpoint_preflight_reports_template_declarations --nocapture
+```
+
+Expected declaration record
+
+```text
+repository=example/project repository_source=synthetic compose_profile=compose.git.yaml transport=h2 published_port=443 listener_port=8443 intended_tls_name=git.example.invalid admission=not-assessed live_status=unknown
+```
+
+The test reads tracked templates at compile time. It does not load deployed
+configuration, secrets, DNS, or sockets. Keep the existing backup source
+advertisement in place until the owner approves the cutover.
+
 ## Offline preview package metadata
 
 The Linux Gitd image recipe includes the
