@@ -73,7 +73,7 @@ trap 'docker stop --time 2 "$container" >/dev/null 2>&1 || :' EXIT
 
 timeout 8s docker exec --user 0:0 "$container" /probe provision
 : >"$out/publisher.log"
-timeout 25s docker exec --user 21005:21005 "$container" /probe publisher-journal \
+timeout 25s docker exec --user 21005:21005 "$container" /probe publisher-retire \
   >"$out/publisher.log" 2>&1 &
 publisher_pid=$!
 for attempt in $(seq 1 50); do
@@ -81,31 +81,23 @@ for attempt in $(seq 1 50); do
   sleep 0.1
 done
 grep -qx 'fixture publisher ready' "$out/publisher.log"
-timeout 20s docker exec --user 21003:21003 "$container" /probe worker-handoff
+timeout 20s docker exec --user 21003:21003 "$container" /probe worker-retire
 wait "$publisher_pid"
-grep -Fx 'publisher committed its own observed active receipt' "$out/publisher.log"
-grep -Fx 'first session released with the receipt still active' "$out/publisher.log"
+grep -Fx 'publisher committed retirement of its exact active receipt' "$out/publisher.log"
 
-state=/run/mrml/http01-publisher-fixture/state
-held=/run/mrml/http01-publisher-fixture/held-state
-record="$state/n01-o6874747030312d7075626c6973686572-g0000000000000001.record"
-before=$(docker exec --user 21005:21005 "$container" sha256sum "$record")
-
-docker exec --user 21005:21005 "$container" mv "$state" "$held"
-if timeout 5s docker exec --user 21005:21005 "$container" /probe publisher-recover \
-    >"$out/missing-journal.log" 2>&1; then
-  exit 1
-fi
-grep -Fx 'Error: "publisher observation unresolved: journal unavailable"' "$out/missing-journal.log"
-docker exec --user 21005:21005 "$container" mv "$held" "$state"
+records=/run/mrml/http01-publisher-fixture/state/n01-o6874747030312d7075626c6973686572-g
+active="${records}0000000000000001.record"
+retired="${records}0000000000000002.record"
+before=$(docker exec --user 21005:21005 "$container" sha256sum "$active" "$retired")
 
 docker exec --user 0:0 "$container" /probe withdraw-grant
-docker exec --user 0:0 "$container" /probe provision-other-route
-if timeout 5s docker exec --user 21005:21005 "$container" /probe publisher-recover \
-    >"$out/alternate-grant.log" 2>&1; then
+docker exec --user 0:0 "$container" /probe provision-next-policy
+if timeout 5s docker exec --user 21005:21005 "$container" /probe publisher-recover-next-policy \
+    >"$out/stale-policy.log" 2>&1; then
   exit 1
 fi
-grep -Fx 'Error: "publisher recovery admission denied: Scope"' "$out/alternate-grant.log"
+grep -Fx 'Error: "publisher observation unresolved: record differs from current grant or receipt"' \
+  "$out/stale-policy.log"
 docker exec --user 0:0 "$container" /probe withdraw-grant
 docker exec --user 0:0 "$container" /probe provision
 
@@ -114,37 +106,37 @@ timeout 25s docker exec --user 21005:21005 "$container" /probe publisher-recover
   >"$out/recovered-publisher.log" 2>&1 &
 publisher_pid=$!
 for attempt in $(seq 1 50); do
-  if grep -qx 'restarted publisher recovered its own active journal record' "$out/recovered-publisher.log"; then break; fi
+  if grep -qx 'restarted publisher recovered its own Removed journal record' "$out/recovered-publisher.log"; then break; fi
   sleep 0.1
 done
-grep -qx 'restarted publisher recovered its own active journal record' "$out/recovered-publisher.log"
-timeout 8s docker exec --user 21003:21003 "$container" /probe lookup
+grep -qx 'restarted publisher recovered its own Removed journal record' "$out/recovered-publisher.log"
+timeout 8s docker exec --user 21003:21003 "$container" /probe lookup-retired
 wait "$publisher_pid"
 cat "$out/recovered-publisher.log"
-after=$(docker exec --user 21005:21005 "$container" sha256sum "$record")
+after=$(docker exec --user 21005:21005 "$container" sha256sum "$active" "$retired")
 test "$before" = "$after"
-echo 'publisher journal unchanged by lookup'
+echo 'active predecessor and retirement journal unchanged by lookup'
 ~~~
 
-The first worker saves its receipt in its own tmpfs. On handoff the original
-publisher commits its observed active receipt through HostedDurableStateStore
-to a publisher-owned mode-0700 directory and exits. The authenticated
-record binds the exact synthetic owner grant and receipt. With that record
-unavailable, a new publisher process leaves the observation unresolved even
-though the worker's receipt remains. With the journal restored, the wrong
-route grant still refuses. After the owner provisions the exact grant,
-the restarted publisher can read its own authenticated active record and
-answer the new worker's exact receipt lookup. The worker also checks refusal
-of an unrelated receipt, the unchanged HTTP challenge body, and the
-absence of a body for the alternate hostname. The journal bytes remain
-unchanged through the read.
+The original publisher commits an active record and then commits retirement
+of that exact publication before acknowledging removal. Both records retain
+the exact synthetic owner grant and receipt. The worker saves the receipt
+independently. With a valid owner grant for the next policy generation,
+reload rejects the older records before binding. With the exact original
+grant, a fresh publisher decodes the newest retirement record and verifies its
+active predecessor. A fresh client asks for Active, receives a refusal, then
+reads the exact receipt as Retired. It separately verifies empty responses
+for the exact challenge path and the alternate hostname. Both journal
+records remain byte-identical across lookup.
 
-The same-publisher controls remain available as publisher and worker-handoff
-followed by lookup, or publisher and worker for the original full lifecycle.
-Publisher-journal and publisher-recover exercise the restart path. The
-publisher and worker directories are separate and both live in tmpfs for the
-sandbox lifetime. The journal authenticator uses an existing public test
-vector. File ownership supplies fixture isolation. This test covers an
-orderly publisher process exit in a running sandbox. Production owner
-admission, publisher durable storage outside tmpfs and power-loss
+The earlier active restart uses the publisher-journal and worker-handoff
+modes, followed by publisher-recover and lookup. The same-publisher
+controls use publisher and worker-handoff followed by lookup, or publisher
+and worker for the original full lifecycle.
+
+The publisher and worker have separate tmpfs directories for the sandbox
+lifetime. The authenticated journal uses the existing public fixture vector
+with a publisher-owned directory. The retirement run covers an orderly
+publisher process exit and restart with the committed journal present.
+Production supervisor admission, publisher state outside tmpfs and power-loss
 recovery require separate evidence.

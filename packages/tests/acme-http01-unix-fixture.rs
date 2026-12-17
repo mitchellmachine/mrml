@@ -128,7 +128,7 @@ fn read_grant(
     Ok(expected)
 }
 
-fn provision(route: &str) -> io::Result<()> {
+fn provision(generation: u64, route: &str) -> io::Result<()> {
     if !owner_directory() {
         return Err(io::Error::other("untrusted fixture provisioning directory"));
     }
@@ -137,7 +137,7 @@ fn provision(route: &str) -> io::Result<()> {
         .create_new(true)
         .mode(MODE)
         .open(GRANT)?;
-    file.write_all(&expected_record(GENERATION, route))?;
+    file.write_all(&expected_record(generation, route))?;
     println!("owner fixture record installed read-only");
     Ok(())
 }
@@ -318,7 +318,8 @@ fn serve_lookup(
     let (body, body_length) = key_authorization(request);
     let active = state == PublicationState::Active
         && (request.not_before_unix..request.expires_unix).contains(&150);
-    for _ in 0..4 {
+    let retired = state == PublicationState::Removed;
+    for _ in 0..(4 + usize::from(retired)) {
         let bytes = recv(&mut session)?;
         verify_admission(&session, WORKER, grant)?;
         let step = Step::parse(bytes[GRANT_BYTES])?;
@@ -328,6 +329,11 @@ fn serve_lookup(
                 Step::ReadActive if active => {
                     println!("separate Unix session verified the exact saved receipt");
                     frame(grant, step, true, receipt, b"active")
+                }
+                Step::ReadRemoved if retired => frame(grant, step, true, receipt, b"retired"),
+                Step::ReadActive if retired => [0; FRAME_BYTES],
+                Step::Observe | Step::ObserveOther if retired => {
+                    frame(grant, step, true, receipt, &[])
                 }
                 Step::Observe if active => {
                     validate_http01_identifier_request(
@@ -365,9 +371,31 @@ fn serve_lookup(
 const PUBLISHER_STATE: &str = "/run/mrml/http01-publisher-fixture/state";
 const PUBLICATION_OBJECT: DurableObjectId = DurableObjectId(*b"http01-publisher");
 
-fn active_record(grant: [u8; GRANT_BYTES], receipt: PublicationReceipt) -> [u8; 152] {
+#[derive(Clone, Copy)]
+enum JournalPhase {
+    Active,
+    Retired,
+}
+
+impl JournalPhase {
+    fn previous_generation(self) -> u64 {
+        match self {
+            Self::Active => 0,
+            Self::Retired => 1,
+        }
+    }
+}
+
+fn publication_record(
+    phase: JournalPhase,
+    grant: [u8; GRANT_BYTES],
+    receipt: PublicationReceipt,
+) -> [u8; 152] {
     let mut payload = [0; 152];
-    payload[..8].copy_from_slice(b"ACTIVE01");
+    payload[..8].copy_from_slice(match phase {
+        JournalPhase::Active => b"ACTIVE01",
+        JournalPhase::Retired => b"RETIRED1",
+    });
     payload[8..104].copy_from_slice(&grant);
     let encoded = frame(grant, Step::ReadActive, false, receipt, &[]);
     payload[104..].copy_from_slice(&encoded[RECEIPT_OFFSET..BODY_OFFSET - 2]);
@@ -379,20 +407,26 @@ fn record_authenticator() -> HmacSha256DurableAuthenticator {
     HmacSha256DurableAuthenticator::new([0x11; 32])
 }
 
-fn commit_active(grant: [u8; GRANT_BYTES], receipt: PublicationReceipt) -> Result<(), String> {
+fn commit_publication(
+    phase: JournalPhase,
+    grant: [u8; GRANT_BYTES],
+    receipt: PublicationReceipt,
+) -> Result<(), String> {
     let path = Path::new(PUBLISHER_STATE);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|error| format!("create publisher journal: {error}"))?;
+    if matches!(phase, JournalPhase::Active) {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|error| format!("create publisher journal: {error}"))?;
+    }
     let mut store = HostedDurableStateStore::open(path)
         .map_err(|error| format!("open publisher journal: {error:?}"))?;
     let record = DurableRecord::prepare(
         DurableNamespace::PublicState,
         DurableRecordKind::Challenge,
         PUBLICATION_OBJECT,
-        0,
-        &active_record(grant, receipt),
+        phase.previous_generation(),
+        &publication_record(phase, grant, receipt),
         &mut record_authenticator(),
     )
     .map_err(|error| format!("encode publisher journal: {error:?}"))?;
@@ -405,7 +439,20 @@ fn commit_active(grant: [u8; GRANT_BYTES], receipt: PublicationReceipt) -> Resul
     Ok(())
 }
 
-fn recover_active(
+fn matches_record(
+    record: &DurableRecord,
+    phase: JournalPhase,
+    grant: [u8; GRANT_BYTES],
+    receipt: PublicationReceipt,
+) -> bool {
+    record.kind == DurableRecordKind::Challenge
+        && record.object == PUBLICATION_OBJECT
+        && record.previous_generation == phase.previous_generation()
+        && record.generation == phase.previous_generation() + 1
+        && record.payload() == publication_record(phase, grant, receipt)
+}
+
+fn recover_publication(
     grant: [u8; GRANT_BYTES],
     request: ChallengePublicationRequest,
 ) -> Result<PublicationState, String> {
@@ -425,30 +472,45 @@ fn recover_active(
             &mut encoded,
         )
         .map_err(|error| format!("publisher observation unresolved: {error:?}"))?
-        .ok_or("publisher observation unresolved: active record missing")?;
+        .ok_or("publisher observation unresolved: publication record missing")?;
     let record = DurableRecord::decode(&encoded[..length], &mut record_authenticator())
         .map_err(|error| format!("publisher observation unresolved: {error:?}"))?;
-    if record.kind != DurableRecordKind::Challenge
-        || record.object != PUBLICATION_OBJECT
-        || record.previous_generation != 0
-        || record.generation != 1
-        || record.payload() != active_record(grant, receipt_for(request))
-    {
+    let receipt = receipt_for(request);
+    if matches_record(&record, JournalPhase::Active, grant, receipt) {
+        return Ok(PublicationState::Active);
+    }
+    if !matches_record(&record, JournalPhase::Retired, grant, receipt) {
         return Err(
             "publisher observation unresolved: record differs from current grant or receipt".into(),
         );
     }
-    Ok(PublicationState::Active)
+
+    let length = store
+        .load_committed_generation(
+            DurableNamespace::PublicState,
+            PUBLICATION_OBJECT,
+            1,
+            &mut encoded,
+        )
+        .map_err(|error| format!("publisher retirement predecessor unresolved: {error:?}"))?;
+    let prior = DurableRecord::decode(&encoded[..length], &mut record_authenticator())
+        .map_err(|error| format!("publisher retirement predecessor unresolved: {error:?}"))?;
+    if !matches_record(&prior, JournalPhase::Active, grant, receipt) {
+        return Err(
+            "publisher retirement predecessor differs from the exact active receipt".into(),
+        );
+    }
+    Ok(PublicationState::Removed)
 }
 
-fn recover_publisher() -> Result<(), String> {
-    let grant = expected_record(GENERATION, ROUTE);
+fn recover_publisher(generation: u64) -> Result<(), String> {
+    let grant = expected_record(generation, ROUTE);
     read_grant(OWNER_UID, grant)
         .map_err(|error| format!("publisher recovery admission denied: {error:?}"))?;
-    let request = scoped_request(GENERATION);
-    let state = recover_active(grant, request)?;
+    let request = scoped_request(generation);
+    let state = recover_publication(grant, request)?;
     let listener = bind_publisher()?;
-    println!("restarted publisher recovered its own active journal record");
+    println!("restarted publisher recovered its own {state:?} journal record");
     serve_lookup(&listener, grant, request, state)
 }
 
@@ -465,7 +527,13 @@ fn bind_publisher() -> Result<UnixCertdListener, String> {
     .map_err(|error| format!("bind: {error:?}"))
 }
 
-fn publisher(persist: bool) -> Result<(), String> {
+enum PublisherRun {
+    Lifecycle,
+    JournalHandoff,
+    JournalRetirement,
+}
+
+fn publisher(run: PublisherRun) -> Result<(), String> {
     let grant = expected_record(GENERATION, ROUTE);
     read_grant(OWNER_UID, grant)
         .map_err(|error| format!("publisher admission denied: {error:?}"))?;
@@ -489,6 +557,9 @@ fn publisher(persist: bool) -> Result<(), String> {
             (Step::Prepare, None) => state = Some(PublicationState::Prepared),
             (Step::Activate, Some(PublicationState::Prepared)) => {
                 state = Some(PublicationState::Active);
+                if matches!(run, PublisherRun::JournalRetirement) {
+                    commit_publication(JournalPhase::Active, grant, receipt)?;
+                }
                 println!("worker peer and owner record verified, receipt activated");
             }
             (Step::PrepareRemoval, Some(PublicationState::Active)) => {
@@ -496,6 +567,10 @@ fn publisher(persist: bool) -> Result<(), String> {
             }
             (Step::Remove, Some(PublicationState::RemovalPrepared)) => {
                 state = Some(PublicationState::Removed);
+                if matches!(run, PublisherRun::JournalRetirement) {
+                    commit_publication(JournalPhase::Retired, grant, receipt)?;
+                    println!("publisher committed retirement of its exact active receipt");
+                }
                 println!("worker peer and owner record verified, same receipt retired");
             }
             (Step::Observe | Step::ObserveOther, _) => {
@@ -519,14 +594,14 @@ fn publisher(persist: bool) -> Result<(), String> {
                 }
             }
             (Step::Handoff, Some(PublicationState::Active)) => {
-                if persist {
-                    commit_active(grant, receipt)?;
+                if matches!(run, PublisherRun::JournalHandoff) {
+                    commit_publication(JournalPhase::Active, grant, receipt)?;
                     println!("publisher committed its own observed active receipt");
                 }
                 send(&mut session, &frame(grant, step, true, receipt, &[]))?;
                 drop(session);
                 println!("first session released with the receipt still active");
-                if persist {
+                if matches!(run, PublisherRun::JournalHandoff) {
                     return Ok(());
                 }
                 return serve_lookup(&listener, grant, request, PublicationState::Active);
@@ -628,7 +703,14 @@ impl ChallengePublisher for RemotePublisher {
     }
 }
 
-fn worker(handoff: bool) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum WorkerRun {
+    Lifecycle,
+    Handoff,
+    Retirement,
+}
+
+fn worker(run: WorkerRun) -> Result<(), String> {
     let grant = expected_record(GENERATION, ROUTE);
     read_grant(OWNER_UID, grant).map_err(|error| format!("worker admission denied: {error:?}"))?;
     let session = UnixCertdSession::connect(Path::new(SOCKET))
@@ -642,8 +724,9 @@ fn worker(handoff: bool) -> Result<(), String> {
         request,
         receipt,
     };
+    let handoff = matches!(run, WorkerRun::Handoff);
     signed_lifecycle(&mut publisher, handoff);
-    if handoff {
+    if !matches!(run, WorkerRun::Lifecycle) {
         let encoded = frame(grant, Step::Handoff, false, receipt, &[]);
         OpenOptions::new()
             .create_new(true)
@@ -652,8 +735,9 @@ fn worker(handoff: bool) -> Result<(), String> {
             .open(SAVED_RECEIPT)
             .and_then(|mut file| file.write_all(&encoded[RECEIPT_OFFSET..BODY_OFFSET - 2]))
             .map_err(|error| format!("save fixture receipt: {error}"))?;
-        publisher.check(Step::Handoff, receipt, &[])?;
-        return Ok(());
+    }
+    if handoff {
+        return publisher.check(Step::Handoff, receipt, &[]);
     }
     publisher.check(Step::Finish, receipt, &[])?;
     println!(
@@ -662,7 +746,7 @@ fn worker(handoff: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn lookup() -> Result<(), String> {
+fn lookup(retired: bool) -> Result<(), String> {
     let grant = expected_record(GENERATION, ROUTE);
     read_grant(OWNER_UID, grant).map_err(|error| format!("lookup admission denied: {error:?}"))?;
 
@@ -706,6 +790,22 @@ fn lookup() -> Result<(), String> {
     )?;
     if recv(&mut publisher.session)? != [0; FRAME_BYTES] {
         return Err("unrelated receipt did not receive the expected refusal".into());
+    }
+    if retired {
+        send(
+            &mut publisher.session,
+            &frame(grant, Step::ReadActive, false, receipt, &[]),
+        )?;
+        if recv(&mut publisher.session)? != [0; FRAME_BYTES] {
+            return Err("retired receipt did not receive the expected Active refusal".into());
+        }
+        publisher.check(Step::ReadRemoved, receipt, b"retired")?;
+        publisher.check(Step::Observe, receipt, &[])?;
+        publisher.check(Step::ObserveOther, receipt, &[])?;
+        println!(
+            "fresh worker verified: Active refused, exact receipt retired, neither host returned a challenge body"
+        );
+        return Ok(());
     }
     publisher.check(Step::ReadActive, receipt, b"active")?;
     let (body, length) = key_authorization(request);
@@ -878,15 +978,23 @@ fn main() -> Result<(), String> {
             std::thread::sleep(Duration::from_secs(65));
             Ok(())
         }
-        Some("provision") => provision(ROUTE).map_err(|error| format!("provision: {error}")),
-        Some("provision-other-route") => provision("other-fixture-route")
+        Some("provision") => {
+            provision(GENERATION, ROUTE).map_err(|error| format!("provision: {error}"))
+        }
+        Some("provision-other-route") => provision(GENERATION, "other-fixture-route")
             .map_err(|error| format!("provision alternate: {error}")),
-        Some("publisher") => publisher(false),
-        Some("publisher-journal") => publisher(true),
-        Some("publisher-recover") => recover_publisher(),
-        Some("worker") => worker(false),
-        Some("worker-handoff") => worker(true),
-        Some("lookup") => lookup(),
+        Some("publisher") => publisher(PublisherRun::Lifecycle),
+        Some("publisher-journal") => publisher(PublisherRun::JournalHandoff),
+        Some("publisher-recover") => recover_publisher(GENERATION),
+        Some("worker") => worker(WorkerRun::Lifecycle),
+        Some("worker-handoff") => worker(WorkerRun::Handoff),
+        Some("lookup") => lookup(false),
+        Some("publisher-retire") => publisher(PublisherRun::JournalRetirement),
+        Some("worker-retire") => worker(WorkerRun::Retirement),
+        Some("lookup-retired") => lookup(true),
+        Some("provision-next-policy") => provision(GENERATION + 1, ROUTE)
+            .map_err(|error| format!("provision next policy: {error}")),
+        Some("publisher-recover-next-policy") => recover_publisher(GENERATION + 1),
         Some("withdraw-grant") => {
             fs::remove_file(GRANT).map_err(|error| format!("withdraw synthetic grant: {error}"))
         }
