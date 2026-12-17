@@ -172,6 +172,54 @@ The test reads tracked templates at compile time. It does not load deployed
 configuration, secrets, DNS, or sockets. Keep the existing backup source
 advertisement in place until the owner approves the cutover.
 
+## Read-only pilot and client rollback
+
+Keep GitLab as the active backup while rehearsing the Gitd pilot. Use one
+disposable client checkout and name its owner before selecting a route.
+The following example uses synthetic names and the base declarations above.
+
+| Item | Declared pilot scope |
+| --- | --- |
+| Route owner | Deployment owner for the selected Gitd instance and admitted mirror. |
+| Endpoint | HTTPS/H2 at `git.example.invalid:443`, forwarded to Gitd on TCP `8443`. Live status is unknown. |
+| Client | One named checkout and its local `pilot-source` remote. For a later live trial, use a supported protocol-v2 client with matching object format, a verified TLS name and approved credential delivery. |
+| Repository | `example/project`. Discovery at `/example/project.git/info/refs?service=git-upload-pack` can redirect to a server-issued generation. Retain the generation and observed ref IDs with the trial evidence. |
+| Authority | An expiring read-only token scoped to this repository and its current revocation generation. Gitd checks that scope independently of TLS authentication. Storage leases and TLS signer custody stay with their existing owners. |
+
+Rehearse the selection in this order.
+
+1. Record the client owner's exact previous `pilot-source` URL and the selected
+   GitLab repository and ref. In the synthetic case, the recorded URL is
+   `https://gitlab.example.invalid/example/project.git`. Record the primary
+   remote separately. Keep any push URL or publication automation outside the
+   pilot.
+2. Compare the approved endpoint declaration with the candidate URL
+   `https://git.example.invalid:443/example/project.git`. Before live use,
+   require the deployment owner to confirm the exact route and admitted mirror
+   and the client owner to confirm credential delivery. The offline endpoint
+   report leaves both admission and live status unverified.
+3. On an admitted route the client may discover and fetch. The issued
+   generation route requires a scoped token even when the repository profile
+   allows anonymous reads elsewhere. Missing or wrong-repository authority
+   fails closed. Receive discovery and receive-pack on the issued route are
+   refused before the backend handles a receive body. Keep push and dual
+   publication outside the trial. The
+   [controlled mirror fixture](../../../packages/services/gitd/src/mirror_smart_tests.rs)
+   checks these refusal cases and the protocol-v2 client read path. The
+   public `verify-mrml --mirrors` form still requires an authorized fresh
+   Tor stream per connection and is unavailable for this pilot.
+4. On an owner stop, endpoint mismatch, missing access or unverified refs,
+   stop selecting Gitd. Restore the exact saved GitLab URL in that checkout's
+   `pilot-source` remote and read back the local selection. The primary
+   remote stays in place. For an authorized live rollback, verify the selected
+   GitLab ref against the saved baseline before resuming reads and have the
+   deployment owner close the pilot scope. Restoring the client URL does not
+   roll back repository state or security generations.
+
+The offline rehearsal only checks endpoint declarations, client configuration
+and the source contract. It grants no credential, changes no deployed route,
+and sends no request.
+
 ## Offline preview package metadata
 
 The Linux Gitd image recipe includes the
