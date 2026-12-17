@@ -502,19 +502,56 @@ fn owner_sockets_route_ipv4_doq_and_http3() {
     exercise_routed_doq(true);
 }
 
+#[test]
+fn owned_doq_retirement_leaves_an_independent_loopback_peer_available() {
+    // Reserve both peers before the first operation. The second resolver's
+    // workers and clocks start only when its own operation begins.
+    let first = RoutedDoqListeners::bind();
+    let second = RoutedDoqListeners::bind();
+    assert_ne!(
+        first.resolver_socket.local_port().unwrap(),
+        second.resolver_socket.local_port().unwrap()
+    );
+    assert_ne!(
+        first.service.local_port().unwrap(),
+        second.service.local_port().unwrap()
+    );
+
+    exercise_routed_doq_with(true, first, b"first owned response");
+    exercise_routed_doq_with(true, second, b"second owned response");
+}
+
+struct RoutedDoqListeners {
+    origin_guard: UdpSocket,
+    service: QuicServerListener,
+    resolver_socket: UdpSocket,
+}
+
+impl RoutedDoqListeners {
+    fn bind() -> Self {
+        // Keep the requested origin port reserved and distinct from the listeners.
+        Self {
+            origin_guard: UdpSocket::bind(LOOPBACK, 0).unwrap(),
+            service: QuicServerListener::bind(LOOPBACK, 0).unwrap(),
+            resolver_socket: UdpSocket::bind(LOOPBACK, 0).unwrap(),
+        }
+    }
+}
+
 fn exercise_routed_doq(owned: bool) {
+    exercise_routed_doq_with(owned, RoutedDoqListeners::bind(), b"routed-doq");
+}
+
+fn exercise_routed_doq_with(owned: bool, listeners: RoutedDoqListeners, body: &'static [u8]) {
     let dns_config = super::fixture().expect("disposable localhost fixture");
     let h3_config = super::fixture()
         .expect("disposable localhost fixture")
         .with_protocols(&["h3"])
         .unwrap();
-    // Keep the requested origin port reserved and distinct from both listeners.
-    let origin_guard = UdpSocket::bind(LOOPBACK, 0).unwrap();
+    let RoutedDoqListeners { origin_guard, service, resolver_socket } = listeners;
     let origin_port = origin_guard.local_port().unwrap();
-    let service = QuicServerListener::bind(LOOPBACK, 0).unwrap();
     let service_port = service.local_port().unwrap();
     assert_ne!(origin_port, service_port);
-    let resolver_socket = UdpSocket::bind(LOOPBACK, 0).unwrap();
     resolver_socket.set_read_timeout_millis(25).unwrap();
     resolver_socket.set_write_timeout_millis(250).unwrap();
     let resolver_port = resolver_socket.local_port().unwrap();
@@ -542,7 +579,7 @@ fn exercise_routed_doq(owned: bool) {
         assert_eq!(request.authority, authority);
         assert_eq!(request.target, "/routed-doq");
         progress.store(3, Ordering::Release);
-        h3.respond(stream, 200, &[], b"routed-doq")
+        h3.respond(stream, 200, &[], body)
             .expect("routed DoQ fixture H3 response");
         progress.store(4, Ordering::Release);
     })
@@ -589,13 +626,15 @@ fn exercise_routed_doq(owned: bool) {
         panic!("expected HTTP/3");
     };
     assert_eq!(response.status, 200);
-    assert_eq!(&response.body[..], b"routed-doq");
+    assert_eq!(&response.body[..], body);
     assert!(route.approved > 0);
     if let Some(sockets) = &route.sockets {
         sockets.assert_service_exchange();
     }
     assert!(resolver_job.join());
     assert!(service_job.join());
+    assert!(resolver.progress.resolver_finished.load(Ordering::Acquire));
+    assert_eq!(resolver.progress.h3_stage(), "response sent");
     drop(origin_guard);
 }
 
