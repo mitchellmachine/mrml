@@ -704,3 +704,38 @@ fn occupied_directory_move_preserves_fresh_navigation() {
     );
     check(&model);
 }
+
+#[cfg(test)]
+#[test]
+fn authorized_binding_move_preserves_file_generation() {
+    use mrml_storage::{DirectoryEntry, DirectoryState, StorageAuthorityTable, StoragePrincipal, StorageRights, VolumeId};
+
+    let volume = VolumeId::new([42; 16]).unwrap();
+    let object = |id| StorageObjectId::new(volume, id).unwrap();
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let original = DirectoryEntry::new(name("draft"), object(3), file, 7).unwrap();
+    let sibling = DirectoryEntry::new(name("occupied"), object(4), file, 11).unwrap();
+    let mut source = DirectoryState::<2>::new(object(1), 4, &[original]).unwrap();
+    let mut destination = DirectoryState::<2>::new(object(2), 5, &[sibling]).unwrap();
+    let principal = StoragePrincipal::new(1).unwrap();
+    let rights = StorageRights::LOOKUP.union(StorageRights::RENAME_CHILD);
+    let mut authority = StorageAuthorityTable::<2>::new();
+    let left = authority.insert(object(1), dir, rights, principal).unwrap();
+    let right = authority.insert(object(2), dir, rights, principal).unwrap();
+
+    assert_eq!(
+        source.move_to(left, &mut destination, right, &authority, principal, name("draft"), name("occupied")),
+        Err(DirectoryError::AlreadyExists)
+    );
+    assert_eq!((source.generation(), destination.generation()), (4, 5));
+    assert_eq!(source.lookup(&authority, left, principal, name("draft")), Ok(original));
+    assert_eq!(destination.lookup(&authority, right, principal, name("occupied")), Ok(sibling));
+
+    source.move_to(left, &mut destination, right, &authority, principal, name("draft"), name("moved")).unwrap();
+    let moved = destination.lookup(&authority, right, principal, name("moved")).unwrap();
+    assert_eq!((moved.object(), moved.kind(), moved.metadata_generation()), (object(3), file, 7));
+    assert_eq!(source.lookup(&authority, left, principal, name("draft")), Err(DirectoryError::NotFound));
+    assert_eq!(destination.lookup(&authority, right, principal, name("occupied")), Ok(sibling));
+}
