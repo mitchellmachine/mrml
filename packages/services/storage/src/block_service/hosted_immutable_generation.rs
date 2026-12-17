@@ -362,6 +362,90 @@ mod tests {
     }
 
     #[test]
+    fn pinned_diagnostic_directory_capture_survives_successor_rename() {
+        use crate::{GigaFsImageReader, GigaFsReadAt, OwnedMemoryCowBlocksRead};
+
+        const N: usize = 11 * BLOCK_BYTES;
+        struct Source<'p, 'a>(&'p OwnedMemoryCowBlocksRead<'a, N, BLOCK_BYTES, 2, 2>);
+        impl GigaFsReadAt for Source<'_, '_> {
+            type Error = OwnedMemoryCowError;
+
+            fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Self::Error> {
+                let mut bytes = [0; BLOCK_BYTES];
+                let within = offset as usize % BLOCK_BYTES;
+                let count = output.len().min(BLOCK_BYTES - within);
+                self.0.read(offset / BLOCK_BYTES as u64, &mut bytes)?;
+                output[..count].copy_from_slice(&bytes[within..within + count]);
+                Ok(count)
+            }
+        }
+
+        let volume = VolumeId::new([7; 16]).unwrap();
+        let root = StorageObjectId::new(volume, 1).unwrap();
+        let header = VolumeHeader::new(volume, BLOCK_BYTES as u32, 11, 1, 2).unwrap();
+        let entries_pointer = MetadataPointer::new(4, 1).unwrap();
+        let encode = |generation, first, out: &mut [u8]| {
+            let (metadata, entries) = out.split_at_mut(BLOCK_BYTES);
+            DirectoryMetadata::new(header, root, generation, None, 2, entries_pointer)
+                .unwrap()
+                .encode((&mut metadata[..DIRECTORY_METADATA_BYTES]).try_into().unwrap());
+            let rows = [(first, 7), ("zeta", 8)].map(|(name, local)| {
+                DirectoryEntry::new(
+                    StorageName::new(name).unwrap(),
+                    StorageObjectId::new(volume, local).unwrap(),
+                    StorageObjectKind::File,
+                    3,
+                ).unwrap()
+            });
+            DirectoryImage::<2>::build(header, root, generation, entries_pointer, &rows)
+                .unwrap().encode(entries).unwrap();
+        };
+
+        // These bytes are diagnostic fixtures. Neither view performs a
+        // filesystem mount or validates the complete recovered object graph.
+        let mut initial = recovered_file_image();
+        encode(2, "alpha", &mut initial[3 * BLOCK_BYTES..5 * BLOCK_BYTES]);
+        let descriptor =
+            BlockDeviceDescriptor::new(BlockDeviceId::new(41).unwrap(), BLOCK_BYTES as u32, 11)
+                .unwrap();
+        let mut service = BlockService::<1, 2>::new();
+        service.register_device(descriptor).unwrap();
+        let reader = service.grant(descriptor.id(), owner(7), BlockRights::READ).unwrap();
+        let writer = service.grant(descriptor.id(), owner(8), BlockRights::WRITE).unwrap();
+        let backing = OwnedMemoryCowBlocks::<N, BLOCK_BYTES, 2, 2>::from_admitted(
+            service, reader, owner(7), initial,
+        ).ok().unwrap();
+        let first = backing.pin().unwrap();
+        let capture = |pin| {
+            let mut source = Source(pin);
+            let mut reader = GigaFsImageReader::new(&mut source, N as u64).unwrap();
+            let image = reader.inspect_root_entries::<2>(false, &mut [0; BLOCK_BYTES]).unwrap();
+            [0, 1].map(|i| {
+                let entry = image.state().entry(i).unwrap();
+                (entry.name(), entry.object())
+            })
+        };
+        let original = capture(&first);
+        let mut pages = original.chunks_exact(1);
+        assert_eq!(pages.next().unwrap()[0].0.as_str(), "alpha");
+
+        let mut successor = [0; 2 * BLOCK_BYTES];
+        encode(3, "bravo", &mut successor);
+        assert_eq!(
+            backing.publish_range(writer, owner(8), (3 * BLOCK_BYTES) as u64, &successor),
+            Ok(2),
+        );
+        assert_eq!(pages.next().unwrap()[0].0.as_str(), "zeta");
+        assert_eq!(pages.next(), None);
+        assert_eq!(capture(&first), original);
+        let next = backing.pin().unwrap();
+        let current = capture(&next);
+        assert_eq!(current[0].0.as_str(), "bravo");
+        assert_eq!(current[0].1, original[0].1);
+        assert_eq!(current[1], original[1]);
+    }
+
+    #[test]
     fn admitted_read_pin_blocks_replacement_until_original_release() {
         let provider = provider([0x21; IMAGE_BYTES]);
         let mut service = BlockService::<1, 2>::new();
