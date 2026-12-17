@@ -2874,6 +2874,33 @@ fn ref_inventory_type_fixture(
         git(&["tag", "training/v3", &tip]);
     }
 
+    if mode == "--show-ref-nested-tag" {
+        git(&["tag", "-a", "-m", "Outer tag", "outer", &tag]);
+        let outer = git(&["rev-parse", "refs/tags/outer"]);
+        let rows = format!(
+            "{tag} refs/tags/annotated\n{tip} refs/tags/annotated^{{}}\n\
+             {tip} refs/tags/lightweight\n{outer} refs/tags/outer\n{tip} refs/tags/outer^{{}}\n"
+        );
+        let selected = format!("{outer} refs/tags/outer\n{tip} refs/tags/outer^{{}}\n{tip} refs/tags/lightweight\n");
+        let before = ref_inventory_snapshot(&repo);
+        for (args, expected_code, expected) in [
+            (&["show-ref", "--tags", "--dereference"][..], 0, rows.as_bytes()),
+            (&["show-ref", "--verify", "-d", "refs/tags/outer", "refs/tags/lightweight"][..],
+                0, selected.as_bytes()),
+            (&["show-ref", "--tags", "--dereference", "absent"][..], 1, b"".as_slice()),
+        ] {
+            for exe in [stock, native] {
+                let out = run(exe, &repo, scope, args);
+                assert_eq!(out.status.code(), Some(expected_code), "{format}: {exe:?}: {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {exe:?}: {args:?}: {out:?}");
+                assert!(out.stderr.is_empty(), "{format}: {exe:?}: {out:?}");
+                assert_eq!(ref_inventory_snapshot(&repo), before);
+            }
+        }
+        println!("{format}: three nested tag dereference comparisons; metadata unchanged");
+        return;
+    }
+
     let typed = "--format=%(refname) %(objectname) %(objecttype)";
     let branch = format!("refs/heads/main {tip} commit\n");
     let all = format!("{branch}refs/tags/annotated {tag} tag\nrefs/tags/lightweight {tip} commit\n");
@@ -7062,7 +7089,7 @@ fn main() {
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ref-inventory-type" | "--ref-inventory-tag-formats" | "--ref-inventory-tag-prefix"))
+        && matches!(mode.to_str(), Some("--ref-inventory-type" | "--ref-inventory-tag-formats" | "--ref-inventory-tag-prefix" | "--show-ref-nested-tag"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
