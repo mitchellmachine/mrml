@@ -229,6 +229,74 @@ fn subscribe<'a>(link: &'a mut Exchange<'a>, width: usize) -> Console<'a> {
 }
 
 #[test]
+#[ignore = "opt-in local jump to the latest public terminal row"]
+fn review_latest_moves_only_the_requesting_console() {
+    let mut pane = Pane::open(0);
+    let mut reader = Reader::default();
+    let empty = pane.view();
+    let current = Cell::new((1, empty, event_batch(&mut reader, empty, 1)));
+    let mut link = connection(&current);
+    let mut peer_link = connection(&current);
+    let mut local = subscribe(&mut link, 8);
+    let mut peer = subscribe(&mut peer_link, 20);
+    for c in [&mut local, &mut peer] {
+        c.refresh_to(Vec::new()).unwrap();
+    }
+    local.command("pan next").unwrap();
+    let empty_epoch = local.braille.epoch();
+    local.command("review latest").unwrap();
+    assert_eq!(local.braille.first_visible_cell(), 8);
+    assert_eq!(local.braille.epoch(), empty_epoch);
+
+    for key in [
+        0x0b, 0x08, 0x0f, 0x13, 0x28, 0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28, 0x2b,
+    ] {
+        pane.press(key); // Publish help and status, then focus Close terminal.
+    }
+    let view = pane.view();
+    current.set((2, view, event_batch(&mut reader, view, 2)));
+    for c in [&mut local, &mut peer] {
+        c.revision = 2;
+        c.refresh_to(Vec::new()).unwrap();
+        assert_eq!(c.view.focus(), Control::CloseTerminal);
+    }
+    peer.command("pan prev").unwrap();
+    peer.command("pan prev").unwrap();
+    let peer_epoch = peer.braille.epoch();
+    let before = local.braille.epoch();
+    local.command("review latest").unwrap();
+    let jumped = local.braille.epoch();
+    assert!(jumped > before);
+    local.command("review latest").unwrap();
+    assert_eq!(local.braille.epoch(), jumped);
+    assert_eq!(local.braille.description(view), "Shell re");
+    assert_eq!(
+        local.braille.cells(),
+        &braille::preview_cells("Shell re")[..8]
+    );
+    assert_eq!(
+        local.braille.route(2, jumped, 0).unwrap(),
+        [4, Control::Terminal.slot(), 0, 0]
+    );
+    local.command("pan next").unwrap();
+    assert_eq!(local.braille.description(view), "ady");
+    assert_eq!(peer.braille.first_visible_cell(), 20);
+    assert_eq!(peer.braille.description(view), "mmands: status, help");
+    assert_eq!(
+        peer.braille.cells(),
+        &braille::preview_cells("mmands: status, help")[..20]
+    );
+    assert_eq!(peer.braille.epoch(), peer_epoch);
+    for c in [&mut local, &mut peer] {
+        let mut quiet = Vec::new();
+        assert!(c.refresh_to(&mut quiet).unwrap().is_empty());
+        assert!(quiet.is_empty());
+        assert_eq!(c.view, view);
+        assert_eq!(c.revision, 2);
+    }
+}
+
+#[test]
 #[ignore = "opt-in hosted delivery of one public revision to two console readers"]
 fn shared_publication_reaches_two_console_readers() {
     fn observe(

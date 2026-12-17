@@ -151,6 +151,8 @@ Start a fresh ordinary hosted console. Enter each command on its own line. The c
 
 `history` and `tree` are explicit reads of public state. Reading the same revision again produces no new focus or result event. This walkthrough checks the hosted text interface.
 
+In the ordinary text console, `review latest` moves this reader to the first character of the newest retained public terminal row. Use `pan next` for the rest of a long row. With no public row, the console reports **No public terminal output** and keeps your place. Keyboard focus and other readers keep their positions.
+
 #### Run the keyboard and first-frame checks
 
 From the repository root, the package test command builds the desktop harness and runs its ordinary tests. If the harness is already built from these sources, run just the two exact selector commands below. On Linux, the desktop package also needs its usual SDL2 development library at link time.

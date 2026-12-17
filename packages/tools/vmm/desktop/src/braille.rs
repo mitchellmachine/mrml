@@ -128,6 +128,28 @@ impl Braille {
         }
     }
 
+    /// Move this reader to the start of the newest retained public row.
+    pub fn review_latest(&mut self) -> bool {
+        let Some(view) = self.drawn_view else {
+            return false;
+        };
+        let Some(line) = view.history().next_back() else {
+            return false;
+        };
+        if !view.nodes().any(|node| node == Control::Terminal) {
+            return false;
+        }
+
+        let previous = self.review;
+        self.review = Control::Terminal;
+        let start = self.label(view).len() - line.text().len();
+        if previous != self.review || self.offset != start {
+            self.offset = start;
+            self.draw(view, self.revision);
+        }
+        true
+    }
+
     pub fn pan(&mut self, view: Snapshot, revision: u32, forward: bool) -> Result<()> {
         if revision != self.revision {
             return Err("stale braille display".into());

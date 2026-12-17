@@ -154,6 +154,9 @@ pub(super) fn review_cells(
         display.pan(view, revision, command == "pan next")?;
     } else if command == "review focus" {
         display.review_focus();
+    } else if command == "review latest" && !display.review_latest() {
+        println!("No public terminal output");
+        return Ok(());
     }
     let dots: String = display
         .cells()
