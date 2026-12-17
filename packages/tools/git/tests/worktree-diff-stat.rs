@@ -2845,7 +2845,9 @@ fn show_ref_quiet_listing_fixture(stock: &Path, native: &Path, root: &Path, form
     println!("{format}: eight stock matches for quiet listing, namespace filters and exact existence; fixture unchanged");
 }
 
-fn ref_inventory_type_fixture(stock: &Path, native: &Path, scope: &Path, format: &str) {
+fn ref_inventory_type_fixture(
+    stock: &Path, native: &Path, scope: &Path, format: &str, tag_formats: bool,
+) {
     let repo = scope.join(format);
     fs::create_dir(&repo).unwrap();
     let git = |args: &[&str]| {
@@ -2875,6 +2877,32 @@ fn ref_inventory_type_fixture(stock: &Path, native: &Path, scope: &Path, format:
         assert_eq!(ref_inventory_snapshot(&repo), before);
         out
     };
+    if tag_formats {
+        let direct = format!("refs/tags/annotated {tag}\nrefs/tags/lightweight {tip}\n");
+        let typed_tags = format!("refs/tags/annotated {tag} tag\nrefs/tags/lightweight {tip} commit\n");
+        for (projection, expected) in [
+            ("--format=%(refname)", b"refs/tags/annotated\nrefs/tags/lightweight\n".as_slice()),
+            ("--format=%(refname) %(objectname)", direct.as_bytes()),
+            (typed, typed_tags.as_bytes()),
+        ] {
+            for exe in [stock, native] {
+                let out = invoke(exe, &[projection, "refs/tags/"]);
+                assert_eq!(out.status.code(), Some(0), "{format}: {exe:?}: {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {exe:?}: {projection}");
+                assert!(out.stderr.is_empty(), "{out:?}");
+            }
+        }
+        let nul = &["--format=%(refname)%00", "refs/tags/"];
+        let stock_out = invoke(stock, nul);
+        assert_eq!(stock_out.status.code(), Some(0));
+        assert_eq!(stock_out.stdout, b"refs/tags/annotated\0\nrefs/tags/lightweight\0\n");
+        assert!(stock_out.stderr.is_empty());
+        let native_out = invoke(native, nul);
+        assert_eq!(native_out.status.code(), Some(1), "{native_out:?}");
+        assert!(native_out.stdout.is_empty(), "{native_out:?}");
+        println!("{format}: three tag format comparisons and one unsupported NUL-format refusal; metadata unchanged");
+        return;
+    }
     for (args, expected) in [
         (&[typed, "refs/tags/", "refs/heads/"][..], all.as_bytes()),
         (&[typed, "--count", "1", "refs/tags/", "refs/heads/"][..], branch.as_bytes()),
@@ -7007,12 +7035,14 @@ fn main() {
         }
         return;
     }
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--ref-inventory-type" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && matches!(mode.to_str(), Some("--ref-inventory-type" | "--ref-inventory-tag-formats"))
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            ref_inventory_type_fixture(stock, native, root, format);
+            ref_inventory_type_fixture(stock, native, root, format, mode == "--ref-inventory-tag-formats");
         }
         return;
     }
