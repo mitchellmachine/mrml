@@ -533,6 +533,37 @@ durable record generation used with the exact schedule to compute
 being rescheduled. Use the active descriptor and the bound order evidence to
 confirm a completed renewal.
 
+### Review the evidence for a saved identity-renewal request
+
+The [administration decoder](../packages/services/certificate/src/administration.rs)
+can identify a canonical request that declares the Identity class and
+`IDENTITY_RENEW`. The envelope carries the identity and separate request
+and policy generations. Its payload digest checks the enclosed bytes. Owner
+authorization requires separate verification. The operator CLI has no
+read-only inspector for that request. `account-rollover-plan` accepts the
+Account class with the rollover operation, and `status --snapshot` accepts
+the certificate-manager status format.
+
+For an independently supplied snapshot, use
+`mrml cert status --snapshot ./identity-status.snapshot --output structured`.
+Record `identity`, `policy_generation`, and the snapshot source and capture
+time. Keep the request generation and the snapshot's active generation
+separate. If the snapshot is missing, unreadable, or for a different
+identity or policy generation, stop and obtain the intended evidence.
+Matching values establish agreement between the two local declarations.
+Current policy and producer identity require authenticated evidence.
+
+Before acting, the identity lifecycle route requires a per-call authorizer
+for the exact operation, identity, policy generation, and request bytes,
+plus an admitted renewal provider. The worker loads the authoritative
+`AriSchedule` record for the configured identity and checks its
+authentication, record type, object, and configured policy generation.
+Match the schedule's certificate ID and identity generation to the
+intended active certificate. To establish completion, use the authenticated
+active descriptor and the bound order evidence. After an uncertain
+activation, use the authenticated journal and the authoritative active
+generation before any further renewal attempt.
+
 The coordinator currently requires the replacement's absolute expiration to
 exceed the active certificate's expiration. The executor, manager and durable
 journal enforce that rule during staging and recovery. The scheduler uses
