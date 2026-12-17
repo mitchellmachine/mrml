@@ -742,10 +742,10 @@ fn independent_hosted_views_keep_original_backing_until_both_end() {
     let mut failed_output = [0xff; 5];
     assert_eq!(first.read_tail_with_injected_error(&mut failed_output, true), Err(()));
     assert_eq!(failed_output, [0; 5]);
+    drop(first);
     let mut second_output = [0; 5];
     assert_eq!(second.read_tail(&mut second_output), Ok(()));
     assert_eq!(second_output, [b'B'; 5]);
-    drop(first);
     drop(second);
 
     fixture.image.replace(bytes).unwrap();
