@@ -608,12 +608,17 @@ fn direct_happy_eyeballs_get_cancels_ipv6_and_uses_authenticated_ipv4_when_confi
     .unwrap();
     let v4 = spawn_joinable(move || {
         let config = config.with_protocols(&["http/1.1"]).unwrap();
-        let mut tls = TlsServerStream::accept(winner.accept().unwrap(), &config).unwrap();
+        let tcp = winner.accept().expect("IPv4 fixture TCP accept");
+        let mut tls = TlsServerStream::accept(tcp, &config)
+            .expect("IPv4 fixture TLS handshake after TCP accept");
         let mut request = [0; 1024];
-        let length = tls.read(&mut request).unwrap();
-        assert!(request[..length].starts_with(b"GET /race HTTP/1.1\r\nHost: localhost:"));
+        let length = tls.read(&mut request).expect("IPv4 fixture HTTP request read");
+        assert!(
+            request[..length].starts_with(b"GET /race HTTP/1.1\r\nHost: localhost:"),
+            "IPv4 fixture HTTP request target and authority"
+        );
         tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            .unwrap();
+            .expect("IPv4 fixture HTTP response write");
     })
     .ok()
     .unwrap();
