@@ -56,6 +56,49 @@ pub fn check_logical_extents() -> [LogicalExtent; 3] {
     rows
 }
 
+#[cfg(test)]
+#[test]
+fn adjacent_logical_queries_account_for_each_byte_once() {
+    let map = synthetic_extent_map();
+    let sentinel = LogicalExtent { offset: u64::MAX, length: 0, kind: ExtentKind::Hole };
+    let mut rows = [sentinel; 3];
+
+    // These adjacent half-open requests partition the file. Both split
+    // points are inside extents, so each side must account for its share.
+    let mut totals = (0, 0);
+    for (offset, length, expected) in [
+        (0, 4094, (4094, 0)),
+        (4094, 4101, (5, 4096)),
+        (8195, 2, (2, 0)),
+    ] {
+        let count = map.logical_extents_in_range(offset, length, &mut rows).unwrap();
+        let mut end = offset;
+        let (mut data, mut hole) = (0, 0);
+        for row in &rows[..count] {
+            assert_eq!(row.offset, end);
+            end += row.length;
+            match row.kind {
+                ExtentKind::Data => data += row.length,
+                ExtentKind::Hole => hole += row.length,
+            }
+        }
+        assert_eq!(end, offset + length);
+        assert_eq!((data, hole), expected);
+        totals.0 += data;
+        totals.1 += hole;
+    }
+    assert_eq!(totals, (4101, 4096));
+    assert_eq!(totals.0 + totals.1, map.file_length());
+
+    let previous = rows;
+    assert_eq!(
+        map.logical_extents_in_range(0, map.file_length(), &mut rows[..2]),
+        Err(LogicalExtentRangeError::Needed(3))
+    );
+    assert_eq!(rows, previous);
+}
+
+
 #[cfg(any(unix, windows))]
 extern crate std;
 
