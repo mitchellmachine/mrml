@@ -505,6 +505,8 @@ impl<const N: usize> HostedImageRead<'_, N> {
     }
 
     fn read_tail_with_injected_error(&self, output: &mut [u8], inject_error: bool) -> Result<(), ()> {
+        use mrml_storage::{StorageObjectId, VolumeId};
+
         let result = (|| {
             if output.len() != 5
                 || !self.service.session_descriptor(self.original, self.owner)
@@ -513,25 +515,26 @@ impl<const N: usize> HostedImageRead<'_, N> {
                 return Err(());
             }
             let mut scratch = [0; offline_fixture::BLOCK];
-            let recovered = self.guard.open_recovered::<16, 16, 32, 16>(
-                self.image, self.generation, self.digest, &mut scratch,
-            ).map_err(|_| ())?;
-            let mut staged = [0; 5];
-            if inject_error {
-                recovered.read_file(
-                    offline_fixture::FILE_ID,
-                    offline_fixture::LOGICAL_EOF - 5,
-                    &mut staged[..2],
-                ).map_err(|_| ())?;
-                return Err(());
-            }
-            recovered.read_file(
-                offline_fixture::FILE_ID,
-                offline_fixture::LOGICAL_EOF - 5,
-                &mut staged,
-            ).map_err(|_| ())?;
-            output.copy_from_slice(&staged);
-            Ok(())
+            let object = StorageObjectId::new(
+                VolumeId::new([7; 16]).unwrap(), offline_fixture::FILE_ID,
+            ).unwrap();
+            self.guard.with_recovered_file::<16, 16, 32, 16, _>(
+                self.image, self.generation, self.digest, object, &mut scratch,
+                |selected| {
+                    let mut staged = [0; 5];
+                    if inject_error {
+                        selected.copy_bounded(
+                            offline_fixture::LOGICAL_EOF - 5, &mut staged[..2],
+                        ).map_err(|_| ())?;
+                        return Err(());
+                    }
+                    selected.copy_bounded(
+                        offline_fixture::LOGICAL_EOF - 5, &mut staged,
+                    ).map_err(|_| ())?;
+                    output.copy_from_slice(&staged);
+                    Ok(())
+                },
+            ).map_err(|_| ())?
         })();
         if result.is_err() {
             output.fill(0);
@@ -941,6 +944,47 @@ fn owned_offline_provider_keeps_one_generation_through_recovery_and_copy() {
     bytes.fill(0xff);
     assert_eq!(recovered.read_file(FILE_ID, LOGICAL_EOF - 5, &mut bytes), Ok(5));
     assert_eq!(bytes, [0; 5]);
+}
+
+#[test]
+fn owned_offline_selected_file_keeps_state_and_copy_in_one_borrow() {
+    use mrml_storage::{OwnedOfflineImage, OwnedOfflineReadError, StorageObjectId, VolumeId};
+    use offline_fixture::{BLOCK, FILE_ID, LOGICAL_EOF, hex, image};
+
+    const BYTES: usize = 11 * BLOCK;
+    let mut bytes = [0; BYTES];
+    bytes.copy_from_slice(&image());
+    let provider = OwnedOfflineImage::new(bytes).unwrap_or_else(|_| panic!("bounded image"));
+    let guard = provider.read_guard();
+    let digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let volume = VolumeId::new([7; 16]).unwrap();
+    let object = StorageObjectId::new(volume, FILE_ID).unwrap();
+    let mut scratch = [0; BLOCK];
+    let observed = guard.with_recovered_file::<16, 16, 32, 16, _>(
+        &provider, guard.generation(), digest, object, &mut scratch, |selected| {
+            assert_eq!(selected.file_state().object(), object);
+            assert_eq!(selected.file_state().generation(), 3);
+            assert_eq!(selected.root_generation(), 5);
+            let mut output = [0xff; 5];
+            assert_eq!(selected.copy_bounded(LOGICAL_EOF - 5, &mut output), Ok(5));
+            assert_eq!(output, [b'B'; 5]);
+            output.fill(0xff);
+            assert!(selected.copy_bounded(LOGICAL_EOF - 4, &mut output).is_err());
+            assert_eq!(output, [0; 5]);
+        },
+    );
+    assert_eq!(observed, Ok(()));
+
+    let missing = StorageObjectId::new(volume, FILE_ID + 1).unwrap();
+    let mut visited = false;
+    assert_eq!(
+        guard.with_recovered_file::<16, 16, 32, 16, _>(
+            &provider, guard.generation(), digest, missing, &mut scratch,
+            |_| visited = true,
+        ),
+        Err(OwnedOfflineReadError::MissingFile)
+    );
+    assert!(!visited);
 }
 
 #[test]

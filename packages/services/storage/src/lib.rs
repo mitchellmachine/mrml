@@ -208,7 +208,7 @@ pub use object_id_allocator::{
     OBJECT_ID_ALLOCATOR_HEADER_BYTES, ObjectIdAllocatorError, ObjectIdAllocatorImage,
     ObjectIdAllocatorUpdateError, ObjectIdAllocatorWriteBackend, PreparedObjectIdReservation,
 };
-pub use offline_image::{MAX_OFFLINE_IMAGE_BYTES, OfflineBackingError, OfflineFileReadError, OfflineGigaFsImage, OfflineImageError, OwnedOfflineImage, OwnedOfflineRead, OwnedOfflineReadError};
+pub use offline_image::{MAX_OFFLINE_IMAGE_BYTES, OfflineBackingError, OfflineFileReadError, OfflineGigaFsImage, OfflineImageError, OfflineSelectedFile, OwnedOfflineImage, OwnedOfflineRead, OwnedOfflineReadError};
 pub use recovery::{
     CandidateValidationError, CowRecoveryValidator, ReachableFileSelection,
     ReachableRecoveryValidator, RecoveredReachableState, RecoveredSuperblock, RecoveryError,
