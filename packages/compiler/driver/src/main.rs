@@ -4046,7 +4046,7 @@ mod tests {
                 &arguments,
                 |request| {
                     let source = match request.input {
-                        "feature.rs" => "#[cfg(feature = \"trace\")]\nfn enabled() {}\n",
+                        "--dash.rs" => "#[cfg(feature = \"trace\")]\nfn enabled() {}\n",
                         "bad.rs" => "struct ;\n",
                         "inactive.rs" => {
                             "#[cfg(any(windows, not(feature = \"trace\")))]\nfn optional() {}\n"
@@ -4065,16 +4065,16 @@ mod tests {
             (outcome, records)
         };
 
-        let enabled = r#"{"active_items":1,"path":"feature.rs","status":"ok"}"#;
+        let enabled = r#"{"active_items":1,"path":"--dash.rs","status":"ok"}"#;
         let failed = r#"{"diagnostic":{"message":"expected a name after `struct`","span":{"byte_end":8,"byte_start":7,"column":8,"line":1}},"path":"bad.rs","status":"error"}"#;
         let inactive = r#"{"active_items":0,"path":"inactive.rs","status":"ok"}"#;
 
-        let (outcome, records) = inspect(&["feature.rs", "bad.rs", "inactive.rs"]);
+        let (outcome, records) = inspect(&["--dash.rs", "bad.rs", "inactive.rs"]);
         assert_eq!(outcome.unwrap_err().as_str(), "source inspection failed for one or more files");
         let records = records.iter().map(|record| record.as_str()).collect::<std::vec::Vec<_>>();
         assert_eq!(records, [enabled, failed, inactive]);
 
-        let (outcome, records) = inspect(&["feature.rs", "inactive.rs"]);
+        let (outcome, records) = inspect(&["--dash.rs", "inactive.rs"]);
         outcome.unwrap();
         let records = records.iter().map(|record| record.as_str()).collect::<std::vec::Vec<_>>();
         assert_eq!(records, [enabled, inactive]);
