@@ -4625,6 +4625,28 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_preserves_bom_diagnostic_byte_spans() {
+        let request = SourceInspection {
+            input: "example.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (source, column, bytes) in [
+            ("struct Ready =\n", 14, 13..14),
+            ("\u{feff}struct Ready =\n", 15, 16..17),
+        ] {
+            assert_source_inspection_span(
+                &request,
+                source,
+                "=",
+                (1, column),
+                bytes,
+                "expected `{`, `(`, or `;` after the struct name",
+            );
+        }
+    }
+
+    #[test]
     fn source_inspection_escapes_unexpected_characters() {
         let request = SourceInspection {
             input: "example.rs",
