@@ -1172,3 +1172,52 @@ The cleaned image SHA-256 is
 `12cfd3e923181897bd11c407804d585a4bacc1a4f6c87d8721beaf78b1d2d11e`.
 Power-loss behavior, durable settlement, and Storage-owner authority
 remain unverified.
+
+#### Clean shutdown and fresh-boot readback
+
+This separate run used a fresh 8 MiB ext4 image with 1 KiB blocks.
+Each guest verified the single `/dev/vda` device, its
+`mrml-ext4-reboot` serial, 16,384 sectors, kernel release and overlay
+hashes. The first guest exclusively created inode 12 and reserved
+8,192 bytes with length zero and sixteen allocated 512-byte sectors.
+It wrote and synced 4,096 bytes with byte `i` equal to `i % 251` for
+offsets 0 through 4,095, compared all bytes, and unmounted cleanly.
+
+| Stage | File length | Allocated sectors | Free 1 KiB blocks | Available 1 KiB blocks | Free inodes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | Absent | 0 | 8,094 | 7,931 | 53 |
+| Synced before first shutdown | 4,096 | 16 | 8,086 | 7,923 | 52 |
+| After fresh boot | 4,096 | 16 | 8,086 | 7,923 | 52 |
+| After unlink | Absent | 0 | 8,094 | 7,931 | 53 |
+
+The runner verified the first unmounted image hash before the second
+boot. The second guest reopened inode 12 read-only, compared all 4,096
+bytes with the same pattern, closed and unlinked the file, and
+unmounted. Both guests powered down, and read-only `e2fsck` passed
+after each stop. The aborted setup run measured the initramfs instead
+of the ext4 mount and stopped at the baseline guard before writing.
+The accepted runner entered the verified mount before measuring.
+
+| Retained artifact | SHA-256 |
+| --- | --- |
+| Image between boots | `638c2eebf1b6eb5fc3c615350087decef1c071128fb438bc7525cf853fc141a9` |
+| Image after cleanup | `c55bd445bc149d813054d414e3671e917daf8e388a6c4949411c15a964736f11` |
+| Two-phase runner source | `cdc19e6e665bd7bf7eea789b182a02ffa362e49c4f875a24ab9c98934606b238` |
+| Guest script source | `a1f044bdc3de571fa808ae4d6d7302dc54d91331be2fa09fd1586699551cb213` |
+| Combined console and filesystem receipt | `1ea31f5989482edc6c5d688d20696a89229a3d01dd82357b7ce5e17fd80b806e` |
+
+For Gitd, the first unverified owner operation is the proposed
+`BeginAttemptV1` before the publisher creates its lock or writes
+candidate files. The owner needs to bind exclusive file creation and
+allocation to the exact admitted export, reserve both blocks and
+inode slots, record the attempt, and return a staging handle confined
+to that hold. Runtime's `File::create_new_read_write` and
+`File::allocate_prefix` are descriptor operations available to a
+future owner. The guest used Linux `fallocate --keep-size` and exercised
+neither the Runtime wrapper nor that owner operation.
+[Gitd owner boundary](../gitd/operations/STORAGE_OWNER_PILOT.md)
+· [Runtime file operations](../../packages/libraries/runtime/src/file.rs)
+
+This establishes ordinary persistence across clean shutdown on the
+disposable filesystem. It grants no live staging or release authority.
+Power-loss recovery and authenticated owner settlement remain unverified.
