@@ -190,6 +190,68 @@ mod tests {
         );
     }
 
+    // Digests from the existing stock-derived capture fixture's unchanged refs and HEAD.
+    const CAPTURE_REFS: [(&str, &str); 2] = [
+        ("sha1", "0f2291e266e43ed894fe0a3d7060082cc99a0c9d39ca2826c97905e134d11fcc"),
+        ("sha256", "c7a1e0138071cbb37157adbc27e5126f0b804f545dd40485f6663147387eff48"),
+    ];
+    const CAPTURE_HEAD: &str = "599bbcd7b7f94b50d9b83318ba0dd4b8e1ba9e39d1d3ee73d1fbbd70496d0f93";
+    const CAPTURE_SCOPE: &str =
+        "input=declared association=unchecked backing=unverified admission=not-assessed durability=unknown";
+
+    fn generation_capture(format: &str, refs: &str, generation: &str) -> String {
+        format!(
+            "mirror-candidate-binding-v1 repository=owner/fixture object_format={format} \
+             generation={generation} refs_sha256={refs} head_sha256={CAPTURE_HEAD}"
+        )
+    }
+
+    #[test]
+    fn rejects_stale_capture_generation_with_identical_refs_and_head() {
+        for (format, refs) in CAPTURE_REFS {
+            let current = generation_capture(format, refs, "7");
+            let stale = generation_capture(format, refs, "6");
+            let last_good = format!("{current}\n{current}\n");
+            let good_result = (
+                format!(
+                    "capture_binding=match repository_check=match format_check=match generation_check=match \
+                     refs_check=match head_check=match {CAPTURE_SCOPE}"
+                ),
+                0,
+            );
+            assert_eq!(verify_capture_binding(&last_good).unwrap(), good_result);
+            assert_eq!(
+                verify_capture_binding(&format!("{current}\n{stale}\n")).unwrap(),
+                (
+                    format!(
+                        "capture_binding=mismatch repository_check=match format_check=match generation_check=mismatch \
+                         refs_check=match head_check=match {CAPTURE_SCOPE}"
+                    ),
+                    1,
+                ),
+            );
+            assert_eq!(verify_capture_binding(&last_good).unwrap(), good_result);
+        }
+    }
+
+    #[test]
+    fn reports_missing_capture_generation_with_identical_refs_and_head() {
+        for (format, refs) in CAPTURE_REFS {
+            let current = generation_capture(format, refs, "7");
+            let unknown = generation_capture(format, refs, "unknown");
+            assert_eq!(
+                verify_capture_binding(&format!("{current}\n{unknown}\n")).unwrap(),
+                (
+                    format!(
+                        "capture_binding=missing repository_check=match format_check=match generation_check=missing \
+                         refs_check=match head_check=match {CAPTURE_SCOPE}"
+                    ),
+                    2,
+                ),
+            );
+        }
+    }
+
     #[test]
     fn reads_at_most_one_byte_beyond_the_transcript_limit() {
         let mut stream = io::repeat(b' ');
