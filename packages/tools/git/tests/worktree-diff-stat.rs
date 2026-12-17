@@ -5509,6 +5509,7 @@ fn exact_tree_nul_fixture(
     assert!(compare(&primary, &["ls-tree", "-z", empty]).is_empty());
     compare(&scope, &["-C", "primary", "ls-tree", "-z", &tree]);
     compare(&primary, &["ls-tree", &child]);
+    assert_eq!(compare(&primary, &["ls-tree", "-z", "--name-only", &tree]), expected_names);
 
     let refuses = |cwd: &Path, args: &[&str]| {
         let actual = run(native, cwd, &scope, args);
@@ -5521,7 +5522,6 @@ fn exact_tree_nul_fixture(
     }
     for args in [
         &["ls-tree", "-r", "-z", &tree][..],
-        &["ls-tree", "-z", "--name-only", &tree],
         &["ls-tree", "-z"],
     ] {
         refuses(&primary, args);
@@ -5533,7 +5533,7 @@ fn exact_tree_nul_fixture(
         .env("GIT_OBJECT_DIRECTORY", primary.join(".git/objects")).output().unwrap();
     assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
     assert_eq!(ref_inventory_snapshot(&scope), before);
-    println!("{format}: 6 exact tree stock comparisons; 15 empty-output refusals; metadata unchanged");
+    println!("{format}: 7 exact tree stock comparisons; 14 empty-output refusals; metadata unchanged");
 }
 
 fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str, abbrev: bool) {
