@@ -46,6 +46,7 @@ folder	+	packages/system/vmm/whp/src/native/tests
 folder	+	packages/libraries/gigafs-namespace-order/src
 folder	+	packages/services/storage/examples
 folder	+	packages/services/storage/src/directory
+folder	+	packages/services/storage/src/block_service
 folder	+	packages/tools/vmm/desktop/src/keyboard_workflow
 folder	+	packages/tools/vmm/desktop/src/keyboard_workflow/two_instances
 folder	+	packages/tools/vmm/desktop/src/keyboard_workflow/two_instances/codec
@@ -133,6 +134,7 @@ path	packages/libraries/storage-usb	Storage and devices
 path	packages/libraries/gigafs-namespace-order	Storage and devices
 path	packages/services/storage	Storage and devices
 path	packages/services/storage/src/directory	Storage and devices
+path	packages/services/storage/src/block_service/hosted_immutable_generation.rs	Test fixtures
 path	packages/services/fat32	Storage and devices
 path	packages/services/usb-storage	Storage and devices
 path	packages/services/hardware-supervisor	Storage and devices
