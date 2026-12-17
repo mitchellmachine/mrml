@@ -1267,3 +1267,46 @@ with a verified block-and-inode hold on the same backing may return
 a staging handle. An unresolved transition retains custody for
 reconciliation.
 [Proposed owner protocol](../gitd/operations/STORAGE_OWNER_PILOT.md)
+
+##### Private provisional record draft
+
+The existing Gitd test types provide a vocabulary for the fields.
+`DirectoryIdentity` is a device/inode/UID observation.
+`PublicationBinding` adds a declared owner UID, expected generation,
+proposed generation and proposed statement SHA-256. Its expected prior
+generation lacks the prior digest. `SelectedStatement` supplies that
+generation and digest pair, and `DeclaredSelection` carries it as
+caller data. Storage's `VolumeId` and `BlockDeviceId` identify objects
+in the block stack. The hosted export enrollment still needs its own
+stable backing binding and owner-scoped attempt identity.
+[Gitd declaration types](../../packages/services/gitd/tests/mirror_intake_resources.rs)
+· [Storage volume identity](../../packages/services/storage/src/identity.rs)
+· [Block identities](../../packages/services/storage/src/block_service.rs)
+
+Proposed fixed-size logical fields for one owner-private provisional row:
+
+| Field | Draft representation |
+| --- | --- |
+| Enrollment | Opaque export ID and enrollment revision, plus the owner-resolved backing identity. A saved device/inode/UID tuple is supplementary evidence against the owner's reopened backing. |
+| Caller and attempt | Owner-enrolled peer ID, caller-scoped idempotency ID, and owner-assigned attempt ID. Keep each ID as a distinct opaque fixed-width type once the real owner defines its namespace. |
+| Prior selection | Explicit owner-attested empty state or a nonzero `u64` generation and exact `[u8; 32]` statement SHA-256. Backend unavailability is a refusal outside this field. |
+| Proposed selection | Nonzero `u64` generation and independently verified exact `[u8; 32]` statement SHA-256. |
+| Requested demand | Two `u64` values for bytes and inodes. These record the request only. |
+| State | Provisional and owner record revision. No descriptor, staging handle, capacity grant, or release marker. |
+
+Under one owner lock, resolve the live peer, enrollment revision and
+backing, compare the durable prior selection including its digest, and
+require the proposed generation to advance. A retry of the same
+peer-scoped idempotency ID must match the full request and recorded
+attempt binding. At later publication, repeat the exact peer/backing
+and prior-selection comparisons against the expected owner revision,
+then match the sealed candidate generation and statement digest to
+that attempt. Mismatch or unavailable durable state leaves staging
+and selection unchanged.
+
+This is a logical record, with no encoding or accepting constructor
+specified. The first independently testable comparison is equal
+generation with unequal prior digest. It must refuse before the
+provisional record is written. The real owner's enrolled identity
+types and durable compare-and-store boundary are prerequisites for
+that test to prove admission.
