@@ -6,11 +6,11 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 use mirror_readout_summary::{
-    MAX_TRANSCRIPT_BYTES, ParseError, SummaryV1, verify_capture_binding, verify_intake_pair,
+    MAX_TRANSCRIPT_BYTES, ParseError, SummaryV1, summarize_inventory_bindings, verify_capture_binding, verify_intake_pair,
 };
 
 const HELP: &str = concat!(
-    "usage: mirror-readout-summary [--help|--check-intake-pair|--check-capture-binding]\n",
+    "usage: mirror-readout-summary [--help|--check-intake-pair|--check-capture-binding|--compare-inventory]\n",
     "Read up to 4096 bytes of captured mirror-status, mirror-ref-counts-v1, and ",
     "mirror-intake-preview-compare-v1 records from stdin.\n",
     "Supply at most one record of each kind. Use counts-only inventory records.\n",
@@ -18,7 +18,8 @@ const HELP: &str = concat!(
     "--check-intake-pair checks the declared format and generations in counts and a candidate preview.\n",
     "Different repositories can report the same values. association=unchecked means repository identity was not checked.\n",
     "--check-capture-binding compares up to two mirror-candidate-binding-v1 declarations from stdin. ",
-    "Exit 0 for agreement, 1 for disagreement, 2 for missing evidence, and 64 for invalid input.",
+    "Exit 0 for agreement, 1 for disagreement, 2 for missing evidence, and 64 for invalid input.\n",
+    "--compare-inventory combines one successful counts record and two ordered binding declarations.",
 );
 
 fn read_transcript(input: impl Read) -> Result<String, &'static str> {
@@ -54,8 +55,11 @@ fn main() -> ExitCode {
         Some(option) if option == "--check-capture-binding" && args.next().is_none() => {
             read_transcript(io::stdin().lock()).and_then(|input| verify_capture_binding(&input))
         }
+        Some(option) if option == "--compare-inventory" && args.next().is_none() => {
+            read_transcript(io::stdin().lock()).and_then(|input| summarize_inventory_bindings(&input))
+        }
         _ => {
-            eprintln!("usage: mirror-readout-summary [--help|--check-intake-pair|--check-capture-binding]");
+            eprintln!("usage: mirror-readout-summary [--help|--check-intake-pair|--check-capture-binding|--compare-inventory]");
             return ExitCode::from(64);
         }
     };
@@ -249,6 +253,57 @@ mod tests {
                     2,
                 ),
             );
+        }
+    }
+
+    #[test]
+    fn compares_counts_and_declared_digests_for_stock_transitions() {
+        let main = "599bbcd7b7f94b50d9b83318ba0dd4b8e1ba9e39d1d3ee73d1fbbd70496d0f93";
+        let early = "c084fac36a0afc225b01d5f4576989cb3a6a102b6b1655fb1facc1b7731b3459";
+        let scope = "input=declared association=unchecked object=unchecked backing=unverified admission=not-assessed";
+        for (format, before, after) in [
+            (
+                "sha1",
+                "36dc627cf53b674145248f2eb376972f59ff773e244292e74e7839f261a97868",
+                "0f2291e266e43ed894fe0a3d7060082cc99a0c9d39ca2826c97905e134d11fcc",
+            ),
+            (
+                "sha256",
+                "b235655422e937f1fe62b4d7ca7e9193eadeca045c56108a34f378939efab8b7",
+                "c7a1e0138071cbb37157adbc27e5126f0b804f545dd40485f6663147387eff48",
+            ),
+        ] {
+            let binding = |generation, refs, head| format!(
+                "mirror-candidate-binding-v1 repository=owner/fixture object_format={format} \
+                 generation={generation} refs_sha256={refs} head_sha256={head}"
+            );
+            let previous = binding("7", before, main);
+            let run = |counts: &str, candidate: &str| {
+                summarize_inventory_bindings(&format!(
+                    "mirror-ref-counts-v1 result=ok format={format} previous=7 candidate=9 \
+                     {counts} input=unverified\n{previous}\n{candidate}\n"
+                ))
+            };
+            let unchanged = "previous_refs=3 candidate_refs=3 added=0 moved=0 removed=0 unchanged=3 head_changed=false";
+            let changed = "previous_refs=3 candidate_refs=4 added=2 moved=1 removed=1 unchanged=1 head_changed=true";
+            let current = binding("9", before, main);
+            assert_eq!(run(unchanged, &current), Ok((format!(
+                "inventory-comparison-v1 result=consistent format={format} previous=7 candidate=9 added=0 moved=0 \
+                 removed=0 unchanged=3 head=unchanged repository_check=match refs_digest=match head_digest=match {scope}"
+            ), 0)));
+            assert_eq!(run(changed, &binding("9", after, early)), Ok((format!(
+                "inventory-comparison-v1 result=consistent format={format} previous=7 candidate=9 added=2 moved=1 \
+                 removed=1 unchanged=1 head=changed repository_check=match refs_digest=mismatch head_digest=mismatch {scope}"
+            ), 0)));
+            assert_eq!(run(unchanged, &binding("9", after, main)), Ok((format!(
+                "inventory-comparison-v1 result=conflict format={format} previous=7 candidate=9 added=0 moved=0 \
+                 removed=0 unchanged=3 head=unchanged repository_check=match refs_digest=mismatch head_digest=match {scope}"
+            ), 1)));
+            assert_eq!(run(changed, &binding("9", "unknown", early)), Ok((format!(
+                "inventory-comparison-v1 result=incomplete format={format} previous=7 candidate=9 added=2 moved=1 \
+                 removed=1 unchanged=1 head=changed repository_check=match refs_digest=missing head_digest=mismatch {scope}"
+            ), 2)));
+            assert_eq!(run(changed, &binding("8", after, early)), Err("conflicting-transition"));
         }
     }
 

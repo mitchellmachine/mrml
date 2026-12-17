@@ -770,6 +770,30 @@ The checker exits 1 with `head_check=mismatch` and the other four fields match.
 The checker still leaves association unchecked, backing unverified, admission
 unassessed, and durability unknown.
 
+### Summarize inventory counts alongside declared digests
+
+Run `mirror-readout-summary --compare-inventory` with three stdout records
+on stdin in order. Supply one successful counts-only `mirror-ref-counts-v1`
+record, the previous `mirror-candidate-binding-v1` declaration, and the
+candidate declaration. Both declarations must have the exact object format
+and respective generations from the counts record. Use captures from the
+same local comparison and retain their provenance separately.
+
+The output includes added, moved, removed and unchanged counts and the two
+declared digest comparisons. Different refs digests can be consistent with
+a ref change. Equal digest declarations can be consistent with a no-op.
+A counts/digest contradiction or conflicting repository labels yields
+`result=conflict` and exit 1. Missing repository or digest values without a
+known conflict yield `result=incomplete` and exit 2. A consistent report
+exits 0. Unsupported counts, invalid input or a format or generation
+conflict exits 64 with no summary. The same 4096-byte input limit applies.
+
+The counts record carries no repository label or digest. A consistent result
+leaves the relationship between counts and the declared inventories unchecked.
+The report retains
+`association=unchecked`, `object=unchecked`, `backing=unverified` and
+`admission=not-assessed`.
+
 ### Measure an owned fixture before sizing backing
 
 `mirror-intake-inventory-example` constructs two tiny, in-memory repository

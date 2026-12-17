@@ -91,6 +91,10 @@ struct Inventory {
     candidate: NonZeroU64,
     previous_refs: NonZeroU64,
     candidate_refs: NonZeroU64,
+    added: u64,
+    moved: u64,
+    removed: u64,
+    unchanged: u64,
     refs: Change,
     head: Change,
 }
@@ -215,7 +219,10 @@ fn parse_inventory(mut fields: Split<'_, char>) -> Option<Capture<Inventory>> {
     } else {
         Change::Changed
     };
-    Some(Capture::Reported(Inventory { format, previous, candidate, previous_refs, candidate_refs, refs, head }))
+    Some(Capture::Reported(Inventory {
+        format, previous, candidate, previous_refs, candidate_refs,
+        added, moved, removed, unchanged, refs, head,
+    }))
 }
 
 fn parse_preview(mut fields: Split<'_, char>) -> Option<Capture<Change>> {
@@ -495,6 +502,58 @@ pub fn verify_capture_binding(input: &str) -> Result<(String, u8), &'static str>
         ),
         result.status(),
     ))
+}
+
+/// Cross-check the counts and declared digests of one caller-supplied transition.
+pub fn summarize_inventory_bindings(input: &str) -> Result<(String, u8), &'static str> {
+    if input.len() > MAX_TRANSCRIPT_BYTES {
+        return Err("input-too-large");
+    }
+    let mut lines = input.lines();
+    let [Some(counts), Some(previous), Some(candidate), None] =
+        [lines.next(), lines.next(), lines.next(), lines.next()]
+    else {
+        return Err("expected-counts-and-two-bindings");
+    };
+    let mut fields = counts.split(' ');
+    if fields.next() != Some("mirror-ref-counts-v1") {
+        return Err("expected-counts-and-two-bindings");
+    }
+    let Some(Capture::Reported(counts)) = parse_inventory(fields) else {
+        return Err("expected-successful-counts");
+    };
+    let previous = parse_capture_binding(previous).ok_or("invalid-capture-binding")?;
+    let candidate = parse_capture_binding(candidate).ok_or("invalid-capture-binding")?;
+    if previous.format != Some(counts.format) || candidate.format != Some(counts.format)
+        || previous.generation != Some(counts.previous) || candidate.generation != Some(counts.candidate)
+    {
+        return Err("conflicting-transition");
+    }
+
+    let repository = Agreement::compare(previous.repository, candidate.repository);
+    let refs = Agreement::compare(previous.refs, candidate.refs);
+    let head = Agreement::compare(previous.head, candidate.head);
+    let disagrees_with_counts = |digest, change| matches!(
+        (digest, change),
+        (Agreement::Match, Change::Changed) | (Agreement::Mismatch, Change::Unchanged)
+    );
+    let (result, status) = if repository == Agreement::Mismatch
+        || disagrees_with_counts(refs, counts.refs) || disagrees_with_counts(head, counts.head)
+    {
+        ("conflict", 1)
+    } else if [repository, refs, head].contains(&Agreement::Missing) {
+        ("incomplete", 2)
+    } else {
+        ("consistent", 0)
+    };
+    Ok((format!(
+        "inventory-comparison-v1 result={result} format={} previous={} candidate={} \
+         added={} moved={} removed={} unchanged={} head={} repository_check={} refs_digest={} head_digest={} \
+         input=declared association=unchecked object=unchecked backing=unverified admission=not-assessed",
+        counts.format.label(), counts.previous, counts.candidate,
+        counts.added, counts.moved, counts.removed, counts.unchanged, counts.head.label(),
+        repository.label(), refs.label(), head.label(),
+    ), status))
 }
 
 fn valid_preview_changes(changed: &str) -> bool {
