@@ -68,3 +68,62 @@ fn endpoint_preflight_reports_template_declarations() {
     assert!(guide.lines().any(|line| line == record));
     println!("{record}");
 }
+
+#[test]
+fn pilot_template_requires_exact_upstream_and_stays_stopped_after_rollback() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Selection {
+        Pilot,
+        Stopped,
+        SavedBackup,
+    }
+
+    let config = include_str!("../gitd.example.conf");
+    let value = |key| {
+        config
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(name, value)| (name == key).then_some(value))
+            .expect("template field")
+    };
+    let host = value("server_name");
+    let listener = value("listen_port").parse::<u16>().expect("listener port");
+    let publication = include_str!("../compose.git.yaml")
+        .lines()
+        .skip_while(|line| *line != "  gitd:")
+        .skip(1)
+        .take_while(|line| line.is_empty() || line.starts_with("    "))
+        .find_map(|line| line.trim().strip_prefix(r#"- "${MRML_GIT_BIND_IP:-0.0.0.0}:"#))
+        .and_then(|line| line.strip_suffix(r#"/tcp""#))
+        .expect("base Gitd TCP mapping");
+    let (published, upstream) = publication.split_once(':').expect("host and upstream ports");
+    let published = published.parse::<u16>().expect("published port");
+    let upstream = upstream.parse::<u16>().expect("upstream port");
+    assert_ne!(published, upstream);
+    assert_eq!(upstream, listener);
+
+    // This models the operator checklist using declarations, without a listener.
+    let matches_active_pilot = |selection, observed_host, observed_upstream| {
+        selection == Selection::Pilot && observed_host == host && observed_upstream == upstream
+    };
+    let selected = Selection::Pilot;
+    assert!(matches_active_pilot(selected, host, upstream));
+    assert!(!matches_active_pilot(selected, host, published));
+    assert!(!matches_active_pilot(selected, "other.example.invalid", upstream));
+
+    let stopped = Selection::Stopped;
+    assert!(!matches_active_pilot(stopped, host, upstream));
+
+    let saved = "https://gitlab.example.invalid/example/project.git";
+    let pilot = format!("https://{host}:{published}/example/project.git");
+    let selected_url = |selection| match selection {
+        Selection::Pilot => Some(pilot.as_str()),
+        Selection::Stopped => None,
+        Selection::SavedBackup => Some(saved),
+    };
+    assert_eq!(selected_url(selected), Some(pilot.as_str()));
+    assert_eq!(selected_url(stopped), None);
+    let restored = Selection::SavedBackup;
+    assert_eq!(selected_url(restored), Some(saved));
+    assert!(!matches_active_pilot(restored, host, upstream));
+}

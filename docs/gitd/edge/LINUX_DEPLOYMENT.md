@@ -216,6 +216,16 @@ Rehearse the selection in this order.
    deployment owner close the pilot scope. Restoring the client URL does not
    roll back repository state or security generations.
 
+For the offline stop rehearsal, compare the exact TLS name and the internal
+upstream port together. The base template pairs `git.example.invalid` with
+upstream `8443`. The client-facing `443` belongs in the selected URL. A matching
+name with upstream `443`, or a different name with upstream `8443`, fails the
+declaration check. After stop, a previously matching declaration cannot resume
+the pilot when the saved backup selection is restored. Run
+`endpoint_preflight_reports_template_declarations` for the declared values and
+`pilot_template_requires_exact_upstream_and_stays_stopped_after_rollback` for
+this socket-free transition in the same standalone metadata harness.
+
 The offline rehearsal only checks endpoint declarations, client configuration
 and the source contract. It grants no credential, changes no deployed route,
 and sends no request.
