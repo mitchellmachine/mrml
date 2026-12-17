@@ -1221,3 +1221,49 @@ neither the Runtime wrapper nor that owner operation.
 This establishes ordinary persistence across clean shutdown on the
 disposable filesystem. It grants no live staging or release authority.
 Power-loss recovery and authenticated owner settlement remain unverified.
+
+#### Owner admission before mirror staging
+
+There is no existing Storage method that validates an enrolled hosted
+Gitd export and its exact current owner and selection. The nearest
+checks operate in different domains.
+
+- The session-backed volume `open` and `borrow_file` check a block
+  session and an admitted file within its recovered volume. The
+  hosted immutable generation owner pins that backing for reads.
+  Neither type binds a hosted export root to a Gitd selection.
+  [Session volume](../../packages/services/storage/src/session_volume_open.rs)
+  · [Generation owner](../../packages/services/storage/src/block_service/hosted_immutable_generation.rs)
+- Gitd's `publish` checks the canonical directory and calls
+  `active_generation` after opening and locking `publisher.lock`.
+  That check occurs after the first potential export write and lacks
+  an enrolled owner binding. Admission belongs before this call path.
+  [Mirror publisher](../../packages/services/gitd/src/mirror_ingest.rs)
+- `ScratchExtents::create_allocated` reserves known file prefixes
+  within its own scratch pool. The future export owner would have to
+  retain equivalent file custody or an enforced filesystem budget for
+  both resources across all staging writes, including directory and
+  lock metadata. Neither that scratch pool nor free-space observation
+  enforces this export's full budget.
+  [Scratch allocator](../../packages/tools/git/src/scratch_extents.rs)
+- `AuthenticatedRecoveryJournal::compare_and_store` selects a fixed
+  authority recovery record through a serialized monotonic counter.
+  Its `RecoveryJournalBackend` requires already provisioned,
+  authenticated durable slots. An export-attempt record has a different
+  binding and requires a real backend with equivalent custody and
+  uncertainty semantics.
+  [Recovery journal](../../packages/services/storage/src/recovery_journal.rs)
+
+The first testable owner change is a pre-staging operation on a real
+enrolled export. Under the owner's serialization boundary, authenticate
+the caller, resolve the enrolled backing, compare the exact current
+generation and statement digest (or owner-attested genesis), and record
+a provisional attempt with no staging handle. Exercise one accepted
+binding and refusals for wrong peer, stale selection, and unavailable
+durable state. Assert that neither the publisher lock nor any candidate
+file exists after each case. Recovering the provisional state must
+preserve the absence of staging authority. Only a later transition
+with a verified block-and-inode hold on the same backing may return
+a staging handle. An unresolved transition retains custody for
+reconciliation.
+[Proposed owner protocol](../gitd/operations/STORAGE_OWNER_PILOT.md)
