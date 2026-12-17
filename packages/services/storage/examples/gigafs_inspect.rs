@@ -646,6 +646,33 @@ fn hosted_read_error_releases_original_guard_for_fresh_acquisition() {
 }
 
 #[test]
+fn hosted_read_refuses_incomplete_output_without_consuming_original_lease() {
+    use offline_fixture::{BLOCK, hex, image};
+
+    const BYTES: usize = 11 * BLOCK;
+    let mut bytes = [0; BYTES];
+    bytes.copy_from_slice(&image());
+    let digest = hex("c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e");
+    let fixture = HostedAdmittedImage::new(bytes, digest);
+    let lease = fixture.acquire(fixture.original).unwrap();
+
+    let mut short = [0xff; 4];
+    assert_eq!(lease.read_tail(&mut short), Err(()));
+    assert_eq!(short, [0; 4]);
+    let mut empty = [];
+    assert_eq!(lease.read_tail(&mut empty), Err(()));
+
+    let mut exact = [0; 5];
+    assert_eq!(lease.read_tail(&mut exact), Ok(()));
+    assert_eq!(exact, [b'B'; 5]);
+    drop(lease);
+
+    exact.fill(0);
+    assert_eq!(fixture.read(fixture.original, &mut exact), Ok(()));
+    assert_eq!(exact, [b'B'; 5]);
+}
+
+#[test]
 fn admitted_hosted_session_reads_only_its_original_owned_image() {
     use mrml_storage::BlockRights;
     use offline_fixture::{BLOCK, hex, image};
