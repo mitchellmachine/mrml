@@ -324,6 +324,55 @@ mod tests {
     use mirror_multipack_candidate::{Limits, OFFLINE_LIMITS, Refusal, check, check_bounded};
 
     #[test]
+    fn pending_named_batches_complete_only_the_declared_closure() {
+        let active = Fixture::new();
+        let active_records = [active.first.record(), active.second.record()];
+        let active_files = [active.first.bytes(), active.second.bytes()];
+        let active_selection = active.candidate(&active_records);
+        let before = check(&active_selection, &active_files).unwrap();
+
+        let pending = Fixture::at_generation(BlobPlacement::CommitPack, true);
+        let manifest = [
+            ("tree-batch", pending.first.record()),
+            ("history-batch", pending.second.record()),
+        ];
+        let records = manifest.map(|(_, record)| record);
+        let candidate = pending.candidate(&records);
+        let verify = |batches: &[(&str, PairBytes<'_>)]| {
+            let (first, second) = match batches {
+                [first, second] => (first, second),
+                [] | [_] => return Err(Refusal::MissingPair),
+                _ => return Err(Refusal::ExtraPair),
+            };
+            if [first.0, second.0] != manifest.map(|(name, _)| name) {
+                return Err(Refusal::Selection);
+            }
+            check(&candidate, &[first.1, second.1]).map(|checked| checked.reachable)
+        };
+
+        let tree = ("tree-batch", pending.first.bytes());
+        let history = ("history-batch", pending.second.bytes());
+        assert_eq!(verify(&[tree]), Err(Refusal::MissingPair));
+        assert_eq!(
+            verify(&[tree, ("other-history", history.1)]),
+            Err(Refusal::Selection)
+        );
+        assert_eq!(verify(&[history, tree]), Err(Refusal::Selection));
+        assert_eq!(
+            verify(&[tree, ("history-batch", tree.1)]),
+            Err(Refusal::Length)
+        );
+        assert_eq!(verify(&[tree, history]), Ok(4));
+
+        assert_eq!(active_selection.generation, 2);
+        assert_eq!(candidate.generation, 3);
+        assert_ne!(active_selection.refs, candidate.refs);
+        let after = check(&active_selection, &active_files).unwrap();
+        assert_eq!(after.statement, before.statement);
+        assert_eq!(after.reachable, 3);
+    }
+
+    #[test]
     fn binds_complete_ordered_pairs_and_exact_selection_bytes() {
         let fixture = Fixture::new();
         let records = [fixture.first.record(), fixture.second.record()];
