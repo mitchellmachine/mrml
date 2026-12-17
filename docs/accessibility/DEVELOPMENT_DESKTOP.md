@@ -155,15 +155,18 @@ In the ordinary text console, `review latest` moves this reader to the first cha
 
 #### Read an earlier page, then catch up
 
-Start a fresh ordinary text console. Use `events labeled` and `cells 16`, then enter `open`, `type help`, and `enter` on separate lines. Type `type status` and leave it pending while you review the public help result. At startup the console lists the review commands in the order used below.
+Use the silent, line-oriented console described under **Run it**, or replay the same commands in memory with the selector below. In the startup command list, `pan next` and `pan prev` move the virtual strip, `history` lists numbered public rows, and `review latest` jumps to the newest one. The separate commands `next` and `previous` move keyboard focus. Start with a fresh session. Use `events labeled` and `cells 16`, then enter `open`, `type help`, and `enter` on separate lines. Type `type status` and leave it pending while you review the public help result.
 
-| Operator command | What appears on the 16-cell strip |
+| Operator command | Expected public output or strip position |
 | --- | --- |
 | `pan next`, then `pan next` | The second pan reaches `ds: status, help` at offset 32. |
 | `enter`, then `cells` | The terminal publishes `Shell ready`. The text console announces the result once. The strip still reads `ds: status, help`. |
 | `review latest` | `Shell ready` begins at offset 55. The remaining cells are blank. |
 | `pan prev` | The page begins at offset 39 with `tus, help, echo` followed by a space. |
 | `review focus` | The page returns to offset zero and reads `CLISHELL termina`. Keyboard focus has stayed on the terminal throughout. |
+| `history` | Read `1 Commands: status, help, echo`, then `2 Shell ready`, then `output cursor 2 column 11`. This read keeps your page. |
+| `next` | Focus moves to **Close terminal**. The 16-cell strip begins with `Close terminal b`. Leave Enter untouched so the terminal stays open. |
+| `previous` | Focus returns to **CLISHELL terminal**. Its label starts at offset zero. Reading the current view again is quiet. |
 
 To replay with a second reader, build the desktop package using the platform command below, then run the corresponding selector from the repository root:
 
@@ -175,7 +178,7 @@ To replay with a second reader, build the desktop package using the platform com
 ./target/mrml-native/linux/release/mrml-desktop-vmm_bin_tests --ignored --exact keyboard_workflow::two_instances::public_review_walkthrough --nocapture
 ```
 
-The transcript labels operator and peer commands. Each `display` line includes the reader's redraw generation, visible text and Unicode six-dot cells. The 20-cell peer pans once before submission. Its strip stays at offset 20 on `cused Commands: stat` while it receives the new result and the operator catches up. The fixture uses one in-memory desktop with window, voice and native reader disabled. It measures public console output and emulated cells only.
+The transcript labels operator and peer commands. Each `display` line includes the reader's redraw generation, visible text and Unicode six-dot cells. The replay sends `history` through the 20-cell peer. That reader has its own page and observes the same keyboard seat. The operator sends the focus commands. The peer pans once before submission. Its strip stays at offset 20 on `cused Commands: stat` while it receives the new result, the operator catches up, and the peer reads history. Each actual focus move then returns both strips to the start of the newly focused control. The fixture uses one in-memory desktop with window, voice and native reader disabled. It measures public console output and emulated cells only.
 
 #### Run the keyboard and first-frame checks
 

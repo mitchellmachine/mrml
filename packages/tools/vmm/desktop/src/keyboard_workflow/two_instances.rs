@@ -490,6 +490,36 @@ fn public_review_walkthrough() {
         }
         println!("peer> cells");
         peer.command("cells").unwrap();
+
+        // Reading history on the peer is local. Only the operator can move the seat.
+        println!("peer> history");
+        peer.command("history").unwrap();
+        page(&peer, 20, "cused Commands: stat");
+        assert_eq!(peer.braille.epoch(), peer_epoch);
+        for (cmd, focus, notice, operator_page, peer_page) in [
+            ("next", Control::CloseTerminal, "Keyboard focus: Close terminal button\n",
+             "Close terminal b", "Close terminal butto"),
+            ("previous", Control::Terminal, "Keyboard focus: CLISHELL terminal\n",
+             "CLISHELL termina", "CLISHELL terminal fo"),
+        ] {
+            println!("operator> {cmd}");
+            operator.command(cmd).unwrap();
+            peer.revision = operator.revision;
+            let mut output = Vec::new();
+            assert_eq!(peer.refresh_to(&mut output).unwrap(), [Announcement::Focus(focus, false)]);
+            assert_eq!(output, notice.as_bytes());
+            for (console, text) in [(&mut operator, operator_page), (&mut peer, peer_page)] {
+                assert_eq!(console.view.focus(), focus);
+                assert_eq!(console.view.instance(), view.instance());
+                assert_eq!(console.view.output_cursor(), Some((2, 11)));
+                assert_eq!(console.braille.first_visible_cell(), 0);
+                assert_eq!(console.braille.description(console.view), text);
+                assert_eq!(console.braille.cells(), &braille::preview_cells(text)[..text.len()]);
+                let mut quiet = Vec::new();
+                assert!(console.refresh_to(&mut quiet).unwrap().is_empty());
+                assert!(quiet.is_empty());
+            }
+        }
     });
 }
 
