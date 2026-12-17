@@ -7406,6 +7406,116 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn batch_reader_retains_bounded_verified_bodies_for_offline_tree_walk() {
+        // Stock pack-objects output and show-index rows for the nested
+        // fixtures from the loose-reader test. The leaf precedes both trees.
+        for (name, format, checksum, encoded, rows) in [
+            (
+                "packed-retention-sha1",
+                ObjectFormat::Sha1,
+                "55a6c0b2f20d16eec962708a53689a79070abe47",
+                concat!(
+                    "5041434b0000000200000003b801789cf32f4ac9cc4b2caa54c84b2d2e494d512848acccc94f4ce1020074330900",
+                    "a702789c333430303331514854484e4c3bbc52afa4a284a1618fdccbcd879707cbf4aef4143c366ff689ff69b301",
+                    "1d4b111ba502789c3331000285bcd4e292d4148594cc2206dfbd1fad16b904e777c6892f72676a16dc5e7f2c1200",
+                    "eb0b0da655a6c0b2f20d16eec962708a53689a79070abe47",
+                ),
+                [
+                    ("80bc1ee9b3c3a7531c8da94911c69e9bc8ff669b", 0x1f7a9fb2, 12),
+                    ("4dbdf13aa244536f895e17a247028311b77fc659", 0xff56f1e1, 46),
+                    ("fdaade1ef5ab1a15ecc9547750604f4963ef96a9", 0x2cb2aa28, 96),
+                ],
+            ),
+            (
+                "packed-retention-sha256",
+                ObjectFormat::Sha256,
+                "849d67135ed9ebdf21324c9c46c718cc0377a92e74d2ec3917558db0e7914d7a",
+                concat!(
+                    "5041434b0000000200000003b801789cf32f4ac9cc4b2caa54c84b2d2e494d512848acccc94f4ce1020074330900",
+                    "a303789c013300ccff313030363434206120636166c3a92e74787400559c61263efd505f3cac7b52c365463e9f3e",
+                    "9257b076d3ef5eb5d0c1adb2a970e7c41682a103789c3331000285bcd4e292d4148594cc22861d0eae9202624e3a",
+                    "9f561ebbee9cee1f65b44e2f30a2c2f196b4cfe50ef60297db009705120e849d67135ed9ebdf21324c9c46c718cc",
+                    "0377a92e74d2ec3917558db0e7914d7a",
+                ),
+                [
+                    ("559c61263efd505f3cac7b52c365463e9f3e9257b076d3ef5eb5d0c1adb2a970", 0x1f7a9fb2, 12),
+                    ("b84045191016422cf2a9c6d743674f5a32ae2e51587841da1b4cd388077044db", 0x855f62a1, 46),
+                    ("2570f89ee2c4ea28408d7845d33515270c494431cee147e6fb62d22fbdd2defe", 0xa269748b, 110),
+                ],
+            ),
+        ] {
+            let path = root(name);
+            create_dir_all(&path).unwrap();
+            let loose = Repository::init_with_format(&join_path(&path, "loose"), format).unwrap();
+            let packed = Repository::init_with_format(&join_path(&path, "packed"), format).unwrap();
+            let checksum = ObjectId::parse_for(format, checksum).unwrap();
+            let entries = rows.map(|(id, crc32, offset)| mrml_git_core::PackIndexEntry {
+                id: ObjectId::parse_for(format, id).unwrap(), crc32, offset,
+            });
+            let [leaf, child, tree] = entries.each_ref().map(|entry| entry.id);
+            let payload = b"Ordinary nested payload\n";
+            assert_eq!(loose.write_object(ObjectKind::Blob, payload).unwrap(), leaf);
+            let mut loose_reader = BatchObjectReader::new(&loose).unwrap();
+            let loose_leaf = loose_reader.read_loose(leaf).unwrap().unwrap();
+            loose_reader.finish(|_| unreachable!("loose fixture has no pack")).unwrap();
+
+            let stem = join_path(&packed.git_dir, &mrml_runtime::mrml_format!("objects/pack/pack-{checksum}"));
+            write_file(&mrml_runtime::mrml_format!("{stem}.pack"), &decode_hex(encoded)).unwrap();
+            let index = crate::build_pack_index_v2(format, &entries, checksum).unwrap();
+            write_file(&mrml_runtime::mrml_format!("{stem}.idx"), &index).unwrap();
+
+            // Apply both limits before copying any verified bodies. A failed
+            // retention attempt has no fallback reader and exposes no bodies.
+            const MAX_RETAINED_BYTES: usize = 128;
+            for object_limit in [2, 3] {
+                let reader = BatchObjectReader::new(&packed).unwrap();
+                assert!(reader.names.0.is_empty());
+                assert_eq!(&reader.names.1[..], &[checksum]);
+                let mut retained = Vector::new();
+                let mut visits = 0;
+                let finished = reader.finish(|objects| {
+                    visits += 1;
+                    if objects.len() > object_limit {
+                        return Err(RepositoryError::TooManyFiles);
+                    }
+                    let bytes = objects.iter().try_fold(0usize, |sum, object| {
+                        sum.checked_add(object.contents.len()).ok_or(RepositoryError::FileTooLarge)
+                    })?;
+                    if bytes > MAX_RETAINED_BYTES {
+                        return Err(RepositoryError::FileTooLarge);
+                    }
+                    retained.try_extend_from_slice(objects).map_err(|_| RepositoryError::FileTooLarge)
+                });
+                assert_eq!(visits, 1, "one verified pack/index pair per attempt");
+                if object_limit == 2 {
+                    assert_eq!(finished, Err(RepositoryError::TooManyFiles));
+                    assert!(retained.is_empty());
+                    continue;
+                }
+                finished.unwrap(); // Includes the final name inventory check.
+
+                let mut loaded = Vector::new();
+                let selected = Repository::read_selected_blob(
+                    format, tree, "nested dir/a caf\u{e9}.txt", |id| {
+                        let object = retained.iter().find(|object| object.id == id)
+                            .ok_or(RepositoryError::ReferenceMissing)?;
+                        let expected_kind = if id == leaf { ObjectKind::Blob } else { ObjectKind::Tree };
+                        assert_eq!(object.kind, expected_kind);
+                        assert_eq!(mrml_git_core::hash_object(format, object.kind, &object.contents), id);
+                        loaded.push(id);
+                        Ok(Object { kind: object.kind, contents: object.contents.clone() })
+                    },
+                ).unwrap();
+                assert_eq!(&loaded[..], &[tree, child, leaf]);
+                assert_eq!(loose_leaf.kind, ObjectKind::Blob);
+                assert_eq!(selected, loose_leaf.contents);
+                assert_eq!(&selected[..], payload);
+            }
+        }
+    }
+
     #[test]
     fn selected_blob_loader_keeps_allowance_across_tree_hops() {
         fn tree_with_entry(prefix: &[u8], id: ObjectId) -> Object {
