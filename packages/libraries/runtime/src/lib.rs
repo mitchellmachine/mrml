@@ -68,7 +68,10 @@ pub use stdin::{
 };
 pub use sync::{OnceCell, Shared, SpinMutex, SpinMutexGuard};
 pub use text::Text;
-pub use thread::{JoinHandle, available_parallelism, spawn_detached, sleep_millis, spawn_joinable, yield_now};
+pub use thread::{
+    JoinHandle, JoinObservation, PendingJoin, available_parallelism, sleep_millis, spawn_detached,
+    spawn_joinable, yield_now,
+};
 pub use time::{Instant, unix_time_seconds};
 pub use vector::{TryReserveError, Vector};
 

@@ -64,10 +64,49 @@ pub struct JoinHandle {
     native: mrml_linux::NativeThread,
 }
 
+/// An incomplete observation retains the original provider thread owner.
+/// It does not certify native handle validity or provide a retry operation.
+#[must_use = "pending thread custody must be retained"]
+pub struct PendingJoin {
+    #[cfg(windows)]
+    _native: mrml_windows::PendingNativeJoin,
+    #[cfg(unix)]
+    _native: mrml_linux::PendingNativeJoin,
+}
+
+#[must_use = "inspect the join observation"]
+pub enum JoinObservation {
+    Confirmed,
+    RetirementUnresolved(PendingJoin),
+    RetiredDisposalUnconfirmed(PendingJoin),
+}
+
 impl JoinHandle {
     /// Waits for confirmed native worker retirement.
     pub fn join(self) -> bool {
         self.native.join()
+    }
+
+    /// Observes worker retirement without treating incomplete native cleanup as success.
+    pub fn join_observed(self) -> JoinObservation {
+        #[cfg(windows)]
+        return match self.native.join_observed() {
+            mrml_windows::NativeJoinObservation::Confirmed => JoinObservation::Confirmed,
+            mrml_windows::NativeJoinObservation::RetirementUnresolved(native) => {
+                JoinObservation::RetirementUnresolved(PendingJoin { _native: native })
+            }
+            mrml_windows::NativeJoinObservation::RetiredDisposalUnconfirmed(native) => {
+                JoinObservation::RetiredDisposalUnconfirmed(PendingJoin { _native: native })
+            }
+        };
+
+        #[cfg(unix)]
+        return match self.native.join_observed() {
+            mrml_linux::NativeJoinObservation::Confirmed => JoinObservation::Confirmed,
+            mrml_linux::NativeJoinObservation::Unresolved(native) => {
+                JoinObservation::RetirementUnresolved(PendingJoin { _native: native })
+            }
+        };
     }
 }
 
@@ -163,5 +202,17 @@ mod tests {
         };
         assert!(worker.join());
         assert_eq!(value.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn observed_join_confirms_an_ordinary_worker() {
+        let value = Shared::new(AtomicUsize::new(0));
+        let worker_value = value.clone();
+        let worker = match spawn_joinable(move || worker_value.store(9, Ordering::Release)) {
+            Ok(worker) => worker,
+            Err(_) => panic!("joinable thread creation failed"),
+        };
+        assert!(matches!(worker.join_observed(), JoinObservation::Confirmed));
+        assert_eq!(value.load(Ordering::Acquire), 9);
     }
 }

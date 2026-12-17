@@ -1255,10 +1255,35 @@ impl NativeJoinState {
     }
 }
 
+/// The original native thread remains owned on an incomplete join observation.
+/// Custody of this Rust value does not certify that its OS handle is valid.
+#[cfg(unix)]
+#[must_use = "pending native thread custody must be retained"]
+pub struct PendingNativeJoin {
+    _native: NativeThread,
+}
+
+#[cfg(unix)]
+#[must_use = "inspect the native join observation"]
+pub enum NativeJoinObservation {
+    Confirmed,
+    Unresolved(PendingNativeJoin),
+}
+
 #[cfg(unix)]
 impl NativeThread {
     pub fn join(mut self) -> bool {
         self.join_inner().confirmed()
+    }
+
+    /// Makes one join attempt. Pending values retain only the original Rust owner.
+    pub fn join_observed(mut self) -> NativeJoinObservation {
+        match self.join_inner() {
+            NativeJoinState::Confirmed => NativeJoinObservation::Confirmed,
+            NativeJoinState::Unresolved => {
+                NativeJoinObservation::Unresolved(PendingNativeJoin { _native: self })
+            }
+        }
     }
 
     fn join_inner(&mut self) -> NativeJoinState {
