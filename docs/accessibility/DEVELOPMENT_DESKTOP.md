@@ -290,6 +290,35 @@ The runner exited 0 with empty stderr. An independent offline replay of the capt
 | Raw stdin (LF) | `8d9108ddbc127dc9daf7252b874eb41a178abcbd529f3c81bc94b97b2205c9eb` |
 | Raw stdout | `724685f9d551fb68a0c297eef1a9d5fabe01269539806a53385ae7728143e190` |
 
+### Routing the first emulated cell on Windows WHP
+
+A second disposable, non-strict session used the runner, signed guest and public verifier identified above. With `--cells 40`, `pan next` displayed **Close terminal**. Review help named that button as the reviewed control while status and the guest semantic tree still showed keyboard focus on **CLISHELL** (ID `7.1`).
+
+`route 1` moved keyboard focus to **Close terminal** (ID `8.1`) and produced one focus announcement for the button. The second tree showed that button as the sole focused control and the same terminal still open. Routing the first cell focused the button without activating its close action.
+
+For an authorized replay, use the same silent console invocation with `--cells 40` and send these lines, including the final newline.
+
+```text
+events labeled
+open
+status
+pan next
+review help
+status
+tree
+route 1
+status
+tree
+quit
+```
+
+| Routing capture | SHA-256 |
+| --- | --- |
+| Raw stdin (LF) | `30c9cb328d6dd08ee3ef8f37c4985ceecadeaf5d0f58b406bca3e6c55fc9adb4` |
+| Raw stdout | `4e24da055b0b9bb15c14e07ef1b5f1b9b9e6e15540338795092976e3e13cae3c` |
+
+The runner exited 0 with empty stderr. The capture covers guest keyboard focus and emulated cells. Native teardown, physical Braille and GPU output were outside the check.
+
 ### Recorded development run, 2026-12-01
 
 The base was GitHub main `fc8f8115af3c01939284a44edb7a0197cd783531`. Oracle 5 built the guest against the CPU Graphics API. Its SHA-256 was `3359bca919f53b98196085fc2144536c8e7e8e8c08235260ee919de553e08f1f`. Both native backends loaded the same independently verified development envelope, SHA-256 `7eca60f9103cb33a9ee7d4f192e3c130cea2d850ddcba3499b4a082f629b7673`.
