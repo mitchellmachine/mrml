@@ -775,3 +775,79 @@ published fixture. The optional cow-probe-entry feature is local to this
 explicit compile. Source, target dependencies and compiler provenance
 apply to the replay. Output hashes may vary with build paths.
 The runner still needs an admitted sink tied to the current execution.
+
+
+### Offline ext4 pre-write allocation fixture
+
+From the worktree root, run this Bash recipe as a non-root Linux user
+with an existing worktree-local `target` directory and e2fsprogs 1.47.2.
+The recipe creates fresh scratch beneath that directory, uses a new 4 MiB
+regular image, and leaves the image and stat receipts there. It writes
+no payload and does not mount anything.
+
+~~~bash
+set -euo pipefail
+export LC_ALL=C
+umask 077
+test "$(id -u)" -ne 0
+scratch=$(mktemp -d -- ./target/gigafs-ext4-prewrite.XXXXXXXX)
+cd -- "$scratch"
+test ! -e held.img
+truncate -s 4M held.img
+mke2fs -q -t ext4 -O ^has_journal -F -b 1024 -m 0 -N 32 held.img
+debugfs -V
+sha256sum /usr/sbin/debugfs /usr/sbin/mke2fs /usr/sbin/dumpe2fs /usr/sbin/e2fsck
+counts() {
+ dumpe2fs -h held.img 2>/dev/null | awk -F: '$1=="Free blocks" {b=$2+0} $1=="Free inodes" {i=$2+0} END {print b,i}'
+}
+read -r base_blocks base_inodes < <(counts)
+debugfs -w -R 'write /dev/null /held' held.img
+debugfs -R 'stat /held' held.img > before.stat
+cat before.stat
+inode=$(awk '/^Inode:/ {print $2}' before.stat)
+test -n "$inode"
+grep -Eq 'Type: regular' before.stat
+grep -Eq 'Size: 0$' before.stat
+grep -Eq 'Blockcount: 0$' before.stat
+test "$(counts)" = "$base_blocks $((base_inodes-1))"
+debugfs -w -R 'fallocate /held 0 3' held.img
+debugfs -R 'stat /held' held.img > allocated.stat
+cat allocated.stat
+test "$(awk '/^Inode:/ {print $2}' allocated.stat)" = "$inode"
+grep -Eq 'Size: 0$' allocated.stat
+grep -Eq 'Blockcount: 8$' allocated.stat
+grep -F '[u]' allocated.stat
+test "$(counts)" = "$((base_blocks-4)) $((base_inodes-1))"
+printf 'free blocks/inodes: baseline=%s/%s, empty=%s/%s, allocated=%s/%s\n' "$base_blocks" "$base_inodes" "$base_blocks" "$((base_inodes-1))" "$((base_blocks-4))" "$((base_inodes-1))"
+debugfs -w -R 'rm /held' held.img
+debugfs -R 'stat /held' held.img > cleanup.stat 2>&1
+grep 'File not found' cleanup.stat
+debugfs -R "testi <$inode>" held.img > cleanup.inode 2>&1
+grep 'not in use' cleanup.inode
+test "$(counts)" = "$base_blocks $base_inodes"
+printf 'free blocks/inodes after cleanup: %s\n' "$(counts)"
+e2fsck -fn held.img
+sha256sum held.img
+~~~
+
+The original non-root Debian WSL run exited zero. The empty regular file
+used inode 12 and zero blocks. After `debugfs fallocate`, inode 12 still
+had length zero and held four unwritten 1 KiB blocks. Cleanup removed the
+path, freed inode 12, restored 4,038 free blocks and 21 free inodes, and
+passed read-only `e2fsck`. The reviewed tool hashes and original receipt
+inputs were the following.
+
+| Input | SHA-256 |
+| --- | --- |
+| debugfs | `deb37b9515718738f369dfe0546a50a74fdd7d5837046adac272ef6a3381ccee` |
+| mke2fs | `14d64b707e37214aff4568470bb4d908232370684c7eff05465d78116c2c9c67` |
+| dumpe2fs | `d5f2ecf4b1c07e77a7940cf8c92329276125de9ad505dc1815ffd84f924958c1` |
+| e2fsck | `be1f2c99e0dc73640cffb549da5f3f4b15da0f89e7334c6730feb69eff784571` |
+| Original probe script | `f232f24fdf98165256ce92c39b54a0052b5a5c6b0ebbe3bd2e8dd9b47b06a0c2` |
+| Original cleaned image | `ab0727004ffa4142e631c5e1027b9ad894ca5ef46c4ca20534f9fd591a6f7d59` |
+
+New images may have different identifiers and timestamps. The observed
+result is pre-write allocation and reclamation inside an unmounted
+image. Exact pre-write reservation through a Storage-owned runtime
+descriptor and durable settlement remain unverified. A live Gitd
+grant still requires that owner and settlement path.
