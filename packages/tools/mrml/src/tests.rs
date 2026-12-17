@@ -397,6 +397,39 @@ fn account_plan_preflight_checks_both_declared_generations() {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn account_plan_preflight_rejects_empty_and_conflicting_pins_before_reading() {
+    let base = [
+        "account-rollover-plan",
+        "--preflight",
+        "", // An input read would fail before any report.
+        "--expected-request-generation",
+        "11",
+        "--expected-policy-generation",
+        "7",
+    ];
+    let first = "ddaa583ec96861423cb4810e98945f30dfae631adb74da2d27c7b0bf912eec44";
+    let second = "89d445e6dd34b55ab09e9de598059573f509d234e5f686f7dda8c1eb42ddc02a";
+    for mode in ["human", "structured"] {
+        let run = |pin_args: &[&str]| {
+            let args = base
+                .iter()
+                .chain(pin_args)
+                .chain(&["--output", mode])
+                .map(|arg| (*arg).to_owned())
+                .collect::<Vec<_>>();
+            cert_command(&args)
+        };
+        assert_eq!(
+            run(&["--expected-digest", ""]),
+            Err("CertificateAccountPlanExpectedDigestInvalid".into()),
+        );
+        let error = run(&["--expected-digest", first, "--expected-digest", second]).unwrap_err();
+        assert!(error.starts_with("CertificateAccountPlanUsage {"), "{error}");
+    }
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn account_plan_preflight_pins_exact_bytes_with_matching_generations() {
     use mrml_certificate::{AdministrationRequest, decode_administration_request, encode_administration_request};
 
