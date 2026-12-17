@@ -68,6 +68,9 @@ pub(super) fn with_console(run: impl FnOnce(&mut Console<'_>)) -> Route {
                     );
                 }
             }
+            [4, slot, 0, 0] if slot == Control::CloseTerminal.slot() => {
+                assert!(desktop.focus_node(Control::CloseTerminal, route.generation));
+            }
             [7, slot, 0, 0] if slot == Control::CloseTerminal.slot() => {
                 assert!(desktop.nodes().any(|node| node.control == Control::CloseTerminal));
                 desktop.activate(Control::CloseTerminal, &mut route).unwrap();
@@ -804,4 +807,54 @@ fn text_history_rollover_retains_terminal_identity() {
         ]
     );
     print!("{output}");
+}
+
+#[test]
+#[ignore = "opt-in hosted routing from a later public label segment"]
+fn later_page_routes_to_close_without_activating_it() {
+    with_console(|peer| {
+        peer.refresh().unwrap();
+        for command in ["open", "type help", "enter"] {
+            peer.command(command).unwrap();
+        }
+        let peer_state = (peer.revision, peer.view, peer.braille.cells().to_vec());
+
+        let route = with_console(|console| {
+            console.refresh().unwrap();
+            for command in ["open", "type status", "pan next", "cells 20"] {
+                console.command(command).unwrap();
+            }
+            let terminal = console.view;
+            assert_eq!(terminal.focus(), Control::Terminal);
+            assert!(matches!(ui::key(78, 0), Some(ui::Input::Next)));
+            console.command("pan next").unwrap();
+            assert_eq!(console.braille.description(terminal), "n");
+            let mut expected = [0; 20];
+            expected[0] = 29; // final n in "Close terminal button"
+            assert_eq!(ui::sampled_strip_cells(console.braille.cells()), expected);
+            assert!(matches!(ui::key(62, 0), Some(ui::Input::Route)));
+            console.command("route 1").unwrap();
+            assert_eq!(console.view.focus(), Control::CloseTerminal);
+            assert_eq!(console.view.instance(), terminal.instance());
+            assert!(console.view.nodes().any(|node| node == Control::Terminal));
+            assert_eq!(console.view.history().count(), 0);
+        });
+        assert!(
+            route
+                .shell
+                .unwrap()
+                .input()
+                .iter()
+                .copied()
+                .eq("status".chars())
+        );
+        assert_eq!((peer.revision, peer.view), (peer_state.0, peer_state.1));
+        assert_eq!(peer.braille.cells(), peer_state.2);
+        assert!(
+            peer.view
+                .history()
+                .map(|line| line.text())
+                .eq(["Commands: status, help, echo"])
+        );
+    });
 }
