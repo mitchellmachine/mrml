@@ -294,17 +294,44 @@ mod hosted_statement_retention {
         }
     }
 
+    fn print_operator_report(
+        label: &str,
+        report: Option<&ReportBytes>,
+        interval: Option<(u64, u64)>,
+    ) {
+        extern crate std;
+
+        let Some(report) = report else {
+            std::println!("{label} | no current report");
+            return;
+        };
+        let (integrity, freshness, revision) = report.read(interval).unwrap();
+        let revision = match revision {
+            Some(revision) => std::format!("observed policy revision {revision}"),
+            None => std::string::String::from("no observed policy revision"),
+        };
+        std::println!("{label} | {integrity} | {revision} | {freshness}");
+    }
+
     #[test]
     fn switched_policy_displays_only_the_new_owner_observation() {
+        extern crate std;
+
         let setting = SettingId::new(1).unwrap();
+        let unrelated = SettingId::new(2).unwrap();
         let root = ObjectId(700);
         let policy_object = ObjectId(701);
-        let schema = SettingSchema::bytes(setting, policy_object, 64).unwrap();
-        let mut config = ConfigurationService::<1, 8>::new(root, &[schema]).unwrap();
-        let mut caps = CapabilitySpace::<3>::new();
+        let other_object = ObjectId(702);
+        let schemas = [
+            SettingSchema::bytes(setting, policy_object, 64).unwrap(),
+            SettingSchema::boolean(unrelated, other_object).unwrap(),
+        ];
+        let mut config = ConfigurationService::<2, 8>::new(root, &schemas).unwrap();
+        let mut caps = CapabilitySpace::<4>::new();
         let control = caps.insert(root, Rights::CONTROL).unwrap();
         let read = caps.insert(policy_object, Rights::READ).unwrap();
         let write = caps.insert(policy_object, Rights::WRITE).unwrap();
+        let other_write = caps.insert(other_object, Rights::WRITE).unwrap();
 
         let (encoded, length, signer, _) = crate::tests::configuration_release_records();
         let release = &encoded[..length];
@@ -330,6 +357,18 @@ mod hosted_statement_retention {
         assert_eq!(config.commit(&caps, control, &initial), Ok(1));
         let mut owner =
             HostedStatementOwner::new(&mut config, &caps, control, read, setting).unwrap();
+        std::println!("Offline update metadata fixture");
+        let startup = ReportBytes::from_observation(owner.observe(read).unwrap());
+        assert_eq!(
+            startup.read(None),
+            Ok((
+                "Integrity: unverified",
+                "Freshness: statement evidence not supplied",
+                None
+            ))
+        );
+        print_operator_report("Startup current", Some(&startup), None);
+
         owner
             .verify_and_retain(
                 first_roles(),
@@ -352,16 +391,47 @@ mod hosted_statement_retention {
             Some(1),
         ));
 
-        let mut change = ConfigTransaction::<1>::new(1);
+        print_operator_report(
+            "First verified current",
+            consumer.current.as_ref(),
+            interval,
+        );
+
+        let mut unrelated_update = ConfigTransaction::<1>::new(1);
+        unrelated_update
+            .push(ConfigUpdate::new(
+                unrelated,
+                other_write,
+                ConfigValue::boolean(true),
+            ))
+            .unwrap();
+        assert_eq!(
+            owner.config.commit(&caps, control, &unrelated_update),
+            Ok(2)
+        );
+        assert_eq!(consumer.apply_observation(owner.observe(read)), Ok(()));
+        assert_eq!(consumer.current.as_ref().unwrap().as_bytes(), &first_bytes);
+        print_operator_report(
+            "After unrelated update",
+            consumer.current.as_ref(),
+            interval,
+        );
+
+        let mut change = ConfigTransaction::<1>::new(2);
         change
             .push(ConfigUpdate::new(setting, write, second_policy))
             .unwrap();
-        assert_eq!(owner.config.commit(&caps, control, &change), Ok(2));
+        assert_eq!(owner.config.commit(&caps, control, &change), Ok(3));
         assert_eq!(
             consumer.apply_observation(owner.observe(read)),
-            Err(ConfigError::RevisionConflict { current: 2 })
+            Err(ConfigError::RevisionConflict { current: 3 })
         );
         assert!(consumer.current.is_none());
+        print_operator_report(
+            "After selected-policy change",
+            consumer.current.as_ref(),
+            interval,
+        );
         assert_eq!(consumer.historical.read(interval), first_display);
         assert_eq!(
             owner.verify_and_retain(
@@ -375,9 +445,18 @@ mod hosted_statement_retention {
         );
         assert_eq!(
             consumer.apply_observation(owner.observe(read)),
-            Err(ConfigError::RevisionConflict { current: 2 })
+            Err(ConfigError::RevisionConflict { current: 3 })
         );
         assert!(consumer.current.is_none());
+
+        let mut consumer = RestartedReportConsumer::from_history(consumer.historical);
+        assert!(consumer.current.is_none());
+        print_operator_report("Restart current", consumer.current.as_ref(), interval);
+        print_operator_report(
+            "Restart saved history",
+            Some(&consumer.historical),
+            interval,
+        );
 
         owner
             .verify_and_retain(
@@ -394,7 +473,7 @@ mod hosted_statement_retention {
         let second_display = Ok((
             "Integrity: verified",
             "Freshness: statement interval not evaluated",
-            Some(2),
+            Some(3),
         ));
 
         assert_eq!(consumer.historical.as_bytes(), &first_bytes);
@@ -404,6 +483,9 @@ mod hosted_statement_retention {
         assert_ne!(current.as_bytes(), &first_bytes);
         assert_eq!(current.as_bytes(), second_saved.as_bytes());
         assert_eq!(current.read(interval), second_display);
+        print_operator_report("Current after owner verification", Some(current), interval);
+        print_operator_report("Saved newer report", Some(&second_saved), interval);
+        std::println!("End offline update metadata fixture");
     }
 
     #[test]

@@ -28,6 +28,35 @@ The public HTTPS route can use the mrml.ca edge cache and DDoS protection. The e
 4. Each artifact record in the signed metadata contains the artifact identity, release or version, exact byte length, and both full-length digests: **SHA-512 and SHA3-512**. Compute both over the exact artifact bytes before making the file eligible for installation. Require both matches; reject either digest if it is missing, duplicated, malformed, or mismatched. The two independently designed 512-bit hash functions provide a margin against known generic quantum attacks. They do not make TLS or the metadata signature post-quantum.
 5. Keep checking and activation separate. [Rebuild changed artifacts locally](../build/REPRODUCIBLE_UPDATE_VERIFICATION.md#local-verification-before-activation) as a separate activation gate. Fetching, verification, and a witness result do not grant install or device authority.
 
+## Offline operator walkthrough
+
+This hosted Config fixture uses a synthetic statement and the existing owner recheck. It runs without Tor, disk-backed authority, or a clock. The fixture models a restart of the reader while its Config owner stays in memory.
+
+With the hosted Config test executable built from [the Config package](../../packages/services/config/mrml.toml), run this exact selector on Windows or Linux. Replace the executable path with your local harness path.
+
+```text
+<CONFIG_TEST_EXECUTABLE> --exact online_update_policy::hosted_statement_retention::switched_policy_displays_only_the_new_owner_observation --nocapture
+```
+
+The fixture prints this bounded transcript between the harness status lines.
+
+```text
+Offline update metadata fixture
+Startup current | Integrity: unverified | no observed policy revision | Freshness: statement evidence not supplied
+First verified current | Integrity: verified | observed policy revision 1 | Freshness: statement interval not evaluated
+After unrelated update | Integrity: verified | observed policy revision 1 | Freshness: statement interval not evaluated
+After selected-policy change | no current report
+Restart current | no current report
+Restart saved history | Integrity: verified | observed policy revision 1 | Freshness: statement interval not evaluated
+Current after owner verification | Integrity: verified | observed policy revision 3 | Freshness: statement interval not evaluated
+Saved newer report | Integrity: verified | observed policy revision 3 | Freshness: statement interval not evaluated
+End offline update metadata fixture
+```
+
+An unrelated update advances the service revision while the selected policy stays at revision 1. Changing the selected policy makes the old observation stale. The reader starts again with an empty current view and an intact historical record. The original owner verifies against the new policy before supplying revision 3. Saved records describe observations made at their recorded revisions. The displayed interval remains unevaluated throughout.
+
+The installed workflow still requires an appointed Config owner and authorized read-only handoff. This walkthrough supplies neither an installed owner nor a freshness or activation decision.
+
 ## Required evidence
 
 Use bounded inert fixtures for no-Tor, wrong TLS hostname, redirect, missing or mismatched artifact digest, malformed or oversized response, wrong signer, expired or rolled-back metadata, and inconsistent witnessed history. Observe that no direct update request is made on failure. Exercise the legitimate offline route separately. Before promoting the status, prove native microVM admission, Tor-exit HTTPS transport to mrml.ca, authenticated reply delivery, durable rollback state across restart, and a verified public release in the same build.
