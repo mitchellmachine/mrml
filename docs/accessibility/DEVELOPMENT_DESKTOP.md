@@ -253,6 +253,43 @@ Pass `--check-images EXISTING_DIRECTORY` with `--check --screen` to save the two
 
 Repeat with `--target linux` on KVM. The window check posts a synthetic Enter to its own platform event queue, consumes it through ordinary keyboard handling, and compares a window-target pixel with the compositor before and after opening CLISHELL. It checks public and private output events, changed Braille cells and a routing press that moves focus to Close terminal. Windows reads a pixel from the Win32 client DC. Linux reads the SDL software renderer and presents it on WSLg. With `--voice`, the check waits for each actual local voice operation. With `--check` alone it exercises compositor memory and semantic events without opening a window or producing speech.
 
+### Windows WHP review of the latest public row, 2026-12-17
+
+On signed source `b97d2820efd2cdce1bcccac55c5a348d016f26f0`, the Oracle 6 r2 Windows release runner admitted a disposable, non-strict `VmImage` version 1 with its per-run public root. Submitting `status` produced the semantic announcement `Input submitted | Result ready: Shell ready`. After `next` moved keyboard focus to **Close terminal**, `review latest` changed the eight emulated cells from `Close te` (epoch 10) to `Shell re` (epoch 11). Both status reads reported **Close terminal** as the keyboard target. Review help identified **CLISHELL** as the reviewed control and **Shell ready** as public row 1. The review command emitted no additional announcement.
+
+For an authorized replay, start the silent line console with the matching development envelope and public verifier. Key material stays outside the repository.
+
+```text
+mrml-desktop-vmm.exe desktop.signed desktop.public --cells 8
+```
+
+Send the following lines on stdin, including the final newline. Retain stdout and stderr separately and record the process exit code.
+
+```text
+events labeled
+open
+type status
+enter
+next
+status
+cells
+review latest
+status
+review help
+quit
+```
+
+The runner exited 0 with empty stderr. An independent offline replay of the captured input, output and exit receipt matched the ordered announcements, focus reports, public row and eight-cell patterns, and exited 0. This records guest semantic output and emulated cells. Physical GPU output, physical Braille and native teardown were outside the check.
+
+| Recorded item | SHA-256 |
+| --- | --- |
+| Windows release runner | `6ec92363d9edd2e023676269e73f9ddf6967889d0985d2d4bcda6d8e50bcd69e` |
+| Guest EFI payload (371,200 bytes) | `4515ee029a9556bdddf52b4784f8e17e67556315fac1d1ba8bab9cb565200d39` |
+| Signed envelope | `eb3c1d5702e5ed18c8670b929fe655d0eeb907de3bdcd804341660b65688db01` |
+| Per-run public verifier | `d631ece1efbc1e596a7e4fbb65c562bbe9ccecc99cd71b5427bf277f7c0d8015` |
+| Raw stdin (LF) | `8d9108ddbc127dc9daf7252b874eb41a178abcbd529f3c81bc94b97b2205c9eb` |
+| Raw stdout | `724685f9d551fb68a0c297eef1a9d5fabe01269539806a53385ae7728143e190` |
+
 ### Recorded development run, 2026-12-01
 
 The base was GitHub main `fc8f8115af3c01939284a44edb7a0197cd783531`. Oracle 5 built the guest against the CPU Graphics API. Its SHA-256 was `3359bca919f53b98196085fc2144536c8e7e8e8c08235260ee919de553e08f1f`. Both native backends loaded the same independently verified development envelope, SHA-256 `7eca60f9103cb33a9ee7d4f192e3c130cea2d850ddcba3499b4a082f629b7673`.
