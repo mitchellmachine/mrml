@@ -674,8 +674,21 @@ mod opening_tests {
         ) -> Result<Poll<()>, Error> {
             assert!(!self.sent);
             assert_eq!(deadline, DEADLINE);
-            assert_eq!((message.command, message.stream), (1, 7));
-            assert_eq!(message.data, self.begin);
+            let mut encoded = [0xa5; RELAY_BODY_LEN];
+            message.encode(&mut encoded).unwrap();
+
+            let [hi, lo] = u16::try_from(self.begin.len()).unwrap().to_be_bytes();
+            let mut expected = [0xa5; RELAY_BODY_LEN];
+            expected[..RELAY_HEADER_LEN].copy_from_slice(&[1, 0, 0, 0, 7, 0, 0, 0, 0, hi, lo]);
+            expected[RELAY_HEADER_LEN..RELAY_HEADER_LEN + self.begin.len()]
+                .copy_from_slice(self.begin);
+            assert_eq!(encoded, expected);
+
+            let decoded = RelayMessage::decode(&encoded).unwrap();
+            assert_eq!(
+                (decoded.command, decoded.stream, decoded.data),
+                (1, 7, self.begin)
+            );
             self.sent = true;
             Ok(Poll::Ready(()))
         }
