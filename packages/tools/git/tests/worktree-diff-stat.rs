@@ -5055,10 +5055,15 @@ fn exact_tree_nul_fixture(
         let before = ref_inventory_snapshot(&scope);
         let expected_ids = format!("{blob}\n{blob}\n{child}\n");
         let child_ids = format!("{child_blob}\n");
+        let expected_nul = format!("{blob}\0{blob}\0{child}\0");
+        let child_nul = format!("{child_blob}\0");
         for (cwd, args, output) in [
             (&primary, &["ls-tree", "--object-only", repeated][..], expected_ids.as_bytes()),
             (&primary, &["ls-tree", "--object-only", &child][..], child_ids.as_bytes()),
             (&primary, &["ls-tree", "--object-only", empty][..], b"".as_slice()),
+            (&primary, &["ls-tree", "--object-only", "-z", repeated][..], expected_nul.as_bytes()),
+            (&primary, &["ls-tree", "--object-only", "-z", &child][..], child_nul.as_bytes()),
+            (&primary, &["ls-tree", "--object-only", "-z", empty][..], b"".as_slice()),
             (&scope, &["-C", "primary", "ls-tree", "--object-only", repeated][..], expected_ids.as_bytes()),
         ] {
             for (client, exe) in [("stock", stock), ("native", native)] {
@@ -5077,14 +5082,14 @@ fn exact_tree_nul_fixture(
             (&primary, &["ls-tree", "--object-only", &tree, "--", "dir"][..]),
             (&primary, &["ls-tree", "-r", "--object-only", &tree][..]),
             (&primary, &["ls-tree", "--object-only", "--abbrev=8", &tree][..]),
-            (&primary, &["ls-tree", "--object-only", "-z", &tree][..]),
+            (&primary, &["ls-tree", "--object-only", "-z", &tree[..12]][..]),
             (&nested, &["ls-tree", "--object-only", &tree][..]),
         ] {
             let result = run(native, cwd, &scope, args);
             assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
         }
         assert_eq!(ref_inventory_snapshot(&scope), before);
-        println!("{format}: 4 object-only stock comparisons; 10 empty-output refusals; metadata unchanged");
+        println!("{format}: 7 LF/NUL object-only stock comparisons; 10 empty-output refusals; metadata unchanged");
         return;
     }
 

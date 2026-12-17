@@ -659,7 +659,7 @@ fn help() {
         "[-C PATH] show-ref [--branches] [--tags] [-q|--quiet]",
         "[-C PATH] ls-tree -z <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --name-only -z <full-tree-id>",
-        "[-C PATH] ls-tree --object-only <full-tree-id>",
+        "[-C PATH] ls-tree --object-only [-z] <full-tree-id>",
         "[-C PATH] ls-tree {--long|-l} [-z] <full-tree-id>",
         "[-C PATH] cat-file -e <full-object-id>",
         #[cfg(any(windows, target_os = "linux"))]
@@ -2508,7 +2508,7 @@ fn check_worktree_query_environment() -> Result<()> {
 enum ExactTreeOutput {
     RecordsNul,
     NamesNul,
-    ObjectIds,
+    ObjectIds { nul: bool },
     Long { nul: bool },
 }
 
@@ -2559,7 +2559,7 @@ fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput, selected: &[T
     }
     let form = match mode {
         ExactTreeOutput::RecordsNul | ExactTreeOutput::NamesNul => "ls-tree -z",
-        ExactTreeOutput::ObjectIds => "ls-tree --object-only",
+        ExactTreeOutput::ObjectIds { .. } => "ls-tree --object-only",
         ExactTreeOutput::Long { .. } => "ls-tree --long",
     };
     check_exact_graph_query_environment()?;
@@ -2602,7 +2602,9 @@ fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput, selected: &[T
                 format!("{:06o} {kind} {}\t", entry.mode, entry.id), entry.name.as_str(), '\0',
             ),
             ExactTreeOutput::NamesNul => (Text::new(), entry.name.as_str(), '\0'),
-            ExactTreeOutput::ObjectIds => (format!("{}", entry.id), "", '\n'),
+            ExactTreeOutput::ObjectIds { nul } => (
+                format!("{}", entry.id), "", if nul { '\0' } else { '\n' },
+            ),
             ExactTreeOutput::Long { nul } => {
                 if !nul && !entry.name.bytes().all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'"' | b'\\')) {
                     return Err(anyhow!("ls-tree --long requires -z for names needing quoting"));
@@ -4719,8 +4721,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
             };
             list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Long { nul }, &[])
         }
-        "ls-tree" if matches!(tail, [flag, _] if flag == "--object-only") => {
-            list_exact_tree(repository.unwrap_or("."), &tail[1], ExactTreeOutput::ObjectIds, &[])
+        "ls-tree" if tail.first().is_some_and(|flag| flag == "--object-only") => {
+            let (id, nul) = match tail {
+                [_, id] => (id, false),
+                [_, flag, id] if flag == "-z" => (id, true),
+                _ => return Err(anyhow!("expected ls-tree --object-only [-z] FULL_TREE_ID")),
+            };
+            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::ObjectIds { nul }, &[])
         }
         #[cfg(any(windows, target_os = "linux"))]
         "cat-file" if tail.first().is_some_and(|arg|
