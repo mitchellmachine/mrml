@@ -4594,6 +4594,31 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_the_missing_tuple_alias_close() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let message = "expected `)` to close the tuple type alias";
+        for (newline, at) in [("\n", 34), ("\r\n", 35)] {
+            let prefix = std::format!("// caf\u{e9} \u{1f980}{newline}type Pair = (u8, u16");
+            for (suffix, token) in [(";", ";"), ("];", "]")] {
+                let source = std::format!("{prefix}{suffix}{newline}struct Following;{newline}");
+                assert_source_inspection_span(&request, &source, token, (2, 21), at..at + 1, message);
+            }
+            let next = std::format!("{prefix}{newline}struct Following;{newline}");
+            assert_source_inspection_span(&request, &next, "", (2, 21), at..at, message);
+            assert_source_inspection_span(&request, &prefix, "", (2, 21), at..at, message);
+
+            let valid = std::format!(
+                "type Pair = ({newline}    u8,{newline}    ([u16; 2], u32),{newline});{newline}struct Following;"
+            );
+            assert_eq!(parse_inspected_source::<2, 1>(&request, &valid), Ok(2));
+        }
+    }
+
+    #[test]
     fn source_inspection_distinguishes_missing_type_alias_target_from_missing_equals() {
         let request = SourceInspection {
             input: "library.rs",

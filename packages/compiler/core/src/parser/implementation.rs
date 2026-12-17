@@ -4328,6 +4328,7 @@ pub enum ParseErrorKind {
     UnsupportedScalarTypeAlias,
     ExpectedTypeAliasEquals,
     ExpectedTypeAliasTarget,
+    ExpectedTupleAliasClose,
     CyclicLocalSignatureTypeAlias,
     ExpectedUseSeparator,
     UnsupportedVisibilityScope,
@@ -4441,6 +4442,7 @@ impl ParseErrorKind {
                 Some("expected a comma or `>` after the impl generic parameter")
             }
             Self::ExpectedEnumBody => Some("expected `{` after the enum name"),
+            Self::ExpectedTupleAliasClose => Some("expected `)` to close the tuple type alias"),
             Self::ExpectedLocalInitializer => {
                 Some("expected an initializer after `=` in the local binding")
             }
@@ -6730,13 +6732,14 @@ impl<'source> Parser<'source> {
     }
 
     fn type_until(&mut self, terminators: &[TokenKind]) -> Result<TypeRef<'source>, ParseError> {
-        self.scan_delimited_type(terminators, None)
+        self.scan_delimited_type(terminators, None, false)
     }
 
     fn scan_delimited_type(
         &mut self,
         terminators: &[TokenKind],
         field_separator_error: Option<ParseErrorKind>,
+        diagnose_tuple_alias_close: bool,
     ) -> Result<TypeRef<'source>, ParseError> {
         let Some(first) = self.peek()? else {
             return Err(self.error(ParseErrorKind::ExpectedType, None));
@@ -6749,10 +6752,33 @@ impl<'source> Parser<'source> {
         let mut angle_depth = 0usize;
         let mut delimiter_depth = 0usize;
         let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let diagnose_tuple_alias_close =
+            diagnose_tuple_alias_close && first.kind == TokenKind::OpenParen;
         loop {
+            let tuple_open = diagnose_tuple_alias_close
+                && delimiter_depth != 0
+                && angle_depth == 0
+                && bracket_depth == 0;
             let Some(token) = self.peek()? else {
-                return Err(self.error(ParseErrorKind::UnterminatedDelimiter, None));
+                let kind = if tuple_open {
+                    ParseErrorKind::ExpectedTupleAliasClose
+                } else {
+                    ParseErrorKind::UnterminatedDelimiter
+                };
+                return Err(self.error(kind, None));
             };
+            if tuple_open {
+                if matches!(token.kind, TokenKind::Semicolon | TokenKind::CloseBracket) {
+                    return Err(self.error(ParseErrorKind::ExpectedTupleAliasClose, Some(token)));
+                }
+                if self.type_alias_followed_by_item(end, token) {
+                    return Err(ParseError {
+                        kind: ParseErrorKind::ExpectedTupleAliasClose,
+                        span: Span { start: end, end },
+                    });
+                }
+            }
             if angle_depth == 0 && delimiter_depth == 0 {
                 if terminators.contains(&token.kind) {
                     break;
@@ -6781,6 +6807,14 @@ impl<'source> Parser<'source> {
             match token.kind {
                 TokenKind::OpenBrace if field_separator_error.is_some() => brace_depth += 1,
                 TokenKind::CloseBrace if brace_depth != 0 => brace_depth -= 1,
+                TokenKind::OpenBracket if diagnose_tuple_alias_close => {
+                    bracket_depth += 1;
+                    delimiter_depth += 1;
+                }
+                TokenKind::CloseBracket if diagnose_tuple_alias_close && bracket_depth != 0 => {
+                    bracket_depth -= 1;
+                    delimiter_depth = delimiter_depth.saturating_sub(1);
+                }
                 TokenKind::OpenParen | TokenKind::OpenBracket => {
                     delimiter_depth = delimiter_depth.saturating_add(1);
                 }
@@ -7977,6 +8011,13 @@ impl<'source> Parser<'source> {
         Ok(attributes)
     }
 
+    fn type_alias_followed_by_item(&self, end: usize, next: Token<'source>) -> bool {
+        matches!(
+            next.text,
+            "const" | "enum" | "mod" | "pub" | "static" | "struct" | "trait" | "type" | "use"
+        ) && self.source[end..next.span.start].contains('\n')
+    }
+
     fn type_alias(&mut self, public: bool) -> Result<TypeAlias<'source>, ParseError> {
         let name = self.value_identifier()?;
         if name.text == "_" || is_primitive_type_name(name.text) {
@@ -7986,21 +8027,23 @@ impl<'source> Parser<'source> {
             let token = self.peek()?;
             return Err(self.error(ParseErrorKind::ExpectedTypeAliasEquals, token));
         };
-        if self.peek()?.is_some_and(|next| {
-            matches!(next.text, "const" | "enum" | "mod" | "pub" | "static" | "struct" | "trait" | "type" | "use")
-                && self.source[equals.span.end..next.span.start].contains('\n')
-        }) {
+        if self
+            .peek()?
+            .is_some_and(|next| self.type_alias_followed_by_item(equals.span.end, next))
+        {
             return Err(ParseError {
                 kind: ParseErrorKind::ExpectedTypeAliasTarget,
                 span: Span { start: equals.span.end, end: equals.span.end },
             });
         }
-        let target = self.type_until(&[TokenKind::Semicolon]).map_err(|mut error| {
-            if error.kind == ParseErrorKind::ExpectedType {
-                error.kind = ParseErrorKind::ExpectedTypeAliasTarget;
-            }
-            error
-        })?;
+        let target = self
+            .scan_delimited_type(&[TokenKind::Semicolon], None, true)
+            .map_err(|mut error| {
+                if error.kind == ParseErrorKind::ExpectedType {
+                    error.kind = ParseErrorKind::ExpectedTypeAliasTarget;
+                }
+                error
+            })?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
         let target_type = ungrouped_type(target.text);
         if flat_type_name(target_type).is_none()
@@ -9878,6 +9921,7 @@ impl<'source> Parser<'source> {
             let ty = self.scan_delimited_type(
                 &[TokenKind::Comma, closing_kind],
                 named.then_some(ParseErrorKind::ExpectedStructFieldSeparator),
+                false,
             )?;
             if enabled {
                 declaration.fields[declaration.field_count] = Some(StructField {
@@ -10070,6 +10114,7 @@ impl<'source> Parser<'source> {
             let ty = self.scan_delimited_type(
                 &[TokenKind::Comma, closing_kind],
                 named.then_some(separator_error),
+                false,
             )?;
             if enabled {
                 if matches!(representation, EnumPayloadLayout::Fieldless) {
