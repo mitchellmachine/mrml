@@ -752,3 +752,26 @@ b97d2820efd2cdce1bcccac55c5a348d016f26f0. It exercised guest-local in-memory
 Storage under a Linux ELF process. An MRML PE fixture still needs its own
 opt-in entry and result path. Installed mounted storage separately needs
 a real owner that can keep a generation immutable across all writers.
+
+### PE COW result fixture replay
+
+Run [check_gigafs_pe_cow.ps1](../../packages/services/storage/examples/check_gigafs_pe_cow.ps1)
+with the pinned Oracle 6 r2 installation, the provider archive directory,
+the exact Storage archive, and a fresh output directory. For example:
+
+~~~powershell
+pwsh -NoProfile -File packages/services/storage/examples/check_gigafs_pe_cow.ps1 -OracleRoot $oracle -Dependencies $providers -StorageArchive $storage -Output $out
+~~~
+
+Use the Windows archives and omit switches for the hosted tests. Pass
+the UEFI archives and add -Uefi to compile the optional COFF object.
+The recipe checks the reviewed Storage and Crypto archive hashes and
+prints the executable inputs. Retain the provider build receipts for
+the transitive archives in that directory.
+
+The script removes the Linux fixture's single reporting wrapper in
+scratch and checks the resulting exercise hash. It never edits the
+published fixture. The optional cow-probe-entry feature is local to this
+explicit compile. Source, target dependencies and compiler provenance
+apply to the replay. Output hashes may vary with build paths.
+The runner still needs an admitted sink tied to the current execution.
