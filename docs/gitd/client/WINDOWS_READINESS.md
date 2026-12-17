@@ -541,6 +541,9 @@ primary and registered linked checkouts. It accepts up to 64 selectors,
 Unsupported formats, glob patterns, and invalid selected objects fail before
 output. It does not peel annotated tags or verify signatures or ancestry.
 
+Use the [stock parity audit](REF_REPORT_AUDIT.md) to compare the local ref
+reports and quiet exact verification with stock Git.
+
 ## Listing Windows worktrees during recovery
 
 Run `mrml-git worktree list --porcelain` from the primary checkout or a
