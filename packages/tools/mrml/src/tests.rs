@@ -462,6 +462,79 @@ fn account_plan_preflight_pins_exact_bytes_with_matching_generations() {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn account_plan_preflight_refuses_ineligible_scope_even_with_exact_digest() {
+    use mrml_certificate::{
+        AdministrationClass, AdministrationCodecError, decode_administration_request,
+    };
+
+    let original = synthetic_account_rollover_request();
+    let mut renewal = original;
+    renewal[10] = 2; // MRMLADM1 Identity class.
+    renewal[15] = 2; // IDENTITY_RENEW in certificate lifecycle v1.
+    renewal[32] = 9; // Nonzero synthetic identity.
+    let declared = decode_administration_request(&renewal).unwrap();
+    assert_eq!(declared.class, AdministrationClass::Identity);
+    assert_eq!((declared.request_generation, declared.policy_generation), (11, 7));
+
+    let mut unknown_class = original;
+    unknown_class[10] = 0;
+    let mut account_with_identity = original;
+    account_with_identity[32] = 9;
+    let cases = [
+        (
+            renewal,
+            "75a0e4f60f80ce05081624356687f300ea71afde3978ae7cfcec1554af9a721f",
+            AdministrationCodecError::InvalidOperation,
+        ),
+        (
+            unknown_class,
+            "58e84b051277dea525dfdab0ead5b9402de2083684173bb2161d33e50578ddc3",
+            AdministrationCodecError::InvalidClass,
+        ),
+        (
+            account_with_identity,
+            "575730f7753db56066963b537b57a8df05b7ef25d258b17c9305d1f66d985a59",
+            AdministrationCodecError::InvalidIdentity,
+        ),
+    ];
+
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!("mrml-preflight-scope-{}-{suffix}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("candidate.request");
+    for (bytes, digest, detail) in cases {
+        assert_eq!(mrml_certificate::inspect_account_rollover_plan(&bytes), Err(detail));
+        fs::write(&path, bytes).unwrap();
+        for output in ["human", "structured"] {
+            let result = cert_command(&[
+                "account-rollover-plan".into(),
+                "--preflight".into(),
+                path.to_str().unwrap().into(),
+                "--expected-request-generation".into(),
+                "11".into(),
+                "--expected-policy-generation".into(),
+                "7".into(),
+                "--expected-digest".into(),
+                digest.into(),
+                "--output".into(),
+                output.into(),
+            ]);
+            assert_eq!(
+                result,
+                Err(format!("CertificateAccountPlanRejected {{ detail: {detail:?} }}")),
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&directory).unwrap();
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn account_rollover_plan_structured_summary_has_versioned_public_fields() {
     let plan =
         mrml_certificate::inspect_account_rollover_plan(&synthetic_account_rollover_request())
