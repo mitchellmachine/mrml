@@ -46,7 +46,8 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
         Layout::SingleFile(payload) => Some(payload),
         _ => None,
     };
-    let blocks_count = if range_cap { 17 } else if single_file.is_some() { 10 } else { 11 };
+    let data_blocks = single_file.map_or(1, |payload| payload.len().div_ceil(BLOCK));
+    let blocks_count = if range_cap { 17 } else if single_file.is_some() { 9 + data_blocks as u64 } else { 11 };
     let logical_eof = if let Some(payload) = single_file {
         payload.len() as u64
     } else if range_cap {
@@ -74,14 +75,14 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
     ).unwrap();
     DirectoryImage::<1>::build(header, root, 2, pointer(4), &[entry])
         .unwrap().encode(blocks.next().unwrap()).unwrap();
-    let mut single_block = [0; BLOCK];
+    let mut single_extent_bytes = [0; 2 * BLOCK];
     let first_digest = if let Some(payload) = single_file {
-        single_block[..payload.len()].copy_from_slice(payload);
-        digest(&single_block)
+        single_extent_bytes[..payload.len()].copy_from_slice(payload);
+        digest(&single_extent_bytes[..data_blocks * BLOCK])
     } else {
         hex(FIRST_DIGEST)
     };
-    let first = ExtentRecord::data(file, 3, 0, 1, 9, first_digest).unwrap();
+    let first = ExtentRecord::data(file, 3, 0, data_blocks as u32, 9, first_digest).unwrap();
     let single_extent = [first];
     let interior_hole = [
         first,
@@ -119,7 +120,8 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
         (file, 3, 9, AllocationKind::FileData),
         (file, 3, 10, AllocationKind::FileData),
     ].map(|(id, generation, block, kind)| {
-        AllocationRecord::new(id, generation, block, 1, kind).unwrap()
+        let count = if block == 9 { data_blocks as u32 } else { 1 };
+        AllocationRecord::new(id, generation, block, count, kind).unwrap()
     });
     let record_count = if trailing_hole || single_file.is_some() { 7 } else { 8 };
     AllocationImage::<8>::build(header, 5, pointer(7), &records[..record_count])
@@ -127,7 +129,9 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
     ObjectIdAllocatorImage::build(header, 5, Some(8), pointer(8))
         .unwrap().encode(blocks.next().unwrap()).unwrap();
     if single_file.is_some() {
-        blocks.next().unwrap().copy_from_slice(&single_block);
+        for (target, source) in blocks.zip(single_extent_bytes.chunks_exact(BLOCK)) {
+            target.copy_from_slice(source);
+        }
     } else {
         blocks.next().unwrap().fill(b'A');
         if !trailing_hole {
@@ -155,3 +159,24 @@ const LOGICAL_DIGEST: &str = "e9f561b59cc367631ce70a6b757f5a27c67fa8d32de50fc824
 const TRAILING_HOLE_DIGEST: &str = "b3868a624236a0a417353933544665c83ed01a64ce5b9afdb75cc364863c46db";
 const ADJACENT_DATA_DIGEST: &str = "17e666f9d69f80f5a7bfe15c5cc585a6dea105b4629b72fccdd05e5dbb716084";
 const RANGE_CAP_DIGEST: &str = "37216767f0657b36fc58b47522ac4bf722cf6f48797ba1b68f5c51d2dac01f59";
+
+#[test]
+fn contiguous_two_block_offline_read() {
+    let mut payload = [b'A'; BLOCK + 1];
+    payload[BLOCK - 1] = b'B';
+    payload[BLOCK] = b'C';
+    let bytes = build_image(Layout::SingleFile(&payload));
+    let pin = hex("64adfc4e4ee0ba690044df44eae1078ccc0ffa956e574ab1288790baf20cee4f");
+    let mut scratch = [0; 11 * BLOCK];
+    let image = mrml_storage::OfflineGigaFsImage::<16, 16>::open::<32, 16>(
+        &bytes, pin, &mut scratch,
+    ).unwrap();
+
+    let mut whole = [0; BLOCK + 1];
+    assert_eq!(image.read_file(FILE_ID, 0, &mut whole).unwrap(), whole.len());
+    assert_eq!(whole, payload);
+
+    let mut boundary = [0; 3];
+    assert_eq!(image.read_file(FILE_ID, (BLOCK - 2) as u64, &mut boundary).unwrap(), 3);
+    assert_eq!(&boundary, b"ABC");
+}
