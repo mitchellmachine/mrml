@@ -374,6 +374,8 @@ An explicitly empty input path or feature name is an argument error and
 produces only a standard-error diagnostic. A bare `--features` selects no
 features.
 
+For runnable separator and delimiter examples with exact LF and CRLF bytes, see the [source-inspection diagnostic matrix](compiler/SOURCE_INSPECTION_DIAGNOSTICS.md).
+
 ### Inspect several files
 
 Use `--inspect-sources-json` for a batch with one target and feature set.

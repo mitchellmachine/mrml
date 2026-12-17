@@ -4301,6 +4301,7 @@ pub enum ParseErrorKind {
     ExpectedNestedFieldTypeArgumentSeparator,
     ExpectedNestedParameterTypeArgumentSeparator,
     ExpectedNestedReferenceAliasTypeArgumentSeparator,
+    ExpectedNestedTupleAliasTypeArgumentSeparator,
     ExpectedNestedReturnTypeArgumentSeparator,
     ExpectedNestedMethodReturnTypeArgumentSeparator,
     ExpectedStructRepresentation,
@@ -4494,6 +4495,9 @@ impl ParseErrorKind {
             }
             Self::ExpectedNestedReferenceAliasTypeArgumentSeparator => {
                 Some("expected `,` after the nested reference alias type argument")
+            }
+            Self::ExpectedNestedTupleAliasTypeArgumentSeparator => {
+                Some("expected `,` after the nested tuple alias type argument")
             }
             Self::ExpectedNestedReturnTypeArgumentSeparator => {
                 Some("expected `,` after the nested return type argument")
@@ -6842,10 +6846,15 @@ impl<'source> Parser<'source> {
             TypeScanMode::ReferenceAlias => {
                 Some(ParseErrorKind::ExpectedNestedReferenceAliasTypeArgumentSeparator)
             }
+            TypeScanMode::TupleAlias if diagnose_tuple_alias_close => {
+                Some(ParseErrorKind::ExpectedNestedTupleAliasTypeArgumentSeparator)
+            }
             TypeScanMode::Return => Some(ParseErrorKind::ExpectedNestedReturnTypeArgumentSeparator),
             TypeScanMode::MethodReturn => Some(ParseErrorKind::ExpectedNestedMethodReturnTypeArgumentSeparator),
             _ => None,
         };
+        // Tuple alias elements are one delimiter level inside the type.
+        let argument_delimiter_depth = usize::from(diagnose_tuple_alias_close);
         let mut previous_is_type_name = false;
         let mut nested_named_type = false;
         loop {
@@ -6910,7 +6919,7 @@ impl<'source> Parser<'source> {
                 }
             }
             if let Some(error) = nested_argument_separator_error
-                && delimiter_depth == 0
+                && delimiter_depth == argument_delimiter_depth
                 && nested_named_type
                 && matches!((token.text, angle_depth), (">", 2) | (">>", 3))
             {
@@ -6927,7 +6936,8 @@ impl<'source> Parser<'source> {
                 "<" => {
                     if angle_depth == 1 {
                         // A named type can end here. A binder such as for<'a> cannot.
-                        nested_named_type = delimiter_depth == 0 && previous_is_type_name;
+                        nested_named_type =
+                            delimiter_depth == argument_delimiter_depth && previous_is_type_name;
                     }
                     angle_depth = angle_depth.saturating_add(1);
                 }
