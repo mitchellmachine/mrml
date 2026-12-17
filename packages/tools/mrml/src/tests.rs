@@ -338,6 +338,68 @@ fn synthetic_account_rollover_request() -> [u8; 150] {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn offline_account_plan_request_size_limit_counts_bytes() {
+    use mrml_certificate::{
+        AdministrationRequest, MAX_ADMINISTRATION_PAYLOAD_BYTES, decode_administration_request,
+        encode_administration_request,
+    };
+
+    let original = synthetic_account_rollover_request();
+    let request = decode_administration_request(&original).unwrap();
+    // The payload is opaque. Use two-byte UTF-8 scalars to exercise the byte limit.
+    let payload = "é".repeat(MAX_ADMINISTRATION_PAYLOAD_BYTES / 2);
+    let mut bytes = [0; 4097];
+    let length = encode_administration_request(
+        AdministrationRequest {
+            payload: payload.as_bytes(),
+            ..request
+        },
+        &mut bytes,
+    )
+    .unwrap();
+    assert_eq!(length, 4096);
+
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "mrml-account-plan-size-{}-{suffix}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("account-only.request");
+    let saved_request = path.to_str().unwrap();
+    fs::write(&path, &bytes[..length]).unwrap();
+    let accepted = inspect_account_rollover_plan_file(saved_request);
+
+    bytes[length] = b'x';
+    fs::write(&path, bytes).unwrap();
+    let refused = cert_command(&[
+        "account-rollover-plan".into(),
+        "--request".into(),
+        saved_request.into(),
+        "--output".into(),
+        "structured".into(),
+    ]);
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&directory).unwrap();
+
+    assert_eq!(
+        render_account_rollover_plan(accepted.unwrap(), OutputMode::Structured),
+        concat!(
+            "cert-account-rollover-plan|version=1|operation=account-rollover|scope=account-only",
+            "|certificate_renewal=out-of-scope|request_generation=11|policy_generation=7",
+        ),
+    );
+    assert_eq!(
+        refused,
+        Err("CertificateAccountPlanUnreadable { detail: Size(4097) }".into()),
+    );
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn account_plan_preflight_checks_both_declared_generations() {
     let suffix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
