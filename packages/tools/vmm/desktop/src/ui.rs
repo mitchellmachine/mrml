@@ -374,7 +374,7 @@ fn render_cells(cells: &[u8], strip: &mut [u8]) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(super) fn paint_preview_strip(cells: &[u8; 80], pixels: &mut Vec<u8>) {
+pub(super) fn paint_preview_strip(cells: &[u8], pixels: &mut Vec<u8>) {
     pixels.resize(WIDTH * STRIP_HEIGHT * 4, 0);
     render_cells(cells, pixels).unwrap();
 }

@@ -1066,12 +1066,13 @@ mod publisher_lifetime {
     }
 
     impl Owner {
-        fn paint_preview(&self, pixels: &mut Vec<u8>) {
+        fn paint_preview(&self, width: usize, pixels: &mut Vec<u8>) {
             let cells = match self.review_preview() {
                 Some(Ok(preview)) => crate::braille::preview_cells(&preview.label()),
                 Some(Err(_)) | None => [0; 80],
             };
-            crate::ui::paint_preview_strip(&cells, pixels);
+            assert!((1..=cells.len()).contains(&width));
+            crate::ui::paint_preview_strip(&cells[..width], pixels);
         }
     }
 
@@ -1088,7 +1089,7 @@ mod publisher_lifetime {
         crate::ui::paint_preview_strip(&[0; 80], &mut blank);
 
         owner.receive(&source.capture()).unwrap();
-        owner.paint_preview(&mut pixels);
+        owner.paint_preview(80, &mut pixels);
         let b_cells =
             crate::braille::preview_cells("CLISHELL terminal Commands: status, help, echo");
         crate::ui::paint_preview_strip(&b_cells, &mut expected);
@@ -1100,7 +1101,7 @@ mod publisher_lifetime {
             owner.review_preview(),
             Some(Err(MissingReview((Control::Terminal, b.get()))))
         );
-        owner.paint_preview(&mut pixels);
+        owner.paint_preview(80, &mut pixels);
         assert!(
             pixels == blank,
             "missing review must erase the entire previous strip"
@@ -1109,14 +1110,66 @@ mod publisher_lifetime {
         let recovered = owner.review_focus().unwrap().expect_terminals();
         assert_eq!(recovered.reviewed.unwrap().1, "Shell ready");
         assert!(recovered.announcements.is_empty());
-        owner.paint_preview(&mut pixels);
+        owner.paint_preview(80, &mut pixels);
         let a_cells = crate::braille::preview_cells("CLISHELL terminal focused Shell ready");
         crate::ui::paint_preview_strip(&a_cells, &mut expected);
         assert!(pixels == expected && pixels != blank);
 
         owner.withdraw();
         assert!(owner.review_preview().is_none());
-        owner.paint_preview(&mut pixels);
+        owner.paint_preview(80, &mut pixels);
         assert!(pixels == blank, "withdrawal must erase the recovered strip");
+    }
+
+    #[test]
+    #[ignore = "opt-in independently retained hosted review strips"]
+    fn subscribers_keep_distinct_strip_widths_through_target_loss_and_recovery() {
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let (mut wide, mut source) = Owner::attach(terminals(&status, &help));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = source.desktop.panes[1].instance;
+        let mut narrow = source.subscribe(a);
+        let mut narrow_pixels = Vec::new();
+        let mut wide_pixels = Vec::new();
+        let render = |cells: &[u8]| {
+            let mut pixels = Vec::new();
+            crate::ui::paint_preview_strip(cells, &mut pixels);
+            pixels
+        };
+        let a_cells = crate::braille::preview_cells("CLISHELL terminal focused Shell ready");
+        let b_cells =
+            crate::braille::preview_cells("CLISHELL terminal Commands: status, help, echo");
+        let a20 = render(&a_cells[..20]);
+        let a80 = render(&a_cells);
+        let b80 = render(&b_cells);
+        let blank80 = render(&[0; 80]);
+        assert!(a20 != a80 && b80 != a80 && b80 != blank80);
+        let initial = source.capture();
+        narrow.receive(&initial).unwrap();
+        wide.receive(&initial).unwrap();
+        narrow.paint_preview(20, &mut narrow_pixels);
+        wide.paint_preview(80, &mut wide_pixels);
+        assert!(narrow_pixels == a20 && wide_pixels == b80);
+
+        source.desktop.close(b);
+        let closed = source.capture();
+        narrow.receive(&closed).unwrap();
+        narrow.paint_preview(20, &mut narrow_pixels);
+        assert!(narrow_pixels == a20 && wide_pixels == b80);
+        wide.receive(&closed).unwrap();
+        assert_eq!(
+            wide.review_preview(),
+            Some(Err(MissingReview((Control::Terminal, b.get()))))
+        );
+        wide.paint_preview(80, &mut wide_pixels);
+        assert!(wide_pixels == blank80 && narrow_pixels == a20);
+
+        let recovered = wide.review_focus().unwrap().expect_terminals();
+        assert!(recovered.announcements.is_empty());
+        wide.paint_preview(80, &mut wide_pixels);
+        assert!(wide_pixels == a80 && narrow_pixels == a20);
+        let still_reviewing = narrow.review_preview().unwrap().unwrap();
+        assert_eq!((still_reviewing.reviewed, still_reviewing.revision), (a, 2));
     }
 }
