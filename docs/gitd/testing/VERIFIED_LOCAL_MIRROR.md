@@ -1272,6 +1272,9 @@ immutable owner handles, and durable settlement remain separate prerequisites.
 
 ### Storage-owner handoff
 
+The [hosted Storage owner pilot proposal](../operations/STORAGE_OWNER_PILOT.md)
+defines the reservation and durable settlement needed by the Gitd consumer.
+
 The model's `assess` produces a `LogicalFit` only when all applicable bounds
 are known and within logical limits. The administrative caller can turn that
 value into an `owner::OwnerRequest` for the exact export directory device,
