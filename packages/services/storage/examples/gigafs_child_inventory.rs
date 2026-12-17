@@ -666,3 +666,41 @@ fn moved_subdirectory_refreshes_breadcrumbs_and_ordered_children() {
     assert_eq!(selected_children_page(&model, right, branch, None, &mut page).unwrap(), (2, None));
     assert_eq!(page, [(name("a"), a, file), (name("z"), z, file)]);
 }
+
+#[cfg(test)]
+#[test]
+fn occupied_directory_move_preserves_fresh_navigation() {
+    let volume = mrml_storage::VolumeId::new([42; 16]).unwrap();
+    let mut model = GigaFsNestedModel::<5, 2>::new(volume).unwrap();
+    let root = model.root();
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let parents = [name("left"), name("right")];
+    let [left, right] = parents.map(|label| model.create(root, label, dir).unwrap());
+    let shared = name("reports");
+    let branches = [left, right].map(|parent| model.create(parent, shared, dir).unwrap());
+    let leaves = branches.map(|branch| model.create(branch, name("note"), file).unwrap());
+    assert_ne!(branches[0], branches[1]);
+    assert_ne!(leaves[0], leaves[1]);
+
+    let check = |model: &GigaFsNestedModel<5, 2>| {
+        for (index, parent) in [left, right].into_iter().enumerate() {
+            let branch = branches[index];
+            assert_eq!(model.inspect(root, parents[index], None), Ok((parents[index], dir, parent)));
+            assert_eq!(model.inspect(parent, shared, None), Ok((shared, dir, branch)));
+            let mut path = [(name("unused"), root); 2];
+            assert_eq!(model.ancestry_path(root, branch, &mut path), Ok(2));
+            assert_eq!(path, [(parents[index], parent), (shared, branch)]);
+            let mut page = [(name("unused"), root, dir)];
+            assert_eq!(selected_children_page(model, parent, branch, None, &mut page).unwrap(), (1, None));
+            assert_eq!(page, [(name("note"), leaves[index], file)]);
+        }
+    };
+    check(&model);
+    assert_eq!(
+        model.move_directory(left, shared, branches[0], right, shared),
+        Err(DirectoryError::AlreadyExists.into())
+    );
+    check(&model);
+}
