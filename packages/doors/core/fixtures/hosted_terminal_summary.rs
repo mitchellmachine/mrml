@@ -110,7 +110,21 @@ fn check_early_reader_drop_releases_only_its_capture() {
     verify(peer_capture.into_summary(), 4, Some(1), 259);
 }
 
-fn check_post_exit_drain_while_peer_writes() {
+fn report_exit(job: &str, exit: u32, stdout_unread: usize, stderr_unread: usize) {
+    println!(
+        "job={job} event=exit-observed exit={exit:#010x} stdout_unread={stdout_unread} stderr_unread={stderr_unread}"
+    );
+}
+
+fn report_drained(job: &str, stdout: &[u8], stderr: &[u8], exit: u32) {
+    let stdout = std::str::from_utf8(stdout).expect("synthetic stdout is UTF-8");
+    let stderr = std::str::from_utf8(stderr).expect("synthetic stderr is UTF-8");
+    println!(
+        "job={job} event=drained stdout={stdout} stderr={stderr} stdout_eof=true stderr_eof=true exit={exit:#010x}"
+    );
+}
+
+fn check_post_exit_drain_while_peer_writes(readout: bool) {
     let mut out = [b'.'; 4];
     let mut err = [b'.'; 3];
     let mut peer_out = [b'.'; 4];
@@ -122,20 +136,39 @@ fn check_post_exit_drain_while_peer_writes() {
     assert_eq!(peer.write_stdout_prefix(b"x"), Ok(1));
 
     first.exit_process(0x8000_0103).unwrap();
-    assert_eq!(first.observe_exit(), ExitObservation::Exited(0x8000_0103));
+    let ExitObservation::Exited(first_exit) = first.observe_exit() else {
+        panic!("first modeled exit should be ready");
+    };
+    assert_eq!(first_exit, 0x8000_0103);
     let capture = first.retire_capture().unwrap();
     let mut stdout = capture.stdout();
     let mut stderr = capture.stderr().unwrap();
+    if readout {
+        report_exit("first", first_exit, stdout.len(), stderr.len());
+    }
     let mut received_out = [b'.'; 4];
     let mut received_err = [b'.'; 3];
     assert_eq!(stdout.read(&mut received_out[..1]).unwrap(), 1);
     assert_eq!(stderr.read(&mut received_err[..1]).unwrap(), 1);
     assert_eq!(received_out, *b"a...");
     assert_eq!(received_err, *b"!..");
+    if readout {
+        println!(
+            "job=first event=partial-read stdout_unread={} stderr_unread={}",
+            stdout.len(),
+            stderr.len()
+        );
+    }
 
     assert_eq!(peer.observe_exit(), ExitObservation::Pending);
-    assert_eq!(peer.write_stdout_prefix(b"y"), Ok(1));
-    assert_eq!(peer.write_stderr_prefix(b"~"), Ok(1));
+    let stdout_written = peer.write_stdout_prefix(b"y").unwrap();
+    let stderr_written = peer.write_stderr_prefix(b"~").unwrap();
+    assert_eq!((stdout_written, stderr_written), (1, 1));
+    if readout {
+        println!(
+            "job=peer event=progress exit=pending stdout_written={stdout_written} stderr_written={stderr_written}"
+        );
+    }
     assert_eq!(first.observe_exit(), ExitObservation::AlreadyObserved);
     assert!(matches!(
         first.retire_capture(),
@@ -148,20 +181,60 @@ fn check_post_exit_drain_while_peer_writes() {
     assert_eq!(stdout.read(&mut received_out[3..]).unwrap(), 0);
     assert_eq!(received_out, *b"abc.");
     assert_eq!(received_err, *b"!?.");
-    verify(capture.into_summary(), 3, Some(2), 0x8000_0103);
+    let summary = capture.into_summary();
+    verify(summary, 3, Some(2), first_exit);
+    if readout {
+        report_drained(
+            "first",
+            &received_out[..3],
+            &received_err[..2],
+            summary.exit_status(),
+        );
+    }
 
     assert_eq!(peer.observe_exit(), ExitObservation::Pending);
     assert_eq!(peer.write_stdout_prefix(b"z"), Ok(1));
     peer.exit_process(19).unwrap();
     let peer_capture = peer.retire_capture().unwrap();
-    assert_eq!(peer_capture.stdout(), b"xyz");
-    assert_eq!(peer_capture.stderr(), Some(b"~".as_slice()));
-    assert_eq!(peer.observe_exit(), ExitObservation::Exited(19));
-    verify(peer_capture.into_summary(), 3, Some(1), 19);
+    let ExitObservation::Exited(peer_exit) = peer.observe_exit() else {
+        panic!("peer modeled exit should be ready");
+    };
+    assert_eq!(peer_exit, 19);
+    let mut stdout = peer_capture.stdout();
+    let mut stderr = peer_capture.stderr().unwrap();
+    if readout {
+        report_exit("peer", peer_exit, stdout.len(), stderr.len());
+    }
+    let mut received_out = [b'.'; 4];
+    let mut received_err = [b'.'; 2];
+    assert_eq!(stdout.read(&mut received_out).unwrap(), 3);
+    assert_eq!(stderr.read(&mut received_err).unwrap(), 1);
+    assert_eq!(stdout.read(&mut received_out[3..]).unwrap(), 0);
+    assert_eq!(stderr.read(&mut received_err[1..]).unwrap(), 0);
+    assert_eq!(received_out, *b"xyz.");
+    assert_eq!(received_err, *b"~.");
+    let summary = peer_capture.into_summary();
+    verify(summary, 3, Some(1), peer_exit);
+    if readout {
+        report_drained(
+            "peer",
+            &received_out[..3],
+            &received_err[..1],
+            summary.exit_status(),
+        );
+    }
 }
 
-fn main() {
-    check_post_exit_drain_while_peer_writes();
+fn main() -> Result<(), &'static str> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        None => check_post_exit_drain_while_peer_writes(false),
+        Some(mode) if mode == "--follow-two-jobs" && args.next().is_none() => {
+            check_post_exit_drain_while_peer_writes(true);
+            return Ok(());
+        }
+        Some(_) => return Err("usage: hosted_terminal_summary [--follow-two-jobs]"),
+    }
     check_split_bytes_in_retired_streams();
     check_early_reader_drop_releases_only_its_capture();
     let mut out = [0xa5; 6];
@@ -293,4 +366,5 @@ fn main() {
         summary.stderr_bytes().unwrap(),
         summary.exit_status()
     );
+    Ok(())
 }

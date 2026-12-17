@@ -616,6 +616,39 @@ peer retired first: stdout 2, stderr 1, exit 0x00000103
 caller retired: stdout 5, stderr 3, exit 0xffffffff
 ~~~
 
+### Follow two hosted jobs through exit and drain
+
+Build the same terminal summary developer program as above, naming the
+output `hosted_terminal_summary` or `hosted_terminal_summary.exe`. Then run
+one of these commands from the directory containing that executable.
+
+~~~powershell
+.\hosted_terminal_summary.exe --follow-two-jobs
+~~~
+
+~~~sh
+./hosted_terminal_summary --follow-two-jobs
+~~~
+
+Each stdout line is an ordered record of space-separated `key=value`
+fields. The job exit values are modeled DWORDs. The command exits `0`
+with empty stderr. The `stderr` field contains bytes from that job's
+separate synthetic diagnostic capture.
+
+~~~text
+job=first event=exit-observed exit=0x80000103 stdout_unread=3 stderr_unread=2
+job=first event=partial-read stdout_unread=2 stderr_unread=1
+job=peer event=progress exit=pending stdout_written=1 stderr_written=1
+job=first event=drained stdout=abc stderr=!? stdout_eof=true stderr_eof=true exit=0x80000103
+job=peer event=exit-observed exit=0x00000013 stdout_unread=3 stderr_unread=1
+job=peer event=drained stdout=xyz stderr=~ stdout_eof=true stderr_eof=true exit=0x00000013
+~~~
+
+The fixture uses caller-owned captures. Repeating capture retirement on the
+first session is refused. A nonempty read reports EOF after that stream's
+bytes are exhausted. The no-argument form emits the terminal summary
+transcript above.
+
 ## Backend readiness
 
 | Backend | Existing MRML path at the verified baseline | Windows guest status and next dependency |
