@@ -306,6 +306,52 @@ mod tests {
     }
 
     #[test]
+    fn reports_annotated_tag_object_when_peeled_tip_stays_the_same() {
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        for (format, commit, tag) in [
+            (
+                ObjectFormat::Sha1,
+                "0578d56f27e4db78c55ceed28450b4ed20b0f616",
+                "c37dc9eda267ad278f5505ab634fdae5bb39b0ba",
+            ),
+            (
+                ObjectFormat::Sha256,
+                "af98f84e5da66a0295a04088e3f76578014f978547c972f746606e0b1f37e945",
+                "dd706b13b5d55ca9985a979c230ab55b5af6762e170c32b59cd5564a01033e04",
+            ),
+        ] {
+            // Stock for-each-ref emits the direct tag object. Both releases peel
+            // to the same commit, and the lightweight control tag stays put.
+            let before = format!(
+                "refs/heads/main {commit}\nrefs/tags/lightweight {commit}\nrefs/tags/release {commit}\n"
+            );
+            let after = format!(
+                "refs/heads/main {commit}\nrefs/tags/lightweight {commit}\nrefs/tags/release {tag}\n"
+            );
+            let transition = expected(&repository, format);
+            let delta = compare_snapshot_inventories(
+                transition, inventory(transition, 7, &before, MAIN),
+                inventory(transition, 9, &after, MAIN),
+            ).unwrap();
+            assert_eq!(delta.candidate_head, delta.previous_head);
+            assert_eq!(
+                delta.counts.to_string(),
+                "previous_refs=3 candidate_refs=3 added=0 moved=1 removed=0 unchanged=2",
+            );
+            assert_eq!(
+                delta.changes,
+                [RefDelta {
+                    name: FullRefName::parse("refs/tags/release").unwrap(),
+                    change: RefChange::Moved {
+                        previous: ObjectId::parse_for(format, commit).unwrap(),
+                        candidate: ObjectId::parse_for(format, tag).unwrap(),
+                    },
+                }],
+            );
+        }
+    }
+
+    #[test]
     fn reports_deleted_topic_from_effective_stock_inventory() {
         let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
         for (format, packed_tip, loose_tip) in [
