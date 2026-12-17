@@ -268,8 +268,9 @@ For a named struct field written as `value u8`, the missing-colon
 diagnostic highlights `u8`. A duplicate field diagnostic highlights the
 second spelling, including the `r#` prefix if present. These spans use
 the original bytes even in a source file that mixes LF and CRLF.
-When a bare field type is followed immediately by another named field
-without a comma, the diagnostic highlights the next field name.
+When a field type is followed by another named field without a comma,
+the diagnostic highlights the next field name. This includes qualified
+and generic field types.
 
 ### Check direct scalar returns
 

@@ -4204,6 +4204,40 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_named_field_separator_after_path_types() {
+        const QUALIFIED: &str = concat!(
+            "type Word = u8;\r\n",
+            "struct Qualified {\r\n",
+            "\tfirst: crate::Word /* type */\r\n",
+            "\t/* caf\u{e9} \u{1f980} */ r#type: bool,\r\n",
+            "}\r\n",
+        );
+        const GENERIC: &str = concat!(
+            "struct GenericField {\n",
+            "\tfirst: Option<Result<fn(arg: u8), bool>> /* type */\n",
+            "\t/* caf\u{e9} \u{1f980} */ r#type: bool,\n",
+            "}\n",
+        );
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (source, line, bytes, items) in [(QUALIFIED, 4, 87..93, 2), (GENERIC, 3, 93..99, 1)] {
+            assert_source_inspection_span(
+                &request,
+                source,
+                "r#type",
+                (line, 15),
+                bytes,
+                "expected a comma between struct fields",
+            );
+            let valid = source.replace(" /* type */", " /* type */,");
+            assert_eq!(parse_inspected_source::<2, 1>(&request, &valid), Ok(items));
+        }
+    }
+
+    #[test]
     fn source_inspection_reports_missing_named_struct_field_comma() {
         let request = SourceInspection {
             input: "library.rs",

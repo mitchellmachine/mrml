@@ -6711,6 +6711,14 @@ impl<'source> Parser<'source> {
     }
 
     fn type_until(&mut self, terminators: &[TokenKind]) -> Result<TypeRef<'source>, ParseError> {
+        self.scan_delimited_type(terminators, false)
+    }
+
+    fn scan_delimited_type(
+        &mut self,
+        terminators: &[TokenKind],
+        named_struct_field: bool,
+    ) -> Result<TypeRef<'source>, ParseError> {
         let Some(first) = self.peek()? else {
             return Err(self.error(ParseErrorKind::ExpectedType, None));
         };
@@ -6721,12 +6729,29 @@ impl<'source> Parser<'source> {
         let mut end = start;
         let mut angle_depth = 0usize;
         let mut delimiter_depth = 0usize;
+        let mut brace_depth = 0usize;
         loop {
             let Some(token) = self.peek()? else {
                 return Err(self.error(ParseErrorKind::UnterminatedDelimiter, None));
             };
-            if angle_depth == 0 && delimiter_depth == 0 && terminators.contains(&token.kind) {
-                break;
+            if angle_depth == 0 && delimiter_depth == 0 {
+                if terminators.contains(&token.kind) {
+                    break;
+                }
+                // A name followed by a single colon starts another named field at this level.
+                if named_struct_field
+                    && brace_depth == 0
+                    && end != start
+                    && token.value_identifier().is_some_and(|name| name.text != "_")
+                    && self
+                        .lexer
+                        .clone()
+                        .next_token()
+                        .map_err(Self::lexical)?
+                        .is_some_and(|next| next.kind == TokenKind::Colon)
+                {
+                    return Err(self.error(ParseErrorKind::ExpectedStructFieldSeparator, Some(token)));
+                }
             }
             match token.text {
                 "<" => angle_depth = angle_depth.saturating_add(1),
@@ -6735,6 +6760,8 @@ impl<'source> Parser<'source> {
                 _ => {}
             }
             match token.kind {
+                TokenKind::OpenBrace if named_struct_field => brace_depth += 1,
+                TokenKind::CloseBrace if brace_depth != 0 => brace_depth -= 1,
                 TokenKind::OpenParen | TokenKind::OpenBracket => {
                     delimiter_depth = delimiter_depth.saturating_add(1);
                 }
@@ -9761,27 +9788,6 @@ impl<'source> Parser<'source> {
         Ok(enabled)
     }
 
-    fn named_struct_field_type(&mut self) -> Result<TypeRef<'source>, ParseError> {
-        // A bare type name followed by another field name and a colon needs a comma.
-        if self.peek()?.and_then(Token::value_identifier).is_some() {
-            let mut probe = self.lexer.clone();
-            let next_field = probe.next_token().map_err(Self::lexical)?.and_then(Token::value_identifier);
-            if let Some(next_field) = next_field
-                && next_field.text != "_"
-                && probe
-                    .next_token()
-                    .map_err(Self::lexical)?
-                    .is_some_and(|token| token.kind == TokenKind::Colon)
-            {
-                return Err(self.error(
-                    ParseErrorKind::ExpectedStructFieldSeparator,
-                    Some(next_field),
-                ));
-            }
-        }
-        self.type_until(&[TokenKind::Comma, TokenKind::CloseBrace])
-    }
-
     fn struct_fields(
         &mut self,
         declaration: &mut StructDeclaration<'source>,
@@ -9818,11 +9824,7 @@ impl<'source> Parser<'source> {
             } else {
                 None
             };
-            let ty = if named {
-                self.named_struct_field_type()?
-            } else {
-                self.type_until(&[TokenKind::Comma, closing_kind])?
-            };
+            let ty = self.scan_delimited_type(&[TokenKind::Comma, closing_kind], named)?;
             if enabled {
                 declaration.fields[declaration.field_count] = Some(StructField {
                     public,
