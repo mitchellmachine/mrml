@@ -730,6 +730,40 @@ mod tests {
     }
 
     #[test]
+    fn stable_file_path_follows_two_directory_moves() {
+        let mut model = GigaFsNestedModel::<5, 3>::new(VolumeId::new([124; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let parents = [name("left"), name("middle"), name("right")];
+        let [left, middle, right] = parents.map(|label| model.create(root, label, directory).unwrap());
+        let names = [name("draft"), name("review"), name("final")];
+        let branch = model.create(left, names[0], directory).unwrap();
+        let leaf_name = name("leaf");
+        let leaf = model.create(branch, leaf_name, file).unwrap();
+
+        for (step, parent) in [left, middle, right].into_iter().enumerate() {
+            if step > 0 {
+                let previous = [left, middle][step - 1];
+                model.move_directory(previous, names[step - 1], branch, parent, names[step]).unwrap();
+            }
+            let mut ancestry = [(name("unused"), root); 2];
+            assert_eq!(model.ancestry_path(root, branch, &mut ancestry), Ok(2));
+            assert_eq!(ancestry, [(parents[step], parent), (names[step], branch)]);
+            assert_eq!(
+                model.resolve_typed(root, &[ancestry[0].0, ancestry[1].0, leaf_name]),
+                Ok((leaf, file)),
+            );
+            for abandoned in 0..step {
+                assert_eq!(
+                    model.resolve_typed(root, &[parents[abandoned], names[abandoned], leaf_name]),
+                    Err(mrml_storage::DirectoryError::NotFound.into()),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn typed_page_inside_moved_directory_keeps_its_position() {
         let mut model = GigaFsNestedModel::<4, 3>::new(VolumeId::new([149; 16]).unwrap()).unwrap();
         let root = model.root();
