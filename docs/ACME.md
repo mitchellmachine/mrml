@@ -251,6 +251,30 @@ volatile key-authorization buffer. Linux and Windows-target-under-Wine
 loopbacks exercise the same implementation; binding production port 80 remains
 a deployment/supervision responsibility.
 
+Hosted `mrml-acmed` defaults to Cloudflare DNS-01 when `challenge_mode` is
+absent or explicitly set to `"dns-01"`. The opt-in `"http-01"` selection is
+accepted for configuration inspection with `local-test` or `public-staging`,
+one DNS hostname and wildcard mode disabled. The existing DNS configuration
+fields are still required by the config parser. With HTTP-01 selected,
+`config-status` reports `challenge_mode=http-01 publisher_status=unavailable`.
+Other worker commands refuse at startup before loading credentials or opening
+a transport. A working route to the certificate role establishes request
+handling. The worker still needs an owner-admitted publisher that binds the
+authorization to the exact order and hostname, issues a publication receipt
+and confirms retirement before the worker may use this mode.
+
+For socket-free development, `LocalHttp01Worker::start` accepts the
+deterministic authority and a publisher the caller has already authenticated
+and admitted. It requires the exact local-test directory and one configured
+hostname before retrieving the directory. The hosted Certd channel currently
+has no challenge-publication operation. The hosted Acmed capability
+authenticates the service peer for its existing operations, including a JWS
+signature request to trigger a CA challenge. Publication uses the separate
+`org.mrml.interface.certificate.challenge` interface. Its current native
+provider denies publication. An owner-admitted publisher for that interface
+must be supplied at the publisher handoff before any local order can use
+this path.
+
 `org.mrml.service.certificate` is now one Manifest V2 service package targeting
 MRML, Windows, and Linux. Its first confined runtime role is a bounded,
 non-recursive authoritative DNS-01 challenge zone. The shared implementation

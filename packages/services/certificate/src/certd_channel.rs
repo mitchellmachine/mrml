@@ -419,6 +419,85 @@ mod tests {
         );
     }
     #[test]
+    fn authenticated_acmed_signing_channel_cannot_publish_http01() {
+        use crate::{
+            AcmeJwsOperation, CertdJwsProtocolError, ConstrainedAcmeJwsRequest,
+            decode_certd_jws_request, encode_certd_jws_request,
+        };
+        use mrml_acme::{AcmeUrl, LOCAL_ACCOUNT_URL, LOCAL_CHALLENGE_URL, ReplayNonce};
+        use mrml_interface_certificate_challenge_v1 as abi;
+
+        let peer = CertdPeerIdentity {
+            uid: 21004,
+            gid: 21004,
+        };
+        let role = CertdChannelRole::Acmed;
+        let policy = CertdChannelPolicy { role, peer };
+        let capability = make_capability(0x47);
+        let mut replay = CertdReplayWindow::new();
+        let mut frame = [0; 512];
+
+        let signing = ConstrainedAcmeJwsRequest {
+            operation: AcmeJwsOperation::Challenge,
+            directory_generation: 1,
+            account_generation: 2,
+            account_identity: [3; 16],
+            protected_url: AcmeUrl::parse(LOCAL_CHALLENGE_URL, false).unwrap(),
+            nonce: ReplayNonce::parse("local-nonce-01").unwrap(),
+            account_url: Some(AcmeUrl::parse(LOCAL_ACCOUNT_URL, false).unwrap()),
+            payload: b"{}",
+        };
+        let mut jws_request = [0; 256];
+        let jws_length = encode_certd_jws_request(&signing, &mut jws_request).unwrap();
+        let request = CertdChannelRequest {
+            role,
+            operation: CertdChannelOperation::SignAcmeJws,
+            request_id: 1,
+            peer,
+            payload: &jws_request[..jws_length],
+        };
+        let length = encode_certd_channel_request(request, &capability, &mut frame).unwrap();
+        let authenticated =
+            decode_certd_channel_request(&frame[..length], peer, policy, &capability, &mut replay)
+                .unwrap();
+        assert_eq!(authenticated, request);
+        let parsed = decode_certd_jws_request(authenticated.payload, true).unwrap();
+        assert_eq!(parsed.operation, AcmeJwsOperation::Challenge);
+        assert_eq!(parsed.protected_url.as_str(), LOCAL_CHALLENGE_URL);
+
+        let publication = abi::encode_prepare_request(abi::PrepareRequest {
+            challenge_kind: abi::CHALLENGE_HTTP01,
+            challenge_generation: 7,
+            order_digest: abi::BorrowedReadView::within(0, 32, 512).unwrap(),
+            authorization_digest: abi::BorrowedReadView::within(32, 32, 512).unwrap(),
+            identifier: abi::BorrowedReadView::within(64, 11, 512).unwrap(),
+            token: abi::BorrowedReadView::within(75, 11, 512).unwrap(),
+            key_authorization_digest: abi::BorrowedReadView::within(86, 32, 512).unwrap(),
+            not_before: 100,
+            expires: 200,
+            policy_generation: 5,
+            output: abi::BorrowedWriteView::within(128, 128, 512).unwrap(),
+        })
+        .unwrap();
+        assert!(abi::decode_prepare_request(&publication, 512).is_ok());
+
+        let request = CertdChannelRequest {
+            request_id: 2,
+            payload: &publication,
+            ..request
+        };
+        let length = encode_certd_channel_request(request, &capability, &mut frame).unwrap();
+        let authenticated =
+            decode_certd_channel_request(&frame[..length], peer, policy, &capability, &mut replay)
+                .unwrap();
+        assert_eq!(authenticated, request);
+        assert_eq!(
+            decode_certd_jws_request(authenticated.payload, true).err(),
+            Some(CertdJwsProtocolError::InvalidFrame)
+        );
+    }
+
+    #[test]
     fn concurrent_authenticated_frames_may_arrive_out_of_order_once() {
         let peer = CertdPeerIdentity {
             uid: 21001,

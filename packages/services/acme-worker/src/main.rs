@@ -11,10 +11,10 @@ use mrml_acme::{
 };
 use mrml_acmed::{
     challenge_object_id, finalization_object_id, parse_acmed_config, renew_now_approval_digest,
-    AcmeDirectoryClass, AcmedAccountPhase, AcmedAccountRecord, AcmedChallengePhase,
-    AcmedChallengeRecord, AcmedChannelRequestCounter, AcmedConfig, AcmedFinalizationPhase,
-    AcmedFinalizationRecord, AcmedOrderPhase, AcmedOrderRecord, AcmedRequestIdReservation,
-    AcmedRevocationPhase, AcmedRevocationRecord, MAX_ACMED_CONFIG_BYTES,
+    AcmeDirectoryClass, AcmedAccountPhase, AcmedAccountRecord, AcmedChallengeMode,
+    AcmedChallengePhase, AcmedChallengeRecord, AcmedChannelRequestCounter, AcmedConfig,
+    AcmedFinalizationPhase, AcmedFinalizationRecord, AcmedOrderPhase, AcmedOrderRecord,
+    AcmedRequestIdReservation, AcmedRevocationPhase, AcmedRevocationRecord, MAX_ACMED_CONFIG_BYTES,
 };
 use mrml_certificate::{
     create_hosted_component_backup, decode_certd_candidate_request, decode_certd_channel_request,
@@ -140,6 +140,13 @@ fn main() {
 fn application_main() -> Result<(), &'static str> {
     let command = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
     let config = load_config()?;
+    if config.challenge_mode == AcmedChallengeMode::Http01 {
+        if command == "config-status" {
+            println!("challenge_mode=http-01 publisher_status=unavailable");
+            return Ok(());
+        }
+        return Err("HTTP-01 publisher is unavailable in hosted acmed");
+    }
     let state_authenticator = load_durable_authenticator(Path::new(STATE_KEY), ACMED_UID)
         .map_err(|_| "invalid acmed state authentication key")?;
     let capability = load_channel_capability()?;
@@ -1591,14 +1598,9 @@ fn establish_order(
     let mut exchange = AcmeExchange::new(config.directory_generation, config.directory_url);
     let mut transport = HostedAcmeTransport::new();
     let mut directory_response = [0u8; MAX_DIRECTORY_BYTES];
-    let directory = fetch_directory(
-        &config.directory_url,
-        config.directory_generation,
-        &mut exchange,
-        &mut transport,
-        &mut directory_response,
-    )
-    .map_err(|_| "cannot retrieve ACME directory for order")?;
+    let directory = config
+        .fetch_directory(&mut exchange, &mut transport, &mut directory_response)
+        .map_err(|_| "cannot retrieve ACME directory for order")?;
     let count = usize::from(config.identifier_count);
     let first = config.identifiers[0].ok_or("missing configured identifier")?;
     let mut identifier_storage = [AcmeIdentifier::Dns(first); MAX_CSR_IDENTIFIERS];

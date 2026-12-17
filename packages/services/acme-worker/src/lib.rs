@@ -1,8 +1,12 @@
 #![no_std]
 
 use mrml_acme::{
-    AcmeDirectory, AcmeUrl, CertificateProfile, DnsIdentifier, JwkThumbprint, MAX_AUTHORIZATIONS,
-    MAX_CSR_IDENTIFIERS, MAX_URL_BYTES, OrderState, OwnerTermsApproval,
+    AcmeDirectory, AcmeExchange, AcmeIdentifier, AcmeTransport, AcmeUrl, CertificateProfile,
+    ChallengeError, ChallengeKind, ChallengePublicationRequest, ChallengePublisher,
+    DeterministicAcmeAuthority, DirectoryFetchError, DnsIdentifier, JwkThumbprint,
+    LOCAL_DIRECTORY_URL, LocalAuthorityError, LocalJwsVerifier, MAX_AUTHORIZATIONS,
+    MAX_CSR_IDENTIFIERS, MAX_URL_BYTES, OrderState, OwnerTermsApproval, PublicationReceipt,
+    PublicationState, fetch_directory, publication_binding_digest,
 };
 use mrml_certificate::{
     CertdPublicKey, Dns01PublicationReceipt, Dns01PublicationRequest, Dns01RecordName,
@@ -1125,11 +1129,18 @@ pub enum AcmeDirectoryClass {
     PublicProduction,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcmedChallengeMode {
+    Dns01,
+    Http01,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct AcmedConfig {
     pub directory_url: AcmeUrl,
     pub directory_generation: u64,
     pub directory_class: AcmeDirectoryClass,
+    pub challenge_mode: AcmedChallengeMode,
     pub approved_terms_url: Option<AcmeUrl>,
     pub approved_terms_content_digest: Option<[u8; 32]>,
     pub zone_id: [u8; 32],
@@ -1161,6 +1172,167 @@ pub struct AcmedConfig {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalHttp01PublisherError {
+    PublisherUnavailable,
+    ScopeMismatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalHttp01WorkerError {
+    Publisher(LocalHttp01PublisherError),
+    Directory(DirectoryFetchError<LocalAuthorityError>),
+}
+
+/// Socket-free bootstrap for a caller that has admitted a challenge publisher.
+pub struct LocalHttp01Worker<'a, V> {
+    config: &'a AcmedConfig,
+    publisher: &'a mut dyn ChallengePublisher,
+    authority: &'a mut DeterministicAcmeAuthority<V>,
+    exchange: AcmeExchange,
+    directory: AcmeDirectory,
+}
+
+impl<'a, V: LocalJwsVerifier> LocalHttp01Worker<'a, V> {
+    /// The caller supplies the admitted publisher before any CA exchanges.
+    pub fn start(
+        config: &'a AcmedConfig,
+        publisher: Option<&'a mut dyn ChallengePublisher>,
+        authority: &'a mut DeterministicAcmeAuthority<V>,
+        response: &mut [u8],
+    ) -> Result<Self, LocalHttp01WorkerError> {
+        let publisher = publisher.ok_or(LocalHttp01WorkerError::Publisher(
+            LocalHttp01PublisherError::PublisherUnavailable,
+        ))?;
+        config
+            .local_http01_identifier()
+            .map_err(LocalHttp01WorkerError::Publisher)?;
+
+        let mut exchange = AcmeExchange::new(config.directory_generation, config.directory_url);
+        let directory = config
+            .fetch_directory(&mut exchange, authority, response)
+            .map_err(LocalHttp01WorkerError::Directory)?;
+        Ok(Self {
+            config,
+            publisher,
+            authority,
+            exchange,
+            directory,
+        })
+    }
+
+    /// Borrow the checked directory and the same exchange and authority for order operations.
+    pub fn acme(
+        &mut self,
+    ) -> (
+        &AcmeDirectory,
+        &mut AcmeExchange,
+        &mut DeterministicAcmeAuthority<V>,
+    ) {
+        (&self.directory, &mut self.exchange, self.authority)
+    }
+
+    /// Bind the admitted publisher to the exact request from the order's authorization.
+    pub fn bind_publication(
+        &mut self,
+        request: ChallengePublicationRequest,
+    ) -> Result<LocalHttp01Publisher<'_>, LocalHttp01PublisherError> {
+        LocalHttp01Publisher::bind(self.config, request, Some(&mut *self.publisher))
+    }
+}
+
+/// Narrows a publisher supplied by the caller to one local authority request.
+/// The caller must authenticate and admit the underlying publisher.
+pub struct LocalHttp01Publisher<'a> {
+    provider: &'a mut dyn ChallengePublisher,
+    expected: ChallengePublicationRequest,
+    prepared: Option<Result<PublicationReceipt, ChallengeError>>,
+}
+
+impl<'a> LocalHttp01Publisher<'a> {
+    pub fn bind(
+        config: &AcmedConfig,
+        expected: ChallengePublicationRequest,
+        provider: Option<&'a mut dyn ChallengePublisher>,
+    ) -> Result<Self, LocalHttp01PublisherError> {
+        let provider = provider.ok_or(LocalHttp01PublisherError::PublisherUnavailable)?;
+        let identifier = config.local_http01_identifier()?;
+        if expected.identifier != AcmeIdentifier::Dns(identifier)
+            || expected.kind != ChallengeKind::Http01
+            || expected.challenge_generation == 0
+            || expected.publisher_policy_generation == 0
+            || expected.expires_unix <= expected.not_before_unix
+        {
+            return Err(LocalHttp01PublisherError::ScopeMismatch);
+        }
+        Ok(Self {
+            provider,
+            expected,
+            prepared: None,
+        })
+    }
+
+    fn require_receipt(&self, receipt: PublicationReceipt) -> Result<(), ChallengeError> {
+        if self.prepared != Some(Ok(receipt)) {
+            return Err(ChallengeError::ReceiptMismatch);
+        }
+        Ok(())
+    }
+}
+
+impl ChallengePublisher for LocalHttp01Publisher<'_> {
+    fn prepare(
+        &mut self,
+        request: ChallengePublicationRequest,
+    ) -> Result<PublicationReceipt, ChallengeError> {
+        if request != self.expected {
+            return Err(ChallengeError::ReceiptMismatch);
+        }
+        if self.prepared.is_some() {
+            return Err(ChallengeError::InvalidState);
+        }
+        let result = self.provider.prepare(request).and_then(|receipt| {
+            if receipt.publisher_generation == 0
+                || receipt.challenge_generation != request.challenge_generation
+                || receipt.kind != request.kind
+                || receipt.binding_digest != publication_binding_digest(&request)
+            {
+                return Err(ChallengeError::ReceiptMismatch);
+            }
+            Ok(receipt)
+        });
+        // A failed prepare can leave provider state to resolve. Don't repeat it.
+        self.prepared = Some(result);
+        result
+    }
+
+    fn activate(&mut self, receipt: PublicationReceipt) -> Result<(), ChallengeError> {
+        self.require_receipt(receipt)?;
+        self.provider.activate(receipt)
+    }
+
+    fn prepare_removal(
+        &mut self,
+        receipt: PublicationReceipt,
+    ) -> Result<PublicationReceipt, ChallengeError> {
+        self.require_receipt(receipt)?;
+        self.provider.prepare_removal(receipt)
+    }
+
+    fn commit_removal(&mut self, receipt: PublicationReceipt) -> Result<(), ChallengeError> {
+        self.require_receipt(receipt)?;
+        self.provider.commit_removal(receipt)
+    }
+
+    fn authoritative_state(
+        &mut self,
+        receipt: PublicationReceipt,
+    ) -> Result<PublicationState, ChallengeError> {
+        self.require_receipt(receipt)?;
+        self.provider.authoritative_state(receipt)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AcmedConfigError {
     Oversized,
     Malformed,
@@ -1169,12 +1341,42 @@ pub enum AcmedConfigError {
     InvalidDirectory,
     InvalidTermsApproval,
     ProductionNotEnabled,
+    InvalidChallengeMode,
     InvalidZone,
     InvalidIdentity,
     InvalidBounds,
 }
 
 impl AcmedConfig {
+    pub fn fetch_directory<T: AcmeTransport>(
+        &self,
+        exchange: &mut AcmeExchange,
+        transport: &mut T,
+        response: &mut [u8],
+    ) -> Result<AcmeDirectory, DirectoryFetchError<T::Error>> {
+        fetch_directory(
+            &self.directory_url,
+            self.directory_generation,
+            exchange,
+            transport,
+            response,
+        )
+    }
+
+    fn local_http01_identifier(&self) -> Result<DnsIdentifier, LocalHttp01PublisherError> {
+        let identifier = self.identifiers[0].ok_or(LocalHttp01PublisherError::ScopeMismatch)?;
+        if self.directory_class != AcmeDirectoryClass::LocalTest
+            || self.directory_url.as_str() != LOCAL_DIRECTORY_URL
+            || self.challenge_mode != AcmedChallengeMode::Http01
+            || self.identifier_count != 1
+            || self.wildcard_enabled
+            || identifier.is_wildcard()
+        {
+            return Err(LocalHttp01PublisherError::ScopeMismatch);
+        }
+        Ok(identifier)
+    }
+
     pub fn terms_approval(
         &self,
         directory: &AcmeDirectory,
@@ -1201,13 +1403,14 @@ pub fn parse_acmed_config(source: &str) -> Result<AcmedConfig, AcmedConfigError>
     }
     let value = mrml_json::parse(source).map_err(|_| AcmedConfigError::Malformed)?;
     let object = value.as_object().ok_or(AcmedConfigError::Malformed)?;
-    const FIELDS: [&str; 38] = [
+    const FIELDS: [&str; 39] = [
         "directory_url",
         "directory_generation",
         "directory_class",
         "production_enabled",
         "terms_of_service_url",
         "terms_content_sha256",
+        "challenge_mode",
         "dns_provider",
         "zone_id",
         "zone",
@@ -1252,7 +1455,18 @@ pub fn parse_acmed_config(source: &str) -> Result<AcmedConfig, AcmedConfigError>
         .get("rsa_only_cutover")
         .map(|item| item.as_bool().ok_or(AcmedConfigError::Malformed))
         .transpose()?;
-    if object.len() != FIELDS.len() - usize::from(rsa_only_cutover.is_none()) {
+    let mode_field = value.get("challenge_mode");
+    let challenge_mode = match mode_field {
+        None => AcmedChallengeMode::Dns01,
+        Some(item) => match item.as_str() {
+            Some("dns-01") => AcmedChallengeMode::Dns01,
+            Some("http-01") => AcmedChallengeMode::Http01,
+            _ => return Err(AcmedConfigError::InvalidChallengeMode),
+        },
+    };
+    let required_count =
+        FIELDS.len() - usize::from(rsa_only_cutover.is_none()) - usize::from(mode_field.is_none());
+    if object.len() != required_count {
         return Err(AcmedConfigError::MissingField);
     }
     let directory_class = match text(&value, "directory_class")? {
@@ -1356,6 +1570,13 @@ pub fn parse_acmed_config(source: &str) -> Result<AcmedConfig, AcmedConfigError>
     if list.is_empty() || list.len() > MAX_CSR_IDENTIFIERS {
         return Err(AcmedConfigError::InvalidIdentity);
     }
+    if challenge_mode == AcmedChallengeMode::Http01
+        && (directory_class == AcmeDirectoryClass::PublicProduction
+            || wildcard_enabled
+            || list.len() != 1)
+    {
+        return Err(AcmedConfigError::InvalidChallengeMode);
+    }
     let mut identifiers = [None; MAX_CSR_IDENTIFIERS];
     let mut previous: Option<DnsIdentifier> = None;
     for (index, item) in list.iter().enumerate() {
@@ -1409,6 +1630,7 @@ pub fn parse_acmed_config(source: &str) -> Result<AcmedConfig, AcmedConfigError>
         directory_url,
         directory_generation,
         directory_class,
+        challenge_mode,
         approved_terms_url,
         approved_terms_content_digest,
         zone_id,
@@ -1548,6 +1770,260 @@ mod tests {
     };
 
     const STAGING: &str = r#"{"directory_url":"https://acme-staging-v02.api.letsencrypt.org/directory","directory_generation":1,"directory_class":"public-staging","production_enabled":false,"terms_of_service_url":"https://letsencrypt.org/documents/approved.pdf","terms_content_sha256":"1111111111111111111111111111111111111111111111111111111111111111","dns_provider":"cloudflare","zone_id":"0123456789abcdef0123456789abcdef","zone":"example.com","identity":"11111111111111111111111111111111","account_identity":"22222222222222222222222222222222","account_generation":1,"key_generation":1,"policy_generation":1,"certificate_profile":"classic","order_lifetime_seconds":3600,"order_retry_limit":6,"authoritative_dns_ipv4":"192.0.2.53","authoritative_dns_port":53,"recursive_dns_ipv4":"198.51.100.53","recursive_dns_port":53,"propagation_attempts":12,"propagation_interval_seconds":5,"propagation_timeout_seconds":300,"identifiers":["example.com","www.example.com"],"wildcard_enabled":false,"poll_interval_seconds":30,"global_concurrency":2,"renewal_elapsed_numerator":2,"renewal_elapsed_denominator":3,"minimum_renewal_lead_seconds":604800,"warning_lead_seconds":1209600,"critical_lead_seconds":259200,"initial_backoff_seconds":60,"maximum_backoff_seconds":21600,"ari_requery_min_seconds":21600,"ari_requery_max_seconds":43200}"#;
+
+    #[test]
+    fn challenge_mode_defaults_to_cloudflare_dns01_and_scopes_http01() {
+        let default = parse_acmed_config(STAGING).unwrap();
+        assert_eq!(default.challenge_mode, AcmedChallengeMode::Dns01);
+        let dns = STAGING.replace(
+            r#""dns_provider":"cloudflare""#,
+            r#""dns_provider":"cloudflare","challenge_mode":"dns-01""#,
+        );
+        assert!(parse_acmed_config(&dns).unwrap() == default);
+
+        let single_name = dns.replace(
+            r#"["example.com","www.example.com"]"#,
+            r#"["certd-test.example.com"]"#,
+        );
+        let http = single_name.replace(r#""dns-01""#, r#""http-01""#);
+        let config = parse_acmed_config(&http).unwrap();
+        assert_eq!(config.challenge_mode, AcmedChallengeMode::Http01);
+        assert_eq!(config.identifier_count, 1);
+        assert_eq!(
+            config.identifiers[0].unwrap().as_str(),
+            "certd-test.example.com"
+        );
+
+        for invalid in [
+            http.replace(r#""http-01""#, r#""tls-alpn-01""#),
+            http.replace(r#""http-01""#, "null"),
+            dns.replace(r#""dns-01""#, r#""http-01""#),
+            http.replace("certd-test.example.com", "*.example.com")
+                .replace(r#""wildcard_enabled":false"#, r#""wildcard_enabled":true"#),
+            http.replace("public-staging", "public-production")
+                .replace(r#""production_enabled":false"#, r#""production_enabled":true"#),
+        ] {
+            assert_eq!(
+                parse_acmed_config(&invalid).err(),
+                Some(AcmedConfigError::InvalidChallengeMode)
+            );
+        }
+    }
+
+    fn local_http01_config() -> AcmedConfig {
+        let local = STAGING
+            .replace(
+                "https://acme-staging-v02.api.letsencrypt.org/directory",
+                LOCAL_DIRECTORY_URL,
+            )
+            .replace("public-staging", "local-test")
+            .replace(
+                r#""dns_provider":"cloudflare""#,
+                r#""dns_provider":"cloudflare","challenge_mode":"http-01""#,
+            )
+            .replace(r#"["example.com","www.example.com"]"#, r#"["git.example"]"#);
+        parse_acmed_config(&local).unwrap()
+    }
+
+    fn local_http01_lifecycle(config: &AcmedConfig) -> mrml_acme::ChallengeLifecycle {
+        mrml_acme::ChallengeLifecycle::new(
+            3,
+            &AcmeUrl::parse(mrml_acme::LOCAL_ORDER_URL, false).unwrap(),
+            &AcmeUrl::parse(mrml_acme::LOCAL_AUTHORIZATION_URL, false).unwrap(),
+            AcmeIdentifier::Dns(config.identifiers[0].unwrap()),
+            ChallengeKind::Http01,
+            mrml_acme::ChallengeToken::parse("local-token").unwrap(),
+            JwkThumbprint([9; 32]),
+            100,
+            200,
+            5,
+        )
+        .unwrap()
+    }
+
+    struct TestHttp01Provider {
+        publisher_generation: u64,
+        state: Option<PublicationState>,
+        prepare_calls: u8,
+    }
+
+    impl ChallengePublisher for TestHttp01Provider {
+        fn prepare(
+            &mut self,
+            request: ChallengePublicationRequest,
+        ) -> Result<PublicationReceipt, ChallengeError> {
+            self.prepare_calls += 1;
+            self.state = Some(PublicationState::Prepared);
+            Ok(PublicationReceipt {
+                challenge_generation: request.challenge_generation,
+                publisher_generation: self.publisher_generation,
+                binding_digest: publication_binding_digest(&request),
+                kind: request.kind,
+            })
+        }
+
+        fn activate(&mut self, _: PublicationReceipt) -> Result<(), ChallengeError> {
+            assert_eq!(self.state, Some(PublicationState::Prepared));
+            self.state = Some(PublicationState::Active);
+            Ok(())
+        }
+
+        fn prepare_removal(
+            &mut self,
+            receipt: PublicationReceipt,
+        ) -> Result<PublicationReceipt, ChallengeError> {
+            assert_eq!(self.state, Some(PublicationState::Active));
+            self.state = Some(PublicationState::RemovalPrepared);
+            Ok(receipt)
+        }
+
+        fn commit_removal(&mut self, _: PublicationReceipt) -> Result<(), ChallengeError> {
+            assert_eq!(self.state, Some(PublicationState::RemovalPrepared));
+            self.state = Some(PublicationState::Removed);
+            Ok(())
+        }
+
+        fn authoritative_state(
+            &mut self,
+            _: PublicationReceipt,
+        ) -> Result<PublicationState, ChallengeError> {
+            self.state.ok_or(ChallengeError::InvalidState)
+        }
+    }
+
+    #[test]
+    fn local_http01_worker_gates_the_first_offline_directory_exchange() {
+        let config = local_http01_config();
+        let public_fixture = mrml_acme::RsaJwk::from_components(&[0xb7; 384], &[1, 0, 1]).unwrap();
+        let mut authority =
+            DeterministicAcmeAuthority::new(mrml_acme::FirstPartyRsaJwsVerifier, public_fixture);
+        // The first directory GET returns classic, and a subsequent one returns shortlived.
+        authority.inject(mrml_acme::LocalAuthorityFault::ProfileAdvertisementChanges);
+        let mut response = [0xa5; mrml_acme::MAX_DIRECTORY_BYTES];
+        assert_eq!(
+            LocalHttp01Worker::start(&config, None, &mut authority, &mut response).err(),
+            Some(LocalHttp01WorkerError::Publisher(
+                LocalHttp01PublisherError::PublisherUnavailable
+            ))
+        );
+        let mut publisher = TestHttp01Provider {
+            publisher_generation: 7,
+            state: None,
+            prepare_calls: 0,
+        };
+        let staging = AcmedConfig {
+            directory_class: AcmeDirectoryClass::PublicStaging,
+            ..config
+        };
+        assert_eq!(
+            LocalHttp01Worker::start(
+                &staging,
+                Some(&mut publisher),
+                &mut authority,
+                &mut response
+            )
+            .err(),
+            Some(LocalHttp01WorkerError::Publisher(
+                LocalHttp01PublisherError::ScopeMismatch
+            ))
+        );
+        assert!(response.iter().all(|byte| *byte == 0xa5));
+        let mut worker = LocalHttp01Worker::start(
+            &config,
+            Some(&mut publisher),
+            &mut authority,
+            &mut response,
+        )
+        .unwrap();
+        let (directory, exchange, authority) = worker.acme();
+        assert_eq!(directory.generation, config.directory_generation);
+        assert_eq!(directory.new_order.as_str(), mrml_acme::LOCAL_NEW_ORDER_URL);
+        assert!(directory.profiles().any(|profile| profile.profile.name() == "classic"));
+        assert_eq!(authority.state(), mrml_acme::LocalAuthorityState::Empty);
+        let next = config.fetch_directory(exchange, authority, &mut response).unwrap();
+        assert!(next.profiles().any(|profile| profile.profile.name() == "shortlived"));
+        assert!(worker.bind_publication(local_http01_lifecycle(&config).request).is_ok());
+        assert_eq!(publisher.prepare_calls, 0);
+    }
+
+    #[test]
+    fn local_http01_publisher_binds_exact_request_through_retirement() {
+        let config = local_http01_config();
+        let mut lifecycle = local_http01_lifecycle(&config);
+        let mut provider = TestHttp01Provider {
+            publisher_generation: 7,
+            state: None,
+            prepare_calls: 0,
+        };
+        let mut publisher =
+            LocalHttp01Publisher::bind(&config, lifecycle.request, Some(&mut provider)).unwrap();
+        let different_order = ChallengePublicationRequest {
+            order_url_digest: [11; 32],
+            ..lifecycle.request
+        };
+        assert_eq!(
+            publisher.prepare(different_order).err(),
+            Some(ChallengeError::ReceiptMismatch)
+        );
+        assert_eq!(lifecycle.require_active(150).err(), Some(ChallengeError::InvalidState));
+        let receipt = lifecycle.publish(&mut publisher).unwrap();
+        let different_receipt = PublicationReceipt {
+            publisher_generation: 8,
+            ..receipt
+        };
+        assert_eq!(
+            publisher.prepare_removal(different_receipt).err(),
+            Some(ChallengeError::ReceiptMismatch)
+        );
+        assert!(lifecycle.require_active(150).unwrap() == receipt);
+        assert_eq!(publisher.authoritative_state(receipt), Ok(PublicationState::Active));
+        lifecycle.remove(&mut publisher).unwrap();
+        assert_eq!(lifecycle.require_active(150).err(), Some(ChallengeError::InvalidState));
+        assert_eq!(publisher.authoritative_state(receipt), Ok(PublicationState::Removed));
+        assert_eq!(provider.prepare_calls, 1);
+    }
+
+    #[test]
+    fn local_http01_publisher_refuses_absence_wrong_scope_and_invalid_receipt() {
+        let config = local_http01_config();
+        let mut lifecycle = local_http01_lifecycle(&config);
+        assert_eq!(
+            LocalHttp01Publisher::bind(&config, lifecycle.request, None).err(),
+            Some(LocalHttp01PublisherError::PublisherUnavailable)
+        );
+        let mut provider = TestHttp01Provider {
+            publisher_generation: 0,
+            state: None,
+            prepare_calls: 0,
+        };
+        let staging = AcmedConfig {
+            directory_class: AcmeDirectoryClass::PublicStaging,
+            ..config
+        };
+        let different_host = ChallengePublicationRequest {
+            identifier: AcmeIdentifier::Dns(DnsIdentifier::parse("other.example", false).unwrap()),
+            ..lifecycle.request
+        };
+        for (config, request) in [(&staging, lifecycle.request), (&config, different_host)] {
+            assert_eq!(
+                LocalHttp01Publisher::bind(config, request, Some(&mut provider)).err(),
+                Some(LocalHttp01PublisherError::ScopeMismatch)
+            );
+        }
+        assert_eq!(provider.prepare_calls, 0);
+        let mut publisher =
+            LocalHttp01Publisher::bind(&config, lifecycle.request, Some(&mut provider)).unwrap();
+        assert_eq!(
+            lifecycle.publish(&mut publisher).err(),
+            Some(ChallengeError::ReceiptMismatch)
+        );
+        assert_eq!(
+            lifecycle.publish(&mut publisher).err(),
+            Some(ChallengeError::InvalidState)
+        );
+        assert_eq!(provider.prepare_calls, 1);
+        assert_eq!(provider.state, Some(PublicationState::Prepared));
+    }
 
     #[test]
     fn renew_now_approval_binds_every_authenticated_schedule_field_and_generation() {
