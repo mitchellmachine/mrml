@@ -878,3 +878,42 @@ fn inventory_walkthrough() -> Result<(), GigaFsModelError> {
     println!("refusal=AlreadyExists");
     Ok(())
 }
+#[cfg(test)]
+#[test]
+fn nested_selection_follows_renamed_directory_without_crossing_parent_scope() {
+    let volume = mrml_storage::VolumeId::new([42; 16]).unwrap();
+    let mut model = GigaFsNestedModel::<5, 2>::new(volume).unwrap();
+    let root = model.root();
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let left = model.create(root, name("left"), dir).unwrap();
+    let right = model.create(root, name("right"), dir).unwrap();
+    let reports = name("reports");
+    let archive = name("archive");
+    let index = name("index");
+    let selected = model.create(left, reports, dir).unwrap();
+    let sibling = model.create(right, reports, dir).unwrap();
+    let selected_file = model.create(selected, index, file).unwrap();
+    let sibling_file = model.create(sibling, index, file).unwrap();
+
+    assert_eq!(model.resolve_typed(left, &[reports, index]), Ok((selected_file, file)));
+    model.rename(left, reports, selected, archive).unwrap();
+    assert_eq!(model.resolve_typed(left, &[archive]), Ok((selected, dir)));
+    assert_eq!(model.resolve_typed(left, &[archive, index]), Ok((selected_file, file)));
+    assert_eq!(model.resolve_typed(right, &[reports, index]), Ok((sibling_file, file)));
+    for (parent, missing) in [(left, reports), (right, archive)] {
+        assert_eq!(
+            model.resolve_typed(parent, &[missing, index]),
+            Err(DirectoryError::NotFound.into()),
+        );
+    }
+    let mut rows = [(reports, root, dir)];
+    assert_eq!(selected_children_page(&model, left, selected, None, &mut rows).unwrap(), (1, None));
+    assert_eq!(rows, [(index, selected_file, file)]);
+    assert!(matches!(
+        selected_children_page(&model, right, selected, None, &mut rows),
+        Err(SelectionError::Unavailable),
+    ));
+    assert_eq!(rows, [(index, selected_file, file)]);
+}
