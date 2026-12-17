@@ -674,6 +674,10 @@ fn help() {
     ] {
         println!("  mrml-git {}", usage);
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    println!(
+        "\nBatch cat-file accepts up to 64 requests with full local SHA-1 or SHA-256 IDs. LF is the default. Where offered, -Z uses NUL for input and output framing.\nBatch-check output is limited to 6,144 bytes per call. --batch and --batch-command cap framed output at 4 MiB per call and raw payloads at 1 MiB per object."
+    );
     println!(
         "\nPulls are fast-forward only. Native SSH is experimental and disabled unless MRML_GIT_EXPERIMENTAL_SSH=1; HTTPS is the production transport. Private-key files are disabled by default and accepted only by the explicit development provider with MRML_GIT_DEVELOPMENT_KEY_FILES=1; production uses narrow signer and credential providers. Capability-authorized isolated service routing remains planned. Fetch and clone install advertised branch references only; tag references are not installed. No command invokes host Git, GnuPG, or OpenSSH."
     );
