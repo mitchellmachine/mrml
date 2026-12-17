@@ -40,6 +40,12 @@ reports byte equality only. A mismatch, invalid digest, or refused request
 exits 1 with empty standard output. This local check grants no owner
 authorization, receipt, renewal permission, or execution consent.
 
+The canonical envelope preserves the supplied payload bytes. Re-encoding an
+equivalent payload, such as changing JSON whitespace, changes the full-request
+digest when the bytes change. Keep the original file for its review pin and
+review the exact new file before recording a pin for it. Appending a line
+ending to the complete saved request adds trailing bytes and makes it invalid.
+
 For a versioned summary of the declared scope and generations, use:
 
 ```text
