@@ -1505,6 +1505,150 @@ mod tests {
         assert_eq!(body.tail_expression, "x / y");
     }
 
+    #[derive(Debug)]
+    enum BindingPattern<'source, const MAX_FIELDS: usize> {
+        Named {
+            name: Token<'source>,
+            mutable: bool,
+        },
+        Struct {
+            constructor: Token<'source>,
+            fields: [Option<Token<'source>>; MAX_FIELDS],
+            span: Span,
+        },
+    }
+
+    // Exercise the proposed syntax representation without adding a consumer to FunctionBody.
+    fn binding_pattern_fixture<'source, const MAX_FIELDS: usize>(
+        parser: &mut BodyParser<'source>,
+    ) -> Result<BindingPattern<'source, MAX_FIELDS>, ParseError> {
+        let mut probe = parser.clone();
+        if let Some(constructor) = probe
+            .take()?
+            .and_then(Token::value_identifier)
+            .filter(|name| name.text != "_")
+            && probe.peek()?.is_some_and(|token| token.kind == TokenKind::OpenBrace)
+        {
+            *parser = probe;
+            parser.take()?;
+            let mut fields = [None; MAX_FIELDS];
+            let mut count = 0;
+            loop {
+                if let Some(close) = parser.peek()?.filter(|token| token.kind == TokenKind::CloseBrace) {
+                    parser.take()?;
+                    return Ok(BindingPattern::Struct {
+                        constructor,
+                        fields,
+                        span: Span { start: constructor.span.start, end: close.span.end },
+                    });
+                }
+                let field = parser.take()?;
+                let name = field
+                    .and_then(Token::value_identifier)
+                    .filter(|name| name.text != "_")
+                    .ok_or_else(|| parser.error(ParseErrorKind::ExpectedIdentifier, field))?;
+                let slot = fields
+                    .get_mut(count)
+                    .ok_or_else(|| parser.error(ParseErrorKind::TooManyStructFields, field))?;
+                *slot = Some(name);
+                count += 1;
+                if !parser.peek()?.is_some_and(|token| token.kind == TokenKind::CloseBrace) {
+                    let separator = parser.take()?;
+                    if !separator.is_some_and(|token| token.kind == TokenKind::Comma) {
+                        return Err(parser.error(ParseErrorKind::ExpectedStructFieldSeparator, separator));
+                    }
+                }
+            }
+        }
+        let (name, mutable) = parser.local_binding_pattern()?;
+        Ok(BindingPattern::Named { name, mutable })
+    }
+
+    #[test]
+    fn binding_pattern_fixture_keeps_names_fields_and_initializer_separate() {
+        for (named, record, offset) in [
+            (
+                "// caf\u{e9} \u{1f980}\nlet mut r#type = (1 + 2);",
+                "// caf\u{e9} \u{1f980}\nlet Pair { left, r#type, } = value;",
+                0,
+            ),
+            (
+                "// caf\u{e9} \u{1f980}\r\nlet mut r#type = (1 + 2);",
+                "// caf\u{e9} \u{1f980}\r\nlet Pair { left, r#type, } = value;",
+                1,
+            ),
+        ] {
+            let mut parser = BodyParser::new(named);
+            assert_eq!(parser.take().unwrap().unwrap().text, "let");
+            let BindingPattern::Named { name, mutable } =
+                binding_pattern_fixture::<2>(&mut parser).unwrap()
+            else {
+                panic!("expected a single named binding");
+            };
+            assert!(mutable);
+            assert_eq!(name.text, "type");
+            assert_eq!(name.span, Span { start: 22 + offset, end: 28 + offset });
+            assert_eq!(&named[name.span.start..name.span.end], "r#type");
+            assert_eq!(parser.take().unwrap().unwrap().text, "=");
+            assert_eq!(parser.peek().unwrap().unwrap().kind, TokenKind::OpenParen);
+
+            let mut parser = BodyParser::new(record);
+            assert_eq!(parser.take().unwrap().unwrap().text, "let");
+            let BindingPattern::Struct { constructor, fields, span } =
+                binding_pattern_fixture::<2>(&mut parser).unwrap()
+            else {
+                panic!("expected a struct binding");
+            };
+            assert_eq!(constructor.text, "Pair");
+            assert_eq!(span, Span { start: 18 + offset, end: 40 + offset });
+            assert_eq!(&record[span.start..span.end], "Pair { left, r#type, }");
+            let [Some(left), Some(right)] = fields else { panic!("expected two fields") };
+            assert_eq!(left.span, Span { start: 25 + offset, end: 29 + offset });
+            assert_eq!(&record[left.span.start..left.span.end], "left");
+            assert_eq!(right.text, "type");
+            assert_eq!(&record[right.span.start..right.span.end], "r#type");
+            assert_eq!(parser.take().unwrap().unwrap().text, "=");
+            assert_eq!(parser.peek().unwrap().unwrap().text, "value");
+        }
+
+        for (source, kind, token) in [
+            ("let Pair { left right } = value;", ParseErrorKind::ExpectedStructFieldSeparator, "right"),
+            ("let Pair { left, right, extra } = value;", ParseErrorKind::TooManyStructFields, "extra"),
+            ("let = value;", ParseErrorKind::ExpectedIdentifier, "="),
+        ] {
+            let mut parser = BodyParser::new(source);
+            parser.take().unwrap();
+            let error = binding_pattern_fixture::<2>(&mut parser).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], token);
+        }
+    }
+
+    #[test]
+    fn local_binding_reports_absent_initializer_at_the_original_span() {
+        for (source, start, end) in [
+            ("// caf\u{e9} \u{1f980}\nlet value = ;", 26, 27),
+            ("// caf\u{e9} \u{1f980}\r\nlet value: u8 = ;", 31, 32),
+            ("let value =", 11, 11),
+        ] {
+            let error = BodyParser::new(source).local_record().unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::ExpectedLocalInitializer);
+            assert_eq!(error.span, Span { start, end });
+            let diagnostic = crate::CompileError {
+                kind: crate::CompileErrorKind::Parse(error.kind),
+                span: Some(error.span),
+            };
+            assert_eq!(diagnostic.message(), "expected an initializer after `=` in the local binding");
+        }
+
+        let missing_semicolon = BodyParser::new("let value = 1").local_record().unwrap_err();
+        assert_eq!(missing_semicolon.kind, ParseErrorKind::ExpectedSemicolon);
+        let uninitialized = BodyParser::new("let value: u8;").local_record().unwrap().unwrap();
+        assert!(!uninitialized.initialized);
+        let initialized = BodyParser::new("let value = (1 + 2);").local_record().unwrap().unwrap();
+        assert_eq!(initialized.initializer, "(1 + 2)");
+    }
+
     #[test]
     fn parses_explicitly_uninitialized_scalar_local() {
         let module: TestModule<'_> = Parser::new("fn probe() -> u64 { let value: u64; value }")

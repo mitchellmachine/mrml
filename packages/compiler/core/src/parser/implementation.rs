@@ -4367,6 +4367,7 @@ pub enum ParseErrorKind {
     ExpectedType,
     ExpectedEquals,
     ExpectedInitializer,
+    ExpectedLocalInitializer,
     ExpectedSemicolon,
     ExpectedColon,
     ExpectedBody,
@@ -4440,6 +4441,9 @@ impl ParseErrorKind {
                 Some("expected a comma or `>` after the impl generic parameter")
             }
             Self::ExpectedEnumBody => Some("expected `{` after the enum name"),
+            Self::ExpectedLocalInitializer => {
+                Some("expected an initializer after `=` in the local binding")
+            }
             Self::CyclicLocalSignatureTypeAlias => {
                 Some("cyclic local type alias in function signature")
             }
@@ -4931,6 +4935,10 @@ impl<'source> BodyParser<'source> {
             }
             None
         };
+        let next = self.peek()?;
+        if next.is_none_or(|token| token.kind == TokenKind::Semicolon) {
+            return Err(self.error(ParseErrorKind::ExpectedLocalInitializer, next));
+        }
         let (initializer_span, _) = self.delimited_until(";", ParseErrorKind::ExpectedSemicolon)?;
         Ok(Some(LocalBinding {
             mutable,
