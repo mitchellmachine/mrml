@@ -251,6 +251,24 @@ case-insensitively, including in the reply's echoed question.
 distinguishes `Pending` from `Finished`. An address observation alone does
 not authorize a connection or a fallback through another resolver or route.
 
+The [socket-free operator report example](src/dns_operator_report_example.rs)
+reads a matching `DnsObservation` from the caller's current batch, such as
+one returned by `next_answer`. Keep the caller's configured IPv6 expectation
+separate from what the AAAA question observed. For example, the report can
+produce either of these fixed-field lines.
+
+```text
+dns-observation|question=AAAA|resolver-ipv6-expected=true|outcome=no-records
+dns-observation|question=AAAA|resolver-ipv6-expected=true|outcome=transport-timeout
+```
+
+The first line records a successful negative answer. The second records the
+typed QUIC socket timeout without guessing whether another attempt would
+succeed. A missing observation or one for a different question is
+`not-observed`. Even a `records-present` result says only that the reply
+contained records. The report carries no addresses, route decision, or
+readiness claim.
+
 ## HTTPS ServiceMode compatibility checkpoint
 
 `service_binding::ServiceBinding::https_service_protocols` checks one parsed
