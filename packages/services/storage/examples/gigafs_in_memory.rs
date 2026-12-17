@@ -1001,6 +1001,55 @@ mod tests {
     }
 
     #[test]
+    fn independent_pagers_share_one_immutable_model_borrow() {
+        let mut model = GigaFsNestedModel::<1, 3>::new(VolumeId::new([127; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        let mut expected = ["a", "b", "c"].map(|label| {
+            let label = name(label);
+            (label, model.create(root, label, file).unwrap(), file)
+        });
+        let sentinel = (name("unused"), root, StorageObjectKind::Directory);
+        let (first_cursor, second_cursor) = {
+            let view = &model;
+            let mut first = [sentinel];
+            let mut second = [sentinel; 2];
+            let (count, first_cursor) = view.enumerate_page_typed(root, None, &mut first).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(first, expected[..1]);
+            let (count, second_cursor) = view.enumerate_page_typed(root, None, &mut second).unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(second, expected[..2]);
+            assert_eq!(
+                view.enumerate_page_typed(root, first_cursor, &mut second),
+                Ok((2, None)),
+            );
+            assert_eq!(second, expected[1..]);
+            assert_eq!(
+                view.enumerate_page_typed(root, second_cursor, &mut first),
+                Ok((1, None)),
+            );
+            assert_eq!(first, expected[2..]);
+            (first_cursor.unwrap(), second_cursor.unwrap())
+        };
+
+        let renamed = name("aa");
+        model.rename(root, expected[0].0, expected[0].1, renamed).unwrap();
+        for cursor in [first_cursor, second_cursor] {
+            let mut untouched = [sentinel; 2];
+            assert_eq!(
+                model.enumerate_page_typed(root, Some(cursor), &mut untouched),
+                Err(GigaFsModelError::StaleCursor),
+            );
+            assert_eq!(untouched, [sentinel; 2]);
+        }
+        expected[0].0 = renamed;
+        let mut fresh = [sentinel; 3];
+        assert_eq!(model.enumerate_page_typed(root, None, &mut fresh), Ok((3, None)));
+        assert_eq!(fresh, expected);
+    }
+
+    #[test]
     fn inventory_walk_budget_is_independent_of_row_capacity() {
         let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([152; 16]).unwrap()).unwrap();
         let root = model.root();
