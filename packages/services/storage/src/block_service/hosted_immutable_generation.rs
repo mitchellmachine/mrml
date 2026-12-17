@@ -761,6 +761,83 @@ mod tests {
         pin.release();
     }
     #[test]
+    fn scoped_root_file_open_reuses_slot_after_callback_refusal() {
+        use crate::{
+            DirectoryError, OwnedCowCheckedOpenError, StorageAuthorityError,
+            StorageAuthorityTable, StorageRights,
+        };
+        use core::cell::RefCell;
+
+        const N: usize = 11 * BLOCK_BYTES;
+        let descriptor =
+            BlockDeviceDescriptor::new(BlockDeviceId::new(39).unwrap(), BLOCK_BYTES as u32, 11)
+                .unwrap();
+        let mut blocks = BlockService::<1, 2>::new();
+        blocks.register_device(descriptor).unwrap();
+        let reader = blocks.grant(descriptor.id(), owner(7), BlockRights::READ).unwrap();
+        let writer = blocks.grant(descriptor.id(), owner(8), BlockRights::WRITE).unwrap();
+        let backing = OwnedMemoryCowBlocks::<N, BLOCK_BYTES, 2, 2>::from_admitted(
+            blocks, reader, owner(7), recovered_file_image(),
+        ).ok().unwrap();
+        let pin = backing.pin().unwrap();
+        let recovered = pin.recover_image::<32, 16, 16, 16>().unwrap();
+        let mut table = RefCell::new(StorageAuthorityTable::<2>::new());
+        let root = StorageObjectId::new(VolumeId::new([7; 16]).unwrap(), 1).unwrap();
+        let root_grant = table.get_mut().insert(
+            root, StorageObjectKind::Directory,
+            StorageRights::LOOKUP.union(StorageRights::OPEN_CHILD), owner(7),
+        ).unwrap();
+        let filler = table.get_mut().insert(
+            root, StorageObjectKind::Directory, StorageRights::LOOKUP, owner(9),
+        ).unwrap();
+        let name = StorageName::new("sparse").unwrap();
+        assert!(matches!(
+            recovered.with_checked_root_file::<16, _, _>(
+                &mut table, root_grant, owner(7), name, |_| panic!("full table invoked callback"),
+            ),
+            Err(OwnedCowCheckedOpenError::Directory(
+                DirectoryError::Authority(StorageAuthorityError::Full)
+            ))
+        ));
+        table.get_mut().revoke(filler, owner(9)).unwrap();
+
+        let refused: Result<(), _> = recovered.with_checked_root_file::<16, _, _>(
+            &mut table, root_grant, owner(7), name,
+            |mut file| Err(file.collect_owned::<{ 2 * BLOCK_BYTES + 5 }>().unwrap().opened()),
+        ).unwrap();
+        let retired = refused.unwrap_err();
+        assert!(table.get_mut().authorize(
+            retired, owner(7), StorageObjectKind::File, StorageRights::READ,
+        ).is_err());
+
+        assert_eq!(
+            backing.publish_range(writer, owner(8), (10 * BLOCK_BYTES) as u64, b"C"),
+            Ok(2),
+        );
+        let fresh = backing.pin().unwrap();
+        let mut block = [0; BLOCK_BYTES];
+        fresh.read(10, &mut block).unwrap();
+        assert_eq!(block[0], b'C');
+
+        let next = recovered.with_checked_root_file::<16, _, _>(
+            &mut table, root_grant, owner(7), name, |mut file| {
+                let snapshot = file.collect_owned::<{ 2 * BLOCK_BYTES + 5 }>().unwrap();
+                assert_eq!(&snapshot.bytes()[2 * BLOCK_BYTES..], b"BBBBB");
+                snapshot.opened()
+            },
+        ).unwrap();
+        assert_ne!(next, retired);
+        for child in [retired, next] {
+            assert!(table.get_mut().authorize(
+                child, owner(7), StorageObjectKind::File, StorageRights::READ,
+            ).is_err());
+        }
+        assert_eq!(table.get_mut().authorize(
+            root_grant, owner(7), StorageObjectKind::Directory, StorageRights::LOOKUP,
+        ), Ok(root));
+    }
+
+    #[test]
     fn owned_cow_recycles_only_unpinned_intermediate_generations() {
         const N: usize = 11 * BLOCK_BYTES;
         let descriptor =
