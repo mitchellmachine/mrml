@@ -473,7 +473,6 @@ struct PendingMmioWrite {
     instruction_bytes: u8,
 }
 
-#[derive(Clone, Copy)]
 struct WhpRunCancellation {
     partition: NonNull<c_void>,
     api: Api,
