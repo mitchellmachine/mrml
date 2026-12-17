@@ -562,6 +562,45 @@ nothing about availability for the next operation. The existing
 `--duplex` workload checks these observations before and after both
 closure orders and still takes wait status from its separate observer.
 
+### Readiness delivery for a hosted view
+
+`ConsoleReadAvailability` is supplied to the reader by its caller.
+`ConsoleRead::Eof` latches after a ready, nonempty read exhausts the
+finite input. `NoRequest` and `WouldBlock` leave the cursor in place.
+[Hosted input types](src/input.rs)
+
+`ConsoleSession::drive` calls the writer inline and retains any unaccepted
+suffix. `ConsoleWriteSnapshot::pending_bytes` counts bytes still held by
+the producer. Bytes already accepted live in the caller's sink, where they
+can remain unread after the writer reaches `Finished`. The lifecycle
+also takes its wait result inline and accounts for its own read and write
+sides. A consumer with a separately owned stderr writer must account for
+that stream independently. [Hosted output and lifecycle types](src/console.rs)
+
+The stream owner would need to supply a readiness registration for each
+admitted job and stream. Establishing the registration must include
+observing current state or otherwise guarantee delivery of a change that
+races registration. The owner signals when bytes become available or the
+producer finishes, including a finish with an empty sink. A full sink's
+transition to free capacity lets the owner resume the blocked writer.
+Disarming a registration must prevent a late notification from being
+applied to a replacement stream.
+
+A host consumer can use the same bounded read budget as `--fair-view`.
+On notification it services each ready stream once, then queues another
+turn only for work it can still observe. If no work is available it
+returns to waiting. It delivers remaining accepted bytes before reporting
+output EOF, once the producer is finished and that sink is empty. It then
+disarms just that stream. Other streams and jobs retain their interests,
+and the terminal result comes from the separate wait observer.
+
+The current hosted interfaces have no readiness registration. The
+owner integration should verify a registration racing the first write,
+producer finish with unread bytes, and separate EOF and peer progress
+without periodic probing. The existing fixture exercises caller fairness
+under a supplied schedule.
+[Fair hosted view](#refresh-a-hosted-view-while-a-peer-finishes)
+
 ## Check independent hosted startup snapshots
 
 Run the hosted console workload with `--startup-sessions`. It opens two
