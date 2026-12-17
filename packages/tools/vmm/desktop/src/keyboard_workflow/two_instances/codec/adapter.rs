@@ -870,4 +870,45 @@ mod publisher_lifetime {
             );
         }
     }
+
+    #[test]
+    #[ignore = "opt-in hosted review after skipping the close revision"]
+    fn later_output_preserves_the_missing_review_until_follow_focus() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (mut owner, mut source) = Owner::attach(terminals(&[], &help));
+        let a = source.desktop.panes[0].instance;
+        let b = source.desktop.panes[1].instance;
+        let initial = owner.receive(&source.capture()).unwrap().expect_terminals();
+        assert_eq!(initial.reviewed.unwrap().0, format!("7.{b}"));
+
+        source.desktop.close(b);
+        let _skipped_close = source.capture();
+        for key in status {
+            source.desktop.focused().press(key);
+        }
+        let current = owner.receive(&source.capture()).unwrap().expect_terminals();
+        assert_eq!(owner.current_view().unwrap().revision, 3);
+        assert_eq!(current.focused.0, format!("7.{a}"));
+        assert_eq!(current.focused.1, "Shell ready");
+        assert_eq!(
+            current.announcements,
+            [Announcement::Line(PublicLine::Ready)]
+        );
+        assert_eq!(
+            current.reviewed,
+            Err(MissingReview((Control::Terminal, b.get())))
+        );
+        assert!(owner.review_strip_slice().is_none());
+        let repaint = owner.redraw().unwrap().expect_terminals();
+        assert_eq!(repaint.reviewed, current.reviewed);
+        assert!(repaint.announcements.is_empty());
+
+        let chosen = owner.review_focus().unwrap().expect_terminals();
+        assert_eq!(chosen.focused, current.focused);
+        assert_eq!(chosen.reviewed, Ok(current.focused));
+        assert!(chosen.announcements.is_empty());
+        let (slice, revision) = owner.review_strip_slice().unwrap();
+        assert_eq!((slice.instance(), revision), (a.get(), 3));
+    }
 }
