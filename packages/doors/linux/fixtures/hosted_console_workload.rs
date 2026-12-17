@@ -262,6 +262,31 @@ impl<'a> HostedOutputView<'a> {
     }
 }
 
+fn with_notice_relay(
+    consume: impl FnOnce(
+        std::sync::mpsc::SyncSender<ViewRegistration>,
+        std::sync::mpsc::Receiver<ViewRegistration>,
+    ) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    use std::{sync::mpsc::sync_channel, thread};
+
+    thread::scope(|threads| {
+        let (submit, submitted) = sync_channel::<ViewRegistration>(0);
+        let (deliver, delivered) = sync_channel(1);
+        let relay = threads.spawn(move || {
+            for notice in submitted {
+                if deliver.send(notice).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let result = consume(submit, delivered);
+        relay.join().map_err(|_| "hosted notice relay panicked")?;
+        result
+    })
+}
+
 #[cfg(not(test))]
 struct Transfer {
     initially_offered: usize,
@@ -1486,10 +1511,132 @@ fn print_fair_view() -> Result<(), &'static str> {
 }
 
 #[cfg(not(test))]
+fn print_event_view() -> Result<(), &'static str> {
+    let mut stdout = FiniteInput::new(b"abc");
+    let mut stderr = FiniteInput::new(b"xy");
+    let [mut out_scratch, mut err_scratch] = [[0; 3]; 2];
+    let mut writers = [
+        ConsoleSession::new(&mut stdout, &mut out_scratch).unwrap(),
+        ConsoleSession::new(&mut stderr, &mut err_scratch).unwrap(),
+    ];
+    let [mut out_storage, mut err_storage] = [[0; 2]; 2];
+    let mut view = HostedOutputView::new([
+        ReadyOutput::new(&mut out_storage),
+        ReadyOutput::new(&mut err_storage),
+    ]);
+    const STREAMS: [&str; 2] = ["stdout", "stderr"];
+    let mut captured = [[b'.'; 4]; 2];
+    let mut lengths = [0; 2];
+    let mut finished = [false; 2];
+    let mut eof = [false; 2];
+    let mut discarded = false;
+
+    with_notice_relay(|submit, delivered| {
+        println!("event=start");
+        for (stream, writer) in writers.iter_mut().enumerate() {
+            view.arm(stream);
+            if !matches!(
+                writer.drive(|pending| view.sinks[stream].offer_available(pending)),
+                Ok(ConsoleDrive::Progress(count)) if count.get() == 2
+            ) {
+                return Err("hosted writer did not fill its initial output window");
+            }
+            view.queue_ready(stream);
+        }
+
+        // Submission rendezvous moves the old notice before the view changes.
+        let old = view.take_notice().ok_or("initial stdout notice missing")?;
+        submit.send(old).map_err(|_| "hosted relay closed")?;
+        view.disconnect(0);
+        println!(
+            "event=disconnect stream=stdout generation={}",
+            old.generation
+        );
+        view.arm(0);
+        view.queue_ready(0);
+        let current = view
+            .ready_notice(0)
+            .ok_or("replacement stdout notice missing")?;
+        println!(
+            "event=reconnect stream=stdout generation={}",
+            current.generation
+        );
+
+        while !eof.iter().all(|&closed| closed) {
+            let notice = delivered
+                .recv()
+                .map_err(|_| "notice delivery closed early")?;
+            let stream = notice.stream;
+            let name = STREAMS[stream];
+            let [mut out_byte, mut err_byte] = [[0]; 2];
+            match view.dispatch_notice(notice, &mut [&mut out_byte, &mut err_byte]) {
+                DispatchTurn::Discarded(stale) if stale == old && !discarded => {
+                    discarded = true;
+                    println!(
+                        "event=discard stream={name} generation={}",
+                        stale.generation
+                    );
+                }
+                DispatchTurn::Read(_, ReadyRead::Bytes(1)) => {
+                    let byte = [out_byte[0], err_byte[0]][stream];
+                    let slot = captured[stream]
+                        .get_mut(lengths[stream])
+                        .ok_or("hosted capture exceeded its bound")?;
+                    *slot = byte;
+                    lengths[stream] += 1;
+                    println!("event=read stream={name} byte={byte:02x}");
+
+                    // The read released capacity. Only this writer may advance.
+                    if !finished[stream] {
+                        let writer = &mut writers[stream];
+                        match writer.drive(|pending| view.sinks[stream].offer_available(pending)) {
+                            Ok(ConsoleDrive::Progress(_)) => {}
+                            Ok(ConsoleDrive::Eof) => {
+                                if view.sinks[stream].finish_with(|| writer.finish_write())
+                                    != ConsoleWriteFinish::Finished
+                                {
+                                    return Err("hosted writer could not finish");
+                                }
+                                finished[stream] = true;
+                            }
+                            _ => return Err("hosted writer could not advance after a read"),
+                        }
+                    }
+                    view.arm(stream);
+                    view.queue_ready(stream);
+                }
+                DispatchTurn::Read(_, ReadyRead::Eof) => {
+                    eof[stream] = true;
+                    println!("event=eof stream={name}");
+                }
+                _ => return Err("unexpected hosted view dispatch"),
+            }
+
+            if !eof.iter().all(|&closed| closed) {
+                let next = view.take_notice().ok_or("hosted view ran out of notices")?;
+                submit.send(next).map_err(|_| "hosted relay closed")?;
+            }
+        }
+
+        if !discarded || captured != [*b"abc.", *b"xy.."] || view.take_notice().is_some() {
+            return Err("hosted view did not drain the exact output");
+        }
+        drop(submit);
+        if delivered.recv().is_ok() {
+            return Err("notice remained after both streams reached EOF");
+        }
+        Ok(())
+    })?;
+    let [stdout, stderr] = lengths;
+    println!("event=shutdown stdout_bytes={stdout} stderr_bytes={stderr}");
+    Ok(())
+}
+
+#[cfg(not(test))]
 fn main() -> Result<(), &'static str> {
     const USAGE: &str = concat!(
         "usage: hosted_console_workload ",
-        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --fair-view | --worker-lines [--partial-eof | --mixed-newlines] | --terminal-summary [--signal]]"
+        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --fair-view | --event-view | --worker-lines [--partial-eof | --mixed-newlines] | --terminal-summary [--signal]]"
     );
 
     let mut args = std::env::args_os().skip(1);
@@ -1511,6 +1658,9 @@ fn main() -> Result<(), &'static str> {
         }
         if mode == "--fair-view" && args.next().is_none() {
             return print_fair_view();
+        }
+        if mode == "--event-view" && args.next().is_none() {
+            return print_event_view();
         }
         if mode == "--worker-lines" {
             let (input, reply_count) = match args.next() {
@@ -1886,8 +2036,6 @@ mod tests {
 
     #[test]
     fn hosted_notice_relay_survives_reconnect_and_shuts_down_in_order() {
-        use std::{sync::mpsc::sync_channel, thread};
-
         let mut out = FiniteInput::new(b"a");
         let mut err = FiniteInput::new(b"xy");
         let [mut out_scratch, mut err_scratch] = [[0; 2]; 2];
@@ -1910,17 +2058,7 @@ mod tests {
             view.queue_ready(stream);
         }
 
-        thread::scope(|threads| {
-            let (submit, submitted) = sync_channel::<ViewRegistration>(0);
-            let (deliver, delivered) = sync_channel(1);
-            let relay = threads.spawn(move || {
-                for notice in submitted {
-                    if deliver.send(notice).is_err() {
-                        break;
-                    }
-                }
-            });
-
+        with_notice_relay(|submit, delivered| {
             // The rendezvous puts the old notice in flight before disconnect.
             let old = view.take_notice().unwrap();
             submit.send(old).unwrap();
@@ -1991,8 +2129,9 @@ mod tests {
             assert_eq!(view.take_notice(), None);
             drop(submit);
             assert!(delivered.recv().is_err());
-            relay.join().unwrap();
-        });
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

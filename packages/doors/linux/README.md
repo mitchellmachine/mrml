@@ -546,6 +546,22 @@ The command exits `0` with empty stderr. The job lines show separate
 modeled exit values. The long job's exit is taken after both writers
 finish and the view drains both buffers.
 
+## Run the hosted event view
+
+Build the standalone workload as above and pass `--event-view`. The
+example starts a bounded local notice relay, disconnects stdout with a
+notice in flight, and reconnects it with a new registration. The view
+discards the old notice and reads the first stderr byte before the
+replacement stdout notice. It drains the synthetic stdout `abc` and
+stderr `xy` one byte per notice, observes both EOFs, then closes
+submission and joins the relay. The last line is
+`event=shutdown stdout_bytes=3 stderr_bytes=2`. The command exits `0`
+with empty stderr.
+
+The view retains its buffers and validates each notice after receipt.
+The relay carries only stream and registration values over blocking
+in-process channels. The example exercises the local hosted fixture.
+
 ## Inspect hosted console state between operations
 
 `ConsoleReadSession::status` copies its open, last-read-would-block,
@@ -595,12 +611,12 @@ output EOF, once the producer is finished and that sink is empty. It then
 disarms just that stream. Other streams and jobs retain their interests,
 and the terminal result comes from the separate wait observer.
 
-The current hosted interfaces have no readiness registration. The
+The hosted library leaves readiness registration to the caller. The
 owner integration should verify a registration racing the first write,
 producer finish with unread bytes, and separate EOF and peer progress
-without periodic probing. The existing fixture exercises caller fairness
-under a supplied schedule.
+without periodic probing. The fixtures exercise caller fairness and bounded local notice delivery.
 [Fair hosted view](#refresh-a-hosted-view-while-a-peer-finishes)
+[Hosted event view](#run-the-hosted-event-view)
 
 #### Missing stream-owner operations
 
