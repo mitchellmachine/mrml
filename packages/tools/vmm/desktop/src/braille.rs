@@ -156,6 +156,10 @@ impl Braille {
         let label = self.label(view);
         label[self.offset..(self.offset + self.cells.len()).min(label.len())].into()
     }
+    #[cfg(test)]
+    pub(super) fn first_visible_cell(&self) -> usize {
+        self.offset
+    }
     pub fn cells(&self) -> &[u8] {
         &self.cells
     }

@@ -939,6 +939,170 @@ mod publisher_lifetime {
         }
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct ReviewPage {
+        revision: u32,
+        reviewed: ControlKey,
+        focused: ControlKey,
+        first_cell: usize,
+        page_containing_first_cell: usize,
+        text: String,
+        continues: bool,
+    }
+
+    impl ReviewPreview<'_> {
+        // The private preview labels use one ASCII byte per virtual cell.
+        // Width may change while the first visible cell stays unaligned.
+        fn page_at(&self, first_cell: usize, width: usize) -> Option<ReviewPage> {
+            if !(1..=80).contains(&width) {
+                return None;
+            }
+            let label = self.label();
+            if first_cell >= label.len() {
+                return None;
+            }
+            let end = first_cell + width.min(label.len() - first_cell);
+            Some(ReviewPage {
+                revision: self.revision,
+                reviewed: self.reviewed,
+                focused: self.focused,
+                first_cell,
+                page_containing_first_cell: first_cell / width + 1,
+                text: label.get(first_cell..end)?.to_owned(),
+                continues: end < label.len(),
+            })
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in private subscriber page summary"]
+    fn public_review_pages_distinguish_focus_and_continuation() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (mut narrow, mut source) = Owner::attach(terminals(&[], &help));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let mut wide = source.subscribe(b);
+        let first = source.capture();
+        source.desktop.panes[0].press(0x1b); // unsent x
+        assert_eq!(
+            source.desktop.panes[0]
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        assert_eq!(source.desktop.public_frame(1).unwrap(), first.frame);
+        narrow.receive(&first).unwrap();
+        wide.receive(&first).unwrap();
+
+        let narrow_page = narrow
+            .review_preview()
+            .unwrap()
+            .unwrap()
+            .page_at(20, 20)
+            .unwrap();
+        assert_eq!(
+            (
+                narrow_page.revision,
+                narrow_page.reviewed,
+                narrow_page.focused
+            ),
+            (1, b, a)
+        );
+        assert_eq!(
+            (
+                narrow_page.first_cell,
+                narrow_page.page_containing_first_cell
+            ),
+            (20, 2)
+        );
+        assert_eq!(narrow_page.text, "mmands: status, help");
+        assert!(narrow_page.continues);
+        let wide_page = wide
+            .review_preview()
+            .unwrap()
+            .unwrap()
+            .page_at(0, 80)
+            .unwrap();
+        assert_eq!(
+            (wide_page.revision, wide_page.reviewed, wide_page.focused),
+            (1, b, a)
+        );
+        assert_eq!(wide_page.page_containing_first_cell, 1);
+        assert_eq!(
+            wide_page.text,
+            "CLISHELL terminal Commands: status, help, echo"
+        );
+        assert!(!wide_page.continues);
+
+        for key in status {
+            source.desktop.panes[1].press(key);
+        }
+        let update = source.capture();
+        assert!(
+            narrow
+                .receive(&update)
+                .unwrap()
+                .expect_terminals()
+                .announcements
+                .is_empty()
+        );
+        let tail = narrow
+            .review_preview()
+            .unwrap()
+            .unwrap()
+            .page_at(40, 20)
+            .unwrap();
+        assert_eq!((tail.revision, tail.reviewed, tail.focused), (2, b, a));
+        assert_eq!(tail.page_containing_first_cell, 3);
+        assert_eq!(tail.text, ", echo Shell ready");
+        assert!(!tail.continues);
+        assert_eq!(
+            wide.review_preview().unwrap().unwrap().page_at(0, 80),
+            Some(wide_page)
+        );
+    }
+
+    #[test]
+    #[ignore = "opt-in private page summary across virtual width change"]
+    fn resized_review_page_reports_the_retained_first_cell() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&help, &[]));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let mut reader = source.subscribe(a);
+        reader.receive(&source.capture()).unwrap();
+        let preview = reader.review_preview().unwrap().unwrap();
+        let (snapshot, revision) = reader.review_strip_slice().unwrap();
+        let mut strip = crate::braille::Braille::new(20).unwrap();
+        strip.update(snapshot, revision);
+        strip.pan(snapshot, revision, true).unwrap();
+
+        for (width, expected_page, text, continues) in [
+            (20, 2, "cused Commands: stat", true),
+            (80, 1, "cused Commands: status, help, echo", false),
+            (20, 2, "cused Commands: stat", true),
+        ] {
+            strip.set_width(width).unwrap();
+            let first = strip.first_visible_cell();
+            let page = preview.page_at(first, strip.cells().len()).unwrap();
+            assert_eq!(
+                (page.revision, page.reviewed, page.focused),
+                (revision, a, a)
+            );
+            assert_eq!(
+                (page.first_cell, page.page_containing_first_cell),
+                (20, expected_page)
+            );
+            assert_eq!(page.continues, continues);
+            assert_eq!(page.text, text);
+            assert_eq!(page.text, strip.description(snapshot));
+            assert_eq!(strip.cells(), &crate::braille::preview_cells(text)[..width]);
+        }
+    }
+
     impl Owner {
         fn review_preview(&self) -> Option<std::result::Result<ReviewPreview<'_>, MissingReview>> {
             let Self::Subscribed {
