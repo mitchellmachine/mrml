@@ -510,3 +510,64 @@ fn bounded_line_rejects_zero_capacity_and_keeps_empty_eof_distinct() {
     assert_eq!(line.advance(&mut reader, ready), LineStep::Closed(0));
     assert!(line.buffered().is_empty());
 }
+
+#[test]
+fn empty_text_io_preserves_reader_state_and_peer_progress() {
+    use mrml_doors_linux::input::ConsoleReadState;
+
+    let mut input = FiniteInput::new(b"ab");
+    let mut peer_input = FiniteInput::new(b"xy");
+    let mut first = ConsoleReadSession::new(&mut input);
+    let mut peer = ConsoleReadSession::new(&mut peer_input);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::new(2).unwrap());
+
+    let mut first_text = [b'.'; 2];
+    assert!(matches!(
+        first.read_into(&mut first_text[..1], ready),
+        ConsoleRead::Progress(count) if count.get() == 1
+    ));
+    let mut out = *b"...";
+    let budget = out.len();
+    let occupied = append(&mut out, 0, budget, &first_text[..1]).unwrap();
+    assert_eq!(
+        first.read_into(&mut first_text, ConsoleReadAvailability::WouldBlock),
+        ConsoleRead::WouldBlock
+    );
+
+    assert_eq!(
+        first.read_into(&mut first_text[..0], ready),
+        ConsoleRead::NoRequest
+    );
+    let after_empty = append(&mut out, occupied, budget, b"").unwrap();
+    assert_eq!(
+        WriteByteCount::from_prefix_growth(0, occupied as u64, after_empty as u64)
+            .unwrap()
+            .get(),
+        0
+    );
+
+    let mut peer_text = [0; 2];
+    assert!(matches!(
+        peer.read_into(&mut peer_text, ready),
+        ConsoleRead::Progress(count) if count.get() == 2
+    ));
+    let mut peer_out = *b"???";
+    assert_eq!(append(&mut peer_out, 0, 3, &peer_text), Some(2));
+    assert_eq!(peer_out, *b"xy?");
+
+    assert_eq!(first.status(), ConsoleReadState::LastReadWouldBlock);
+    assert_eq!(out, *b"a..");
+    assert_eq!(first_text, *b"a.");
+    assert!(matches!(
+        first.read_into(&mut first_text, ready),
+        ConsoleRead::Progress(count) if count.get() == 1
+    ));
+    assert_eq!(first.status(), ConsoleReadState::Open);
+    assert_eq!(first_text, *b"b.");
+    assert_eq!(
+        append(&mut out, after_empty, budget, &first_text[..1]),
+        Some(2)
+    );
+    assert_eq!(out, *b"ab.");
+    assert_eq!(peer_out, *b"xy?");
+}

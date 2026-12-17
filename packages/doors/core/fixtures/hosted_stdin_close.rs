@@ -148,7 +148,55 @@ fn check_replacement_after_partial_read() {
     assert_eq!(old_exit, Some(37));
 }
 
+fn check_empty_text_io_leaves_both_sessions_live() {
+    let mut out = [b'.'; 3];
+    let mut peer_out = [b'?'; 3];
+    let mut first = HostedConsole::with_stdin(b"ab", Some(&mut out), None).unwrap();
+    let mut peer = HostedConsole::with_stdin(b"xy", Some(&mut peer_out), None).unwrap();
+    let input = first.stdin_handle().unwrap();
+    let output = first.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+    let peer_input = peer.stdin_handle().unwrap();
+    let peer_output = peer.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
+
+    let mut first_text = [b'.'; 2];
+    assert_eq!(
+        first.read_stdin(input, &mut first_text[..1]),
+        Ok(StdinRead::Bytes(1))
+    );
+    assert_eq!(first_text, *b"a.");
+    assert_eq!(first.write_prefix(output, &first_text[..1]), Ok(1));
+    assert_eq!(
+        first.read_stdin(input, &mut first_text[..0]),
+        Ok(StdinRead::EmptyRequest)
+    );
+    assert_eq!(first.write_prefix(output, b""), Ok(0));
+
+    let mut peer_text = [0; 2];
+    assert_eq!(
+        peer.read_stdin(peer_input, &mut peer_text),
+        Ok(StdinRead::Bytes(2))
+    );
+    assert_eq!(peer_text, *b"xy");
+    assert_eq!(peer.write_prefix(peer_output, &peer_text), Ok(2));
+
+    assert_eq!(
+        first.stdin_state(input),
+        Ok(StdinState::BytesRemaining(NonZeroUsize::MIN))
+    );
+    assert_eq!(first.stdout(), b"a");
+    assert_eq!(first_text, *b"a.");
+    assert_eq!(
+        first.read_stdin(input, &mut first_text),
+        Ok(StdinRead::Bytes(1))
+    );
+    assert_eq!(first_text, *b"b.");
+    assert_eq!(first.write_prefix(output, &first_text[..1]), Ok(1));
+    assert_eq!(first.stdout(), b"ab");
+    assert_eq!(peer.stdout(), b"xy");
+}
+
 fn main() {
+    check_empty_text_io_leaves_both_sessions_live();
     check_replacement_after_partial_read();
     check_empty_grant();
     check_exit_after_eof_preserves_peer_cursor();
