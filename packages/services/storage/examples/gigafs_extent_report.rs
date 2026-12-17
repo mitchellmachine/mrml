@@ -98,3 +98,44 @@ fn main() -> std::process::ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_report_keeps_adjacent_data_records_and_counts_holes_separately() {
+        let volume = VolumeId::new([42; 16]).unwrap();
+        let file = StorageObjectId::new(volume, 7).unwrap();
+        let header = VolumeHeader::new(volume, 4096, 16, 1, 2).unwrap();
+        let records = [
+            ExtentRecord::data(file, 1, 0, 1, 8, [1; 32]).unwrap(),
+            ExtentRecord::data(file, 1, 1, 1, 9, [2; 32]).unwrap(),
+            ExtentRecord::hole(file, 1, 2, 1).unwrap(),
+        ];
+        let map = ExtentMap::<3>::build(header, file, 1, 8201, &records).unwrap();
+
+        let sentinel = LogicalExtent { offset: u64::MAX, length: 0, kind: ExtentKind::Hole };
+        let mut rows = [sentinel; 3];
+        assert_eq!(
+            map.logical_extents_in_range(4094, 4103, &mut rows[..2]),
+            Err(LogicalExtentRangeError::Needed(3))
+        );
+        assert_eq!(rows, [sentinel; 3]);
+
+        let count = map.logical_extents_in_range(4094, 4103, &mut rows).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(rows, [
+            LogicalExtent { offset: 4094, length: 2, kind: ExtentKind::Data },
+            LogicalExtent { offset: 4096, length: 4096, kind: ExtentKind::Data },
+            LogicalExtent { offset: 8192, length: 5, kind: ExtentKind::Hole },
+        ]);
+        let (data, holes) = rows[..count].iter().fold((0, 0), |(data, holes), row| {
+            match row.kind {
+                ExtentKind::Data => (data + row.length, holes),
+                ExtentKind::Hole => (data, holes + row.length),
+            }
+        });
+        assert_eq!((data, holes, data + holes), (4098, 5, 4103));
+    }
+}
