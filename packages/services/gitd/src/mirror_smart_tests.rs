@@ -19,6 +19,7 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "file:http")
         .env("GIT_AUTHOR_NAME", "Mirror Fixture")
         .env("GIT_AUTHOR_EMAIL", "mirror@example.invalid")
         .env("GIT_COMMITTER_NAME", "Mirror Fixture")
@@ -32,11 +33,17 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     result.stdout
 }
 
-fn saved_snapshot(source: &Path, export: &Path, generation: u64) {
+fn saved_snapshot(source: &Path, export: &Path, generation: u64, format: ObjectFormat) {
     let snapshot = export.join(format!("snapshot-{generation}"));
     fs::create_dir(&snapshot).unwrap();
     let admin = snapshot.join(".git");
-    git(&snapshot, &["clone", "--mirror", "--no-local", source.to_str().unwrap(), ".git"]);
+    // Keep the SHA-1 fixture loose, as the released static reader expects
+    // for ordinary small snapshots without the empty-tree fallback.
+    let clone_mode = match format {
+        ObjectFormat::Sha1 => "--no-hardlinks",
+        ObjectFormat::Sha256 => "--no-local",
+    };
+    git(&snapshot, &["clone", "--mirror", clone_mode, source.to_str().unwrap(), ".git"]);
     let packed = git(source, &["for-each-ref", "--sort=refname", "--format=%(objectname) %(refname)"]);
     fs::write(admin.join("packed-refs"), &packed).unwrap();
     let mut canonical = String::new();
@@ -46,15 +53,21 @@ fn saved_snapshot(source: &Path, export: &Path, generation: u64) {
         writeln!(canonical, "{name} {id}").unwrap();
     }
     let head = git(source, &["symbolic-ref", "HEAD"]);
-    let pack_digest = "00".repeat(32);
-    let digest = |bytes: &[u8]| -> String {
-        mrml_crypto::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
-    };
-    let statement = format!(
-        "MRML Gitd SHA-256 snapshot v1\nrepository=owner/mirror\ngeneration={generation}\npack-sha256={pack_digest}\nrefs-sha256={}\nhead-sha256={}\n",
-        digest(canonical.as_bytes()), digest(&head),
+    // Both fixtures exercise the hosted read path over prepared snapshots.
+    // The statement is a fixture declaration, not a publisher credential.
+    let statement = snapshot_statement_for_digest(
+        "owner/mirror", format, generation, [0; 32], &canonical,
+        std::str::from_utf8(&head).unwrap(),
     );
     fs::write(snapshot.join("verified.snapshot"), statement).unwrap();
+    if format == ObjectFormat::Sha1 {
+        git(&admin, &["update-server-info"]);
+        let listing = admin.join("objects/info/packs");
+        assert!(matches!(fs::read(&listing).unwrap().as_slice(), b"" | b"\n"));
+        // The released loose-object publisher writes a zero-byte listing.
+        fs::write(listing, b"").unwrap();
+        assert!(!admin.join("objects/info/alternates").exists());
+    }
 }
 
 struct Input<'a>(&'a [u8]);
@@ -146,42 +159,28 @@ fn exchange(mut stream: TcpStream, edge: &mut Edge) -> (String, u16) {
     (target, response.status)
 }
 
-#[test]
-#[ignore = "requires the stock Git oracle on the disposable Arch loopback runner"]
-fn stock_sha256_smart_clone_and_fetch_pin_generations() {
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
+}
+
+struct Stop(Arc<AtomicBool>);
+impl Drop for Stop {
+    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+}
+
+fn fixture_root() -> Cleanup {
     let fixture = std::env::temp_dir().join(format!(
-        "mrml-gitd-smart-{}-{}", std::process::id(),
+        "mrml-gitd-mirror-{}-{}", std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
     ));
     fs::create_dir(&fixture).unwrap();
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
-    }
-    let _cleanup = Cleanup(fixture.clone());
-    let source = fixture.join("source");
-    let export = fixture.join("export");
-    fs::create_dir(&export).unwrap();
-    git(&fixture, &["init", "--object-format=sha256", "--initial-branch=main", "source"]);
-    fs::write(source.join("file"), b"one\n").unwrap();
-    git(&source, &["add", "file"]);
-    git(&source, &["commit", "-m", "first"]);
-    git(&source, &["tag", "-a", "one", "-m", "annotated"]);
-    git(&source, &["notes", "--ref", "fixture", "add", "-m", "fixture note"]);
-    saved_snapshot(&source, &export, 1);
-    let first = git(&source, &["rev-parse", "HEAD"]);
-    let first_raw = git(&source, &["cat-file", "commit", "HEAD"]);
-    fs::write(source.join("file"), b"two\n").unwrap();
-    git(&source, &["commit", "-am", "second"]);
-    git(&source, &["tag", "-a", "two", "-m", "annotated"]);
-    saved_snapshot(&source, &export, 2);
-    let second = git(&source, &["rev-parse", "HEAD"]);
-    let second_raw = git(&source, &["cat-file", "commit", "HEAD"]);
-    let tagged = git(&source, &["rev-parse", "refs/tags/two"]);
-    fs::write(export.join("active"), b"1\n").unwrap();
+    Cleanup(fixture)
+}
 
+fn authenticated_edge(export: PathBuf, format: ObjectFormat) -> (Edge, String) {
     let identity = RepositoryIdentity::parse("owner/mirror").unwrap();
-    let mirror = HostedMirror::open(identity.clone(), export.clone(), ObjectFormat::Sha256).unwrap();
+    let mirror = HostedMirror::open(identity.clone(), export, format).unwrap();
     let mut backend = crate::GitdRepositorySet::new().into_shared().unwrap();
     backend.mirror = Some(Arc::new(mirror));
     let mut edge = Edge::new(backend, 4096).unwrap();
@@ -197,6 +196,65 @@ fn stock_sha256_smart_clone_and_fetch_pin_generations() {
         [RepositoryAccessPolicy { repository: identity, profile: RepositoryProfile::PublicRead, revocation_generation: 1 }].into(),
         [record].into(),
     ).unwrap());
+    (edge, authorization)
+}
+
+type ObservedRequests = Vec<(String, u16)>;
+
+fn serve_generations(mut edge: Edge, export: PathBuf) -> (String, Stop, thread::JoinHandle<ObservedRequests>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let remote = format!("http://{}/owner/mirror.git", listener.local_addr().unwrap());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = stopped.clone();
+    let worker = thread::spawn(move || {
+        let mut observed = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    observed.push(exchange(stream, &mut edge));
+                    if observed.len() == 1 {
+                        assert_eq!(observed[0].1, 302);
+                        fs::write(export.join("pending"), b"2\n").unwrap();
+                        fs::rename(export.join("pending"), export.join("active")).unwrap();
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+                Err(error) => panic!("{error}"),
+            }
+        }
+        observed
+    });
+    (remote, Stop(stopped), worker)
+}
+
+#[test]
+#[ignore = "requires the stock Git oracle on the disposable Arch loopback runner"]
+fn stock_sha256_smart_clone_and_fetch_pin_generations() {
+    let cleanup = fixture_root();
+    let fixture = &cleanup.0;
+    let source = fixture.join("source");
+    let export = fixture.join("export");
+    fs::create_dir(&export).unwrap();
+    git(fixture, &["init", "--object-format=sha256", "--initial-branch=main", "source"]);
+    fs::write(source.join("file"), b"one\n").unwrap();
+    git(&source, &["add", "file"]);
+    git(&source, &["commit", "-m", "first"]);
+    git(&source, &["tag", "-a", "one", "-m", "annotated"]);
+    git(&source, &["notes", "--ref", "fixture", "add", "-m", "fixture note"]);
+    saved_snapshot(&source, &export, 1, ObjectFormat::Sha256);
+    let first = git(&source, &["rev-parse", "HEAD"]);
+    let first_raw = git(&source, &["cat-file", "commit", "HEAD"]);
+    fs::write(source.join("file"), b"two\n").unwrap();
+    git(&source, &["commit", "-am", "second"]);
+    git(&source, &["tag", "-a", "two", "-m", "annotated"]);
+    saved_snapshot(&source, &export, 2, ObjectFormat::Sha256);
+    let second = git(&source, &["rev-parse", "HEAD"]);
+    let second_raw = git(&source, &["cat-file", "commit", "HEAD"]);
+    let tagged = git(&source, &["rev-parse", "refs/tags/two"]);
+    fs::write(export.join("active"), b"1\n").unwrap();
+
+    let (mut edge, authorization) = authenticated_edge(export.clone(), ObjectFormat::Sha256);
     let direct = |target: &str, with_token: bool| RequestHead {
         method: "GET".into(),
         scheme: "https".into(),
@@ -226,35 +284,8 @@ fn stock_sha256_smart_clone_and_fetch_pin_generations() {
     });
     assert!(matches!(edge.prepare_smart_git(&receive_post, 4096, 4096), Err(BackendError::Private)));
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let remote = format!("http://{}/owner/mirror.git", listener.local_addr().unwrap());
-    let stopped = Arc::new(AtomicBool::new(false));
-    let stop = stopped.clone();
-    let worker = thread::spawn(move || {
-        let mut observed = Vec::new();
-        while !stop.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    observed.push(exchange(stream, &mut edge));
-                    if observed.len() == 1 {
-                        assert_eq!(observed[0].1, 302);
-                        fs::write(export.join("pending"), b"2\n").unwrap();
-                        fs::rename(export.join("pending"), export.join("active")).unwrap();
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
-                Err(error) => panic!("{error}"),
-            }
-        }
-        observed
-    });
-    struct Stop(Arc<AtomicBool>);
-    impl Drop for Stop {
-        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
-    }
-    let stop = Stop(stopped);
-    git(&fixture, &["-c", "protocol.version=2", "-c", &format!("http.extraHeader={authorization}"), "clone", &remote, "client"]);
+    let (remote, stop, worker) = serve_generations(edge, export);
+    git(fixture, &["-c", "protocol.version=2", "-c", &format!("http.extraHeader={authorization}"), "clone", &remote, "client"]);
     let client = fixture.join("client");
     assert_eq!(git(&client, &["rev-parse", "--show-object-format"]), b"sha256\n");
     assert_eq!(git(&client, &["rev-parse", "HEAD"]), first);
@@ -268,8 +299,8 @@ fn stock_sha256_smart_clone_and_fetch_pin_generations() {
         git(&client, &["cat-file", "tag", "refs/tags/two"]),
         git(&source, &["cat-file", "tag", "refs/tags/two"]),
     );
-    let refs = git(&fixture, &["-c", "protocol.version=2", "-c", &format!("http.extraHeader={authorization}"), "ls-remote", "--symref", &remote]);
-    assert_eq!(refs, git(&fixture, &["ls-remote", "--symref", source.to_str().unwrap()]));
+    let refs = git(fixture, &["-c", "protocol.version=2", "-c", &format!("http.extraHeader={authorization}"), "ls-remote", "--symref", &remote]);
+    assert_eq!(refs, git(fixture, &["ls-remote", "--symref", source.to_str().unwrap()]));
     git(&client, &["fsck", "--strict"]);
     drop(stop);
     let observed = worker.join().unwrap();
@@ -282,4 +313,80 @@ fn stock_sha256_smart_clone_and_fetch_pin_generations() {
         }));
     }
     eprintln!("stock Git routes observed: {observed:?}");
+}
+
+#[test]
+#[ignore = "requires stock Git with HTTP support on the disposable Arch loopback runner"]
+fn stock_sha1_loose_clone_and_fetch_pin_generations() {
+    let cleanup = fixture_root();
+    let fixture = &cleanup.0;
+    let source = fixture.join("source");
+    let export = fixture.join("export");
+    fs::create_dir(&export).unwrap();
+    git(fixture, &["init", "--object-format=sha1", "--initial-branch=main", "source"]);
+    fs::write(source.join("file"), b"one\n").unwrap();
+    git(&source, &["add", "file"]);
+    git(&source, &["commit", "-m", "first"]);
+    let first = git(&source, &["rev-parse", "HEAD"]);
+    saved_snapshot(&source, &export, 1, ObjectFormat::Sha1);
+
+    fs::write(source.join("file"), b"two\n").unwrap();
+    git(&source, &["commit", "-am", "second"]);
+    let second = git(&source, &["rev-parse", "HEAD"]);
+    saved_snapshot(&source, &export, 2, ObjectFormat::Sha1);
+    fs::write(export.join("active"), b"1\n").unwrap();
+
+    let (mut edge, authorization) = authenticated_edge(export.clone(), ObjectFormat::Sha1);
+    let mut request = RequestHead {
+        method: "GET".into(),
+        scheme: "https".into(),
+        authority: "mirror.fixture.invalid".into(),
+        target: "/owner/mirror.git/info/refs?service=git-upload-pack".into(),
+        headers: Vector::new(),
+    };
+    assert_eq!(edge.handle(&request).status, 404);
+    request.headers.push(Header {
+        name: "authorization".into(),
+        value: authorization.strip_prefix("Authorization: ").unwrap().into(),
+    });
+    request.target = "/owner/mirror.git/generation/1/HEAD".into();
+    assert_eq!(edge.handle(&request).status, 404);
+
+    let (remote, stop, worker) = serve_generations(edge, export);
+    let header = format!("http.extraHeader={authorization}");
+    git(fixture, &["-c", &header, "clone", "--no-tags", &remote, "client"]);
+    let client = fixture.join("client");
+    assert_eq!(git(&client, &["rev-parse", "--show-object-format"]), b"sha1\n");
+    assert_eq!(git(&client, &["symbolic-ref", "HEAD"]), b"refs/heads/main\n");
+    assert_eq!(git(&client, &["rev-parse", "HEAD"]), first);
+    assert_eq!(git(&client, &["rev-parse", "origin/main"]), first);
+    assert!(!client.join(".git/objects/info/alternates").exists());
+    git(&client, &["fsck", "--full", "--strict"]);
+
+    git(&client, &["-c", &header, "fetch", "--no-tags", "origin"]);
+    assert_eq!(git(&client, &["rev-parse", "HEAD"]), first);
+    assert_eq!(git(&client, &["rev-parse", "origin/main"]), second);
+    assert_eq!(git(&client, &["rev-parse", "origin/main^"]), first);
+    assert_eq!(
+        git(&client, &["rev-list", "--objects", "--no-object-names", "origin/main"]),
+        git(&source, &["rev-list", "--objects", "--no-object-names", "main"]),
+    );
+    git(&client, &["fsck", "--full", "--strict"]);
+
+    drop(stop);
+    let observed = worker.join().unwrap();
+    let object_route = |generation: u64, tip: &[u8]| {
+        let tip = std::str::from_utf8(tip).unwrap().trim_end();
+        let (fanout, name) = tip.split_at(2);
+        format!("/owner/mirror.git/generation/{generation}/objects/{fanout}/{name}")
+    };
+    assert_eq!(observed.first().map(|(_, status)| *status), Some(302));
+    for (generation, tip) in [(1, &first), (2, &second)] {
+        assert!(observed.iter().any(|(target, status)| {
+            *status == 200 && target.ends_with(&format!("/generation/{generation}/info/refs?service=git-upload-pack"))
+        }));
+        assert!(observed.contains(&(object_route(generation, tip), 200)));
+    }
+    assert!(!observed.contains(&(object_route(2, &first), 200)));
+    eprintln!("stock SHA-1 Git routes observed: {observed:?}");
 }
