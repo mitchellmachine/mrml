@@ -644,7 +644,11 @@ fn source_inspection_json(
                     ("line", line.into()),
                 ])
             });
-            source_inspection_error_json(input, error.message(), span)
+            let unexpected = unexpected_character_message(source, error);
+            let message = unexpected
+                .as_ref()
+                .map_or_else(|| error.message(), mrml_error::Error::as_str);
+            source_inspection_error_json(input, message, span)
         }
     }
 }
@@ -796,6 +800,24 @@ fn source_position(source: &str, byte: usize) -> Option<(usize, usize)> {
     Some((line, line_start.chars().count() + 1))
 }
 
+fn unexpected_character_message(source: &str, error: &CompileError) -> Option<mrml_error::Error> {
+    let CompileErrorKind::Parse(mrml_rustc::ParseErrorKind::Lexical(mrml_rustc::LexError {
+        kind: mrml_rustc::LexErrorKind::UnexpectedByte,
+        span,
+    })) = error.kind
+    else {
+        return None;
+    };
+    let mut characters = source.get(span.start..span.end)?.chars();
+    let (Some(character), None) = (characters.next(), characters.next()) else {
+        return None;
+    };
+    let escaped = character.escape_unicode();
+    Some(mrml_error::formatted(format_args!(
+        "unexpected character `{escaped}`"
+    )))
+}
+
 fn format_compile_error(input: &str, source: &str, error: CompileError) -> mrml_error::Error {
     if matches!(
         error.kind,
@@ -804,8 +826,15 @@ fn format_compile_error(input: &str, source: &str, error: CompileError) -> mrml_
             | CompileErrorKind::TraitDeclaration(_)
             | CompileErrorKind::TraitImplementation(_)
             | CompileErrorKind::TraitObligation(_)
-    ) && let Some((line, column)) = error.span.and_then(|span| source_position(source, span.start))
+    ) && let Some(span) = error.span
+        && let Some((line, column)) = source_position(source, span.start)
     {
+        if let Some(message) = unexpected_character_message(source, &error) {
+            return mrml_error::formatted(format_args!(
+                "{input}:{line}:{column}: {message} at bytes {}..{}",
+                span.start, span.end,
+            ));
+        }
         return mrml_error::formatted(format_args!("{input}:{line}:{column}: {error}"));
     }
     mrml_error::message(error)
@@ -4576,6 +4605,47 @@ mod tests {
                 rendered.as_str(),
                 std::format!("example.rs:2:39: {message} at bytes {start}..{end}"),
             );
+        }
+    }
+
+    #[test]
+    fn source_inspection_escapes_unexpected_characters() {
+        let request = SourceInspection {
+            input: "example.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, start) in [("\n", 43), ("\r\n", 44)] {
+            let prefix = std::format!("// heading{newline}\t/* cafe\u{301} \u{1f980} */ struct Entry ");
+            let valid = std::format!("{prefix};{newline}");
+            assert_eq!(parse_inspected_source::<2, 1>(&request, &valid), Ok(1));
+
+            for (character, width, message) in [
+                ('\u{201c}', 3, r"unexpected character `\u{201c}`"),
+                ('\u{1b}', 1, r"unexpected character `\u{1b}`"),
+            ] {
+                let end = start + width;
+                let source = std::format!("{prefix}{character}{newline}");
+                let result = parse_inspected_source::<2, 1>(&request, &source);
+                let record = source_inspection_json(request.input, &source, &result);
+                let diagnostic = record.get("diagnostic").unwrap();
+                assert_eq!(
+                    diagnostic.get("message").and_then(mrml_json::Value::as_str),
+                    Some(message),
+                );
+                let span = diagnostic.get("span").unwrap();
+                for (field, expected) in
+                    [("line", 2), ("column", 29), ("byte_start", start), ("byte_end", end)]
+                {
+                    assert_eq!(span.get(field).and_then(mrml_json::Value::as_u64), Some(expected));
+                }
+
+                let rendered = format_compile_error(request.input, &source, result.unwrap_err());
+                assert_eq!(
+                    rendered.as_str(),
+                    std::format!("example.rs:2:29: {message} at bytes {start}..{end}"),
+                );
+            }
         }
     }
 
