@@ -590,6 +590,55 @@ hashes were unchanged. Authenticode and independent byte-for-byte build
 reproducibility remain unverified. The receipt covers offline read-only
 inspection. Windows mounting and boot remain outside its scope.
 
+#### Same-image canonical Linux and Windows inspection
+
+On signed input `4165d45759f988c56626a760bf1491999100e86c`,
+`mrml build org.mrml.tool.gigafs-inspect --target linux --release`
+passed with Oracle 6 r2 on non-root Debian. The Linux inspector SHA-256
+was `7f08a898649b6c569bd12b0875b13e22b899ae6ae9d1d5b9e011afa696a92972`.
+It used the same retained 45,056-byte image and SHA3-256 pin as the
+canonical Windows run above. Separate Linux processes produced the
+same sole file entry and byte-identical 4,103-byte sparse payload.
+The image SHA-256 remained unchanged, and the Windows executable
+and its earlier receipt were reused by exact identity.
+
+#### Fixture writer and boot source boundary
+
+The sparse fixture selector above is the existing disposable image
+builder. It creates a new regular file, then writes the bytes from
+`gigafs_offline_fixture::image`. The builder uses existing volume,
+superblock, directory, file, extent and allocation encoders. Its
+single sparse file contains synthetic data. A boot-candidate writer
+for arbitrary signed release artifacts and their allocation metadata
+remains missing.
+[Fixture builder](../../packages/services/storage/examples/gigafs_offline_fixture.rs)
+· [Fixture entry point](../../packages/services/storage/examples/gigafs_inspect.rs)
+
+The UEFI loader's `efi_main` reaches `load_kernel_package` in package
+boot. That path opens `\EFI\MRML\SYSTEM.RELEASE` and
+`\EFI\MRML\KERNEL.PACKAGE` through `load_file` on the loaded
+image's device handle via UEFI Simple File System. It checks the
+release and package identities and decodes the signed kernel
+artifact before the kernel handoff. `kernel_entry` reaches
+`normal_boot::enter` with the already placed kernel.
+[UEFI loader](../../packages/libraries/uefi/src/main.rs)
+· [Kernel entry](../../packages/system/bootloader/src/main.rs)
+· [Normal boot](../../packages/system/bootloader/src/normal_boot.rs)
+
+Storage's `OfflineGigaFsImage::open` and `read_file` provide an
+existing bounded reader for an immutable digest-pinned snapshot.
+The missing handoff is a boot owner that selects the exact GigaFS
+data volume, retains bounded immutable reads and scratch, and resolves
+the intended artifact binding before supplying bytes to the existing
+verification path. The whole-image offline limit also needs to be
+checked against actual signed artifact sizes before reusing that API.
+The first usable integration must show the selected volume and
+artifact identities and verifier acceptance of bytes read from that
+volume. The hosted receipt establishes only offline inspection. No
+loader source selection, signature check, strict default, or fallback
+policy changed in this checkpoint.
+[Bounded offline reader](../../packages/services/storage/src/offline_image.rs)
+
 ### Run the joined diagnostic workflow
 
 Build `org.mrml.tool.gigafs-inspect` and run the resulting executable's
