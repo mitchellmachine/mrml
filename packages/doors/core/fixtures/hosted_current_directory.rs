@@ -3,11 +3,77 @@
 #![forbid(unsafe_code)]
 
 use mrml_windows_compat::{
-    ConsoleFixture, STD_OUTPUT_HANDLE,
-    current_directory::{CurrentDirectory, DirectoryRead},
+    ConsoleFixture, FixtureError, STD_OUTPUT_HANDLE,
+    current_directory::{
+        CurrentDirectory, CurrentDirectoryError, DirectoryRead, MAX_CURRENT_DIRECTORY_UNITS,
+    },
+    startup_session::{StartupSession, StartupSessionError},
 };
 
+fn check_directory_capacity_with_both_streams() {
+    const LIMIT: usize = MAX_CURRENT_DIRECTORY_UNITS;
+    assert_eq!(LIMIT, 260);
+    let command = [u16::from(b'A'), 0];
+    let environment = [0, 0];
+    let mut label = [u16::from(b'x'); LIMIT + 1];
+    label[..3].copy_from_slice(&[u16::from(b'Q'), u16::from(b':'), u16::from(b'\\')]);
+    label[LIMIT] = 0;
+
+    let mut out = [b'.'; 3];
+    let mut err = [b'?'; 2];
+    assert!(matches!(
+        StartupSession::start_with_stderr(&command, &environment, &label, Some(&mut out), &mut err),
+        Err(StartupSessionError::CurrentDirectory(
+            CurrentDirectoryError::TooLong
+        ))
+    ));
+    assert_eq!(out, *b"...");
+    assert_eq!(err, *b"??");
+
+    label[LIMIT - 1] = 0;
+    let accepted = &label[..LIMIT];
+    {
+        let mut session = StartupSession::start_with_stderr(
+            &command,
+            &environment,
+            accepted,
+            Some(&mut out),
+            &mut err,
+        )
+        .unwrap();
+        let directory = session.current_directory();
+        let mut destination = [0xffff; LIMIT + 1];
+        assert_eq!(
+            directory.read_into(&mut destination[..LIMIT - 1]),
+            DirectoryRead::Required(LIMIT as u32)
+        );
+        assert_eq!(destination, [0xffff; LIMIT + 1]);
+        assert_eq!(
+            directory.read_into(&mut destination[..LIMIT]),
+            DirectoryRead::Written((LIMIT - 1) as u32)
+        );
+        assert_eq!(&destination[..LIMIT], accepted);
+        assert_eq!(destination[LIMIT - 1], 0);
+        assert_eq!(destination[LIMIT], 0xffff);
+
+        assert_eq!(
+            session.write_stdout(b"long"),
+            Err(FixtureError::OutputLimit)
+        );
+        assert!(session.process().output().is_empty());
+        assert_eq!(session.write_stderr_prefix(b"!"), Ok(1));
+        assert_eq!(session.write_stdout(b"ok"), Ok(2));
+        session.exit_process(0).unwrap();
+        let capture = session.retire_capture().unwrap();
+        assert_eq!(capture.stdout(), b"ok");
+        assert_eq!(capture.stderr(), Some(b"!".as_slice()));
+    }
+    assert_eq!(out, *b"ok.");
+    assert_eq!(err, *b"!?");
+}
+
 fn main() {
+    check_directory_capacity_with_both_streams();
     let command_line = "example.exe \"\" \"雪 🌿\"\0"
         .encode_utf16()
         .collect::<Vec<_>>();
