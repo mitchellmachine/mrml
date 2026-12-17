@@ -239,9 +239,9 @@ mod tests {
     use crate::{
         AllocationImage, AllocationKind, AllocationRecord, BlockDeviceId, DIRECTORY_METADATA_BYTES,
         DirectoryEntry, DirectoryImage, DirectoryMetadata, ExtentImage, ExtentRecord,
-        FILE_METADATA_BYTES, FileMetadata, ObjectIdAllocatorImage, SUPERBLOCK_BYTES, StorageName,
-        StorageObjectId, StorageObjectKind, StoragePrincipal, Superblock, VOLUME_HEADER_BYTES,
-        VolumeHeader, VolumeId,
+        FILE_METADATA_BYTES, FileMetadata, ObjectIdAllocatorImage, OwnedMemoryCowBlock,
+        OwnedMemoryCowError, SUPERBLOCK_BYTES, StorageName, StorageObjectId, StorageObjectKind,
+        StoragePrincipal, Superblock, VOLUME_HEADER_BYTES, VolumeHeader, VolumeId,
     };
     use mrml_crypto::Sha3_256;
 
@@ -523,5 +523,92 @@ mod tests {
             provider.publish(&service, writer, owner(8), recovered_file_image()),
             Ok(2)
         );
+    }
+
+    #[test]
+    fn owned_cow_keeps_selected_file_verified_after_successor_and_reclaims_on_release() {
+        const N: usize = 11 * BLOCK_BYTES;
+        let image = recovered_file_image();
+        let descriptor =
+            BlockDeviceDescriptor::new(BlockDeviceId::new(29).unwrap(), BLOCK_BYTES as u32, 11)
+                .unwrap();
+        let mut service = BlockService::<1, 2>::new();
+        service.register_device(descriptor).unwrap();
+        let reader = service.grant(descriptor.id(), owner(7), BlockRights::READ).unwrap();
+        let writer = service.grant(descriptor.id(), owner(8), BlockRights::WRITE).unwrap();
+        let backing = OwnedMemoryCowBlock::from_admitted(service, reader, owner(7), image)
+            .ok().unwrap();
+        let old = backing.pin().unwrap();
+        assert_eq!(old.generation(), 1);
+
+        let mut successor = image;
+        successor[10 * BLOCK_BYTES..].fill(b'C');
+        assert_eq!(backing.publish(writer, owner(8), successor), Ok(2));
+        assert_eq!(
+            backing.publish(writer, owner(9), [0x33; N]).unwrap_err().0,
+            OwnedMemoryCowError::Session(BlockServiceError::Denied)
+        );
+        let refused = backing.publish(writer, owner(8), [0x44; N]).unwrap_err();
+        assert_eq!(refused.0, OwnedMemoryCowError::Capacity);
+        assert_eq!(refused.1, [0x44; N]);
+        assert_eq!(backing.reclaim_inactive(), Ok(false));
+
+        let mut header_block = [0; BLOCK_BYTES];
+        old.read(0, &mut header_block).unwrap();
+        let header = VolumeHeader::decode(&header_block[..VOLUME_HEADER_BYTES]).unwrap();
+        let mut primary = [0; BLOCK_BYTES];
+        let mut secondary = [0; BLOCK_BYTES];
+        old.read(header.primary_superblock(), &mut primary).unwrap();
+        old.read(header.secondary_superblock(), &mut secondary).unwrap();
+        let mut metadata_scratch = [0; BLOCK_BYTES];
+        let recovered = recover_reachable_from_exact_reader::<_, 32, 16, 16, 16>(
+            header,
+            &primary[..SUPERBLOCK_BYTES],
+            &secondary[..SUPERBLOCK_BYTES],
+            &old,
+            &mut metadata_scratch,
+        ).unwrap();
+        let file = StorageObjectId::new(header.volume(), 7).unwrap();
+        let selected = recovered.select_file(file).unwrap();
+        let mut output = [0xa5; 5];
+        let copied = selected.file_state().read_verified_ranges(
+            2 * BLOCK_BYTES as u64,
+            &mut output,
+            |record, offset, destination| {
+                let mut complete = [0; BLOCK_BYTES];
+                old.read(record.physical_block().ok_or(OwnedMemoryCowError::InvalidRange)?,
+                    &mut complete)?;
+                if Sha3_256::digest(&complete) != record.content_digest() {
+                    return Err(OwnedMemoryCowError::InvalidRange);
+                }
+                let start = usize::try_from(offset).map_err(|_| OwnedMemoryCowError::InvalidRange)?;
+                let end = start.checked_add(destination.len())
+                    .ok_or(OwnedMemoryCowError::InvalidRange)?;
+                destination.copy_from_slice(
+                    complete.get(start..end).ok_or(OwnedMemoryCowError::InvalidRange)?
+                );
+                Ok(())
+            },
+        );
+        assert_eq!(copied, Ok(5));
+        assert_eq!(output, [b'B'; 5]);
+
+        let fresh = backing.pin().unwrap();
+        assert_eq!(fresh.generation(), 2);
+        let mut changed = [0; BLOCK_BYTES];
+        fresh.read(10, &mut changed).unwrap();
+        assert_eq!(changed, [b'C'; BLOCK_BYTES]);
+        old.release();
+        assert_eq!(backing.reclaim_inactive(), Ok(true));
+        fresh.read(10, &mut changed).unwrap();
+        assert_eq!(changed, [b'C'; BLOCK_BYTES]);
+        backing.revoke_original_read().unwrap();
+        changed.fill(0xa5);
+        assert_eq!(
+            fresh.read(10, &mut changed),
+            Err(OwnedMemoryCowError::Session(BlockServiceError::StaleHandle))
+        );
+        assert_eq!(changed, [0; BLOCK_BYTES]);
+        fresh.release();
     }
 }

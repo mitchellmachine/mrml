@@ -1657,6 +1657,10 @@ pub enum BlockServiceError<E> {
 #[path = "block_service/hosted_immutable_generation.rs"]
 mod hosted_immutable_generation;
 
+#[path = "block_service/owned_memory_cow.rs"]
+mod owned_memory_cow;
+pub use owned_memory_cow::{OwnedMemoryCowBlock, OwnedMemoryCowError, OwnedMemoryCowRead};
+
 #[cfg(test)]
 mod tests {
     use super::*;
