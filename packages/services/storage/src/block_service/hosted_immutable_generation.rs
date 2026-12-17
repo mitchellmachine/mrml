@@ -1027,4 +1027,62 @@ mod tests {
         current.release();
         assert_eq!(backing.reclaim_inactive(), Ok(false));
     }
+
+    #[test]
+    fn borrowed_directory_origin_distinguishes_equal_snapshot_instances() {
+        use crate::OwnedMemoryCowBlocksRead;
+
+        const N: usize = 11 * BLOCK_BYTES;
+        struct Origin<'pin, 'owner> {
+            pin: &'pin OwnedMemoryCowBlocksRead<'owner, N, BLOCK_BYTES, 2, 2>,
+            root: DirectoryMetadata,
+        }
+
+        impl<'pin, 'owner> Origin<'pin, 'owner> {
+            // The fixture's two declared root slots both refer to block 3.
+            // This constructor is confined to the fixture and issues no rights.
+            fn from_fixture(pin: &'pin OwnedMemoryCowBlocksRead<'owner, N, BLOCK_BYTES, 2, 2>) -> Self {
+                let mut block = [0; BLOCK_BYTES];
+                pin.read(0, &mut block).unwrap();
+                let header = VolumeHeader::decode(&block[..VOLUME_HEADER_BYTES]).unwrap();
+                pin.read(3, &mut block).unwrap();
+                let root = DirectoryMetadata::decode(&block[..DIRECTORY_METADATA_BYTES], header).unwrap();
+                Self { pin, root }
+            }
+
+            // Reference identity lasts only for this live borrowed pin. It cannot
+            // serve as a persistent ID, transport token, or directory permission.
+            fn same_source(&self, other: &Self) -> bool {
+                core::ptr::eq(self.pin, other.pin)
+                    && self.root.object() == other.root.object()
+                    && self.root.generation() == other.root.generation()
+            }
+        }
+
+        let backing = || {
+            let descriptor =
+                BlockDeviceDescriptor::new(BlockDeviceId::new(42).unwrap(), BLOCK_BYTES as u32, 11)
+                    .unwrap();
+            let mut service = BlockService::<1, 2>::new();
+            service.register_device(descriptor).unwrap();
+            let reader = service.grant(descriptor.id(), owner(7), BlockRights::READ).unwrap();
+            OwnedMemoryCowBlocks::<N, BLOCK_BYTES, 2, 2>::from_admitted(
+                service, reader, owner(7), recovered_file_image(),
+            ).ok().unwrap()
+        };
+        let first = backing();
+        let second = backing();
+        let pin = first.pin().unwrap();
+        let fresh = first.pin().unwrap();
+        let foreign = second.pin().unwrap();
+        let first_origin = Origin::from_fixture(&pin);
+        for other in [&fresh, &foreign] {
+            let other_origin = Origin::from_fixture(other);
+            assert_eq!(first_origin.root.object(), other_origin.root.object());
+            assert_eq!(first_origin.root.generation(), other_origin.root.generation());
+            assert_eq!(pin.generation(), other.generation());
+            assert!(!first_origin.same_source(&other_origin));
+        }
+        assert!(first_origin.same_source(&Origin::from_fixture(&pin)));
+    }
 }
