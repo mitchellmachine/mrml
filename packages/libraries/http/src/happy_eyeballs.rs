@@ -5768,3 +5768,105 @@ mod tests {
 #[cfg(test)]
 #[path = "operator_outcome_example.rs"]
 mod operator_outcome_example;
+
+#[cfg(test)]
+pub(crate) fn get_with_authenticated_loopback_peer_for_test(
+    url: &str,
+    endpoint: SocketAddr,
+    peer: TlsClientStream,
+    route: &mut impl DirectRoutePolicy,
+    timeout: Duration,
+) -> Result<(), HappyEyeballsError> {
+    use crate::dns::reply_from_answers;
+    use mrml_runtime::SpinMutex;
+
+    #[derive(Clone)]
+    struct PreparedPeer {
+        endpoint: SocketAddr,
+        answers: Receiver<DnsObservation>,
+        peer: Shared<SpinMutex<Option<Connection>>>,
+    }
+
+    impl RaceIo for PreparedPeer {
+        type Established = Connection;
+        type Response = ();
+
+        fn discover(
+            &self,
+            _: &Url,
+            _: IoBudget,
+            _: &SocketRoute,
+        ) -> Result<DnsDiscovery, DiscoveryError> {
+            Ok(DnsDiscovery::with_queued_answers_for_test(self.answers.clone()))
+        }
+
+        fn query(&self, _: &DnsQuestion, _: IoBudget, _: &SocketRoute) -> Result<DnsReply, DnsError> {
+            panic!("the prepared peer only needs the queued origin answers");
+        }
+
+        fn establish(
+            &self,
+            origin: &str,
+            candidate: Candidate,
+            _: IoBudget,
+            _: impl FnOnce(),
+            _: &SocketRoute,
+        ) -> Result<Connection, HttpError> {
+            assert_eq!(origin, "localhost");
+            assert_eq!(candidate.endpoint, self.endpoint);
+            assert_eq!(candidate.transport, DirectTransport::Tcp);
+            Ok(self.peer.lock().take().expect("one authenticated peer"))
+        }
+
+        fn detach(&self, peer: &mut Connection) -> Result<(), HttpError> {
+            peer.finish_bounded_io()
+        }
+
+        fn dispatch_get(
+            &self,
+            _: &Client,
+            _: &Url,
+            _: &[(&str, &str)],
+            _: Connection,
+        ) -> Result<(), HttpError> {
+            panic!("the withdrawn route must never dispatch HTTP");
+        }
+    }
+
+    assert!(endpoint.is_ipv6() && endpoint.ip().is_loopback());
+    assert_eq!(peer.negotiated_protocol(), Some("http/1.1"));
+    let origin = Url::parse(url).unwrap();
+    assert_eq!(endpoint.port(), origin.port);
+    let (sender, answers) = blocking_channel(3);
+    let https = DnsQuestion::for_https_origin(&origin).unwrap();
+    let a = DnsQuestion::new(&origin.host, RecordType::A).unwrap();
+    let aaaa = DnsQuestion::new(&origin.host, RecordType::Aaaa).unwrap();
+    let address = Ipv6Addr::LOCALHOST.octets();
+    for (question, records) in [
+        (https, &[][..]),
+        (a, &[][..]),
+        (aaaa, &[&address[..]][..]),
+    ] {
+        let answer = reply_from_answers(&question, records);
+        sender
+            .try_send(DnsObservation {
+                question,
+                answer: Ok(DiscoveryAnswer::Reply(answer)),
+            })
+            .unwrap();
+    }
+    Client::new()
+        .get_happy_eyeballs_with_io(
+            url,
+            &[],
+            PreparedPeer {
+                endpoint,
+                answers,
+                peer: Shared::new(SpinMutex::new(Some(Connection::Http1(peer)))),
+            },
+            route,
+            timeout,
+            SocketRoute::Runtime,
+        )
+        .map(|_| ())
+}

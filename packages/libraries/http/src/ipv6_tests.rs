@@ -773,25 +773,33 @@ fn direct_happy_eyeballs_discards_authenticated_connection_when_route_is_replace
     let config = config.with_protocols(&["http/1.1"]).unwrap();
     let listener = TcpListener::bind_address(loopback(0)).unwrap();
     let port = listener.local_port().unwrap();
-    let (resolver, dns) = race_resolver(fixture().unwrap(), b"http/1.1");
+    let (authenticated, ready) = mrml_runtime::blocking_channel(1);
+    let (release, finished) = mrml_runtime::blocking_channel(1);
     let server = spawn_joinable(move || {
-        let mut tls = TlsServerStream::accept(listener.accept().unwrap(), &config).unwrap();
-        tls.set_application_io_timeout_millis(1_000).unwrap();
-        let mut bytes = [0; 128];
-        assert!(
-            !matches!(tls.read(&mut bytes), Ok(1..)),
-            "retired route received HTTP bytes"
-        );
+        let tls = TlsServerStream::accept(listener.accept().unwrap(), &config)
+            .expect("the loopback server must verify the client Finished");
+        assert_eq!(tls.negotiated_protocol(), Some("http/1.1"));
+        authenticated.send(()).unwrap();
+        finished.recv().unwrap();
+        drop(tls);
     })
     .ok()
     .unwrap();
 
+    // Complete both sides of TLS before starting the route-withdrawal race.
+    let endpoint = loopback(port);
+    let peer = mrml_tls::TlsClientStream::connect_endpoint("localhost", endpoint, &["http/1.1"])
+        .expect("the loopback client must authenticate the server");
+    ready.recv().unwrap();
+
     let url = mrml_runtime::mrml_format!("https://localhost:{port}/route-replaced");
     let timeout = core::time::Duration::from_secs(4);
     let mut route = FinalRouteCheck { admissions: 0 };
-    let result = Client::new().get_happy_eyeballs(&url, &[], resolver, &mut route, timeout);
-    assert!(matches!(result, Err(HappyEyeballsError::NetworkChanged)));
-    assert_eq!(route.admissions, 3);
+    let result = crate::happy_eyeballs::get_with_authenticated_loopback_peer_for_test(
+        &url, endpoint, peer, &mut route, timeout,
+    );
+    release.send(()).unwrap();
     assert!(server.join());
-    assert!(dns.join());
+    assert_eq!(result, Err(HappyEyeballsError::NetworkChanged));
+    assert_eq!(route.admissions, 3);
 }
