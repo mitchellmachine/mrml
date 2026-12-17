@@ -13,6 +13,9 @@ use std::{
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[path = "mirror_static_pack.rs"]
+mod mirror_static_pack;
+
 const MAX_ISSUED_GENERATIONS: usize = 8;
 
 pub(crate) fn read_small(path: &Path, limit: u64) -> Result<String> {
@@ -63,22 +66,8 @@ fn snapshot(root: &Path, generation: u64) -> Result<Snapshot> {
         return Err("missing verified mirror provenance".into());
     }
     let git = directory.join(".git");
-    let inventory = read_small(&git.join("objects/info/packs"), 128)?;
-    let pack = if inventory.is_empty() {
-        None
-    } else {
-        let name = inventory
-            .strip_prefix("P pack-")
-            .and_then(|name| name.strip_suffix(".pack\n\n"))
-            .filter(|name| {
-                name.len() == 40 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            })
-            .ok_or("invalid snapshot pack inventory")?;
-        Some([
-            format!("objects/pack/pack-{name}.pack"),
-            format!("objects/pack/pack-{name}.idx"),
-        ])
-    };
+    let inventory = read_small(&git.join("objects/info/packs"), mirror_static_pack::MAX_LISTING_BYTES)?;
+    let pack = mirror_static_pack::pack_files(&inventory)?;
     Ok(Snapshot { git, pack })
 }
 
