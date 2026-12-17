@@ -107,7 +107,7 @@ For a step-by-step session using focus, review, and public results, see [Walk th
 
 ## Device and event contracts
 
-This MRML-specific development transport carries scalar commands on intercepted port 0x506 and replies on 0x507. It has no physical device mapping. The controller delivers each command through a distinct kernel task IPC endpoint, checks the envelope's sender, endpoint, sequence and absence of delegated capabilities, then completes the stopped guest's two word reads. The second word is the expected desktop revision. A valid action advances it exactly once. An unexpected VM exit, reserved bits, stale revision, oversized reply or invalid padding fails the operation.
+This MRML-specific development transport carries scalar commands on intercepted port 0x506 and replies on 0x507. It has no physical device mapping. The controller delivers each command through the kernel task IPC endpoint for its operation, checks the envelope's sender, endpoint, sequence and absence of delegated capabilities, then completes the stopped guest's two word reads. The second word is the expected desktop revision. A valid action advances it exactly once. An unexpected VM exit, reserved bits, stale revision, oversized reply or invalid padding fails the operation.
 
 | Operation | Scope and bounded result |
 | --- | --- |
@@ -121,6 +121,16 @@ This MRML-specific development transport carries scalar commands on intercepted 
 The monitor derives the fixed video backing from the independently verified VM image's unique, page-aligned, exact-size readable/writable non-executable region tagged `MRMLVD01`. The guest supplies no pointer, stride, dimensions or transfer length. The compositor rechecks the live Total route, current display identity and exact output CONTROL capability before projecting into private host scanout. GDI or SDL presents this copy in a window. The host has no access to another guest through this interface.
 
 Braille uses uncontracted lower-case English letters, space and the punctuation in the public vocabulary. Panning preserves the logical target. Speech uses the same admitted events and public values. Normal playback runs outside the keyboard loop with a bounded local queue. New focus replaces obsolete pending focus speech. If the Linux audio sink stalls for 12 seconds, the adapter stops its own voice process. Interactive text, Braille and keyboard operation continue. The explicit voice verification reports the failure. There is no microphone, cloud voice, raw HID, trusted prompt or global desktop access.
+
+### Reader acknowledgement boundary
+
+The hosted bridge has one controller task and one desktop task. Snapshot and event reads share the inspection endpoint. The IPC sequence identifies a request on that endpoint. The desktop revision identifies the public state requested. Neither value identifies an individual reader. [Controller bindings and delivery](../../packages/tools/vmm/desktop/src/transport.rs) · [Desktop request handler](../../packages/services/desktop/src/accessible_guest.rs)
+
+The existing consumer, `Console::refresh_to`, validates the event batch, fetches a dirty snapshot and updates its virtual cells. It records `last_announcement` locally before writing the text announcements. The publisher receives no acknowledgement from this step. The hosted fixture can instead inspect a directly referenced subscriber's accepted view while the source holds the current publication. [Console refresh](../../packages/tools/vmm/desktop/src/main.rs) · [In-memory publication fixture](../../packages/tools/vmm/desktop/src/keyboard_workflow/two_instances/codec/adapter.rs)
+
+An installed bridge would need to bind each admitted inspection session to one publisher lifetime and keep that session's last offered and accepted revisions. The bridge must derive the reader identity from the session. An acknowledgement advances only that session, after its consumer accepts the offered public state. Disconnect retires the binding. A replacement session starts from a full current snapshot. Acceptance here means that the semantic view was committed; speech, physical cells and window presentation require their own evidence.
+
+The first bridge acceptance check needs two independently owned inspection sessions and the existing console consumer. Deliver revision 2 to both, then revision 3 to only one. At revision 4 the lagging session should receive the current redacted history and cursor without replaying historical rows. Its acknowledgement must leave the peer's cursor and accepted revision unchanged. Both should receive the next live result once. The observed acknowledgement must come back through the bound session before this can count as transport coverage.
 
 ### Walk through the terminal using only the text console
 
