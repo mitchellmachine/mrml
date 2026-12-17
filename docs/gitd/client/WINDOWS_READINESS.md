@@ -528,7 +528,7 @@ namespace prefixes. Overlapping selectors emit each ref once. An empty
 selection succeeds with empty output. For a names-only list, use
 `mrml-git for-each-ref "--format=%(refname)" refs/heads/ refs/tags/`.
 It emits one full ref name per line and applies the same selectors and
-object validation. Put one `--count=N` immediately after either format
+object validation. Put one `--count=N` or `--count N` immediately after either format
 to emit at most the first N selected rows. Zero keeps all rows. The full
 selection is still checked against the same validation and resource limits.
 

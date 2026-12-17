@@ -2845,7 +2845,7 @@ fn show_ref_quiet_listing_fixture(stock: &Path, native: &Path, root: &Path, form
     println!("{format}: eight stock matches for quiet listing, namespace filters and exact existence; fixture unchanged");
 }
 
-fn ref_inventory_count_fixture(stock: &Path, native: &Path, scope: &Path, format: &str) {
+fn ref_inventory_count_fixture(stock: &Path, native: &Path, scope: &Path, format: &str, split: bool) {
     let repo = scope.join(format);
     fs::create_dir(&repo).unwrap();
     let git = |args: &[&str]| {
@@ -2877,6 +2877,45 @@ fn ref_inventory_count_fixture(stock: &Path, native: &Path, scope: &Path, format
         assert_eq!(ref_inventory_snapshot(&repo), before);
         out
     };
+    if split {
+        let mixed = format!("refs/heads/topic/aa {tip}\nrefs/heads/topic/b {tip}\nrefs/heads/topic/z {tip}\nrefs/tags/outside {tip}\n");
+        for (args, expected) in [
+            (&[full, "--count", "4", "refs/tags/", "refs/heads/"][..], mixed.as_bytes()),
+            (&[names, "--count", "2", "refs/tags/", prefix, "refs/heads/topic/aa"][..], b"refs/heads/topic/aa\nrefs/heads/topic/b\n".as_slice()),
+            (&[names, "--count", "0", "refs/tags/"][..], b"refs/tags/outside\n".as_slice()),
+            (&[full, "--count", "1", "refs/heads/absent"][..], b"".as_slice()),
+        ] {
+            for exe in [stock, native] {
+                let out = invoke(exe, args);
+                assert_eq!(out.status.code(), Some(0), "{format}: {exe:?} {args:?}: {out:?}");
+                assert_eq!(out.stdout, expected, "{format}: {exe:?} {args:?}");
+                assert!(out.stderr.is_empty(), "{format}: {exe:?} {args:?}: {out:?}");
+            }
+        }
+        for args in [
+            &["--count", "1", names, prefix][..],
+            &[names, prefix, "--count", "1"][..],
+        ] {
+            let oracle = invoke(stock, args);
+            assert_eq!(oracle.status.code(), Some(0), "{format}: {args:?}: {oracle:?}");
+            assert_eq!(oracle.stdout, b"refs/heads/topic/aa\n");
+            assert!(oracle.stderr.is_empty());
+            let actual = invoke(native, args);
+            assert_eq!(actual.status.code(), Some(1), "{format}: {args:?}: {actual:?}");
+            assert!(actual.stdout.is_empty());
+        }
+        for args in [
+            &[names, "--count"][..],
+            &[names, "--count", "-1", prefix][..],
+            &[names, "--count", "1", "--count=2", prefix][..],
+        ] {
+            let out = invoke(native, args);
+            assert_eq!(out.status.code(), Some(1), "{format}: {args:?}: {out:?}");
+            assert!(out.stdout.is_empty());
+        }
+        println!("{format}: four split-count matches and five empty-output refusals, including two stock option-order differences");
+        return;
+    }
     for (args, expected) in [
         (&[full, "--count=1", prefix][..], first.as_bytes()),
         (&[names, "--count=2", prefix, "refs/heads/topic/aa"][..], b"refs/heads/topic/aa\nrefs/heads/topic/b\n".as_slice()),
@@ -6593,12 +6632,14 @@ fn main() {
         }
         return;
     }
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--ref-inventory-count" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && matches!(mode.to_str(), Some("--ref-inventory-count" | "--ref-inventory-count-split"))
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            ref_inventory_count_fixture(stock, native, root, format);
+            ref_inventory_count_fixture(stock, native, root, format, mode == "--ref-inventory-count-split");
         }
         return;
     }
