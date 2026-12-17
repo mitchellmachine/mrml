@@ -61,6 +61,16 @@ pub fn selected_child_profile<'a, const D: usize, const N: usize>(
     }
 }
 
+#[cfg(any(unix, windows, test))]
+fn selected_child_identity<const D: usize, const N: usize>(
+    model: &GigaFsNestedModel<D, N>,
+    parent: StorageObjectId,
+    child: StorageObjectId,
+) -> Result<(StorageObjectId, StorageObjectKind), GigaFsModelError> {
+    let (_, kind) = model.inspect_by_id(parent, child)?;
+    Ok((child, kind))
+}
+
 #[cfg(any(unix, windows))]
 extern crate std;
 
@@ -71,7 +81,7 @@ fn main() -> std::process::ExitCode {
 
     let mut args = std::env::args().skip(1);
     let selection = args.next();
-    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\nIn-memory fixture only. No image input or OS permission checks.\nDirectory 2, sibling directory 3, file 4.";
+    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
     if selection.as_deref() == Some("--help") && args.next().is_none() {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -84,9 +94,9 @@ fn main() -> std::process::ExitCode {
             .and_then(|id| StorageObjectId::new(volume, id).ok())
     };
     let selected = parse_id();
-    let (mode, profile_child) = match selection.as_deref() {
+    let (mode, child) = match selection.as_deref() {
         Some("--select") => (true, None),
-        Some("--profile") => {
+        Some("--profile" | "--lookup") => {
             let child = parse_id();
             (child.is_some(), child)
         }
@@ -106,9 +116,26 @@ fn main() -> std::process::ExitCode {
     model.create(root, name("root-file"), file).unwrap();
     model.create(reports, name("zeta"), file).unwrap();
     let alpha = model.create(reports, name("alpha"), file).unwrap();
-    model.create(sibling, name("sibling-only"), file).unwrap();
+    model.create(sibling, name("alpha"), file).unwrap();
 
-    if let Some(child) = profile_child {
+    if let Some(child) = child {
+        if selection.as_deref() == Some("--lookup") {
+            return match selected_child_identity(&model, selected, child) {
+                Ok((object, kind)) => {
+                    println!(
+                        "in-memory fixture: parent={} object={} kind={kind:?}",
+                        selected.local(),
+                        object.local()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(_) => {
+                    eprintln!("gigafs_child_inventory: child lookup unavailable");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+
         let provider = |id| (id == alpha).then_some(GigaFsProfileMetadata {
             posix: Some(GigaFsPosixProfile { uid: 1001, gid: 1002, mode: 0o640 }),
             windows_acl: Some(b"synthetic-acl"),
@@ -234,12 +261,17 @@ fn profile_selection_stays_bound_to_id_after_paging_rename_and_label_reuse() {
     let original = model.create(view, name("draft"), file).unwrap();
     let replacement = model.create(view, name("notes"), file).unwrap();
     let hidden = model.create(sibling, name("draft"), file).unwrap();
+    assert_eq!(selected_child_identity(&model, root, view), Ok((view, dir)));
+    assert_eq!(selected_child_identity(&model, view, original), Ok((original, file)));
+    assert_eq!(selected_child_identity(&model, sibling, hidden), Ok((hidden, file)));
+    assert!(selected_child_identity(&model, view, hidden).is_err());
     let sentinel = (name("unused"), root, dir);
     let mut page = [sentinel];
 
     let (_, previous) = selected_children_page(&model, root, view, None, &mut page).unwrap();
     assert_eq!(page, [(name("draft"), original, file)]);
     model.rename(view, name("draft"), original, name("zeta")).unwrap();
+    assert_eq!(selected_child_identity(&model, view, original), Ok((original, file)));
     model.rename(view, name("notes"), replacement, name("draft")).unwrap();
     assert!(matches!(
         selected_children_page(&model, root, view, previous, &mut page),
