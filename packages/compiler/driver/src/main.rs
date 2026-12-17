@@ -4619,6 +4619,56 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_missing_tuple_alias_separator_between_primitives() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let message = "expected `,` after the tuple type element";
+        for (newline, offset) in [("\n", 0), ("\r\n", 1)] {
+            for (alias, token, column, start) in [
+                ("type Pair = (u8 u16, u32);", "u16", 17, 30),
+                ("type Pair = (u32, u8 bool);", "bool", 22, 35),
+            ] {
+                let source = std::format!("// caf\u{e9} \u{1f980}{newline}{alias}{newline}struct Following;");
+                let start = start + offset;
+                assert_source_inspection_span(
+                    &request,
+                    &source,
+                    token,
+                    (2, column),
+                    start..start + token.len(),
+                    message,
+                );
+            }
+
+            let missing_close = std::format!("// caf\u{e9} \u{1f980}{newline}type Pair = (u8, u16;");
+            assert_source_inspection_span(
+                &request,
+                &missing_close,
+                ";",
+                (2, 21),
+                34 + offset..35 + offset,
+                "expected `)` to close the tuple type alias",
+            );
+
+            for valid in [
+                "type Single = (u8,);",
+                "type Grouped = (u8);",
+                "type Pair = (u8, u16,);",
+                "type Pair = (fn(u8) -> u16, [u8; 2],);",
+            ] {
+                assert_eq!(parse_inspected_source::<1, 1>(&request, valid), Ok(1));
+            }
+            let nested = std::format!(
+                "type Pair = ({newline}    u8,{newline}    ([u16; 2], u32),{newline});"
+            );
+            assert_eq!(parse_inspected_source::<1, 1>(&request, &nested), Ok(1));
+        }
+    }
+
+    #[test]
     fn source_inspection_distinguishes_missing_type_alias_target_from_missing_equals() {
         let request = SourceInspection {
             input: "library.rs",

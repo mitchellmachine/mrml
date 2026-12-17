@@ -4329,6 +4329,7 @@ pub enum ParseErrorKind {
     ExpectedTypeAliasEquals,
     ExpectedTypeAliasTarget,
     ExpectedTupleAliasClose,
+    ExpectedTupleAliasSeparator,
     CyclicLocalSignatureTypeAlias,
     ExpectedUseSeparator,
     UnsupportedVisibilityScope,
@@ -4443,6 +4444,7 @@ impl ParseErrorKind {
             }
             Self::ExpectedEnumBody => Some("expected `{` after the enum name"),
             Self::ExpectedTupleAliasClose => Some("expected `)` to close the tuple type alias"),
+            Self::ExpectedTupleAliasSeparator => Some("expected `,` after the tuple type element"),
             Self::ExpectedLocalInitializer => {
                 Some("expected an initializer after `=` in the local binding")
             }
@@ -6755,6 +6757,7 @@ impl<'source> Parser<'source> {
         let mut bracket_depth = 0usize;
         let diagnose_tuple_alias_close =
             diagnose_tuple_alias_close && first.kind == TokenKind::OpenParen;
+        let mut tuple_element_start = false;
         loop {
             let tuple_open = diagnose_tuple_alias_close
                 && delimiter_depth != 0
@@ -6779,6 +6782,19 @@ impl<'source> Parser<'source> {
                     });
                 }
             }
+            let outer_tuple = tuple_open && delimiter_depth == 1;
+            // Two adjacent bare primitives at the start of a field cannot form one type.
+            if outer_tuple
+                && tuple_element_start
+                && supported_core_primitive(token.text)
+                && let Some(next) = self.lexer.clone().next_token().map_err(Self::lexical)?
+                && supported_core_primitive(next.text)
+            {
+                return Err(self.error(ParseErrorKind::ExpectedTupleAliasSeparator, Some(next)));
+            }
+            tuple_element_start = token.span.start == start
+                || (outer_tuple && token.kind == TokenKind::Comma);
+
             if angle_depth == 0 && delimiter_depth == 0 {
                 if terminators.contains(&token.kind) {
                     break;
