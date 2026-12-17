@@ -555,4 +555,97 @@ mod publisher_lifetime {
             &[14, 19, 17, 7, 7, 0, 23, 17, 1, 25, 61, 0, 0, 0]
         );
     }
+
+    #[test]
+    #[ignore = "opt-in hosted review after terminal slot reuse"]
+    fn review_recovery_after_slot_reuse_is_local_to_one_subscriber() {
+        let (mut left, mut source) = Owner::attach(terminals(&[], &[]));
+        let b = source.desktop.panes[1].instance;
+        let retired = (Control::Terminal, b.get());
+        let mut right = source.subscribe(retired);
+        let original = source.capture();
+        left.receive(&original).unwrap();
+        right.receive(&original).unwrap();
+        source.desktop.close(b);
+        let c = source.desktop.open_in_vacancy();
+        assert_ne!(c, b);
+        source.desktop.focus = (Control::Terminal, c);
+        let replacement = source.capture();
+        source.desktop.focused().press(0x1b); // unsent x
+        assert_eq!(
+            source
+                .desktop
+                .focused()
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        assert_eq!(source.desktop.public_frame(2).unwrap(), replacement.frame);
+
+        for owner in [&mut left, &mut right] {
+            let reading = owner.receive(&replacement).unwrap().expect_terminals();
+            assert_eq!(reading.focused.0, format!("7.{}", c.get()));
+            assert!(reading.focused.1.is_empty());
+            assert_eq!(reading.reviewed, Err(MissingReview(retired)));
+            assert_eq!(
+                reading.announcements,
+                [Announcement::Focus(Control::Terminal, false)]
+            );
+        }
+        let follow = left.review_focus().unwrap().expect_terminals();
+        assert_eq!(follow.reviewed.as_ref(), Ok(&follow.focused));
+        assert!(follow.announcements.is_empty());
+        let other = right.redraw().unwrap().expect_terminals();
+        assert_eq!(other.reviewed, Err(MissingReview(retired)));
+        assert!(other.announcements.is_empty());
+
+        let view = left.current_view().unwrap();
+        let slice = view.terminal_slice(view.focus).unwrap();
+        let mut strip = crate::braille::Braille::new(40).unwrap();
+        strip.update(slice, view.revision);
+        assert_eq!(strip.description(slice), "CLISHELL terminal focused");
+        assert_eq!(&strip.cells()[25..], &[0; 15]);
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted navigation across an empty publication"]
+    fn review_recovery_in_an_empty_view_is_not_deferred() {
+        let (mut owner, source) = Owner::attach(terminals(&[], &[]));
+        let b = source.desktop.panes[1].instance.get();
+        let idle = Desktop::new(960, 520).unwrap();
+        let empty = Delivery {
+            source: source.identity.clone(),
+            frame: View::from_v1(idle.public_snapshot(None), 1)
+                .encode()
+                .unwrap(),
+        };
+        assert!(matches!(
+            owner.receive(&empty),
+            Some(Observation::NoTerminals { revision: 1 })
+        ));
+        assert!(owner.review_focus().is_none());
+        assert!(matches!(
+            owner.redraw(),
+            Some(Observation::NoTerminals { revision: 1 })
+        ));
+
+        let next = Pane::open(b);
+        let delivery = Delivery {
+            source: source.identity.clone(),
+            frame: View::from_v1(next.view(), 2).encode().unwrap(),
+        };
+        let current = owner.receive(&delivery).unwrap().expect_terminals();
+        assert_eq!(current.focused, public_terminal_fields(next.view()));
+        assert_eq!(current.reviewed, Err(MissingReview((Control::Terminal, b))));
+        assert_eq!(
+            current.announcements,
+            [Announcement::Focus(Control::Terminal, false)]
+        );
+        let follow = owner.review_focus().unwrap().expect_terminals();
+        assert_eq!(follow.reviewed.as_ref(), Ok(&current.focused));
+        assert!(follow.announcements.is_empty());
+    }
 }
