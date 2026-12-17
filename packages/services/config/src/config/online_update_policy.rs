@@ -308,30 +308,33 @@ mod hosted_statement_retention {
         let mut owner = HostedStatementOwner::new(&mut config, &caps, control, read, setting)
             .unwrap();
 
-        let mut displayed = ReportBytes::from_observation(owner.observe(read).unwrap());
+        let mut displayed = owner.observe(read).map(ReportBytes::from_observation);
         assert_eq!(
-            displayed.read(None),
+            displayed.as_ref().unwrap().read(None),
             Ok(("Integrity: unverified", "Freshness: statement evidence not supplied", None))
         );
         assert_eq!(owner.observe(other_read), Err(ConfigError::WrongObject));
 
         owner.verify_and_retain(roles(), &key, release, &statement, &signature).unwrap();
         let interval = Some((10, 20)); // Declared by the synthetic statement.
-        displayed = ReportBytes::from_observation(owner.observe(read).unwrap());
-        let first_display = displayed.read(interval);
+        displayed = owner.observe(read).map(ReportBytes::from_observation);
+        let saved = displayed.unwrap();
+        let first_display = saved.read(interval);
         assert_eq!(
             first_display,
             Ok(("Integrity: verified", "Freshness: statement interval not evaluated", Some(1)))
         );
-        let first_bytes = *displayed.as_bytes();
-        let saved = displayed;
+        let first_bytes = *saved.as_bytes();
         assert_eq!(owner.observe(other_read), Err(ConfigError::WrongObject));
 
         let mut other = ConfigTransaction::<1>::new(1);
         other.push(ConfigUpdate::new(unrelated, other_write, ConfigValue::boolean(true)))
             .unwrap();
         assert_eq!(owner.config.commit(&caps, control, &other), Ok(2));
-        assert_eq!(owner.observe(read).map(OfflineStatementStatus::policy_revision), Ok(Some(1)));
+        displayed = owner.observe(read).map(ReportBytes::from_observation);
+        let unchanged = displayed.unwrap();
+        assert_eq!(unchanged.as_bytes(), &first_bytes);
+        assert_eq!(unchanged.read(interval), first_display);
 
         let mut same_policy = ConfigTransaction::<1>::new(2);
         same_policy.push(ConfigUpdate::new(setting, write, policy)).unwrap();
@@ -347,9 +350,9 @@ mod hosted_statement_retention {
         assert_eq!(owner.observe(read), Err(ConfigError::RevisionConflict { current: 3 }));
 
         owner.verify_and_retain(roles(), &key, release, &statement, &signature).unwrap();
-        displayed = ReportBytes::from_observation(owner.observe(read).unwrap());
+        displayed = owner.observe(read).map(ReportBytes::from_observation);
         assert_eq!(
-            displayed.read(interval),
+            displayed.as_ref().unwrap().read(interval),
             Ok(("Integrity: verified", "Freshness: statement interval not evaluated", Some(3)))
         );
         assert_eq!(saved.as_bytes(), &first_bytes);
@@ -359,7 +362,14 @@ mod hosted_statement_retention {
         let empty = ConfigValue::bytes(&[]).unwrap();
         disabled.push(ConfigUpdate::new(setting, write, empty)).unwrap();
         assert_eq!(owner.config.commit(&caps, control, &disabled), Ok(4));
-        assert_eq!(owner.observe(read), Err(ConfigError::RevisionConflict { current: 4 }));
+        displayed = owner.observe(read).map(ReportBytes::from_observation);
+        assert_eq!(
+            displayed.as_ref().err(),
+            Some(&ConfigError::RevisionConflict { current: 4 })
+        );
+        assert_eq!(displayed.ok().map(|report| report.read(interval)), None);
+        assert_eq!(saved.as_bytes(), &first_bytes);
+        assert_eq!(saved.read(interval), first_display);
         assert_eq!(
             owner.verify_and_retain(roles(), &key, release, &statement, &signature),
             Err(ConfigError::InvalidValue)
