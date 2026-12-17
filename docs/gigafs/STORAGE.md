@@ -713,3 +713,42 @@ The collision command places a directory at the
 destination first, then exits with status 1 and an AlreadyExists
 diagnostic. It emits no stdout. Both invocations use only synthetic
 in-memory namespace state.
+
+### Linux TCG control for the in-memory COW owner
+
+The [Linux COW probe](../../packages/services/storage/examples/gigafs_linux_cow_probe.rs)
+is an opt-in developer fixture. It gives independent READ and WRITE sessions
+to the existing Storage owner over eleven inert 4096-byte blocks. The
+successor changes four bytes across two blocks. The old pin still serves
+the original A and B data with the sparse zero range intact. The new pin
+sees the four C bytes. Releasing the old pin permits reclamation, and the
+new pin still sees the successor afterward.
+
+On Debian with pinned Oracle 6 r2, use the verified Linux release
+dependency directory and the Storage rlib built from the same source.
+Build the fixture explicitly from the repository root:
+
+~~~sh
+"${MRML_ORACLE6_ROOT}/bin/rustc" --edition 2024 -D warnings -C panic=abort \
+  -L "dependency=$providers" \
+  --extern "mrml_storage=$storage_rlib" \
+  --extern "mrml_crypto=$providers/libmrml_crypto__core.rlib" \
+  packages/services/storage/examples/gigafs_linux_cow_probe.rs -o "$fixture_elf"
+~~~
+
+Use the shared diskless Debian initramfs TCG recipe used for the offline Gitd
+and Compiler probes. Add the ELF and its matching runtime libraries to the
+hashed initramfs overlay. Run it with a 32 MiB guest process stack. Use one
+TCG vCPU, 384 MiB RAM, serial capture and a 120-second timeout. Use
+`-no-user-config -nodefaults -nic none` and attach no guest disks. Require exit
+zero, the exact console line below, guest poweroff and QEMU exit. Keep the verified kernel and base initramfs unchanged.
+
+~~~text
+MRML_STORAGE_COW original=stable successor=verified retirement=verified
+~~~
+
+The exact source in this example passed one offline Debian TCG replay on signed
+b97d2820efd2cdce1bcccac55c5a348d016f26f0. It exercised guest-local in-memory
+Storage under a Linux ELF process. An MRML PE fixture still needs its own
+opt-in entry and result path. Installed mounted storage separately needs
+a real owner that can keep a generation immutable across all writers.
