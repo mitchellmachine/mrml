@@ -1393,6 +1393,125 @@ mod tests {
     }
 
     #[test]
+    fn hosted_jobs_drain_two_full_sinks_in_reverse_order() {
+        let bytes = [b"ab", b"XY"];
+        let exits = [7, 19];
+        let [mut left_in, mut right_in] = [FiniteInput::new(b""), FiniteInput::new(b"")];
+        let [mut left_out, mut right_out] = bytes.map(|output| FiniteInput::new(output));
+        let [mut left_scratch, mut right_scratch] = [[0; 2]; 2];
+        let mut jobs = [
+            HostedConsoleLifecycle::new(
+                ConsoleReadSession::new(&mut left_in),
+                ConsoleSession::new(&mut left_out, &mut left_scratch).unwrap(),
+            ),
+            HostedConsoleLifecycle::new(
+                ConsoleReadSession::new(&mut right_in),
+                ConsoleSession::new(&mut right_out, &mut right_scratch).unwrap(),
+            ),
+        ];
+        let [mut left_sink, mut right_sink] = [[0; 1]; 2];
+        let mut sinks = [
+            BufferedOutput {
+                storage: &mut left_sink,
+                occupied: 0,
+            },
+            BufferedOutput {
+                storage: &mut right_sink,
+                occupied: 0,
+            },
+        ];
+        let one = ConsoleDrive::Progress(WriteByteCount::new(1).unwrap());
+        let mut offers = [0; 2];
+        let waits = [Cell::new(0), Cell::new(0)];
+        let observe = |index: usize| {
+            waits[index].set(waits[index].get() + 1);
+            LinuxWaitStatus::from_raw(i32::from(exits[index]) << 8)
+        };
+
+        for index in [0, 1] {
+            assert_eq!(jobs[index].close_read(), ConsoleReadClose::Closed);
+            assert_eq!(
+                jobs[index].drive_write(|pending| {
+                    offers[index] += 1;
+                    assert_eq!(pending, bytes[index]);
+                    sinks[index].offer_available(pending)
+                }),
+                Ok(one)
+            );
+        }
+        let blocked = ConsoleWriteSnapshot {
+            state: ConsoleWriteState::LastDriveWouldBlock,
+            pending_bytes: 1,
+        };
+        for index in [0, 1] {
+            assert_eq!(
+                jobs[index].drive_write(|pending| {
+                    offers[index] += 1;
+                    assert_eq!(pending, &bytes[index][1..]);
+                    sinks[index].offer_available(pending)
+                }),
+                Ok(ConsoleDrive::WouldBlock)
+            );
+            assert_eq!(jobs[index].write_status(), blocked);
+            assert_eq!(
+                jobs[index].observe_terminal(|| observe(index)),
+                Err(ConsoleTerminalError::PendingDrain)
+            );
+        }
+        assert_eq!(waits.each_ref().map(Cell::get), [0, 0]);
+
+        let mut received = [[b'.'; 3]; 2];
+        for index in [1, 0] {
+            assert_eq!(sinks[index].drain_into(&mut received[index][..1]), 1);
+            assert_eq!(
+                jobs[index].drive_write(|pending| {
+                    offers[index] += 1;
+                    assert_eq!(pending, &bytes[index][1..]);
+                    sinks[index].offer_available(pending)
+                }),
+                Ok(one)
+            );
+            assert_eq!(sinks[index].drain_into(&mut received[index][1..]), 1);
+            assert_eq!(
+                jobs[index].drive_write(|_| panic!("drained job offered another byte")),
+                Ok(ConsoleDrive::Eof)
+            );
+            assert_eq!(jobs[index].finish_write(), ConsoleWriteFinish::Finished);
+            assert_eq!(jobs[index].observe_terminal(|| observe(index)), Ok(()));
+
+            if index == 1 {
+                assert_eq!(offers, [2, 3]);
+                assert_eq!(waits.each_ref().map(Cell::get), [0, 1]);
+                assert_eq!(jobs[0].write_status(), blocked);
+                assert_eq!(
+                    jobs[0].terminal_status(),
+                    ConsoleTerminalState::PendingDrain
+                );
+                assert_eq!(sinks[0].bytes(), b"a");
+                assert_eq!(
+                    jobs[0].drive_write(|pending| {
+                        offers[0] += 1;
+                        assert_eq!(pending, b"b");
+                        sinks[0].offer_available(pending)
+                    }),
+                    Ok(ConsoleDrive::WouldBlock)
+                );
+                assert_eq!(jobs[0].write_status(), blocked);
+            }
+        }
+        assert_eq!(received, [*b"ab.", *b"XY."]);
+        assert_eq!(offers, [4, 3]);
+        assert_eq!(waits.each_ref().map(Cell::get), [1, 1]);
+        for (job, exit) in jobs.into_iter().zip(exits) {
+            assert_eq!(
+                job.into_completion()
+                    .unwrap_or_else(|_| panic!("job completion missing")),
+                LinuxTermination::Exited(exit)
+            );
+        }
+    }
+
+    #[test]
     fn hosted_utf8_output_resumes_after_a_full_sink_mid_character() {
         let expected = b"\xe7\x8c\xab\n";
         let mut stdin = FiniteInput::new(b"");
