@@ -86,8 +86,9 @@ mrml cert account-rollover-plan --compare ./reviewed.request ./candidate.request
 ```
 
 Both files must be canonical account-rollover requests. The result reports
-`canonical_bytes_identical` and separate change flags for `request_generation`,
-`policy_generation`, `owner_authorization_digest` and `payload`. Identical bytes
+`canonical_bytes_identical` and the flags `request_generation_changed`,
+`policy_generation_changed`, `owner_authorization_digest_changed` and
+`payload_changed`. Identical bytes
 yield all change flags false. A header-only or payload-only edit sets the
 corresponding flags. Both a match and a difference exit with status 0. Read
 `canonical_bytes_identical` to distinguish them. A malformed request,
@@ -123,10 +124,21 @@ On Windows use the hosted Windows build and the corresponding `.exe` paths.
 A synthetic identity renewal request must produce an error and no consumer
 standard output.
 
-Matching generation summaries can describe different requests. For exact
-byte equality, run the `--compare` command above on the reviewed and
-candidate files and read `canonical_bytes_identical` only after the command
-succeeds. Use the change flags to direct review without copying field values.
+Matching generation summaries can describe different requests. The same
+consumer can compare the exact bytes in two synthetic requests.
+
+```text
+./cert-account-plan-consumer ./target/mrml-native/linux/release/mrml --compare ./reviewed.request ./candidate.request
+```
+
+The consumer requires a successful child exit and one complete
+`comparison=account-rollover` record with the five documented boolean fields.
+It prints only the validated record. Both identical and different requests
+exit 0. Read `canonical_bytes_identical` and the change flags to direct review.
+A child refusal preserves its exit code when representable by the consumer.
+An empty or invalid record also fails. Failures leave standard output empty
+and omit raw child diagnostics and field values.
+
 For a record of one inspection, save the full-request `request_sha256` from
 human output alongside the review. Both checks describe local bytes.
 Execution still requires separately verified owner authorization.
