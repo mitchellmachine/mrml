@@ -63,8 +63,56 @@ fn check_split_bytes_in_retired_streams() {
     verify(capture.into_summary(), 5, Some(5), 0);
 }
 
+fn check_early_reader_drop_releases_only_its_capture() {
+    let mut out = [b'.'; 5];
+    let mut err = [b'.'; 2];
+    let mut peer_out = [b'.'; 5];
+    let mut peer_err = [b'.'; 2];
+    let mut peer = start(&mut peer_out, &mut peer_err);
+    assert_eq!(peer.write_stdout_prefix(b"stay"), Ok(4));
+    assert_eq!(peer.write_stderr_prefix(b"?"), Ok(1));
+    peer.exit_process(259).unwrap();
+    let peer_capture = peer.retire_capture().unwrap();
+    let mut survivor = peer_capture.stdout();
+    let mut byte = [0];
+    survivor.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"s");
+
+    let summary = {
+        let mut session = start(&mut out, &mut err);
+        assert_eq!(session.write_stdout_prefix(b"left"), Ok(4));
+        assert_eq!(session.write_stderr_prefix(b"!"), Ok(1));
+        session.exit_process(0).unwrap();
+        let capture = session.retire_capture().unwrap();
+        {
+            let mut abandoned = capture.stdout();
+            abandoned.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, *b"l");
+            assert_eq!(abandoned, b"eft");
+        }
+        capture.into_summary()
+    };
+    assert_eq!(out, *b"left.");
+    assert_eq!(err, *b"!.");
+    out.fill(b'x');
+    err.fill(b'y');
+    verify(summary, 4, Some(1), 0);
+
+    // Reopening the same capture starts at its beginning without moving the survivor.
+    peer_capture.stdout().read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"s");
+    let mut tail = [0; 3];
+    survivor.read_exact(&mut tail).unwrap();
+    assert_eq!(tail, *b"tay");
+    assert_eq!(survivor.read(&mut byte).unwrap(), 0);
+    assert_eq!(peer_capture.stderr(), Some(b"?".as_slice()));
+    assert_eq!(peer.observe_exit(), ExitObservation::Exited(259));
+    verify(peer_capture.into_summary(), 4, Some(1), 259);
+}
+
 fn main() {
     check_split_bytes_in_retired_streams();
+    check_early_reader_drop_releases_only_its_capture();
     let mut out = [0xa5; 6];
     let mut err = [0xa5; 4];
     let mut peer_out = [0x7e; 4];
