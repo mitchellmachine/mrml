@@ -1,4 +1,4 @@
-//! Writes the two synthetic records used by the Certd offline renewal runbook.
+//! Writes synthetic records used by the Certd offline renewal runbook.
 
 use std::{
     env, fs,
@@ -25,6 +25,16 @@ const DEFERRED_SNAPSHOT: &str = concat!(
     "000000000000000507636c61737369630101000b6769742e6578616d706c6500",
     "000000000000030541512e416701020000000000000000005a00000000000000",
     "3c0000000000000064",
+);
+
+// The same active descriptor, with the saved schedule flag clear.
+const UNSCHEDULED_SNAPSHOT: &str = concat!(
+    "4d524d4c4353543100010001000000bf2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+    "0000000000000007000000000000000312121212121212121212121212121212",
+    "1212121212121212121212121212121213131313131313131313131313131313",
+    "1313131313131313131313131313131314141414141414141414141414141414",
+    "14141414141414141414141414141414000000000000000a0000000000000064",
+    "000000000000000507636c61737369630101000b6769742e6578616d706c65",
 );
 
 fn write_fixture(path: &Path, hex: &str) -> io::Result<()> {
@@ -58,5 +68,6 @@ fn main() -> io::Result<()> {
     let directory = Path::new(directory);
     fs::create_dir(directory)?;
     write_fixture(&directory.join("account-only.request"), ACCOUNT_REQUEST)?;
-    write_fixture(&directory.join("deferred.snapshot"), DEFERRED_SNAPSHOT)
+    write_fixture(&directory.join("deferred.snapshot"), DEFERRED_SNAPSHOT)?;
+    write_fixture(&directory.join("unscheduled.snapshot"), UNSCHEDULED_SNAPSHOT)
 }

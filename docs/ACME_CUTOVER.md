@@ -209,7 +209,7 @@ and Certd, and the immediate-renewal preview examines a certificate schedule.
 Run this offline example from the MRML workspace root with the built hosted
 `mrml` on your path and the pinned Rust compiler. The
 [fixture writer](../packages/tests/cert-offline-renewal-fixture.rs) creates
-one synthetic account-only request and one saved certificate-manager snapshot
+one synthetic account-only request and two saved certificate-manager snapshots
 in a new directory. On Windows use the corresponding `.exe` paths.
 
 ~~~text
@@ -247,6 +247,23 @@ Both reads exit 0. The human view displays the saved expiry health as
 reference time 85, the recorded deadline of 90 is still ahead. The example
 does not read the clock. `renewal_in_progress=false` reflects the absence
 of a recorded lease. `status=PASS` confirms the snapshot was read and rendered.
+
+Check the same recorded certificate identity with no saved renewal schedule,
+then try the path the fixture writer deliberately leaves absent.
+
+~~~text
+mrml cert status --snapshot ./target/cert-offline-renewal-sample/unscheduled.snapshot --output human
+mrml cert status --snapshot ./target/cert-offline-renewal-sample/unscheduled.snapshot --output structured
+mrml cert status --snapshot ./target/cert-offline-renewal-sample/missing.snapshot --output structured
+~~~
+
+The unscheduled snapshot exits 0 in both formats. The human summary shows
+`renewal health: unconfigured` and the active descriptor's `expires: 100`.
+The structured record has `renewal_source=none`, `renew_at=0`, and `expires=0`.
+Those zeros stand for an absent saved schedule. A missing snapshot exits 1
+with `CertificateStatusSnapshotUnreadable` and empty stdout. The snapshot
+command reports saved manager state. A deferral or no-action decision
+requires its own authenticated outcome evidence.
 
 Keep the snapshot identity, source, and capture time with its readout. The
 account request and certificate snapshot carry separate evidence even when
