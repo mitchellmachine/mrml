@@ -565,8 +565,9 @@ closure orders and still takes wait status from its separate observer.
 ### Readiness delivery for a hosted view
 
 `ConsoleReadAvailability` is supplied to the reader by its caller.
-`ConsoleRead::Eof` latches after a ready, nonempty read exhausts the
-finite input. `NoRequest` and `WouldBlock` leave the cursor in place.
+`ConsoleRead::Eof` latches when a ready, nonempty request reads zero
+bytes from the finite input. `NoRequest` and `WouldBlock` leave the cursor
+in place.
 [Hosted input types](src/input.rs)
 
 `ConsoleSession::drive` calls the writer inline and retains any unaccepted
@@ -600,6 +601,41 @@ producer finish with unread bytes, and separate EOF and peer progress
 without periodic probing. The existing fixture exercises caller fairness
 under a supplied schedule.
 [Fair hosted view](#refresh-a-hosted-view-while-a-peer-finishes)
+
+#### Missing stream-owner operations
+
+In the workload, [`BufferedOutput`](fixtures/hosted_console_workload.rs)
+owns the accepted byte count and drains bytes with `drain_into`.
+`ConsoleSession::finish_write` tracks producer finish separately, and
+`print_fair_view` drives both on one call stack. A host that wakes a
+waiting view needs a queue owner at this sink boundary with access to
+both the accepted bytes and the writer's finish transition.
+
+The owner needs these operations on an already admitted output stream.
+The names below describe the required behavior.
+
+- `arm_read` checks the queue and arms one waiting view in the same
+  serialized operation. It returns readable immediately for queued bytes,
+  EOF with no remaining registration for a finished and empty queue, or
+  an armed registration for an open and empty queue. A successful nonzero
+  offer to the empty queue or a successful writer finish makes the
+  armed registration ready in that same
+  serialization domain. The owner can coalesce wakeups into one pending
+  wake per registration and schedule the view after releasing queue access.
+- `read_ready` copies at most one destination's worth of accepted bytes.
+  A nonempty read of an empty open queue would block. A nonempty read of
+  an empty finished queue returns EOF and disarms that stream atomically.
+  An empty destination requests no read and leaves the registration intact.
+  When an open queue goes from full to having space, its writer can resume.
+- `disarm_read` cancels only that stream's registration. A scheduled wake
+  must still match the live registration when the view handles it, including
+  after slot reuse. The view rearms after its bounded read if it still
+  needs data. That check also finds bytes left in the queue.
+
+The first owner-level check should run one write on either side of arming,
+finish with unread bytes and with an empty queue, and deliver a queued wake
+after disarm and replacement. Use an independent peer stream to verify
+progress and show that a queue wake leaves the modeled wait result alone.
 
 ## Check independent hosted startup snapshots
 
