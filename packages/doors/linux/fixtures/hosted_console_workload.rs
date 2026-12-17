@@ -143,6 +143,71 @@ impl<'a> ReadyOutput<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ViewRegistration {
+    stream: usize,
+    generation: u64,
+}
+
+/// A fixture view owns the two queues and the lifetime of their registrations.
+/// Notices are local to this owner and contain no snapshot of bytes or EOF.
+struct HostedOutputView<'a> {
+    sinks: [ReadyOutput<'a>; 2],
+    active: [Option<ViewRegistration>; 2],
+    generation: u64,
+}
+
+impl<'a> HostedOutputView<'a> {
+    fn new(sinks: [ReadyOutput<'a>; 2]) -> Self {
+        Self {
+            sinks,
+            active: [None; 2],
+            generation: 0,
+        }
+    }
+
+    fn arm(&mut self, stream: usize) {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("view generations exhausted");
+        self.active[stream] = Some(ViewRegistration {
+            stream,
+            generation: self.generation,
+        });
+        self.sinks[stream].arm_read();
+    }
+
+    fn disconnect(&mut self, stream: usize) {
+        // The next registration can still observe queued bytes or producer finish.
+        self.active[stream] = None;
+    }
+
+    fn ready_notice(&self, stream: usize) -> Option<ViewRegistration> {
+        if self.sinks[stream].interest == ReadInterest::Ready {
+            self.active[stream]
+        } else {
+            None
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        notice: ViewRegistration,
+        destination: &mut [u8],
+    ) -> Option<ReadyRead> {
+        let stream = notice.stream;
+        if self.active[stream] != Some(notice) {
+            return None;
+        }
+        let read = self.sinks[stream].read_ready(destination);
+        if read != ReadyRead::Pending {
+            self.disconnect(stream);
+        }
+        Some(read)
+    }
+}
+
 #[cfg(not(test))]
 struct Transfer {
     initially_offered: usize,
@@ -1231,17 +1296,17 @@ fn print_fair_view() -> Result<(), &'static str> {
     assert_eq!(job.close_read(), ConsoleReadClose::Closed);
 
     let [mut out_storage, mut err_storage] = [[0; 2]; 2];
-    let mut sinks = [
+    let mut view = HostedOutputView::new([
         ReadyOutput::new(&mut out_storage),
         ReadyOutput::new(&mut err_storage),
-    ];
+    ]);
     let mut received = [[b'.'; 7]; 2];
     let mut totals = [0; 2];
     let mut finished = [false; 2];
 
     for round in 1..=6 {
-        for sink in &mut sinks {
-            sink.arm_read();
+        for stream in 0..view.sinks.len() {
+            view.arm(stream);
         }
         let leading = usize::from(round == 2);
         let mut blocked = "none";
@@ -1249,7 +1314,7 @@ fn print_fair_view() -> Result<(), &'static str> {
             if finished[channel] {
                 continue;
             }
-            let sink = &mut sinks[channel];
+            let sink = &mut view.sinks[channel];
             let mut drive = || {
                 if channel == 0 {
                     job.drive_write(|pending| sink.offer_available(pending))
@@ -1306,14 +1371,16 @@ fn print_fair_view() -> Result<(), &'static str> {
         };
 
         let mut read = [0; 2];
-        for (index, sink) in sinks.iter_mut().enumerate() {
+        for (index, read_count) in read.iter_mut().enumerate() {
             let offset = totals[index];
-            if let ReadyRead::Bytes(count) =
-                sink.read_ready(&mut received[index][offset..offset + 1])
-            {
-                read[index] = count;
+            if let Some(notice) = view.ready_notice(index) {
+                if let Some(ReadyRead::Bytes(count)) =
+                    view.dispatch(notice, &mut received[index][offset..offset + 1])
+                {
+                    *read_count = count;
+                }
             }
-            totals[index] += read[index];
+            totals[index] += *read_count;
         }
         assert_eq!(read, [1, usize::from(round < 6)]);
         let [stdout_read, stderr_read] = read;
@@ -1324,10 +1391,13 @@ fn print_fair_view() -> Result<(), &'static str> {
     }
 
     assert_eq!(finished, [true, true]);
-    for sink in &mut sinks {
-        if sink.interest != ReadInterest::Eof {
-            sink.arm_read();
-            assert_eq!(sink.read_ready(&mut [0]), ReadyRead::Eof);
+    for stream in 0..view.sinks.len() {
+        if view.sinks[stream].interest != ReadInterest::Eof {
+            view.arm(stream);
+            let notice = view
+                .ready_notice(stream)
+                .ok_or("finished stream was not ready")?;
+            assert_eq!(view.dispatch(notice, &mut [0]), Some(ReadyRead::Eof));
         }
     }
     assert_eq!(received, [*b"abcdef.", *b"12345.."]);
@@ -1477,6 +1547,87 @@ mod tests {
             job.observe_terminal(|| LinuxWaitStatus::from_raw(19 << 8)),
             Ok(())
         );
+        assert_eq!(
+            job.terminal_status(),
+            ConsoleTerminalState::Completed(LinuxTermination::Exited(19))
+        );
+    }
+
+    #[test]
+    fn view_rejects_old_ready_and_eof_notices_after_rearm_and_disconnect() {
+        let mut input = FiniteInput::new(b"");
+        let mut stdout = FiniteInput::new(b"x");
+        let mut peer = FiniteInput::new(b"y");
+        let mut stdout_scratch = [0; 1];
+        let mut peer_scratch = [0; 1];
+        let mut job = HostedConsoleLifecycle::new(
+            ConsoleReadSession::new(&mut input),
+            ConsoleSession::new(&mut stdout, &mut stdout_scratch).unwrap(),
+        );
+        let mut peer = ConsoleSession::new(&mut peer, &mut peer_scratch).unwrap();
+        assert_eq!(job.close_read(), ConsoleReadClose::Closed);
+        let [mut stdout_storage, mut peer_storage] = [[0; 1]; 2];
+        let mut view = HostedOutputView::new([
+            ReadyOutput::new(&mut stdout_storage),
+            ReadyOutput::new(&mut peer_storage),
+        ]);
+        let mut visible = [b'.'; 2];
+
+        view.arm(0);
+        assert!(matches!(
+            job.drive_write(|bytes| view.sinks[0].offer_available(bytes)),
+            Ok(ConsoleDrive::Progress(count)) if count.get() == 1
+        ));
+        let old_ready = view.ready_notice(0).unwrap();
+        view.arm(0);
+        let replacement = view.ready_notice(0).unwrap();
+        assert_ne!(old_ready, replacement);
+        assert_eq!(view.dispatch(old_ready, &mut visible[..1]), None);
+        assert_eq!(visible, *b"..");
+        assert_eq!(
+            view.dispatch(replacement, &mut visible[..1]),
+            Some(ReadyRead::Bytes(1))
+        );
+        assert_eq!(visible, *b"x.");
+
+        view.arm(0);
+        assert_eq!(job.drive_write(|_| None), Ok(ConsoleDrive::Eof));
+        assert_eq!(
+            view.sinks[0].finish_with(|| job.finish_write()),
+            ConsoleWriteFinish::Finished
+        );
+        let old_eof = view.ready_notice(0).unwrap();
+        view.disconnect(0);
+        assert_eq!(view.ready_notice(0), None);
+        assert_eq!(view.dispatch(old_eof, &mut visible[..1]), None);
+        view.arm(0);
+        assert_eq!(view.dispatch(old_eof, &mut visible[..1]), None);
+        assert_eq!(visible, *b"x.");
+        let current_eof = view.ready_notice(0).unwrap();
+
+        view.arm(1);
+        assert!(matches!(
+            peer.drive(|bytes| view.sinks[1].offer_available(bytes)),
+            Ok(ConsoleDrive::Progress(count)) if count.get() == 1
+        ));
+        let peer_notice = view.ready_notice(1).unwrap();
+        assert_eq!(
+            view.dispatch(peer_notice, &mut visible[1..]),
+            Some(ReadyRead::Bytes(1))
+        );
+        assert_eq!(view.ready_notice(0), Some(current_eof));
+        assert_eq!(
+            view.dispatch(current_eof, &mut visible[..1]),
+            Some(ReadyRead::Eof)
+        );
+        assert_eq!(view.dispatch(current_eof, &mut visible[..1]), None);
+        assert_eq!(visible, *b"xy");
+        assert_eq!(
+            job.terminal_status(),
+            ConsoleTerminalState::AwaitingObservation
+        );
+        job.observe_terminal(|| LinuxWaitStatus::from_raw(19 << 8))
+            .unwrap();
         assert_eq!(
             job.terminal_status(),
             ConsoleTerminalState::Completed(LinuxTermination::Exited(19))
