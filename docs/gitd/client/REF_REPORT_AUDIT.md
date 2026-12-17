@@ -77,7 +77,22 @@ For example, run
 Refer to the two stdout files for each report. The typed inventory keeps
 an annotated tag's direct object ID and reports its type as `tag`.
 The dereferenced listing also emits the final target on a separate
-`^{}` row. Quiet exact verification emits no bytes and returns 0 for a
+`^{}` row.
+
+To inspect one annotated tag in a primary checkout, run these commands
+from its root. Use the full local tag ref:
+
+```sh
+mrml-git show-ref --verify refs/tags/annotated
+mrml-git show-ref --verify --dereference refs/tags/annotated
+```
+
+The first command prints the tag object's full ID and ref name. The
+second prints that same row, then the final target's full ID on the
+`refs/tags/annotated^{}` row. The suffix labels output from dereferencing;
+the operand in both commands is `refs/tags/annotated`.
+
+Quiet exact verification emits no bytes and returns 0 for a
 present ref or 1 for an absent ref. The namespace controls expect an
 empty branch or tag listing to return 1, and the matching fixed inventory
 to return 0. Both outputs must be empty in that case.
