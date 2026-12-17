@@ -4564,6 +4564,36 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_locates_a_missing_type_alias_target_before_the_next_item() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, byte) in [("\n", 26), ("\r\n", 27)] {
+            let prefix = std::format!("// caf\u{e9} \u{1f980}{newline}type Count =");
+            for item in ["struct Following;", "type Following = u8;"] {
+                let source = std::format!("{prefix}{newline}{item}{newline}");
+                assert_source_inspection_span(
+                    &request,
+                    &source,
+                    "",
+                    (2, 13),
+                    byte..byte,
+                    "expected a type after `=` in the type alias",
+                );
+                let repaired = std::format!("{prefix} u8;{newline}{item}{newline}");
+                assert_eq!(parse_inspected_source::<2, 1>(&request, &repaired), Ok(2));
+            }
+
+            let pointer = std::format!("{prefix}{newline}fn(u8) -> u8;{newline}");
+            assert_eq!(parse_inspected_source::<1, 1>(&request, &pointer), Ok(1));
+            let raw = std::format!("struct r#type;{newline}{prefix}{newline}r#type;{newline}");
+            assert_eq!(parse_inspected_source::<2, 1>(&request, &raw), Ok(2));
+        }
+    }
+
+    #[test]
     fn source_inspection_distinguishes_missing_type_alias_target_from_missing_equals() {
         let request = SourceInspection {
             input: "library.rs",

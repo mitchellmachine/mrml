@@ -7982,9 +7982,18 @@ impl<'source> Parser<'source> {
         if name.text == "_" || is_primitive_type_name(name.text) {
             return Err(self.error(ParseErrorKind::UnsupportedScalarTypeAlias, Some(name)));
         }
-        if self.take_text("=")?.is_none() {
+        let Some(equals) = self.take_text("=")? else {
             let token = self.peek()?;
             return Err(self.error(ParseErrorKind::ExpectedTypeAliasEquals, token));
+        };
+        if self.peek()?.is_some_and(|next| {
+            matches!(next.text, "const" | "enum" | "mod" | "pub" | "static" | "struct" | "trait" | "type" | "use")
+                && self.source[equals.span.end..next.span.start].contains('\n')
+        }) {
+            return Err(ParseError {
+                kind: ParseErrorKind::ExpectedTypeAliasTarget,
+                span: Span { start: equals.span.end, end: equals.span.end },
+            });
         }
         let target = self.type_until(&[TokenKind::Semicolon]).map_err(|mut error| {
             if error.kind == ParseErrorKind::ExpectedType {
