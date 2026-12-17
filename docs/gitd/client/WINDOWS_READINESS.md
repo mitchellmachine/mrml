@@ -20,11 +20,11 @@ version for each run. Keep fixture secrets out of command lines and logs.
 - In a disposable linked worktree with pending edits, stage and commit while
   snapshotting both HEADs, indexes and working files. Check shared refs and
   objects and prove that the other checkout keeps its HEAD, index and contents.
-- For an exact published MRML commit, follow the
-  [commit verification guide](../../human/VERIFY_COMMITS.md) to confirm the
-  P-521 fingerprint independently. The read-only
-  `verify-commit --mrml-guide-p521 FULL_COMMIT_ID` path checks that single
-  commit against the pinned MRML key.
+- For current published MRML history, follow the
+  [stock Git and OpenSSH audit](../../human/VERIFY_COMMITS.md#audit-github-main)
+  and confirm the signing identity independently. The in-tree
+  `verify-commit --mrml-guide-p521 FULL_COMMIT_ID` flag is for historical
+  commits signed with the previous P-521 key compiled into the verifier.
 - Retain the historical Ed25519 and other signed fixture checks within their
   verified scope. Use disposable signed fixtures to check that a changed
   payload and an unauthorized signer are rejected.
