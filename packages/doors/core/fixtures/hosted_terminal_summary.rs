@@ -124,16 +124,34 @@ fn report_drained(job: &str, stdout: &[u8], stderr: &[u8], exit: u32) {
     );
 }
 
-fn check_post_exit_drain_while_peer_writes(readout: bool) {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TwoJobReadout {
+    Silent,
+    Plain,
+    SplitUtf8,
+}
+
+fn check_post_exit_drain_while_peer_writes(mode: TwoJobReadout) {
+    let readout = mode != TwoJobReadout::Silent;
+    let (first_output, first_error, peer_output, peer_error) = if mode == TwoJobReadout::SplitUtf8 {
+        (
+            b"\xe7\x8c\xab",
+            b"\xc3\xa9",
+            b"\xe2\x82\xac",
+            &b"\xce\xbb"[..],
+        )
+    } else {
+        (b"abc", b"!?", b"xyz", &b"~"[..])
+    };
     let mut out = [b'.'; 4];
     let mut err = [b'.'; 3];
     let mut peer_out = [b'.'; 4];
     let mut peer_err = [b'.'; 2];
     let mut first = start(&mut out, &mut err);
     let mut peer = start(&mut peer_out, &mut peer_err);
-    assert_eq!(first.write_stdout_prefix(b"abc"), Ok(3));
-    assert_eq!(first.write_stderr_prefix(b"!?"), Ok(2));
-    assert_eq!(peer.write_stdout_prefix(b"x"), Ok(1));
+    assert_eq!(first.write_stdout_prefix(first_output), Ok(3));
+    assert_eq!(first.write_stderr_prefix(first_error), Ok(2));
+    assert_eq!(peer.write_stdout_prefix(&peer_output[..1]), Ok(1));
 
     first.exit_process(0x8000_0103).unwrap();
     let ExitObservation::Exited(first_exit) = first.observe_exit() else {
@@ -150,8 +168,8 @@ fn check_post_exit_drain_while_peer_writes(readout: bool) {
     let mut received_err = [b'.'; 3];
     assert_eq!(stdout.read(&mut received_out[..1]).unwrap(), 1);
     assert_eq!(stderr.read(&mut received_err[..1]).unwrap(), 1);
-    assert_eq!(received_out, *b"a...");
-    assert_eq!(received_err, *b"!..");
+    assert_eq!(received_out, [first_output[0], b'.', b'.', b'.']);
+    assert_eq!(received_err, [first_error[0], b'.', b'.']);
     if readout {
         println!(
             "job=first event=partial-read stdout_unread={} stderr_unread={}",
@@ -161,9 +179,9 @@ fn check_post_exit_drain_while_peer_writes(readout: bool) {
     }
 
     assert_eq!(peer.observe_exit(), ExitObservation::Pending);
-    let stdout_written = peer.write_stdout_prefix(b"y").unwrap();
-    let stderr_written = peer.write_stderr_prefix(b"~").unwrap();
-    assert_eq!((stdout_written, stderr_written), (1, 1));
+    let stdout_written = peer.write_stdout_prefix(&peer_output[1..2]).unwrap();
+    let stderr_written = peer.write_stderr_prefix(peer_error).unwrap();
+    assert_eq!((stdout_written, stderr_written), (1, peer_error.len()));
     if readout {
         println!(
             "job=peer event=progress exit=pending stdout_written={stdout_written} stderr_written={stderr_written}"
@@ -179,8 +197,9 @@ fn check_post_exit_drain_while_peer_writes(readout: bool) {
     assert_eq!(stderr.read(&mut received_err[2..]).unwrap(), 0);
     assert_eq!(stdout.read(&mut received_out[1..]).unwrap(), 2);
     assert_eq!(stdout.read(&mut received_out[3..]).unwrap(), 0);
-    assert_eq!(received_out, *b"abc.");
-    assert_eq!(received_err, *b"!?.");
+    assert_eq!(&received_out[..3], first_output);
+    assert_eq!(&received_err[..2], first_error);
+    assert_eq!((received_out[3], received_err[2]), (b'.', b'.'));
     let summary = capture.into_summary();
     verify(summary, 3, Some(2), first_exit);
     if readout {
@@ -193,7 +212,7 @@ fn check_post_exit_drain_while_peer_writes(readout: bool) {
     }
 
     assert_eq!(peer.observe_exit(), ExitObservation::Pending);
-    assert_eq!(peer.write_stdout_prefix(b"z"), Ok(1));
+    assert_eq!(peer.write_stdout_prefix(&peer_output[2..]), Ok(1));
     peer.exit_process(19).unwrap();
     let peer_capture = peer.retire_capture().unwrap();
     let ExitObservation::Exited(peer_exit) = peer.observe_exit() else {
@@ -206,20 +225,36 @@ fn check_post_exit_drain_while_peer_writes(readout: bool) {
         report_exit("peer", peer_exit, stdout.len(), stderr.len());
     }
     let mut received_out = [b'.'; 4];
-    let mut received_err = [b'.'; 2];
-    assert_eq!(stdout.read(&mut received_out).unwrap(), 3);
-    assert_eq!(stderr.read(&mut received_err).unwrap(), 1);
+    let mut received_err = [b'.'; 3];
+    assert_eq!(stdout.read(&mut received_out[..1]).unwrap(), 1);
+    assert_eq!(stderr.read(&mut received_err[..1]).unwrap(), 1);
+    assert_eq!(received_out, [peer_output[0], b'.', b'.', b'.']);
+    assert_eq!(received_err, [peer_error[0], b'.', b'.']);
+    if mode == TwoJobReadout::SplitUtf8 {
+        println!(
+            "job=peer event=partial-read stdout_unread={} stderr_unread={}",
+            stdout.len(),
+            stderr.len()
+        );
+    }
+    let stderr_count = peer_error.len();
+    assert_eq!(stdout.read(&mut received_out[1..]).unwrap(), 2);
     assert_eq!(stdout.read(&mut received_out[3..]).unwrap(), 0);
-    assert_eq!(stderr.read(&mut received_err[1..]).unwrap(), 0);
-    assert_eq!(received_out, *b"xyz.");
-    assert_eq!(received_err, *b"~.");
+    assert_eq!(
+        stderr.read(&mut received_err[1..]).unwrap(),
+        stderr_count - 1
+    );
+    assert_eq!(stderr.read(&mut received_err[stderr_count..]).unwrap(), 0);
+    assert_eq!(&received_out[..3], peer_output);
+    assert_eq!(&received_err[..stderr_count], peer_error);
+    assert_eq!((received_out[3], received_err[stderr_count]), (b'.', b'.'));
     let summary = peer_capture.into_summary();
-    verify(summary, 3, Some(1), peer_exit);
+    verify(summary, 3, Some(stderr_count), peer_exit);
     if readout {
         report_drained(
             "peer",
             &received_out[..3],
-            &received_err[..1],
+            &received_err[..stderr_count],
             summary.exit_status(),
         );
     }
@@ -227,13 +262,21 @@ fn check_post_exit_drain_while_peer_writes(readout: bool) {
 
 fn main() -> Result<(), &'static str> {
     let mut args = std::env::args_os().skip(1);
+    const USAGE: &str = "usage: hosted_terminal_summary [--follow-two-jobs [--split-utf8]]";
     match args.next() {
-        None => check_post_exit_drain_while_peer_writes(false),
-        Some(mode) if mode == "--follow-two-jobs" && args.next().is_none() => {
-            check_post_exit_drain_while_peer_writes(true);
+        None => check_post_exit_drain_while_peer_writes(TwoJobReadout::Silent),
+        Some(mode) if mode == "--follow-two-jobs" => {
+            let readout = match args.next() {
+                None => TwoJobReadout::Plain,
+                Some(option) if option == "--split-utf8" && args.next().is_none() => {
+                    TwoJobReadout::SplitUtf8
+                }
+                _ => return Err(USAGE),
+            };
+            check_post_exit_drain_while_peer_writes(readout);
             return Ok(());
         }
-        Some(_) => return Err("usage: hosted_terminal_summary [--follow-two-jobs]"),
+        Some(_) => return Err(USAGE),
     }
     check_split_bytes_in_retired_streams();
     check_early_reader_drop_releases_only_its_capture();

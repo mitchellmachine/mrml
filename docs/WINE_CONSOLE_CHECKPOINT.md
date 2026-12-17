@@ -649,6 +649,24 @@ first session is refused. A nonempty read reports EOF after that stream's
 bytes are exhausted. The no-argument form emits the terminal summary
 transcript above.
 
+#### Follow partial UTF-8 reads
+
+Add `--split-utf8` after `--follow-two-jobs` to use the same lifecycle
+with multibyte text in both jobs' stdout and stderr. Each stream starts
+with a one-byte read. The readout reports the remaining byte counts and
+prints text only after the full sequence is reassembled. EOF reflects the
+end of each capture's bytes.
+
+~~~text
+job=first event=exit-observed exit=0x80000103 stdout_unread=3 stderr_unread=2
+job=first event=partial-read stdout_unread=2 stderr_unread=1
+job=peer event=progress exit=pending stdout_written=1 stderr_written=2
+job=first event=drained stdout=猫 stderr=é stdout_eof=true stderr_eof=true exit=0x80000103
+job=peer event=exit-observed exit=0x00000013 stdout_unread=3 stderr_unread=2
+job=peer event=partial-read stdout_unread=2 stderr_unread=1
+job=peer event=drained stdout=€ stderr=λ stdout_eof=true stderr_eof=true exit=0x00000013
+~~~
+
 ## Backend readiness
 
 | Backend | Existing MRML path at the verified baseline | Windows guest status and next dependency |
