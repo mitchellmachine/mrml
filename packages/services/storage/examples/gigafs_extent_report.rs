@@ -64,52 +64,57 @@ fn main() -> std::process::ExitCode {
     use std::{eprintln, println, process::ExitCode};
 
     let mut args = std::env::args().skip(1);
-    const HELP: &str = "usage: gigafs_extent_report --report | --range OFFSET LENGTH | --summary OFFSET LENGTH\nReports logical ranges from an in-memory fixture only.\n--summary prints logical, data and hole byte counts for the selected range.";
-    match (args.next().as_deref(), args.next(), args.next()) {
-        (Some("--help"), None, None) => println!("{HELP}"),
+    const HELP: &str = "usage: gigafs_extent_report --report | --range OFFSET LENGTH | --summary OFFSET LENGTH | --summary-all\nReports logical ranges from an in-memory fixture only.\n--summary prints logical, data and hole byte counts for the selected range.\n--summary-all prints the same counts for the whole fixture.";
+    let mode = args.next();
+    let (offset, length) = (args.next(), args.next());
+    let map = synthetic_extent_map();
+    let (mode, offset, length) = match (mode.as_deref(), offset, length) {
+        (Some("--help"), None, None) => { println!("{HELP}"); return ExitCode::SUCCESS; }
         (Some("--report"), None, None) => {
             println!("in-memory extent fixture: object=7");
             for row in check_logical_extents() {
                 println!("offset={} length={} kind={:?}", row.offset, row.length, row.kind);
             }
+            return ExitCode::SUCCESS;
         }
+        (Some("--summary-all"), None, None) => ("--summary", 0, map.file_length()),
         (Some(mode @ ("--range" | "--summary")), Some(offset), Some(length)) if args.next().is_none() => {
             let (Ok(offset), Ok(length)) = (offset.parse::<u64>(), length.parse::<u64>()) else {
                 eprintln!("{HELP}");
                 return ExitCode::FAILURE;
             };
-            let map = synthetic_extent_map();
-            let mut rows = [LogicalExtent { offset: 0, length: 0, kind: ExtentKind::Hole }; 3];
-            let count = match map.logical_extents_in_range(offset, length, &mut rows) {
-                Ok(count) => count,
-                Err(error) => {
-                    eprintln!("gigafs_extent_report: {error:?}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let selected = &rows[..count];
-            if mode == "--summary" {
-                let mut data_bytes = 0;
-                let mut hole_bytes = 0;
-                for row in selected {
-                    match row.kind {
-                        ExtentKind::Data => data_bytes += row.length,
-                        ExtentKind::Hole => hole_bytes += row.length,
-                    }
-                }
-                println!(
-                    "logical_bytes={} data_bytes={} hole_bytes={}",
-                    data_bytes + hole_bytes, data_bytes, hole_bytes
-                );
-            } else {
-                for row in selected {
-                    println!("offset={} length={} kind={:?}", row.offset, row.length, row.kind);
-                }
-            }
+            (mode, offset, length)
         }
         _ => {
             eprintln!("{HELP}");
             return ExitCode::FAILURE;
+        }
+    };
+    let mut rows = [LogicalExtent { offset: 0, length: 0, kind: ExtentKind::Hole }; 3];
+    let count = match map.logical_extents_in_range(offset, length, &mut rows) {
+        Ok(count) => count,
+        Err(error) => {
+            eprintln!("gigafs_extent_report: {error:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let selected = &rows[..count];
+    if mode == "--summary" {
+        let mut data_bytes = 0;
+        let mut hole_bytes = 0;
+        for row in selected {
+            match row.kind {
+                ExtentKind::Data => data_bytes += row.length,
+                ExtentKind::Hole => hole_bytes += row.length,
+            }
+        }
+        println!(
+            "logical_bytes={} data_bytes={} hole_bytes={}",
+            data_bytes + hole_bytes, data_bytes, hole_bytes
+        );
+    } else {
+        for row in selected {
+            println!("offset={} length={} kind={:?}", row.offset, row.length, row.kind);
         }
     }
     ExitCode::SUCCESS
