@@ -225,6 +225,7 @@ path	packages/services/gitd/tests/mirror_readout_summary.rs	Test fixtures
 path	packages/services/gitd/tests/mirror_readout_summary_example.rs	Test fixtures
 path	deploy/compose/tests	Test fixtures
 path	tools/ci/hosted-result-receiver.rs	Test fixtures
+path	tools/ci/hosted-storage-result-endpoint.rs	Test fixtures
 path	docs/compiler/probes	Test fixtures
 path	docs/gitd/operations	Test fixtures
 path	packages/apps/gui-probe	Test fixtures
