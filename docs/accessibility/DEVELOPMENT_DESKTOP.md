@@ -356,6 +356,35 @@ The second Enter opened **CLISHELL** (`7.2`) with sole keyboard focus. Its **Clo
 
 Raw stdout SHA-256 was `21b8139015cd1b3d4b8a53da5e345a99a6007477a2e4920d7926fc5deef84f6e`. The offline checker verified all three trees and all 40 cells. The runner exited 0 with empty stderr. Native teardown and physical output were outside this check.
 
+#### Read public history before and after reopening
+
+In the same 40-cell non-strict WHP fixture, submit `status` in the first terminal. Read its public history before closing it, then query the replacement. The recorded input used one LF after each command, including `quit`.
+
+```text
+events labeled
+open
+type status
+enter
+tree
+history
+next
+enter
+enter
+tree
+review latest
+history
+quit
+```
+
+In terminal `7.1`, `history` printed `1 Shell ready` and `output cursor 1 column 11`. The `next` command focused **Close terminal**. The first Enter closed it, and the second activated **Open terminal**. The new tree showed sole keyboard focus on terminal `7.2` with value `Empty`. There, `review latest` printed `No public terminal output` and `history` printed `No public output cursor`. Neither command returned the old row.
+
+| History capture | SHA-256 |
+| --- | --- |
+| Raw stdin (LF) | `00b46e5c1c6a883b939a59c91ffb02f1a3980d525a68e2be6bd99fc808430790` |
+| Raw stdout | `ebfc7472c17d6aa18cc75e40bd7c94b5f89ac67d29728907a337c75bfb879d70` |
+
+Offline replay verified the retained guest console capture. The runner exited 0 with empty stderr. This check covers emulated console history. Native teardown was outside its scope.
+
 ### Recorded development run, 2026-12-01
 
 The base was GitHub main `fc8f8115af3c01939284a44edb7a0197cd783531`. Oracle 5 built the guest against the CPU Graphics API. Its SHA-256 was `3359bca919f53b98196085fc2144536c8e7e8e8c08235260ee919de553e08f1f`. Both native backends loaded the same independently verified development envelope, SHA-256 `7eca60f9103cb33a9ee7d4f192e3c130cea2d850ddcba3499b4a082f629b7673`.
