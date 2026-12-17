@@ -140,3 +140,26 @@ fn exact_header_limit_preserves_split_terminator_and_body() {
     assert_eq!(body, BODY);
     assert_eq!(body.as_ptr(), frame[MAX_RESPONSE_HEAD_BYTES..].as_ptr());
 }
+
+#[cfg(test)]
+#[test]
+fn response_header_one_byte_over_limit_is_rejected() {
+    const BODY: &[u8; 5] = b"alpha";
+    const HEADER_BYTES: usize = MAX_RESPONSE_HEAD_BYTES + 1;
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Fixture: ";
+    let head_end = HEADER_BYTES - 4;
+    let mut frame = [b'x'; HEADER_BYTES + BODY.len()];
+    frame[..head.len()].copy_from_slice(head);
+    frame[head_end..HEADER_BYTES].copy_from_slice(b"\r\n\r\n");
+    frame[HEADER_BYTES..].copy_from_slice(BODY);
+
+    assert_eq!(body_length(&frame[..head_end]), Err(ReadError::TooLarge));
+    assert_eq!(response_body(&frame), Err(ReadError::TooLarge));
+    for split in head_end..MAX_RESPONSE_HEAD_BYTES {
+        assert_eq!(response_extent(&frame[..split], 0), Ok(None));
+        assert_eq!(
+            response_extent(&frame[..MAX_RESPONSE_HEAD_BYTES], split),
+            Err(ReadError::TooLarge)
+        );
+    }
+}
