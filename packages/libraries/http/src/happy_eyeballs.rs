@@ -1752,6 +1752,7 @@ mod tests {
 
         #[derive(Default)]
         struct Events {
+            discoveries: AtomicUsize,
             empty_answers: AtomicUsize,
             aaaa_pending: AtomicBool,
             aaaa_joined: AtomicBool,
@@ -1806,6 +1807,7 @@ mod tests {
                 budget: IoBudget,
                 sockets: &SocketRoute,
             ) -> Result<DnsDiscovery, DiscoveryError> {
+                self.events.discoveries.fetch_add(1, Ordering::Relaxed);
                 let io = self.clone();
                 let sockets = sockets.clone();
                 DnsDiscovery::start_for_test(origin, budget.clone(), move |question| {
@@ -2254,6 +2256,48 @@ mod tests {
             assert_eq!(authority, Text::from("origin.example:8443"));
             assert_eq!(source, DirectAddressSource::AddressRecord);
             assert_eq!(events.dispatches.load(Ordering::Relaxed), 1);
+        }
+
+        #[test]
+        fn client_refuses_declared_fallback_authority_before_discovery() {
+            let url = "https://origin.example:8443/";
+            let events = Shared::new(Events::default());
+            let io = InMemoryIo { scenario: Scenario::Ready, events: events.clone() };
+            let mut route = FixtureRoute;
+            let client = Client::new();
+            let timeout = Duration::from_secs(10);
+            for name in ["host", ":authority"] {
+                let outcome = client.get_happy_eyeballs_with_io(
+                    url,
+                    &[(name, "ready.example:9443")],
+                    io.clone(),
+                    &mut route,
+                    timeout,
+                    SocketRoute::Runtime,
+                );
+                assert_eq!(outcome, Err(HappyEyeballsError::Http(HttpError::InvalidUrl)));
+            }
+            assert_eq!(events.discoveries.load(Ordering::Relaxed), 0);
+            assert_eq!(events.attempts.load(Ordering::Relaxed), 0);
+            assert_eq!(events.dispatches.load(Ordering::Relaxed), 0);
+
+            let ((endpoint, authority), source) = client
+                .get_happy_eyeballs_with_io(
+                    url,
+                    APPLICATION_HEADERS,
+                    io,
+                    &mut route,
+                    timeout,
+                    SocketRoute::Runtime,
+                )
+                .unwrap();
+            assert_eq!(events.discoveries.load(Ordering::Relaxed), 1);
+            assert_eq!(events.empty_answers.load(Ordering::Acquire), 2);
+            assert_eq!(events.attempts.load(Ordering::Relaxed), 1);
+            assert_eq!(events.dispatches.load(Ordering::Relaxed), 1);
+            assert_eq!(endpoint, SocketAddr::from(([192, 0, 2, 42], 9443)));
+            assert_eq!(authority, Text::from("origin.example:8443"));
+            assert_eq!(source, DirectAddressSource::AddressRecord);
         }
 
         #[test]
