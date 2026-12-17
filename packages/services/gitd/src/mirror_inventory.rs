@@ -306,6 +306,56 @@ mod tests {
     }
 
     #[test]
+    fn reports_deleted_topic_from_effective_stock_inventory() {
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        for (format, packed_tip, loose_tip) in [
+            (
+                ObjectFormat::Sha1,
+                "0578d56f27e4db78c55ceed28450b4ed20b0f616",
+                "78637fd40ec05727d9fcb8e96d3e5a891565b524",
+            ),
+            (
+                ObjectFormat::Sha256,
+                "af98f84e5da66a0295a04088e3f76578014f978547c972f746606e0b1f37e945",
+                "ff909a249ec2277c0600685ef08bc87e30885fd8a9e3ee7cf87d43a6e736178c",
+            ),
+        ] {
+            // Stock for-each-ref output before and after deleting a loose topic
+            // with an older packed value that must disappear with it.
+            let mixed = format!("refs/heads/main {packed_tip}\nrefs/heads/topic {loose_tip}\n");
+            let remaining = format!("refs/heads/main {packed_tip}\n");
+            let transition = expected(&repository, format);
+            let previous = inventory(transition, 7, &mixed, MAIN);
+            let delta = compare_snapshot_inventories(
+                transition, previous, inventory(transition, 9, &remaining, MAIN),
+            ).unwrap();
+            assert_eq!(delta.candidate_head, delta.previous_head);
+            assert_eq!(
+                delta.counts.to_string(),
+                "previous_refs=2 candidate_refs=1 added=0 moved=0 removed=1 unchanged=1",
+            );
+            assert_eq!(
+                delta.changes,
+                [RefDelta {
+                    name: FullRefName::parse("refs/heads/topic").unwrap(),
+                    change: RefChange::Removed(ObjectId::parse_for(format, loose_tip).unwrap()),
+                }],
+            );
+
+            let packed_file = format!(
+                "# pack-refs with: peeled fully-peeled sorted \n\
+                 {packed_tip} refs/heads/main\n{packed_tip} refs/heads/topic\n",
+            );
+            assert_eq!(
+                compare_snapshot_inventories(
+                    transition, previous, inventory(transition, 9, &packed_file, MAIN),
+                ),
+                Err(SnapshotComparisonError::InvalidCandidateInventory),
+            );
+        }
+    }
+
+    #[test]
     fn reports_no_ref_changes_and_keeps_head_observable() {
         let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
         let transition = expected(&repository, ObjectFormat::Sha256);
