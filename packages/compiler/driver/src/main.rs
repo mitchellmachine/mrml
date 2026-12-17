@@ -3914,8 +3914,8 @@ mod tests {
 
     #[test]
     fn source_inspection_batch_repeats_an_error_around_a_success() {
-        let bad = "bad caf\u{e9}.rs";
-        let good = "good.rs";
+        let bad = "z review caf\u{e9}/input.rs";
+        let good = "alpha/./input.rs";
         let arguments = ["--target-os", "linux", "--features", "--", bad, good, bad].map(Text::from);
         let mut output = std::vec::Vec::new();
 
@@ -3942,11 +3942,11 @@ mod tests {
             "source inspection failed for one or more files",
         );
         let failure = concat!(
-            r#"{"diagnostic":{"message":"expected `{`, `(`, or `;` after the struct name","span":{"byte_end":22,"byte_start":22,"column":13,"line":2}},"path":"bad "#,
+            r#"{"diagnostic":{"message":"expected `{`, `(`, or `;` after the struct name","span":{"byte_end":22,"byte_start":22,"column":13,"line":2}},"path":"z review "#,
             "caf\u{e9}",
-            r#".rs","status":"error"}"#,
+            r#"/input.rs","status":"error"}"#,
         );
-        let success = r#"{"active_items":1,"path":"good.rs","status":"ok"}"#;
+        let success = r#"{"active_items":1,"path":"alpha/./input.rs","status":"ok"}"#;
         let records = output.iter().map(|record| record.as_str()).collect::<std::vec::Vec<_>>();
         assert_eq!(records, [failure, success, failure]);
     }
