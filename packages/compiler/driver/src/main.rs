@@ -4653,6 +4653,54 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_distinguishes_generic_parameter_comma_and_name() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let separator = "expected a comma between function generic parameters";
+        for (newline, added_cr) in [("\n", 0), ("\r\n", 1)] {
+            let inspect = |declaration| std::format!("// caf\u{e9} \u{1f980}{newline}{declaration}{newline}");
+            for (declaration, token, column, start, end, message) in [
+                (
+                    "fn inspect<const N: usize const M: usize>() {}",
+                    "const", 27, 40, 45, separator,
+                ),
+                (
+                    "fn inspect<'a 'b, const N: usize>() {}",
+                    "'b", 15, 28, 30, separator,
+                ),
+                (
+                    "fn inspect<const : usize>() {}",
+                    ":", 18, 31, 32, "expected an identifier",
+                ),
+                (
+                    "trait Width<T, U> {} trait Supported: Width<u8,, u16> {}",
+                    ",", 48, 61, 62, "source parsing failed",
+                ),
+            ] {
+                let source = inspect(declaration);
+                assert_source_inspection_span(
+                    &request, &source, token, (2, column), start + added_cr..end + added_cr, message,
+                );
+            }
+            assert_eq!(
+                parse_inspected_source::<1, 1>(
+                    &request, &inspect("fn inspect<'a, 'b, const N: usize, const M: usize,>() {}"),
+                ),
+                Ok(1),
+            );
+            assert_eq!(
+                parse_inspected_source::<2, 1>(
+                    &request, &inspect("trait Width<T, U> {} trait Supported: Width<u8, u16> {}"),
+                ),
+                Ok(2),
+            );
+        }
+    }
+
+    #[test]
     fn source_inspection_reports_missing_parameter_list_parentheses() {
         let inspect = |source| {
             inspect_source_item_count::<1, 1>(

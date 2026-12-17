@@ -4318,6 +4318,7 @@ pub enum ParseErrorKind {
     UnsupportedUsePath,
     UnsupportedExternCrate,
     UnsupportedFunctionGenericParameter,
+    ExpectedFunctionGenericParameterSeparator,
     FunctionSignatureTypePlaceholder,
     UnsupportedConstGenericParameterType,
     DuplicateFunctionGenericParameter,
@@ -4475,6 +4476,9 @@ impl ParseErrorKind {
             ),
             Self::FunctionSignatureTypePlaceholder => {
                 Some("write an explicit type instead of `_` in a function signature")
+            }
+            Self::ExpectedFunctionGenericParameterSeparator => {
+                Some("expected a comma between function generic parameters")
             }
             Self::UnsupportedFunctionGenericParameter => Some(
                 "expected a named lifetime before const parameters, or a const parameter without a default",
@@ -7228,6 +7232,9 @@ impl<'source> Parser<'source> {
             return Ok("");
         };
         let invalid = ParseErrorKind::UnsupportedFunctionGenericParameter;
+        let lifetime_name = |token: Token<'source>| {
+            token.lifetime_identifier().filter(|name| !matches!(*name, "static" | "_"))
+        };
         let mut names = [None; 8];
         let mut seen_const = false;
         for index in 0..names.len() {
@@ -7245,8 +7252,8 @@ impl<'source> Parser<'source> {
                 }
                 (name.text, false)
             } else {
-                let name = parameter.and_then(Token::lifetime_identifier)
-                    .filter(|name| !seen_const && *name != "static" && *name != "_")
+                let name = parameter.and_then(lifetime_name)
+                    .filter(|_| !seen_const)
                     .ok_or_else(|| self.error(invalid, parameter))?;
                 (name, true)
             };
@@ -7257,7 +7264,17 @@ impl<'source> Parser<'source> {
             if let Some(close) = self.take_text(">")? {
                 return Ok(&self.source[opening.span.end..close.span.start]);
             }
-            self.expect_kind(TokenKind::Comma, invalid)?;
+            let separator = self.take()?;
+            if !separator.is_some_and(|token| token.kind == TokenKind::Comma) {
+                let error = if separator.is_some_and(|token| {
+                    token.text == "const" || (!seen_const && lifetime_name(token).is_some())
+                }) {
+                    ParseErrorKind::ExpectedFunctionGenericParameterSeparator
+                } else {
+                    invalid
+                };
+                return Err(self.error(error, separator));
+            }
             if let Some(close) = self.take_text(">")? {
                 return Ok(&self.source[opening.span.end..close.span.start]);
             }
