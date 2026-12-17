@@ -5231,21 +5231,30 @@ impl Repository {
         if path.len() > 4096 || path.split('/').count() > MAX_DEPTH {
             return Err(RepositoryError::TooDeep);
         }
-        let mut tree = self.read_commit(commit)?.tree;
+        let tree = self.read_commit(commit)?.tree;
+        Self::read_selected_blob(self.object_format, tree, path, |id| self.read_object(id))
+    }
+
+    fn read_selected_blob(
+        format: ObjectFormat,
+        mut tree: ObjectId,
+        path: &str,
+        mut load: impl FnMut(ObjectId) -> Result<Object, RepositoryError>,
+    ) -> Result<Vector<u8>, RepositoryError> {
         let mut parts = path.split('/').peekable();
         while let Some(name) = parts.next() {
-            let object = self.read_object(tree)?;
+            let object = load(tree)?;
             if object.kind != ObjectKind::Tree {
                 return Err(RepositoryError::InvalidReference);
             }
-            let entries = parse_tree_with_format(&object.contents, self.object_format)?;
+            let entries = parse_tree_with_format(&object.contents, format)?;
             let mut matching = entries.iter().filter(|entry| entry.name == name);
             let entry = matching.next().ok_or(RepositoryError::ReferenceMissing)?;
             if matching.next().is_some() {
                 return Err(RepositoryError::InvalidReference);
             }
             if parts.peek().is_none() && matches!(entry.mode, 0o100644 | 0o100755) {
-                let blob = self.read_object(entry.id)?;
+                let blob = load(entry.id)?;
                 if blob.kind == ObjectKind::Blob {
                     return Ok(blob.contents);
                 }
@@ -7297,6 +7306,42 @@ mod tests {
             &temporary_directory(),
             &mrml_runtime::mrml_format!("mrml-git-{name}-{}", process_id()),
         )
+    }
+
+    #[test]
+    fn selected_blob_loader_keeps_allowance_across_tree_hops() {
+        fn tree_with_entry(prefix: &[u8], id: ObjectId) -> Object {
+            let mut contents: Vector<u8> = prefix.iter().copied().collect();
+            contents.try_extend_from_slice(id.as_bytes()).unwrap();
+            Object { kind: ObjectKind::Tree, contents }
+        }
+
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let blob = Object { kind: ObjectKind::Blob, contents: Vector::from(*b"data\n") };
+            let blob_id = mrml_git_core::hash_object(format, blob.kind, &blob.contents);
+            let nested = tree_with_entry(b"100644 leaf.txt\0", blob_id);
+            let nested_id = mrml_git_core::hash_object(format, nested.kind, &nested.contents);
+            let root = tree_with_entry(b"40000 nested\0", nested_id);
+            let root_id = mrml_git_core::hash_object(format, root.kind, &root.contents);
+            let tree_bytes = root.contents.len() + nested.contents.len();
+            let objects = [(root_id, root), (nested_id, nested), (blob_id, blob)];
+
+            let walk = |mut remaining| {
+                let mut requested = Vector::new();
+                let result = Repository::read_selected_blob(format, root_id, "nested/leaf.txt", |id| {
+                    requested.push(id);
+                    let (_, object) = objects.iter().find(|(known, _)| *known == id).unwrap();
+                    remaining = usize::checked_sub(remaining, object.contents.len())
+                        .ok_or(RepositoryError::GraphByteBudgetExceeded)?;
+                    Ok(object.clone())
+                });
+                assert_eq!(&requested[..], &[root_id, nested_id, blob_id]);
+                assert_eq!(remaining, 0);
+                result
+            };
+            assert_eq!(&walk(tree_bytes + b"data\n".len()).unwrap()[..], b"data\n");
+            assert!(matches!(walk(tree_bytes), Err(RepositoryError::GraphByteBudgetExceeded)));
+        }
     }
 
     #[test]
