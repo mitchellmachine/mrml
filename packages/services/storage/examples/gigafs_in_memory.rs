@@ -1094,6 +1094,51 @@ mod tests {
         assert_eq!(model.resolve_typed(root, &through_directory), Ok((leaf, file)));
     }
 
+    fn locate_model_file<const D: usize, const N: usize>(
+        model: &GigaFsNestedModel<D, N>,
+        selected: StorageObjectId,
+    ) -> Result<(StorageObjectId, StorageName), GigaFsModelError> {
+        match model.locate_binding(selected)? {
+            Some((parent, name, StorageObjectKind::File)) => Ok((parent, name)),
+            _ => Err(mrml_storage::DirectoryError::InvalidKind.into()),
+        }
+    }
+
+    #[test]
+    fn stable_file_lookup_recovers_current_binding_after_move_and_rename() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([121; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let source = model.create(root, name("source"), directory).unwrap();
+        let target = model.create(root, name("target"), directory).unwrap();
+        let selected = model.create(source, name("draft"), file).unwrap();
+        model.create(source, name("tail"), file).unwrap();
+
+        let sentinel = (name("unused"), root, directory);
+        let mut page = [sentinel];
+        let (count, cursor) = model.enumerate_page_typed(source, None, &mut page).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(page, [(name("draft"), selected, file)]);
+        let selected = page[0].1;
+
+        model.move_empty_file(source, name("draft"), selected, target, name("draft")).unwrap();
+        assert_eq!(locate_model_file(&model, selected), Ok((target, name("draft"))));
+        model.rename(target, name("draft"), selected, name("final")).unwrap();
+        assert_eq!(locate_model_file(&model, selected), Ok((target, name("final"))));
+
+        page.fill(sentinel);
+        assert_eq!(
+            model.enumerate_page_typed(source, Some(cursor.unwrap()), &mut page),
+            Err(GigaFsModelError::StaleCursor),
+        );
+        assert_eq!(page, [sentinel]);
+        assert_eq!(locate_model_file(&model, target), Err(mrml_storage::DirectoryError::InvalidKind.into()));
+        assert_eq!(locate_model_file(&model, root), Err(mrml_storage::DirectoryError::InvalidKind.into()));
+        model.remove_empty_file(target, name("final"), selected).unwrap();
+        assert_eq!(locate_model_file(&model, selected), Err(mrml_storage::DirectoryError::NotFound.into()));
+    }
+
     #[test]
     fn same_display_label_preserves_distinct_native_page_bindings() {
         let mut model = GigaFsNestedModel::<1, 2>::new(VolumeId::new([117; 16]).unwrap()).unwrap();

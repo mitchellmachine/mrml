@@ -295,6 +295,15 @@ For a paged picker, start with the preselected directory of the caller's
 authorized view. Save the focused row's ID and append only the returned
 prefix on load-more. Stop when the returned continuation is `None`.
 
+In the hosted in-memory model, a caller retaining a stable file ID can use
+`locate_binding` to recover its current parent, exact native name, and kind
+after a move or rename. For a file-only query, accept a binding only when its
+kind is `File`. A missing ID returns `NotFound`, and the root has no parent
+binding. The scan is bounded by the model's directory and entry capacities.
+It leaves the namespace unchanged, grants no access, and does not refresh a
+stale page cursor. For a caller-selected subtree use `locate_binding_in_view`
+and handle absence from that view.
+
 A continuation belongs to the exact parent and its generation in this
 in-memory model lifetime. It records the last native name returned.
 `enumerate_page` and `enumerate_page_typed` share the same continuation
