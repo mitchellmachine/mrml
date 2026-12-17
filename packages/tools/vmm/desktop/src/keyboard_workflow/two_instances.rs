@@ -402,3 +402,77 @@ fn off_focus_resize_preserves_peer_until_keyboard_focus_moves() {
     }
     assert_eq!(pane.route.shell.as_ref().unwrap().input(), &['x']);
 }
+
+#[test]
+#[ignore = "opt-in hosted review after a terminal closes"]
+fn reviewed_terminal_close_returns_two_readers_to_open() {
+    let mut pane = Pane::open(0);
+    for key in [0x0b, 0x08, 0x0f, 0x13, 0x28, 0x2b] {
+        pane.press(key); // Submit help and Tab to Close terminal.
+    }
+    let before = pane.view();
+    assert_eq!(before.focus(), Control::CloseTerminal);
+    let mut reader = Reader::default();
+    let current = Cell::new((1, before, event_batch(&mut reader, before, 1)));
+    let mut first_link = connection(&current);
+    let mut peer_link = connection(&current);
+    let mut first = subscribe(&mut first_link, 20);
+    let mut peer = subscribe(&mut peer_link, 9);
+    for c in [&mut first, &mut peer] {
+        c.refresh_to(Vec::new()).unwrap();
+    }
+    first.command("pan prev").unwrap();
+    assert_eq!(first.braille.description(before), ", echo");
+    assert_eq!(first.braille.first_visible_cell(), 40);
+    assert_eq!(
+        first.braille.cells(),
+        &braille::preview_cells(", echo")[..20]
+    );
+
+    pane.press(0x28); // Activate the focused Close button.
+    let after = pane.view();
+    assert_eq!(after.focus(), Control::OpenTerminal);
+    assert!(after.history().next().is_none());
+    assert!(after.output_cursor().is_none());
+    assert!(!after.nodes().any(|node| node == Control::Terminal));
+    current.set((2, after, event_batch(&mut reader, after, 2)));
+    for (c, width) in [(&mut first, 20), (&mut peer, 9)] {
+        c.revision = 2;
+        let mut text = Vec::new();
+        assert_eq!(
+            c.refresh_to(&mut text).unwrap(),
+            [Announcement::Focus(Control::OpenTerminal, false)]
+        );
+        assert_eq!(text, b"Keyboard focus: Open terminal button\n");
+        assert_eq!(c.view, after);
+        assert_eq!(c.braille.first_visible_cell(), 0);
+        let label = "Open terminal button focused";
+        assert_eq!(c.braille.description(after), &label[..width]);
+        assert_eq!(c.braille.cells(), &braille::preview_cells(label)[..width]);
+    }
+
+    peer.command("pan next").unwrap();
+    let peer_epoch = peer.braille.epoch();
+    first.command("pan next").unwrap();
+    assert_eq!(first.braille.description(after), " focused");
+    first.command("review focus").unwrap();
+    assert_eq!(first.braille.first_visible_cell(), 0);
+    assert_eq!(first.braille.description(after), "Open terminal button");
+    assert_eq!(
+        first.braille.cells(),
+        &braille::preview_cells("Open terminal button")[..20]
+    );
+    assert_eq!(peer.braille.first_visible_cell(), 9);
+    assert_eq!(peer.braille.description(after), "inal butt");
+    assert_eq!(
+        peer.braille.cells(),
+        &braille::preview_cells("inal butt")[..9]
+    );
+    assert_eq!(peer.braille.epoch(), peer_epoch);
+    for c in [&mut first, &mut peer] {
+        let mut quiet = Vec::new();
+        assert!(c.refresh_to(&mut quiet).unwrap().is_empty());
+        assert!(quiet.is_empty());
+        assert_eq!(c.view.focus(), Control::OpenTerminal);
+    }
+}
