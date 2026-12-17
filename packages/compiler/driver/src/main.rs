@@ -4308,6 +4308,41 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_separator_after_nested_parameter_type_argument() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, argument_start, close_end) in [("\n", 55, 67), ("\r\n", 57, 71)] {
+            let source = std::format!(
+                "fn sample({newline}\tvalue: Result<Option<u8>{newline}\t/* caf\u{e9} \u{1f980} */ bool>,{newline}) {{}}{newline}",
+            );
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "bool",
+                (3, 15),
+                argument_start..argument_start + 4,
+                "expected `,` after the nested parameter type argument",
+            );
+            let valid = source.replace("Option<u8>", "Option<u8>,");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &valid), Ok(1));
+            let bound = valid.replace("Option<u8>", "dyn for<'a> Iterator<Item = &'a u8>");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &bound), Ok(1));
+            let unclosed = valid.replace("bool>", "bool");
+            assert_source_inspection_span(
+                &request,
+                &unclosed,
+                "",
+                (5, 1),
+                close_end..close_end,
+                "missing closing delimiter",
+            );
+        }
+    }
+
+    #[test]
     fn source_inspection_reports_named_field_separator_after_path_types() {
         const QUALIFIED: &str = concat!(
             "type Word = u8;\r\n",
