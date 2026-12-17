@@ -6853,8 +6853,8 @@ impl<'source> Parser<'source> {
             TypeScanMode::MethodReturn => Some(ParseErrorKind::ExpectedNestedMethodReturnTypeArgumentSeparator),
             _ => None,
         };
-        // Tuple alias elements are one delimiter level inside the type.
-        let argument_delimiter_depth = usize::from(diagnose_tuple_alias_close);
+        let mut tuple_group_depth = 0usize;
+        let mut previous_kind = None;
         let mut previous_is_type_name = false;
         let mut nested_named_type = false;
         loop {
@@ -6919,7 +6919,7 @@ impl<'source> Parser<'source> {
                 }
             }
             if let Some(error) = nested_argument_separator_error
-                && delimiter_depth == argument_delimiter_depth
+                && delimiter_depth == tuple_group_depth
                 && nested_named_type
                 && matches!((token.text, angle_depth), (">", 2) | (">>", 3))
             {
@@ -6937,7 +6937,7 @@ impl<'source> Parser<'source> {
                     if angle_depth == 1 {
                         // A named type can end here. A binder such as for<'a> cannot.
                         nested_named_type =
-                            delimiter_depth == argument_delimiter_depth && previous_is_type_name;
+                            delimiter_depth == tuple_group_depth && previous_is_type_name;
                     }
                     angle_depth = angle_depth.saturating_add(1);
                 }
@@ -6963,13 +6963,27 @@ impl<'source> Parser<'source> {
                     delimiter_depth = delimiter_depth.saturating_sub(1);
                 }
                 TokenKind::OpenParen | TokenKind::OpenBracket => {
+                    // Only parentheses at a tuple element boundary group its type.
+                    if diagnose_tuple_alias_close
+                        && token.kind == TokenKind::OpenParen
+                        && angle_depth == 0
+                        && delimiter_depth == tuple_group_depth
+                        && (delimiter_depth == 0
+                            || matches!(previous_kind, Some(TokenKind::OpenParen | TokenKind::Comma)))
+                    {
+                        tuple_group_depth += 1;
+                    }
                     delimiter_depth = delimiter_depth.saturating_add(1);
                 }
                 TokenKind::CloseParen | TokenKind::CloseBracket if delimiter_depth != 0 => {
+                    if delimiter_depth == tuple_group_depth {
+                        tuple_group_depth -= 1;
+                    }
                     delimiter_depth -= 1;
                 }
                 _ => {}
             }
+            previous_kind = Some(token.kind);
             previous_is_type_name = nested_argument_separator_error.is_some()
                 && token.value_identifier().is_some_and(|name| name.text != "_");
             end = token.span.end;

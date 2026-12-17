@@ -4890,6 +4890,40 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_separator_after_nested_grouped_tuple_alias_type_argument() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, argument_start, grouped_end) in [("\n", 54, 65), ("\r\n", 55, 67)] {
+            for (suffix, close_end) in [(">,),);", grouped_end), (">),);", grouped_end - 1)] {
+                let source = std::format!(
+                    "pub type Pair = ((Result<Option<u8>{newline}\t/* caf\u{e9} \u{1f980} */ bool{suffix}{newline}",
+                );
+                assert_source_inspection_span(
+                    &request,
+                    &source,
+                    "bool",
+                    (2, 15),
+                    argument_start..argument_start + 4,
+                    "expected `,` after the nested tuple alias type argument",
+                );
+                let valid = source.replace("Option<u8>", "Option<u8>,");
+                assert_eq!(parse_inspected_source::<4, 1>(&request, &valid), Ok(1));
+                assert_source_inspection_span(
+                    &request,
+                    &valid.replace("bool>", "bool"),
+                    "",
+                    (3, 1),
+                    close_end..close_end,
+                    "missing closing delimiter",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn source_inspection_reports_the_missing_tuple_alias_close() {
         let request = SourceInspection {
             input: "library.rs",

@@ -24,6 +24,24 @@ pub type Pair = (Result<Option<u8>
 	/* café 🦀 */ bool>,);
 ```
 
+### Grouped tuple alias
+
+Save the missing-comma form as `grouped-separator-lf.rs`.
+
+```rust
+pub type Pair = ((Result<Option<u8>
+	/* café 🦀 */ bool>,),);
+```
+
+### Parenthesized type in a tuple alias
+
+Save the missing-comma form as `parenthesized-separator-lf.rs`.
+
+```rust
+pub type Pair = ((Result<Option<u8>
+	/* café 🦀 */ bool>),);
+```
+
 ### Reference alias
 
 Save the missing-comma form as `reference-alias-separator-lf.rs`.
@@ -102,6 +120,8 @@ delimiter at EOF.
 | --- | --- | --- | --- | --- |
 | Tuple alias | 2:15 | `38..42` / `39..43` | 2:19 | `43..44` / `44..45` |
 | Nested generic in a tuple alias | 2:15 | `53..57` / `54..58` | 3:1 | `62..62` / `64..64` |
+| Grouped tuple alias | 2:15 | `54..58` / `55..59` | 3:1 | `65..65` / `67..67` |
+| Parenthesized type in a tuple alias | 2:15 | `54..58` / `55..59` | 3:1 | `64..64` / `66..66` |
 | Reference alias | 2:15 | `63..67` / `64..68` | 3:1 | `70..70` / `72..72` |
 | Function parameter | 3:15 | `55..59` / `57..61` | 5:1 | `67..67` / `71..71` |
 | Free-function return | 2:15 | `51..55` / `52..56` | 3:1 | `69..69` / `71..71` |
@@ -116,4 +136,4 @@ driver-tests tests::source_inspection_reports_separator_after_nested_ tuple_alia
 ```
 
 Use `driver-tests.exe` on Windows and `./driver-tests` on Debian with the
-locally built driver harness. The filter currently selects 11 tests.
+locally built driver harness. The filter currently selects 12 tests.
