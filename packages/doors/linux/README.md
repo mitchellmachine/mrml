@@ -435,6 +435,30 @@ A separate observer supplies the modeled wait status for each case.
 The no-argument console workload retains its original transcript.
 The separate hosted I/O example also retains its original modes.
 
+## Run a hosted worker through input, output and exit
+
+Build the standalone workload as above and pass `--worker-io`. The fixture
+lends immutable synthetic stdin in one-byte and two-byte read windows, with
+a temporary unavailable result between them. The worker echoes those bytes.
+Its two-byte stdout sink fills, accepts nothing on a retry, then accepts the
+remaining byte after the consumer drains one byte. A separate stderr capture
+accepts its diagnostic while stdout is full. Empty transfers change neither
+capture nor read position. After the producer finishes, the consumer reads
+the last stdout bytes and observes EOF. The lifecycle records and transfers
+one modeled exit.
+
+~~~text
+Worker stdin: abc (EOF)
+Worker stdout: abc (EOF)
+Worker stderr: !
+Worker exit: 7
+~~~
+
+The workload executable exits successfully. The printed `7` comes from the
+supplied hosted wait observer. The fixture uses caller-owned bytes, readiness
+and sinks. Installed stdio, process launch and authenticated wait delivery
+require their own evidence.
+
 ## Inspect hosted console state between operations
 
 `ConsoleReadSession::status` copies its open, last-read-would-block,

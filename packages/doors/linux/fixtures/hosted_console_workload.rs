@@ -43,6 +43,18 @@ impl BufferedOutput<'_> {
         Some(count)
     }
 
+    fn offer_available(&mut self, pending: &[u8]) -> Option<WriteByteCount> {
+        self.offer(pending, self.storage.len() - self.occupied)
+    }
+
+    fn drain_into(&mut self, destination: &mut [u8]) -> usize {
+        let count = destination.len().min(self.occupied);
+        destination[..count].copy_from_slice(&self.storage[..count]);
+        self.storage.copy_within(count..self.occupied, 0);
+        self.occupied -= count;
+        count
+    }
+
     fn bytes(&self) -> &[u8] {
         &self.storage[..self.occupied]
     }
@@ -819,11 +831,157 @@ fn print_startup_to_result() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct WorkerIo {
+    stdin: [u8; 3],
+    stdout: [u8; 3],
+    stderr: [u8; 1],
+    completion: LinuxTermination,
+}
+
+fn read_worker_input(reader: &mut ConsoleReadSession<'_, '_>) -> Result<[u8; 3], &'static str> {
+    let one = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+    let two = ConsoleReadAvailability::Ready(NonZeroUsize::new(2).unwrap());
+    let mut input = *b"....";
+
+    if reader.read_into(&mut input[..0], one) != ConsoleRead::NoRequest || input != *b"...." {
+        return Err("empty stdin request changed the input buffer");
+    }
+    if !matches!(reader.read_into(&mut input, one), ConsoleRead::Progress(n) if n.get() == 1)
+        || reader.read_into(&mut input[1..], ConsoleReadAvailability::WouldBlock)
+            != ConsoleRead::WouldBlock
+        || input != *b"a..."
+    {
+        return Err("stdin did not retain its unread bytes during the pause");
+    }
+    if !matches!(reader.read_into(&mut input[1..], two), ConsoleRead::Progress(n) if n.get() == 2)
+        || reader.read_into(&mut input[3..], one) != ConsoleRead::Eof
+        || input != *b"abc."
+    {
+        return Err("stdin did not resume through its own EOF");
+    }
+    Ok([input[0], input[1], input[2]])
+}
+
+fn run_worker_io(
+    observe_wait: impl FnOnce() -> Option<LinuxWaitStatus>,
+) -> Result<WorkerIo, &'static str> {
+    let mut admitted = FiniteInput::new(b"abc");
+    let mut reader = ConsoleReadSession::new(&mut admitted);
+    let stdin = read_worker_input(&mut reader)?;
+
+    // The hosted worker echoes the bytes it read and supplies a separate diagnostic.
+    let mut echo = FiniteInput::new(&stdin);
+    let mut scratch = [0; 3];
+    let writer = ConsoleSession::new(&mut echo, &mut scratch).unwrap();
+    let mut console = HostedConsoleLifecycle::new(reader, writer);
+    if console.close_read() != ConsoleReadClose::Closed {
+        return Err("worker stdin was already closed");
+    }
+
+    let mut capture = *b"....";
+    let mut stdout = BufferedOutput {
+        storage: &mut capture[1..3],
+        occupied: 0,
+    };
+    let mut received = *b"....";
+    let initial = console.drive_write(|bytes| stdout.offer_available(bytes));
+    if !matches!(initial, Ok(ConsoleDrive::Progress(n)) if n.get() == 2)
+        || stdout.drain_into(&mut received[..0]) != 0
+        || received != *b"...."
+        || console.drive_write(|bytes| stdout.offer_available(bytes))
+            != Ok(ConsoleDrive::WouldBlock)
+        || stdout.bytes() != b"ab"
+        || console.write_status().pending_bytes != 1
+        || console.observe_terminal(|| panic!("pending output must not observe exit"))
+            != Err(ConsoleTerminalError::PendingDrain)
+    {
+        return Err("full stdout sink did not preserve its capture and pending suffix");
+    }
+
+    let mut diagnostics = FiniteInput::new(b"!");
+    let mut diagnostic_scratch = [0; 1];
+    let mut diagnostic_writer =
+        ConsoleSession::new(&mut diagnostics, &mut diagnostic_scratch).unwrap();
+    let mut diagnostic_storage = [b'.'; 1];
+    let mut stderr = BufferedOutput {
+        storage: &mut diagnostic_storage,
+        occupied: 0,
+    };
+    drain_and_finish(&mut diagnostic_writer, &mut stderr)?;
+    if stderr.bytes() != b"!"
+        || stdout.bytes() != b"ab"
+        || console.write_status().pending_bytes != 1
+    {
+        return Err("stderr changed stdout while stdout was blocked");
+    }
+
+    if stdout.drain_into(&mut received[..1]) != 1 {
+        return Err("stdout did not free one byte of capacity");
+    }
+    let resumed = console.drive_write(|bytes| stdout.offer_available(bytes));
+    if !matches!(resumed, Ok(ConsoleDrive::Progress(n)) if n.get() == 1)
+        || console.drive_write(|_| panic!("EOF must not offer output")) != Ok(ConsoleDrive::Eof)
+        || console.finish_write() != ConsoleWriteFinish::Finished
+        || console.terminal_status() != ConsoleTerminalState::AwaitingObservation
+    {
+        return Err("stdout did not resume and finish after freeing capacity");
+    }
+
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::new(3).unwrap());
+    let mut final_output = FiniteInput::new(stdout.bytes());
+    let mut consumer = ConsoleReadSession::new(&mut final_output);
+    if !matches!(consumer.read_into(&mut received[1..], ready), ConsoleRead::Progress(n) if n.get() == 2)
+        || consumer.read_into(&mut received[3..], ready) != ConsoleRead::Eof
+        || received != *b"abc."
+        || capture[0] != b'.'
+        || capture[3] != b'.'
+    {
+        return Err("stdout consumer did not receive the exact bytes and final EOF");
+    }
+
+    console
+        .observe_terminal(observe_wait)
+        .map_err(terminal_error_message)?;
+    if console.observe_terminal(|| panic!("completion must not observe exit again"))
+        != Err(ConsoleTerminalError::AlreadyRecorded)
+    {
+        return Err("worker exit was not recorded exactly once");
+    }
+    let completion = console
+        .into_completion()
+        .map_err(|_| "worker exit was missing")?;
+    Ok(WorkerIo {
+        stdin,
+        stdout: [received[0], received[1], received[2]],
+        stderr: diagnostic_storage,
+        completion,
+    })
+}
+
+#[cfg(not(test))]
+fn print_worker_io() -> Result<(), &'static str> {
+    let result = run_worker_io(|| LinuxWaitStatus::from_raw(7 << 8))?;
+    let LinuxTermination::Exited(code) = result.completion else {
+        return Err("worker did not report a normal hosted exit");
+    };
+    fn text(bytes: &[u8]) -> Result<&str, &'static str> {
+        core::str::from_utf8(bytes).map_err(|_| "worker fixture text was not UTF-8")
+    }
+    println!(
+        "Worker stdin: {} (EOF)\nWorker stdout: {} (EOF)\nWorker stderr: {}\nWorker exit: {code}",
+        text(&result.stdin)?,
+        text(&result.stdout)?,
+        text(&result.stderr)?,
+    );
+    Ok(())
+}
+
 #[cfg(not(test))]
 fn main() -> Result<(), &'static str> {
     const USAGE: &str = concat!(
         "usage: hosted_console_workload ",
-        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --terminal-summary [--signal]]"
+        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --terminal-summary [--signal]]"
     );
 
     let mut args = std::env::args_os().skip(1);
@@ -839,6 +997,9 @@ fn main() -> Result<(), &'static str> {
         }
         if mode == "--startup-to-result" && args.next().is_none() {
             return print_startup_to_result();
+        }
+        if mode == "--worker-io" && args.next().is_none() {
+            return print_worker_io();
         }
         if mode == "--terminal-summary" {
             let raw_wait = match args.next() {
@@ -858,6 +1019,27 @@ fn main() -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn worker_io_drains_bounded_streams_before_taking_exit() {
+        let calls = Cell::new(0);
+        let result = run_worker_io(|| {
+            calls.set(calls.get() + 1);
+            LinuxWaitStatus::from_raw(7 << 8)
+        })
+        .unwrap();
+
+        assert_eq!(
+            result,
+            WorkerIo {
+                stdin: *b"abc",
+                stdout: *b"abc",
+                stderr: *b"!",
+                completion: LinuxTermination::Exited(7),
+            }
+        );
+        assert_eq!(calls.get(), 1);
+    }
 
     #[test]
     fn startup_to_result_completes_after_retry_and_cancels_only_its_peer() {
