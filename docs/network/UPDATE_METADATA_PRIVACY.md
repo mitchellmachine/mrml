@@ -57,6 +57,18 @@ An unrelated update advances the service revision while the selected policy stay
 
 The installed workflow still requires an appointed Config owner and authorized read-only handoff. This walkthrough supplies neither an installed owner nor a freshness or activation decision.
 
+## Proposed Config owner read for recovery
+
+The adaptation point is [`DeliveredRecoveredSystemState::recovered()`](../../packages/services/config/src/config/implementation.rs#L4122). Config already binds recovered state to the one-use boot delivery in [`RecoveredSystemState::bind_delivered_boot`](../../packages/services/config/src/config/implementation.rs#L3729), and `RecoveredDeploymentTotalControlPlane::configuration()` retains that owner. The boot binding covers recovery epoch, volume, and root generation. Config still needs an owner-local operation that selects one immutable update checkpoint. Keep this read on the original owner, under the existing exact policy READ checks. The [ordinary Config wire read](../../packages/services/config/src/config/implementation.rs#L7678) returns one setting at a time and cannot bind several reads to one generation.
+
+A proposed private `AuthenticatedUpdateRecoverySnapshot<'owner>` would borrow that owner's pinned generation. It would carry the owner binding and incarnation, Config generation, the exact authenticated Storage selection and checkpoint length and digest, and the signer-policy, witness-roster, and retained-head setting identities and revisions from that same snapshot. Check the records from the recovered checkpoint, and recheck the owner binding before treating the reply as current. Keep raw checkpoint bytes under the original owner's custody. The consumer needs a separately injected, authenticated nonzero minimum witness-head index for that history scope. Its source must retain the floor independently across restart. Neither the Config export nor the [release bootstrap journal](../../packages/services/storage/src/release_journal.rs#L59) supplies that witness-floor input.
+
+Use the [hosted retained-reader fixture](../../packages/services/config/src/config/retained_head_fixture.rs#L661) for three refusal checks once those inputs are available.
+
+1. With the correct owner snapshot and no independent witness floor, return unavailable and leave current empty.
+2. With a valid floor and an otherwise authorized reply whose signer or roster revision does not match the pinned checkpoint, refuse the snapshot without falling back to another generation.
+3. After the same owner advances, refuse the previous owner binding or generation as current. Leave the saved report readable as history and populate current only from the successor's validated reply.
+
 ## Required evidence
 
 Use bounded inert fixtures for no-Tor, wrong TLS hostname, redirect, missing or mismatched artifact digest, malformed or oversized response, wrong signer, expired or rolled-back metadata, and inconsistent witnessed history. Observe that no direct update request is made on failure. Exercise the legitimate offline route separately. Before promoting the status, prove native microVM admission, Tor-exit HTTPS transport to mrml.ca, authenticated reply delivery, durable rollback state across restart, and a verified public release in the same build.
