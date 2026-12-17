@@ -441,11 +441,11 @@ fn read_startup_summary(
 }
 
 fn run_startup_sessions() -> Result<[StartupSummary; 2], &'static str> {
-    let first_arguments: &[&[u8]] = &[b"fixture", b"\xff"];
+    let first_arguments: &[&[u8]] = &[b"fixture", b""];
     let first_environment: &[&[u8]] = &[b"MODE=\x80"];
     let first_directory = b"/one/\x81";
     let second_arguments: &[&[u8]] = &[b"\xfd"];
-    let second_environment: &[&[u8]] = &[b"MODE=\xfe", b"EMPTY=", b"MODE=two"];
+    let second_environment: &[&[u8]] = &[b"Mode=", b"EMPTY=", b"MODE=\xfe=two"];
     let second_directory = b"/work/two/\x82";
 
     let first = HostedStartupRequest::new(first_arguments, first_environment, first_directory)

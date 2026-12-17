@@ -75,6 +75,19 @@ fn main() {
     environment = wide(PEER_ENV);
     directory = wide("R:\\\u{1f680}\0");
     let mut peer_stdout = [0xa5; 4];
+    assert!(matches!(
+        StartupSession::start(
+            &command,
+            &wide("Mode=\0MODE=two\0\0"),
+            &directory,
+            Some(&mut peer_stdout)
+        ),
+        Err(StartupSessionError::Environment(
+            EnvironmentBlockError::NamesNotStrictlySorted
+        ))
+    ));
+    assert_eq!(peer_stdout, [0xa5; 4]);
+
     environment[7] = u16::from(b'Z');
     assert!(matches!(
         StartupSession::start(&command, &environment, &directory, Some(&mut peer_stdout)),
