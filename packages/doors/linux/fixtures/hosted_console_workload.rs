@@ -1784,6 +1784,94 @@ mod tests {
     }
 
     #[test]
+    fn view_queue_requeues_partial_stream_behind_ready_peer() {
+        let mut out = FiniteInput::new(b"abc");
+        let mut err = FiniteInput::new(b"xy");
+        let [mut out_scratch, mut err_scratch] = [[0; 3]; 2];
+        let mut writers = [
+            ConsoleSession::new(&mut out, &mut out_scratch).unwrap(),
+            ConsoleSession::new(&mut err, &mut err_scratch).unwrap(),
+        ];
+        let [mut out_storage, mut err_storage] = [[0; 2]; 2];
+        let mut view = HostedOutputView::new([
+            ReadyOutput::new(&mut out_storage),
+            ReadyOutput::new(&mut err_storage),
+        ]);
+        let mut captured = [[b'.'; 4]; 2];
+
+        for (stream, writer) in writers.iter_mut().enumerate() {
+            view.arm(stream);
+            assert!(matches!(
+                writer.drive(|bytes| view.sinks[stream].offer_available(bytes)),
+                Ok(ConsoleDrive::Progress(count)) if count.get() == 2
+            ));
+            view.queue_ready(stream);
+        }
+        assert_eq!(
+            writers[0].drive(|bytes| view.sinks[0].offer_available(bytes)),
+            Ok(ConsoleDrive::WouldBlock)
+        );
+
+        let first = view.ready_notice(0).unwrap();
+        let peer = view.ready_notice(1).unwrap();
+        let [out, err] = &mut captured;
+        assert_eq!(
+            view.dispatch_turn(&mut [&mut out[..1], &mut err[..1]]),
+            Some(DispatchTurn::Read(first, ReadyRead::Bytes(1)))
+        );
+        assert_eq!((*out, *err), (*b"a...", *b"...."));
+        view.arm(0);
+        view.queue_ready(0);
+        assert_eq!(
+            view.dispatch_turn(&mut [&mut out[1..2], &mut err[..1]]),
+            Some(DispatchTurn::Read(peer, ReadyRead::Bytes(1)))
+        );
+        assert_eq!((*out, *err), (*b"a...", *b"x..."));
+
+        assert!(matches!(
+            writers[0].drive(|bytes| view.sinks[0].offer_available(bytes)),
+            Ok(ConsoleDrive::Progress(count)) if count.get() == 1
+        ));
+        for (stream, writer) in writers.iter_mut().enumerate() {
+            assert_eq!(writer.drive(|_| None), Ok(ConsoleDrive::Eof));
+            assert_eq!(
+                view.sinks[stream].finish_with(|| writer.finish_write()),
+                ConsoleWriteFinish::Finished
+            );
+        }
+        view.arm(1);
+        view.queue_ready(1);
+
+        let mut lengths = [1, 1];
+        for stream in [0, 1, 0] {
+            let notice = view.ready_notice(stream).unwrap();
+            let [out_at, err_at] = lengths;
+            assert_eq!(
+                view.dispatch_turn(&mut [
+                    &mut out[out_at..out_at + 1],
+                    &mut err[err_at..err_at + 1],
+                ]),
+                Some(DispatchTurn::Read(notice, ReadyRead::Bytes(1)))
+            );
+            lengths[stream] += 1;
+            view.arm(stream);
+            view.queue_ready(stream);
+        }
+        assert_eq!(lengths, [3, 2]);
+        assert_eq!((*out, *err), (*b"abc.", *b"xy.."));
+
+        for stream in [1, 0] {
+            let notice = view.ready_notice(stream).unwrap();
+            assert_eq!(
+                view.dispatch_turn(&mut [&mut out[3..], &mut err[2..3]]),
+                Some(DispatchTurn::Read(notice, ReadyRead::Eof))
+            );
+        }
+        assert_eq!((*out, *err), (*b"abc.", *b"xy.."));
+        assert_eq!(view.dispatch_turn(&mut [out, err]), None);
+    }
+
+    #[test]
     fn worker_lines_drains_both_replies_before_taking_exit() {
         let calls = Cell::new(0);
         let result = run_worker_lines(b"ping\nhelp\n", 2, || {
