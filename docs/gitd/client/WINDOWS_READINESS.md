@@ -788,8 +788,12 @@ direct entries by exact name. Each name is case-sensitive, at most
 underscores. Records follow stored tree order, regardless of argument
 order. A repeated name emits one record, and absent names emit none.
 A selected directory produces one tree record without listing its
-contents. Nested paths, glob patterns, pathspec modifiers and pathspec
-environment overrides are outside this NUL record form.
+contents. Use `mrml-git ls-tree FULL_TREE_ID -- "release notes.txt" assets`
+for the same selected mode, type, ID and name rows with LF terminators.
+The LF form accepts printable ASCII names that need no quoting. Use
+`-z` before the full tree ID for literal UTF-8 names and NUL terminators.
+Nested paths, glob patterns, pathspec modifiers and pathspec environment
+overrides are outside these direct record forms.
 
 Use `mrml-git ls-tree --name-only FULL_TREE_ID` for one name per LF
 record. Text output accepts printable ASCII names that need no quoting,

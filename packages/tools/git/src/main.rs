@@ -657,6 +657,7 @@ fn help() {
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
         "[-C PATH] show-ref [--branches] [--tags] [-q|--quiet]",
+        "[-C PATH] ls-tree <full-tree-id> -- NAME...",
         "[-C PATH] ls-tree -z <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --name-only [-z] <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --object-only <full-tree-id> [-- NAME...]",
@@ -2508,7 +2509,7 @@ fn check_worktree_query_environment() -> Result<()> {
 }
 
 enum ExactTreeOutput {
-    RecordsNul,
+    Records { nul: bool },
     Names { nul: bool },
     ObjectIds { nul: bool },
     Long { nul: bool },
@@ -2564,7 +2565,8 @@ fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput, selected: &[T
         }
     }
     let form = match mode {
-        ExactTreeOutput::RecordsNul => "ls-tree -z",
+        ExactTreeOutput::Records { nul: true } => "ls-tree -z",
+        ExactTreeOutput::Records { nul: false } => "ls-tree",
         ExactTreeOutput::Names { nul } => if nul { "ls-tree -z" } else { "ls-tree --name-only" },
         ExactTreeOutput::ObjectIds { .. } => "ls-tree --object-only",
         ExactTreeOutput::Long { .. } => "ls-tree --long",
@@ -2605,9 +2607,16 @@ fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput, selected: &[T
             continue;
         }
         let (prefix, name, terminator) = match mode {
-            ExactTreeOutput::RecordsNul => (
-                format!("{:06o} {kind} {}\t", entry.mode, entry.id), entry.name.as_str(), '\0',
-            ),
+            ExactTreeOutput::Records { nul } => {
+                if !nul && !plain_tree_name(entry.name.as_str()) {
+                    return Err(anyhow!("ls-tree requires -z for names needing quoting"));
+                }
+                (
+                    format!("{:06o} {kind} {}\t", entry.mode, entry.id),
+                    entry.name.as_str(),
+                    if nul { '\0' } else { '\n' },
+                )
+            }
             ExactTreeOutput::Names { nul } => {
                 if !nul && !plain_tree_name(entry.name.as_str()) {
                     return Err(anyhow!("ls-tree --name-only requires -z for names needing quoting"));
@@ -4710,6 +4719,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        "ls-tree" if matches!(tail, [id, separator, ..] if !id.starts_with('-') && separator == "--") => {
+            let (id, selected) = (&tail[0], &tail[2..]);
+            if selected.is_empty() {
+                return Err(anyhow!("expected ls-tree FULL_TREE_ID -- NAME..."));
+            }
+            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Records { nul: false }, selected)
+        }
         "ls-tree" if matches!(tail, [flag, _] if flag == "-z")
             || matches!(tail, [flag, _, separator, _, ..] if flag == "-z" && separator == "--") =>
         {
@@ -4718,7 +4734,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 [_, id, separator, names @ ..] if separator == "--" && !names.is_empty() => (id, names),
                 _ => return Err(anyhow!("expected ls-tree -z FULL_TREE_ID [-- NAME...]")),
             };
-            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::RecordsNul, selected)
+            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Records { nul: true }, selected)
         }
         "ls-tree" if tail.first().is_some_and(|flag| flag == "--name-only") => {
             let (id, nul, selected) = match tail {
