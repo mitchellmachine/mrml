@@ -93,7 +93,7 @@ impl<const N: usize> HostedProvider<N> {
         owner: StoragePrincipal,
     ) -> Result<HostedPin<'a, N, DEVICES, SESSIONS>, PinError> {
         let descriptor = service
-            .authorize::<Infallible>(session, owner, BlockRights::READ)
+            .authorized_read_descriptor(session, owner)
             .map_err(PinError::Session)?;
         if descriptor != self.descriptor {
             return Err(PinError::WrongDevice);
@@ -156,7 +156,7 @@ impl<const N: usize, const DEVICES: usize, const SESSIONS: usize>
         output.fill(0);
         let descriptor = self
             .service
-            .authorize::<Infallible>(self.session, self.owner, BlockRights::READ)
+            .authorized_read_descriptor(self.session, self.owner)
             .map_err(PinError::Session)?;
         if descriptor != self.provider.descriptor {
             return Err(PinError::WrongDevice);

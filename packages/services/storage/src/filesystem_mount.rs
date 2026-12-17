@@ -343,4 +343,31 @@ mod tests {
         assert_eq!(scratch, [0; BLOCK_SIZE]);
         assert_eq!(backend.calls, 0);
     }
+
+    #[test]
+    fn filesystem_owner_refuses_write_only_session_before_backend_read() {
+        let (service, session, mut backend, _) = fixture(BlockRights::WRITE);
+        let mut volume = [0xa5; BLOCK_SIZE];
+        let mut primary = [0xa5; BLOCK_SIZE];
+        let mut secondary = [0xa5; BLOCK_SIZE];
+        let mut metadata = [0xa5; BLOCK_SIZE];
+        let result = SessionBackedFilesystemBootstrap::<_, 1, 1, 4, 4>::open::<4, 4>(
+            &service,
+            &mut backend,
+            session,
+            owner(7),
+            SessionVolumeOpenScratch {
+                volume: &mut volume,
+                primary: &mut primary,
+                secondary: &mut secondary,
+                metadata: &mut metadata,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(SessionVolumeOpenError::Session(BlockServiceError::Denied))
+        ));
+        assert_eq!(backend.calls, 0);
+        assert_eq!(primary, [0xa5; BLOCK_SIZE]);
+    }
 }

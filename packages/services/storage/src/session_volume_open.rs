@@ -136,7 +136,7 @@ impl<
         scratch: SessionVolumeOpenScratch<'_>,
     ) -> Result<Self, SessionVolumeOpenError<B::Error>> {
         let descriptor = service
-            .session_descriptor(session, principal)
+            .authorized_read_descriptor(session, principal)
             .map_err(SessionVolumeOpenError::Session)?;
         let block_size = usize::try_from(descriptor.block_size())
             .map_err(|_| SessionVolumeOpenError::Scratch)?;

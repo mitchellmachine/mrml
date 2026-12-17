@@ -1326,6 +1326,17 @@ impl<const DEVICES: usize, const SESSIONS: usize> BlockService<DEVICES, SESSIONS
         self.descriptor(session.device)
     }
 
+    /// Geometry for an original admitted READ session. Unlike the descriptive
+    /// session descriptor, this checks READ before a filesystem owner touches
+    /// its backend. It does not attest that the backend can pin immutable data.
+    pub(crate) fn authorized_read_descriptor(
+        &self,
+        handle: BlockSessionHandle,
+        owner: StoragePrincipal,
+    ) -> Result<BlockDeviceDescriptor, BlockServiceError<core::convert::Infallible>> {
+        self.authorize(handle, owner, BlockRights::READ)
+    }
+
     /// Returns the exact non-authorizing platform/media identity bound to a
     /// live session. Legacy registrations deliberately return `None`.
     pub fn session_platform_descriptor(
