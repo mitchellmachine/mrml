@@ -525,6 +525,51 @@ Use the matching image and digest for each command. The pin identifies the
 bytes of a generated test image and carries no access rights. The images stay
 in local test output.
 
+#### Verified Windows offline reopen
+
+Use the Windows fixture harness and inspector built with Oracle 6 r2,
+compiler commit `725c06fe9f32c87125361fadd06faa19be82ee0a`, and warnings
+denied. In a fresh worktree scratch directory, run the sparse fixture
+selector above. Once it exits, set `$image` to the absolute path of the
+sole generated 45,056-byte image, and `$inspect` to the inspector path.
+
+~~~powershell
+& $fixtures --exact offline_sparse_read_checks_empty_and_exact_eof_ranges --nocapture
+# After the fixture exits, set $image to the new target/gigafs-offline-*.img.
+$pin = 'c8d571d19289a3d3b5117f6824236dc7bd8c61ee8f4c25c37e7c77f54a43f28e'
+$before = (Get-FileHash -LiteralPath $image).Hash
+& $inspect --offline-entries-page $pin primary start $image
+if ($LASTEXITCODE) { throw 'Offline listing failed' }
+$readArgs = "--offline-read $pin 7 4094 4103 " + '"' + $image + '"'
+$read = Start-Process -FilePath $inspect -ArgumentList $readArgs -Wait -PassThru `
+    -WindowStyle Hidden -RedirectStandardOutput payload.bin -RedirectStandardError read.stderr
+if ($read.ExitCode -or (Get-Item read.stderr).Length) { throw 'Offline read failed' }
+$expected = [byte[]]::new(4103)
+$expected[0] = 65
+$expected[1] = 65
+for ($i = 4098; $i -lt 4103; $i++) { $expected[$i] = 66 }
+$actual = [IO.File]::ReadAllBytes((Resolve-Path payload.bin).Path)
+if ([Convert]::ToBase64String($actual) -cne [Convert]::ToBase64String($expected)) {
+    throw 'Sparse bytes differ'
+}
+if ((Get-FileHash -LiteralPath $image).Hash -ne $before) { throw 'Image changed' }
+~~~
+
+Independent inspector processes listed `entry=0 object=7 kind=File`
+as the sole entry and read two `A` bytes, 4,096 zero bytes, and five
+`B` bytes. The retained receipt recorded these SHA-256 values.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Fixture harness | `30abe9d8b60126c288b6f21026e229b456245627572e17359f11b8299b6e626e` |
+| Inspector | `4487c8844eb3b3aad71d7a216aa13ac6d22823f60597f8423f84500a4fcef8e0` |
+| Image before and after inspection | `a2b7e5e180620d19d839ce51e3766960f9b7b043d0a27d3c482426d5e16481c4` |
+| Raw readback | `76fa24f38cd737121ae38926ab262bf9cacef8c65e6cc8206ea56daf4630cda2` |
+
+This qualifies read-only inspection of a digest-pinned synthetic image
+on Windows. Windows mounting, safe writes, conversion, and boot remain
+outside the verified scope.
+
 ### Run the joined diagnostic workflow
 
 Build `org.mrml.tool.gigafs-inspect` and run the resulting executable's
