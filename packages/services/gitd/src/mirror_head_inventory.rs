@@ -124,3 +124,22 @@ fn parse_inventory_id(format: ObjectFormat, hex: &str) -> Result<ObjectId> {
     }
     Ok(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_head_records_without_the_final_lf() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let tip = ObjectId::from_bytes(format, &[0x11; 32][..format.hash_len()])
+                .unwrap()
+                .to_hex();
+            let refs = format!("refs/heads/main {tip}\n");
+            for head in ["ref: refs/heads/main", tip.as_str()] {
+                let error = inspect_declared_head(format, &refs, Some(head)).unwrap_err();
+                assert_eq!(error.to_string(), "missing HEAD line ending");
+            }
+        }
+    }
+}
