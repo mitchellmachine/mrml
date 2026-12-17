@@ -684,6 +684,41 @@ mod tests {
     }
 
     #[test]
+    fn occupied_file_move_preserves_both_parent_cursors() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(VolumeId::new([123; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        let directory = StorageObjectKind::Directory;
+        let source = model.create(root, name("source"), directory).unwrap();
+        let target = model.create(root, name("target"), directory).unwrap();
+        let occupied = name("a");
+        let tail = name("z");
+        let moving = model.create(source, occupied, file).unwrap();
+        let existing = model.create(target, occupied, file).unwrap();
+        let source_tail = model.create(source, tail, file).unwrap();
+        let target_tail = model.create(target, tail, file).unwrap();
+
+        let mut page = [(name("unused"), root, directory)];
+        let (_, source_cursor) = model.enumerate_page_typed(source, None, &mut page).unwrap();
+        assert_eq!(page, [(occupied, moving, file)]);
+        let (_, target_cursor) = model.enumerate_page_typed(target, None, &mut page).unwrap();
+        assert_eq!(page, [(occupied, existing, file)]);
+
+        assert_eq!(
+            model.move_empty_file(source, occupied, moving, target, occupied),
+            Err(mrml_storage::DirectoryError::AlreadyExists.into()),
+        );
+        for (parent, id, cursor, last) in [
+            (source, moving, source_cursor.unwrap(), source_tail),
+            (target, existing, target_cursor.unwrap(), target_tail),
+        ] {
+            assert_eq!(model.resolve_typed(parent, &[occupied]), Ok((id, file)));
+            assert_eq!(model.enumerate_page_typed(parent, Some(cursor), &mut page), Ok((1, None)));
+            assert_eq!(page, [(tail, last, file)]);
+        }
+    }
+
+    #[test]
     fn typed_file_move_invalidates_both_parents_and_preserves_identity() {
         let mut model = GigaFsNestedModel::<4, 3>::new(VolumeId::new([120; 16]).unwrap()).unwrap();
         let root = model.root();
