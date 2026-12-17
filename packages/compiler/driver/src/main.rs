@@ -4607,6 +4607,40 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_unclosed_impl_parameters_before_trait_arguments() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, start) in [("\n", 60), ("\r\n", 62)] {
+            let inspect = |header| std::format!(
+                "trait Identity<Input> {{ type Output; }}{newline}// caf\u{e9} \u{1f980}{newline}{header} for T {{ type Output = T; }}{newline}struct After;{newline}",
+            );
+            let missing_close = inspect("impl<T Identity<T>");
+            assert_source_inspection_span(
+                &request,
+                &missing_close,
+                "Identity",
+                (3, 8),
+                start..start + 8,
+                "expected a comma or `>` after the impl generic parameter",
+            );
+            let missing_argument = inspect("impl<T> Identity<, T>");
+            assert_source_inspection_span(
+                &request,
+                &missing_argument,
+                ",",
+                (3, 18),
+                start + 10..start + 11,
+                "source parsing failed",
+            );
+            let valid = inspect("impl<T> Identity<T>");
+            assert_eq!(parse_inspected_source::<3, 1>(&request, &valid), Ok(3));
+        }
+    }
+
+    #[test]
     fn source_inspection_rejects_missing_and_invalid_feature_arguments() {
         let prefix = ["input.rs", "--target-os", "linux"];
         for suffix in [&[][..], &["--features", "--emit"][..], &["--features", ""][..]] {

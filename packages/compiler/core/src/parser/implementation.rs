@@ -4374,6 +4374,7 @@ pub enum ParseErrorKind {
     ExpectedFunctionReturnType,
     UnsupportedTraitBody,
     ExpectedFor,
+    ExpectedImplGenericParameterSeparator,
     TypeParameterUsedAsTrait,
     UnsupportedTraitImplementationBody,
     UnsupportedRelaxedTraitBound,
@@ -4435,6 +4436,9 @@ impl ParseErrorKind {
             Self::ExpectedStructName => Some("expected a name after `struct`"),
             Self::ExpectedEnumName => Some("expected a name after `enum`"),
             Self::ExpectedStructBody => Some("expected `{`, `(`, or `;` after the struct name"),
+            Self::ExpectedImplGenericParameterSeparator => {
+                Some("expected a comma or `>` after the impl generic parameter")
+            }
             Self::ExpectedEnumBody => Some("expected `{` after the enum name"),
             Self::CyclicLocalSignatureTypeAlias => {
                 Some("cyclic local type alias in function signature")
@@ -9595,11 +9599,16 @@ impl<'source> Parser<'source> {
                 if self.take_text(",")?.is_some() {
                     continue;
                 }
-                let close = self.take()?;
-                if !close.is_some_and(|token| token.text == ">") {
-                    return Err(self.error(ParseErrorKind::UnterminatedDelimiter, close));
+                match self.take()? {
+                    Some(close) if close.text == ">" => break,
+                    Some(token) => {
+                        return Err(self.error(
+                            ParseErrorKind::ExpectedImplGenericParameterSeparator,
+                            Some(token),
+                        ));
+                    }
+                    None => return Err(self.error(ParseErrorKind::UnterminatedDelimiter, None)),
                 }
-                break;
             }
         }
         let trait_name = self.local_trait_reference()?;
