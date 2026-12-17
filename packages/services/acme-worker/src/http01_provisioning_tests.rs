@@ -52,6 +52,18 @@ mod provisioning {
         generation: u64,
     }
 
+    // Both values are fixture-only inputs to the read-only recovery decision.
+    pub(super) struct RecoveredActivation {
+        pub(super) request: ChallengePublicationRequest,
+        pub(super) receipt: PublicationReceipt,
+    }
+
+    pub(super) struct PublicationObservation<'a> {
+        registry: &'a Rc<Registry>,
+        policy_generation: u64,
+        order: Order,
+    }
+
     struct Registry {
         generation: Cell<u64>,
         order: Cell<Option<Order>>,
@@ -122,6 +134,30 @@ mod provisioning {
             Ok(())
         }
 
+        pub(super) fn reconcile_activation(
+            &self,
+            recovered: &RecoveredActivation,
+            observation: Option<PublicationObservation<'_>>,
+            now: u64,
+        ) -> Option<PublicationReceipt> {
+            let observation = observation?;
+            let expected = recovered.request;
+            let current_generation = self.registry.generation.get();
+            if !Rc::ptr_eq(&self.registry, observation.registry)
+                || observation.policy_generation != current_generation
+                || expected.publisher_policy_generation != current_generation
+                || recovered.receipt.publisher_generation != current_generation
+                || observation.order.receipt != recovered.receipt
+                || observation.order.request != expected
+                || recovered.receipt.binding_digest != publication_binding_digest(&expected)
+                || observation.order.state != Some(PublicationState::Active)
+                || !(expected.not_before_unix..expected.expires_unix).contains(&now)
+            {
+                return None;
+            }
+            Some(recovered.receipt)
+        }
+
         pub(super) fn advance_generation(&self, generation: u64) {
             assert!(generation > self.registry.generation.get());
             self.registry.generation.set(generation);
@@ -129,6 +165,14 @@ mod provisioning {
     }
 
     impl Publisher {
+        pub(super) fn observe(&self) -> Option<PublicationObservation<'_>> {
+            Some(PublicationObservation {
+                registry: &self.registry,
+                policy_generation: self.registry.generation.get(),
+                order: self.registry.order.get()?,
+            })
+        }
+
         pub(super) fn response(&self, request: &[u8], now: u64) -> Option<Vec<u8>> {
             let order = self.registry.order.get()?;
             if order.state != Some(PublicationState::Active)
@@ -387,4 +431,82 @@ fn fixture_publisher_refuses_superseded_admission_and_order_record() {
     assert_eq!(current.activate(prepared), Err(ChallengeError::StaleGeneration));
     assert_eq!(lifecycle.publish(&mut current).err(), Some(ChallengeError::StaleGeneration));
     assert!(publisher.response(REQUEST, 150).is_none());
+}
+
+#[test]
+fn recovered_http01_activation_requires_matching_owner_request_and_current_policy() {
+    use provisioning::RecoveredActivation;
+
+    let config = tests::local_http01_config();
+    let host = config.identifiers[0].unwrap();
+    let generation = config.policy_generation;
+    let account = JwkThumbprint([9; 32]);
+    let mut request = tests::local_http01_lifecycle(&config).request;
+    request.publisher_policy_generation = generation;
+
+    let (owner, publisher) = provisioning::provision(host, generation);
+    owner.approve_order(request, account).unwrap();
+    let mut admitted = owner.admit(&publisher).unwrap();
+    let receipt = admitted.prepare(request).unwrap();
+    let recovered = RecoveredActivation { request, receipt };
+    assert!(owner.reconcile_activation(&recovered, None, 150).is_none());
+    assert!(
+        owner
+            .reconcile_activation(&recovered, publisher.observe(), 150)
+            .is_none()
+    );
+    admitted.activate(receipt).unwrap();
+
+    let (other_owner, other_publisher) = provisioning::provision(host, generation);
+    other_owner.approve_order(request, account).unwrap();
+    let mut other_admitted = other_owner.admit(&other_publisher).unwrap();
+    let other_receipt = other_admitted.prepare(request).unwrap();
+    assert!(receipt == other_receipt);
+    other_admitted.activate(other_receipt).unwrap();
+    assert!(
+        other_owner.reconcile_activation(&recovered, other_publisher.observe(), 150)
+            == Some(receipt)
+    );
+    assert!(
+        owner
+            .reconcile_activation(&recovered, other_publisher.observe(), 150)
+            .is_none()
+    );
+
+    let other_request = ChallengePublicationRequest {
+        order_url_digest: [0x5a; 32],
+        ..request
+    };
+    let other_binding = RecoveredActivation {
+        request: other_request,
+        receipt: PublicationReceipt {
+            binding_digest: publication_binding_digest(&other_request),
+            ..receipt
+        },
+    };
+    assert!(
+        owner
+            .reconcile_activation(&other_binding, publisher.observe(), 150)
+            .is_none()
+    );
+
+    let prior_observation = publisher.observe();
+    assert!(owner.reconcile_activation(&recovered, publisher.observe(), 150) == Some(receipt));
+    assert!(
+        owner
+            .reconcile_activation(&recovered, publisher.observe(), request.expires_unix)
+            .is_none()
+    );
+
+    owner.advance_generation(generation + 1);
+    assert!(
+        owner
+            .reconcile_activation(&recovered, prior_observation, 150)
+            .is_none()
+    );
+    assert!(
+        owner
+            .reconcile_activation(&recovered, publisher.observe(), 150)
+            .is_none()
+    );
 }
