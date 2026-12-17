@@ -28,12 +28,47 @@ enum SessionEvent {
     Finished(QuicConnectionHandle, Result<RecordType, QuicError>),
 }
 
+#[derive(Default)]
+struct RoutedDoqProgress {
+    dns_sessions: AtomicUsize,
+    dns_replies: [AtomicUsize; SESSION_COUNT],
+    resolver_finished: AtomicBool,
+    h3: AtomicUsize,
+}
+
+impl RoutedDoqProgress {
+    fn dns(&self, kind: RecordType) -> &AtomicUsize {
+        &self.dns_replies[match kind {
+            RecordType::A => 0,
+            RecordType::Aaaa => 1,
+            RecordType::Https => 2,
+        }]
+    }
+
+    fn dns_stage(&self, kind: RecordType) -> &'static str {
+        ["query not received", "query checked", "reply sent", "reply acknowledged"]
+            [self.dns(kind).load(Ordering::Acquire)]
+    }
+
+    fn h3_stage(&self) -> &'static str {
+        [
+            "accept not entered",
+            "accept entered",
+            "connection accepted",
+            "request checked",
+            "response sent",
+        ]
+            [self.h3.load(Ordering::Acquire)]
+    }
+}
+
 struct LoopbackResolver {
     origin: Url,
     service_port: u16,
     started: Instant,
     address_replies_acknowledged: AtomicUsize,
     stop: AtomicBool,
+    progress: RoutedDoqProgress,
 }
 
 impl LoopbackResolver {
@@ -129,6 +164,8 @@ impl LoopbackResolver {
             }
         }
         let (kind, reply) = self.response(query.contiguous());
+        let progress = self.progress.dns(kind);
+        progress.store(1, Ordering::Release);
         // Let both address replies arrive before the HTTPS reply can start
         // the race. A best-effort application close is not a delivery barrier.
         if kind == RecordType::Https {
@@ -145,6 +182,7 @@ impl LoopbackResolver {
             fin: true,
             data: reply,
         }])?;
+        progress.store(2, Ordering::Release);
         while connection.has_unacknowledged_packets_for_test() {
             if connection.receive_frames()?.iter().any(|frame| {
                 matches!(frame, QuicFrame::ApplicationClose { code, .. } if *code != 0)
@@ -152,6 +190,7 @@ impl LoopbackResolver {
                 return Err(QuicError::ProtocolViolation);
             }
         }
+        progress.store(3, Ordering::Release);
         if kind != RecordType::Https {
             self.address_replies_acknowledged.fetch_add(1, Ordering::Release);
         }
@@ -174,7 +213,10 @@ fn serve_doq(
     while resolver.running() {
         while let Ok(event) = completions.try_recv() {
             match event {
-                SessionEvent::Established(handle) => endpoint.mark_established(handle).unwrap(),
+                SessionEvent::Established(handle) => {
+                    endpoint.mark_established(handle).unwrap();
+                    resolver.progress.dns_sessions.fetch_add(1, Ordering::Release);
+                }
                 SessionEvent::Finished(handle, kind) => {
                     completed.push(kind.unwrap());
                     match endpoint.remove_connection(handle) {
@@ -230,6 +272,7 @@ fn serve_doq(
     for kind in [RecordType::A, RecordType::Aaaa, RecordType::Https] {
         assert!(completed.contains(&kind));
     }
+    resolver.progress.resolver_finished.store(true, Ordering::Release);
 }
 
 struct FixtureSockets {
@@ -422,15 +465,24 @@ fn exercise_routed_doq(owned: bool) {
         started: Instant::now(),
         address_replies_acknowledged: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
+        progress: RoutedDoqProgress::default(),
     });
+    let service_resolver = resolver.clone();
     let service_job = spawn_joinable(move || {
-        let mut h3 = Http3ServerConnection::accept(service, &h3_config).unwrap();
-        let (stream, request) = h3.next_request().unwrap();
+        let progress = &service_resolver.progress.h3;
+        progress.store(1, Ordering::Release);
+        let mut h3 = Http3ServerConnection::accept(service, &h3_config)
+            .expect("routed DoQ fixture H3 accept");
+        progress.store(2, Ordering::Release);
+        let (stream, request) = h3.next_request().expect("routed DoQ fixture H3 request");
         assert_eq!(request.method, "GET");
         assert_eq!(request.scheme, "https");
         assert_eq!(request.authority, authority);
         assert_eq!(request.target, "/routed-doq");
-        h3.respond(stream, 200, &[], b"routed-doq").unwrap();
+        progress.store(3, Ordering::Release);
+        h3.respond(stream, 200, &[], b"routed-doq")
+            .expect("routed DoQ fixture H3 response");
+        progress.store(4, Ordering::Release);
     })
     .ok()
     .unwrap();
@@ -442,7 +494,7 @@ fn exercise_routed_doq(owned: bool) {
             .unwrap()
     };
 
-    resolver_ready.recv().unwrap();
+    resolver_ready.recv().expect("routed DoQ fixture resolver readiness");
 
     let resolver_endpoint = SocketAddr::from((LOOPBACK, resolver_port));
     let service_endpoint = SocketAddr::from((LOOPBACK, service_port));
@@ -467,8 +519,21 @@ fn exercise_routed_doq(owned: bool) {
             )
         }
     };
-    if response.is_err() {
+    if let Err(error) = &response {
         resolver.stop.store(true, Ordering::Release);
+        let progress = &resolver.progress;
+        panic!(
+            "routed DoQ fixture: {error:?}; resolver ready; authenticated DNS sessions {}/{}; \
+             A: {}; AAAA: {}; HTTPS: {}; H3: {}; route approvals: {}; resolver finished: {}",
+            progress.dns_sessions.load(Ordering::Acquire),
+            SESSION_COUNT,
+            progress.dns_stage(RecordType::A),
+            progress.dns_stage(RecordType::Aaaa),
+            progress.dns_stage(RecordType::Https),
+            progress.h3_stage(),
+            route.approved,
+            progress.resolver_finished.load(Ordering::Acquire),
+        );
     }
     let DirectResponse::Http3(response) = response.unwrap() else {
         panic!("expected HTTP/3");
