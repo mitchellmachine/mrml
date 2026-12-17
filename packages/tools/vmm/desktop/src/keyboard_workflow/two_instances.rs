@@ -194,3 +194,137 @@ fn replacing_background_terminal_preserves_reader_and_input() {
 }
 
 mod codec;
+
+#[test]
+#[ignore = "opt-in hosted delivery of one public revision to two console readers"]
+fn shared_publication_reaches_two_console_readers() {
+    use mrml_desktop::semantics::EVENT_BYTES;
+    use std::cell::Cell;
+
+    // One immutable snapshot and event batch for both read-only console connections.
+    type Publication = (u32, Snapshot, [u8; EVENT_BYTES]);
+    fn connection(
+        current: &Cell<Publication>,
+    ) -> impl FnMut([u8; 4], u32, usize) -> Result<Vec<u8>> + '_ {
+        |request, revision, bytes| {
+            let (published, view, events) = current.get();
+            assert_eq!(revision, published);
+            match (request, bytes) {
+                ([1, 0, 0, 0], SNAPSHOT_BYTES) => Ok(view.bytes().to_vec()),
+                ([5, 0, 0, 0], EVENT_BYTES) => Ok(events.to_vec()),
+                _ => panic!("unexpected request from read-only console"),
+            }
+        }
+    }
+    fn subscribe<'a>(link: &'a mut Exchange<'a>, width: usize) -> Console<'a> {
+        let view = snapshot(link, 1).unwrap();
+        Console {
+            exchange: link,
+            revision: 1,
+            view,
+            last_announcement: 0,
+            labeled_events: true,
+            braille: Braille::new(width).unwrap(),
+            reader: None,
+            window: None,
+            voice: None,
+        }
+    }
+    fn observe(
+        c: &mut Console<'_>,
+        revision: u32,
+        expected: &str,
+        label: &str,
+        cursor: Option<(u64, u8)>,
+    ) {
+        // The fixture delivers the next committed revision; Console reduces its actual event batch.
+        assert_eq!(revision, c.last_announcement + 1);
+        c.revision = revision;
+        let mut text = Vec::new();
+        c.refresh_to(&mut text).unwrap();
+        assert_eq!(text, expected.as_bytes());
+        assert_eq!(c.last_announcement, revision);
+        assert_eq!(c.view.output_cursor(), cursor);
+        assert_eq!(
+            c.braille.cells(),
+            &braille::preview_cells(label)[..c.braille.cells().len()]
+        );
+        let epoch = c.braille.epoch();
+        text.clear();
+        assert!(c.refresh_to(&mut text).unwrap().is_empty());
+        assert!(text.is_empty());
+        assert_eq!(c.braille.epoch(), epoch);
+    }
+
+    let mut pane = Pane::open(0);
+    let mut reader = Reader::default();
+    let mut publication =
+        |revision, view| (revision, view, event_batch(&mut reader, view, revision));
+    let initial = pane.view();
+    let current = Cell::new(publication(1, initial));
+    let mut first_link = connection(&current);
+    let mut second_link = connection(&current);
+    let mut first = subscribe(&mut first_link, 20);
+    let mut second = subscribe(&mut second_link, 40);
+    for c in [&mut first, &mut second] {
+        observe(
+            c,
+            1,
+            "Keyboard focus: CLISHELL terminal\n",
+            "CLISHELL terminal focused",
+            None,
+        );
+    }
+
+    for usage in [0x16, 0x17, 0x04, 0x17, 0x18, 0x16] {
+        pane.press(usage);
+    }
+    assert!(
+        pane.route
+            .shell
+            .as_ref()
+            .unwrap()
+            .input()
+            .iter()
+            .copied()
+            .eq("status".chars())
+    );
+    assert_eq!(pane.view(), initial);
+    current.set(publication(2, pane.view()));
+    for c in [&mut second, &mut first] {
+        observe(c, 2, "", "CLISHELL terminal focused", None);
+    }
+
+    pane.press(0x28); // Submit the draft.
+    current.set(publication(3, pane.view()));
+    observe(
+        &mut first,
+        3,
+        "Input submitted | Result ready: Shell ready\n",
+        "CLISHELL terminal focused Shell ready",
+        Some((1, 11)),
+    );
+    assert_eq!(second.view, initial);
+    assert_eq!(second.last_announcement, 2);
+    observe(
+        &mut second,
+        3,
+        "Input submitted | Result ready: Shell ready\n",
+        "CLISHELL terminal focused Shell ready",
+        Some((1, 11)),
+    );
+
+    pane.press(0x2b); // Tab to the Close button without activating it.
+    current.set(publication(4, pane.view()));
+    for c in [&mut second, &mut first] {
+        observe(
+            c,
+            4,
+            "Keyboard focus: Close terminal button\n",
+            "Close terminal button focused",
+            Some((1, 11)),
+        );
+        assert_eq!(c.view.focus(), Control::CloseTerminal);
+        assert_eq!(c.view.instance(), pane.instance.get());
+    }
+}
