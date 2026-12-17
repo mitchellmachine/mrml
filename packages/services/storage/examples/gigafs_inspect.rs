@@ -908,3 +908,22 @@ fn root_report_uses_the_explicit_copy_with_its_own_root() {
     assert_eq!(inspect(&path, false, Inspection::Root(true)), Ok(b"root copy=secondary object=8 generation=3 entries=0\n".to_vec()));
     println!("fixture={}", path.display());
 }
+
+#[test]
+fn offline_read_parser_enforces_cap_on_a_long_enough_file() {
+    let image = offline_fixture::range_cap_image();
+    let path = Path::new("target").join(format!("gigafs-range-cap-{}.img", std::process::id()));
+    fs::write(&path, &image).unwrap();
+    let mut sha3 = Sha3_256::new();
+    sha3.update(&image);
+    let digest: String = sha3.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let operands = |length: &str| {
+        [digest.as_str(), "7", "0", length, "synthetic.img"].map(std::ffi::OsString::from)
+    };
+    let accepted = offline_inspection(&operands("65536")).unwrap();
+    let mut expected = vec![0; 65536];
+    expected[..offline_fixture::BLOCK].fill(b'A');
+    assert_eq!(inspect(&path, true, accepted), Ok(expected));
+    assert!(offline_inspection(&operands("65537")).is_none());
+    println!("fixture={}", path.display());
+}

@@ -21,20 +21,28 @@ pub(super) fn adjacent_data_image() -> Vec<u8> {
     build_image(Layout::AdjacentData)
 }
 
+pub(super) fn range_cap_image() -> Vec<u8> {
+    build_image(Layout::RangeCap)
+}
+
 enum Layout {
+    RangeCap,
     InteriorHole,
     TrailingHole,
     AdjacentData,
 }
 
 fn build_image(layout: Layout) -> Vec<u8> {
-    let trailing_hole = matches!(layout, Layout::TrailingHole);
+    let trailing_hole = matches!(layout, Layout::TrailingHole | Layout::RangeCap);
+    let range_cap = matches!(layout, Layout::RangeCap);
+    let blocks_count = if range_cap { 17 } else { 11 };
+    let logical_eof = if range_cap { 17 * BLOCK as u64 } else { LOGICAL_EOF };
     let volume = VolumeId::new([7; 16]).unwrap();
-    let header = VolumeHeader::new(volume, BLOCK as u32, 11, 1, 2).unwrap();
+    let header = VolumeHeader::new(volume, BLOCK as u32, blocks_count, 1, 2).unwrap();
     let root = StorageObjectId::new(volume, 1).unwrap();
     let file = StorageObjectId::new(volume, FILE_ID).unwrap();
     let pointer = |block| MetadataPointer::new(block, 1).unwrap();
-    let mut image = vec![0; 11 * BLOCK];
+    let mut image = vec![0; blocks_count as usize * BLOCK];
     let mut blocks = image.chunks_exact_mut(BLOCK);
     header.encode(blocks.next().unwrap()[..VOLUME_HEADER_BYTES].as_mut().try_into().unwrap());
     let superblock = Superblock::new(header, 5, 4, root, pointer(3), pointer(7)).unwrap();
@@ -61,17 +69,19 @@ fn build_image(layout: Layout) -> Vec<u8> {
         ExtentRecord::data(file, 3, 1, 1, 10, hex(LAST_DIGEST)).unwrap(),
         ExtentRecord::hole(file, 3, 2, 1).unwrap(),
     ];
+    let long_hole = [first, ExtentRecord::hole(file, 3, 1, 16).unwrap()];
     let (extents, logical_digest): (&[ExtentRecord], &str) = match layout {
+        Layout::RangeCap => (&long_hole, RANGE_CAP_DIGEST),
         Layout::InteriorHole => (&interior_hole, LOGICAL_DIGEST),
         Layout::TrailingHole => (&final_hole, TRAILING_HOLE_DIGEST),
         Layout::AdjacentData => (&adjacent_data, ADJACENT_DATA_DIGEST),
     };
     FileMetadata::new(
-        header, file, 3, LOGICAL_EOF, extents.len() as u32, pointer(6), hex(logical_digest),
+        header, file, 3, logical_eof, extents.len() as u32, pointer(6), hex(logical_digest),
     )
         .unwrap()
         .encode(blocks.next().unwrap()[..FILE_METADATA_BYTES].as_mut().try_into().unwrap());
-    ExtentImage::<3>::build(header, file, 3, LOGICAL_EOF, pointer(6), extents)
+    ExtentImage::<3>::build(header, file, 3, logical_eof, pointer(6), extents)
         .unwrap().encode(blocks.next().unwrap()).unwrap();
     let records = [
         (root, 2, 3, AllocationKind::ObjectMetadata),
@@ -108,3 +118,4 @@ const LAST_DIGEST: &str = "66517844ec4c830a57adb1a997dba2a558aa66f740cdd2e6c770f
 const LOGICAL_DIGEST: &str = "e9f561b59cc367631ce70a6b757f5a27c67fa8d32de50fc8242872331beb50f0";
 const TRAILING_HOLE_DIGEST: &str = "b3868a624236a0a417353933544665c83ed01a64ce5b9afdb75cc364863c46db";
 const ADJACENT_DATA_DIGEST: &str = "17e666f9d69f80f5a7bfe15c5cc585a6dea105b4629b72fccdd05e5dbb716084";
+const RANGE_CAP_DIGEST: &str = "37216767f0657b36fc58b47522ac4bf722cf6f48797ba1b68f5c51d2dac01f59";
