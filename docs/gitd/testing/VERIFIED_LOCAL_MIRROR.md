@@ -403,6 +403,32 @@ and unchanged symbolic HEAD. The fixture rechecks the capture bytes after
 the reads. Association and objects remain unchecked, backing unverified,
 and admission unassessed.
 
+#### Distinguish a symbolic HEAD switch from a branch advance
+
+In a disposable stock Git repository for each object format, put `main`
+and `topic` at distinct commits and point HEAD at `main`. Save the sorted
+`git for-each-ref --sort=refname --format='%(refname) %(objectname)'` output
+as `before.refs` and `git symbolic-ref HEAD` as `main.HEAD`. Point HEAD at
+the existing `topic` branch without moving either ref. Save the same two
+readouts as `switched.refs` and `topic.HEAD`. Advance only `topic` to a new
+child commit while HEAD still names it, and save `advanced.refs`. Keep the
+five files in each of the `sha1` and `sha256` directories.
+
+Use the Linux fixture and summary from the
+[first-ref workflow](#check-a-fresh-repository-through-its-first-ref-move).
+
+    target/mrml-native/linux/release/mrml-gitd-ref-counts-fixture \
+      "$PWD/target/mrml-native/linux/release/mrml-gitd" \
+      --head-contrast-smoke "$PWD/target/mirror-readout-summary" /absolute/scratch/captures
+
+The target switch reports `moved=0 unchanged=2 head_changed=true`.
+The branch advance reports `moved=1 unchanged=1 head_changed=false`.
+Both report zero additions and removals. The summary distinguishes changed
+HEAD with unchanged refs from changed refs with unchanged HEAD. The
+inspector reports the declared branch name and tip at each step, and
+object availability stays unchecked. The fixture preserves the capture
+bytes. Backing remains unverified and admission unassessed.
+
 ### Record metadata from a verified selection
 
 Run `mrml-gitd mirror-check CONFIG --metadata-v1` before handing the

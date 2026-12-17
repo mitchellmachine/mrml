@@ -556,6 +556,87 @@ fn mixed_branches_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<
     Ok(())
 }
 
+fn head_contrast_to_summary(cli: &Path, summary: &Path, root: &Path) -> Result<()> {
+    use mrml_git_core::{ObjectFormat, ObjectId};
+    use mrml_gitd::{DeclaredHead, inspect_declared_head};
+
+    if !root.is_absolute() {
+        return Err("expected an absolute stock fixture directory".into());
+    }
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let label = format.name();
+        let dir = root.join(label);
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err("expected a local stock fixture subdirectory".into());
+        }
+        let before = read_capture(&dir, "before.refs")?;
+        let switched = read_capture(&dir, "switched.refs")?;
+        let advanced = read_capture(&dir, "advanced.refs")?;
+        let main_head = read_capture(&dir, "main.HEAD")?;
+        let topic_head = read_capture(&dir, "topic.HEAD")?;
+        let split = |refs: &str| -> Result<(String, String)> {
+            let (main, topic) = refs.split_once('\n').ok_or("expected two stock ref rows")?;
+            let main = main_ref_tip(&format!("{main}\n"), format.hash_len() * 2)?.to_owned();
+            let topic = topic.strip_prefix("refs/heads/topic ").and_then(|row| row.strip_suffix('\n'))
+                .ok_or("expected a stock topic ref row")?;
+            Ok((main, topic.to_owned()))
+        };
+        let (main_tip, old_topic) = split(&before)?;
+        let (saved_main, new_topic) = split(&advanced)?;
+        if before != switched || main_tip != saved_main || main_tip == old_topic
+            || new_topic == old_topic || new_topic == main_tip
+            || main_head != stock::PREVIOUS_HEAD || topic_head != "refs/heads/topic\n"
+        {
+            return Err("expected a HEAD switch followed by only a topic tip change".into());
+        }
+        let files = [
+            ("before.refs", before.as_str()),
+            ("switched.refs", switched.as_str()),
+            ("advanced.refs", advanced.as_str()),
+            ("main.HEAD", main_head.as_str()),
+            ("topic.HEAD", topic_head.as_str()),
+        ];
+        assert_inventory_inputs(&dir, &files)?;
+        for (stage, refs_file, head_file, refs, head, branch, expected_tip) in [
+            ("before", "before.refs", "main.HEAD", &before, &main_head, "refs/heads/main", &main_tip),
+            ("switched", "switched.refs", "topic.HEAD", &switched, &topic_head, "refs/heads/topic", &old_topic),
+            ("advanced", "advanced.refs", "topic.HEAD", &advanced, &topic_head, "refs/heads/topic", &new_topic),
+        ] {
+            let declared = inspect_declared_head(format, refs, Some(head))?;
+            let expected_id = ObjectId::parse_for(format, expected_tip).ok_or("invalid stock fixture tip")?;
+            if !matches!(declared, DeclaredHead::Symbolic { branch: name, tip }
+                if name.as_str() == branch && tip == expected_id)
+            {
+                return Err(format!("{label}-{stage}: typed HEAD differs from stock").into());
+            }
+            assert_case(cli, &dir, &format!("{label}-{stage}-head"),
+                &[HEAD_COMMAND, label, refs_file, head_file], 0,
+                &format!("{HEAD_COMMAND} result=ok input=unverified object=unchecked \
+                          head_state=symbolic-declared head={branch} tip={expected_tip}"))?;
+        }
+        for (stage, previous, head, candidate, moved, unchanged, changed, refs_state, head_state) in [
+            ("target-switch", "before.refs", "main.HEAD", "switched.refs", 0, 2, true, "unchanged", "changed"),
+            ("topic-advance", "switched.refs", "topic.HEAD", "advanced.refs", 1, 1, false, "changed", "unchanged"),
+        ] {
+            let case = format!("{label}-{stage}");
+            let raw = assert_case(cli, &dir, &case,
+                &[COMMAND, "owner/fixture", label, "7", "9",
+                  previous, head, candidate, "topic.HEAD"],
+                0, &format!(
+                    "{COMMAND} result=ok format={label} previous=7 candidate=9 previous_refs=2 \
+                     candidate_refs=2 added=0 moved={moved} removed=0 unchanged={unchanged} \
+                     head_changed={changed} input=unverified"
+                ))?;
+            assert_summary(summary, &dir, &case, &raw, &format!(
+                "inventory_input=reported inventory_refs={refs_state} inventory_head={head_state} \
+                 inventory_format={label} previous_generation=7 candidate_generation=9 previous_refs=2 candidate_refs=2"
+            ))?;
+        }
+        assert_inventory_inputs(&dir, &files)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (cli, selector, smoke) = match args.as_slice() {
@@ -564,7 +645,7 @@ fn main() -> Result<()> {
             if selector == "--summary-smoke" || selector == "--first-ref-smoke"
                 || selector == "--lost-head-smoke" || selector == "--detached-head-smoke"
                 || selector == "--branch-changes-smoke" || selector == "--ref-repack-smoke"
-                || selector == "--mixed-branches-smoke" =>
+                || selector == "--mixed-branches-smoke" || selector == "--head-contrast-smoke" =>
         {
             (cli, selector.to_str(), Some((summary, root)))
         }
@@ -593,7 +674,9 @@ fn main() -> Result<()> {
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
                 "--ref-repack-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
                 "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
-                "--mixed-branches-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
+                "--mixed-branches-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES\n",
+                "       mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH ",
+                "--head-contrast-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES",
             ).into(),
         ),
     };
@@ -617,6 +700,7 @@ fn main() -> Result<()> {
             Some("--branch-changes-smoke") => branch_changes_to_summary(&cli, summary, Path::new(root)),
             Some("--ref-repack-smoke") => ref_repack_to_summary(&cli, summary, Path::new(root)),
             Some("--mixed-branches-smoke") => mixed_branches_to_summary(&cli, summary, Path::new(root)),
+            Some("--head-contrast-smoke") => head_contrast_to_summary(&cli, summary, Path::new(root)),
             _ => counts_to_summary(&cli, summary, Path::new(root)),
         };
     }
