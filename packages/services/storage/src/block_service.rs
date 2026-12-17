@@ -1661,6 +1661,10 @@ mod hosted_immutable_generation;
 mod owned_memory_cow;
 pub use owned_memory_cow::{OwnedMemoryCowBlock, OwnedMemoryCowError, OwnedMemoryCowRead};
 
+#[path = "block_service/owned_memory_cow_blocks.rs"]
+mod owned_memory_cow_blocks;
+pub use owned_memory_cow_blocks::{OwnedMemoryCowBlocks, OwnedMemoryCowBlocksRead};
+
 #[cfg(test)]
 mod tests {
     use super::*;
