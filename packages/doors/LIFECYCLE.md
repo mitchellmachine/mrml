@@ -81,6 +81,86 @@ separately from request bytes, and the service checks its retained route.
 | WHPX | `PreparedWhpGuest::attach_application_boot_resources` checks the signed envelope and exact entry, stages the GPA ranges, seals the ordinary PE, and retains `staged_application`. The runner binds it to the endpoint, checks the fixed marker and untouched diagnostic framebuffer, then invokes `WhpGuestOwner::finish` and `WhpApplicationProjection::finish`. [Staging](../system/vmm/whp/src/native/launch.rs#L768) · [Retained launch](../tools/vmm/whp-run/src/main.rs#L3529) · [Exit and finish](../tools/vmm/whp-run/src/main.rs#L3886) · [Projection release](../tools/vmm/whp-run/src/main.rs#L260) | Give `WhpGuestOwner` a consuming completion from the `PreparedWhpPartition` owner for the retained launch. Require returned worker and cancellation views, exact installed GPA subranges, and confirmed VP, mapping, partition and owned-backing release. Unconfirmed subranges stay with their owner. [Partition destructor](../system/vmm/whp/src/native.rs#L1536) · [Teardown reference](../system/vmm/whp/CHECKED_TEARDOWN.md) |
 | Gigakernel | The native VMX probe owns diagnostic VMCS and EPT resources and records a `VmExitSnapshot`. Its signed payload preparation selects kernel or service artifacts. `NativeApplicationBackend` owns a `NativeApplicationEndpoint` for a native task and refuses MicroVM placement. The guest-local probe `ApplicationTask` also produces no host launch endpoint. [Native diagnostic owner](../system/bootloader/src/vmx_probe.rs#L490) · [Signed payload kinds](../system/bootloader/src/vmx_kernel_guest.rs#L528) · [Native-process placement](../system/kernel/src/application_lifecycle.rs#L169) | Add an application-specific `ApplicationMicrovmFactory` owner above the native VMX/EPT primitives. This owner needs to bind the measured Doors preparation and installed entry, stack and console/exit projection to `ApplicationMicrovmEndpoint` and retain that identity through checked teardown. The diagnostic and native-process owners do not supply this handoff. [Factory contract](../system/kernel/src/application_microvm.rs#L11) · [VMX exit and shutdown primitives](../system/kernel/src/arch/x86_64/vmx.rs#L1582) |
 
+## WHPX result consumer insertion points
+
+The signed source at `50b9da885cdcf2c08f7dafa8c33bc61a0dc4f708` has
+one retained application route and one active projection in
+`WhpGuestOwner::Application`. The probe loop reads a fixed completion
+marker before calling `finish`. It has no application result receive
+binding. The projected `InterfaceTransport` grants `Rights::SIGNAL`.
+The kernel's `ReceivedMessage` and fixed-peer receipt describe delivery
+inside their own runtime. The WHP runner has no binding from that
+runtime's sender, endpoint and sequence to its retained launch.
+[Owner](../tools/vmm/whp-run/src/main.rs#L764) ·
+[Projection descriptor](../tools/vmm/whp-run/src/main.rs#L198) ·
+[Probe loop](../tools/vmm/whp-run/src/main.rs#L3886) ·
+[Kernel delivery](../system/kernel/src/task_runtime.rs#L2337) ·
+[Fixed-peer receipt](../system/kernel/src/fixed_peer.rs#L277)
+
+1. **Construction.** In the result-capable application path immediately
+   after `projection.activate`, move the admitted `routed` value into
+   `ApplicationResultCollector::new` with the bounded stdout budget.
+   Keep the collector, admission table, launcher and projection with
+   the WHP application owner. Select the guest through
+   `collector.endpoint()` in its `guest` and `guest_mut` accessors.
+   Keep the fixed-marker probe as a separate diagnostic path.
+   [Activation and owner creation](../tools/vmm/whp-run/src/main.rs#L3556) ·
+   [Collector construction](result/src/lib.rs#L92)
+2. **Delivery while ingress is open.** Give the application owner a
+   private receive entry for an authenticated delivery from the installed
+   console/exit binding. It must match the exact retained endpoint and
+   active projection instance before selecting a collector. Bind to the
+   actual instance because `MicrovmProjectionIdentity` describes a domain
+   and its system and policy generations. Use a bounded stdout slice or
+   a full unsigned 32-bit exit and the existing contiguous per-launch
+   result sequence in `record`. The owner supplies the source endpoint.
+   Refuse a stale or sibling delivery before it reaches the collector,
+   since a failed `record` can discard the selected launch's result.
+   Host pipe provenance remains the Launcher's handoff.
+   [Projection identity](../system/kernel/src/microvm_projection.rs#L45) ·
+   [Result recording and refusal](result/src/lib.rs#L136)
+3. **Closure and native release.** In the result-capable finish path,
+   quiesce the receive binding and settle eligible pending deliveries
+   before `collector.close_ingress(&mut admission)`. This retires the
+   same route currently retired by `WhpGuestOwner::finish`. Complete
+   cleanup even if recording failed or there was no exit event. Retire
+   the guest through a checked application factory. The current
+   `AdmittedApplicationGuestFactory::destroy` returns success before
+   the common backend drops the guest. The required native API is a
+   `PreparedWhpGuest::retire_checked(&mut self)` backed by checked
+   retirement in `PreparedWhpPartition`. It returns a move-only native
+   completion on success and keeps unresolved resources with the guest
+   on error. Require worker and cancellation
+   views back, then confirm VP deletion, unmap of each installed GPA
+   subrange, partition deletion and release of owned backing in the
+   checked teardown order. Keep failed retirement with the owner for
+   explicit recovery. The result path needs that owner to survive a
+   cleanup error instead of consuming it via the current unit-returning
+   `finish`. The checked factory can hand back its move-only completion
+   alongside the common backend's logical guest receipt.
+   [Current finish](../tools/vmm/whp-run/src/main.rs#L813) ·
+   [Collector close](result/src/lib.rs#L198) ·
+   [Factory and backend](../system/kernel/src/application_microvm.rs#L66) ·
+   [Native teardown requirements](../system/vmm/whp/CHECKED_TEARDOWN.md)
+4. **Projection release and result.** The result-capable projection
+   finish must verify the native completion against the same endpoint
+   and active projection before calling `ActiveMicrovmProjectionPlan::retire`.
+   Keep the logical guest receipt available for the collector. Confirm
+   descriptor revocation and RAM and vCPU accounting release before
+   calling `validate_after_teardown(&retired)`. Publish only on success,
+   with the stdout budget and full exit value intact. Missing or partial
+   native or projection release leaves the result unpublished. A logical
+   receipt or `AwaitingValidation` alone is insufficient.
+   [Projection finish](../tools/vmm/whp-run/src/main.rs#L260) ·
+   [Projection retire precondition](../system/kernel/src/microvm_projection.rs#L316) ·
+   [Collector validation](result/src/lib.rs#L214)
+
+The hosted acceptance case for this integration needs a same-owner stdout
+and exit delivery before closure, a stale delivery refused before it can
+change another collector, and no publication while native or projection
+release is missing. The existing offline collector tests cover record and
+route semantics. This WHP handoff still needs both owner APIs above.
+
 ## Existing offline coverage
 
 The byte replay stages records using the synthetic endpoint and
