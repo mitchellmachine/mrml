@@ -7,6 +7,13 @@ pub(super) struct Publisher {
 }
 
 impl Publisher {
+    pub(super) fn subscribe_from_now(&self) -> Subscription {
+        Subscription {
+            after_revision: self.revision,
+            current: None,
+        }
+    }
+
     pub(super) fn publish(&mut self, pair: &Pair) -> Option<[u8; WIRE_BYTES]> {
         let next = self.revision.checked_add(1)?;
         let frame = pair.public_frame(next)?;
@@ -24,6 +31,7 @@ enum Update {
 
 #[derive(Default)]
 pub(super) struct Subscription {
+    after_revision: u32,
     current: Option<View>,
 }
 
@@ -42,6 +50,9 @@ impl Subscription {
     // identify immutable content within this publisher's lifetime.
     fn observe(&mut self, wire: &[u8; WIRE_BYTES]) -> Option<Update> {
         let incoming = View::decode(wire)?;
+        if incoming.revision <= self.after_revision {
+            return Some(Update::Stale);
+        }
         if let Some(current) = &self.current {
             match incoming.revision.cmp(&current.revision) {
                 std::cmp::Ordering::Less => return Some(Update::Stale),

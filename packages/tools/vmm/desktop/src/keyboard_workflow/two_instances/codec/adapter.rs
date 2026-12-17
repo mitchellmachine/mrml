@@ -152,14 +152,7 @@ mod publisher_lifetime {
 
     impl Source {
         fn subscribe(&self, review: ControlKey) -> Owner {
-            Owner::Subscribed {
-                active: self.identity.clone(),
-                revisions: Subscription::default(),
-                reader: LocalReader {
-                    review,
-                    events: Reader::default(),
-                },
-            }
+            Owner::subscribed(&self.identity, review, Subscription::default())
         }
 
         fn capture(&mut self) -> Delivery {
@@ -197,6 +190,17 @@ mod publisher_lifetime {
     }
 
     impl Owner {
+        fn subscribed(identity: &Rc<()>, review: ControlKey, revisions: Subscription) -> Self {
+            Self::Subscribed {
+                active: identity.clone(),
+                revisions,
+                reader: LocalReader {
+                    review,
+                    events: Reader::default(),
+                },
+            }
+        }
+
         fn attach(panes: Pair) -> (Self, Source) {
             let review = (panes.review.0, panes.review.1.get());
             let source = Source {
@@ -1171,5 +1175,175 @@ mod publisher_lifetime {
         assert!(wide_pixels == a80 && narrow_pixels == a20);
         let still_reviewing = narrow.review_preview().unwrap().unwrap();
         assert_eq!((still_reviewing.reviewed, still_reviewing.revision), (a, 2));
+    }
+
+    // A local subscriber consumes ordered lifecycle inputs from one publisher.
+    // Only its preferences survive a disconnect. Reconnect samples the publisher's
+    // revision boundary; no pane, command channel or draft is given to the reducer.
+    enum SubscriberInput<'a> {
+        Reconnect(&'a Rc<()>, &'a Publisher),
+        Update(&'a Delivery),
+        Disconnect,
+    }
+
+    impl Source {
+        fn connected(&self) -> SubscriberInput<'_> {
+            SubscriberInput::Reconnect(&self.identity, &self.revisions)
+        }
+    }
+
+    struct SubscriberStrip {
+        publisher: Rc<()>,
+        review: ControlKey,
+        width: usize,
+        owner: Owner,
+        pixels: Vec<u8>,
+    }
+
+    impl SubscriberStrip {
+        fn new(publisher: &Rc<()>, review: ControlKey, width: usize) -> Self {
+            let owner = Owner::Withdrawn;
+            let mut pixels = Vec::new();
+            owner.paint_preview(width, &mut pixels);
+            Self {
+                publisher: publisher.clone(),
+                review,
+                width,
+                owner,
+                pixels,
+            }
+        }
+
+        fn apply(&mut self, input: SubscriberInput<'_>) -> Option<Observation> {
+            match input {
+                SubscriberInput::Disconnect => {
+                    self.owner.withdraw();
+                    self.owner.paint_preview(self.width, &mut self.pixels);
+                }
+                SubscriberInput::Reconnect(identity, clock) => {
+                    if matches!(self.owner, Owner::Withdrawn)
+                        && Rc::ptr_eq(&self.publisher, identity)
+                    {
+                        self.owner =
+                            Owner::subscribed(identity, self.review, clock.subscribe_from_now());
+                    }
+                }
+                SubscriberInput::Update(delivery) => {
+                    let observation = self.owner.receive(delivery)?;
+                    self.owner.paint_preview(self.width, &mut self.pixels);
+                    return Some(observation);
+                }
+            }
+            None
+        }
+    }
+
+    fn expected_pixels(label: &str, width: usize) -> Vec<u8> {
+        let cells = crate::braille::preview_cells(label);
+        let mut pixels = Vec::new();
+        crate::ui::paint_preview_strip(&cells[..width], &mut pixels);
+        pixels
+    }
+
+    #[test]
+    #[ignore = "opt-in ordered private subscriber inputs"]
+    fn ordered_inputs_preserve_each_subscribers_review_and_strip() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&status, &help));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let mut narrow = SubscriberStrip::new(&source.identity, a, 20);
+        let mut wide = SubscriberStrip::new(&source.identity, b, 80);
+        let a20 = expected_pixels("CLISHELL terminal focused Shell ready", 20);
+        let b80 = expected_pixels("CLISHELL terminal Commands: status, help, echo", 80);
+        let blank80 = expected_pixels("", 80);
+        let focus = [Announcement::Focus(Control::Terminal, false)];
+        narrow.apply(source.connected());
+        wide.apply(source.connected());
+
+        let first = source.capture();
+        source.desktop.panes[1].press(0x1b); // private unsent x in B
+        assert_eq!(
+            source.desktop.panes[1]
+                .route
+                .shell
+                .as_ref()
+                .unwrap()
+                .input(),
+            &['x']
+        );
+        assert_eq!(source.desktop.public_frame(1).unwrap(), first.frame);
+        for strip in [&mut narrow, &mut wide] {
+            let reading = strip
+                .apply(SubscriberInput::Update(&first))
+                .unwrap()
+                .expect_terminals();
+            assert_eq!(reading.announcements, focus);
+        }
+        assert!(narrow.pixels == a20 && wide.pixels == b80 && wide.pixels != blank80);
+        wide.apply(SubscriberInput::Disconnect);
+        assert!(wide.pixels == blank80 && wide.owner.redraw().is_none());
+        let intermediate = source.capture();
+        assert!(wide.apply(SubscriberInput::Update(&intermediate)).is_none());
+        let reading = narrow
+            .apply(SubscriberInput::Update(&intermediate))
+            .unwrap()
+            .expect_terminals();
+        assert!(reading.announcements.is_empty());
+        assert!(narrow.pixels == a20 && wide.pixels == blank80);
+
+        wide.apply(source.connected());
+        assert!(wide.pixels == blank80 && wide.owner.redraw().is_none());
+        let fresh = source.capture();
+        let reading = wide
+            .apply(SubscriberInput::Update(&fresh))
+            .unwrap()
+            .expect_terminals();
+        assert_eq!(reading.announcements, focus);
+        let preview = wide.owner.review_preview().unwrap().unwrap();
+        assert_eq!(
+            (preview.focused, preview.reviewed, preview.revision),
+            (a, b, 3)
+        );
+        assert_eq!(preview.lines, &[PublicLine::Help]);
+        assert!(wide.pixels == b80);
+        let unchanged = narrow.owner.review_preview().unwrap().unwrap();
+        assert_eq!((unchanged.reviewed, unchanged.revision), (a, 2));
+        assert!(narrow.pixels == a20);
+    }
+
+    #[test]
+    #[ignore = "opt-in private reconnect revision boundary"]
+    fn reconnect_waits_for_a_publication_after_the_disconnect_gap() {
+        let (_, mut source) = Owner::attach(terminals(&[], &[]));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let mut strip = SubscriberStrip::new(&source.identity, a, 32);
+        strip.apply(source.connected());
+        let first = source.capture();
+        strip.apply(SubscriberInput::Update(&first)).unwrap();
+        strip.apply(SubscriberInput::Disconnect);
+        let during_gap = source.capture();
+        strip.apply(source.connected());
+        for delayed in [&first, &during_gap] {
+            assert!(strip.apply(SubscriberInput::Update(delayed)).is_none());
+        }
+        assert!(strip.owner.redraw().is_none() && strip.pixels == expected_pixels("", 32));
+
+        let fresh = source.capture();
+        let reading = strip
+            .apply(SubscriberInput::Update(&fresh))
+            .unwrap()
+            .expect_terminals();
+        assert_eq!(
+            reading.announcements,
+            [Announcement::Focus(Control::Terminal, false)]
+        );
+        strip.apply(source.connected()); // repeated connected notification
+        assert!(strip.apply(SubscriberInput::Update(&fresh)).is_none());
+        assert!(strip.apply(SubscriberInput::Update(&during_gap)).is_none());
+        let current = strip.owner.review_preview().unwrap().unwrap();
+        assert_eq!((current.revision, current.reviewed), (3, a));
+        assert!(strip.pixels == expected_pixels(&current.label(), 32));
     }
 }
