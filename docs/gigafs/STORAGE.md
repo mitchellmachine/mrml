@@ -677,3 +677,18 @@ enter or leave the view. Both parents appear only for objects visible
 in both captures. An invalid view exits with status `1` and empty stdout.
 Use `--ignored --exact hosted_binding_refresh_recipe` with the same
 hosted executable setting to check this workflow.
+
+To follow a directory across a rename and move in one invocation, run:
+
+~~~sh
+gigafs_child_inventory --navigate-directory
+gigafs_child_inventory --navigate-directory --collision
+~~~
+
+The first command selects the fixture directory by its parent-relative
+name, retains its stable ID, then checks the destination binding by both
+name and ID. It prints fresh breadcrumbs and two one-entry pages in
+native-name order. The collision command places a directory at the
+destination first, then exits with status 1 and an AlreadyExists
+diagnostic. It emits no stdout. Both invocations use only synthetic
+in-memory namespace state.

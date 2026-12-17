@@ -109,10 +109,32 @@ fn main() -> std::process::ExitCode {
 
     let mut args = std::env::args().skip(1);
     let selection = args.next();
-    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\n       gigafs_child_inventory --ancestry OBJECT_ID CAPACITY\n       gigafs_child_inventory --ancestry-after-move OBJECT_ID CAPACITY\n       gigafs_child_inventory --bindings-after-move VIEW_ID OBJECT_ID [OBJECT_ID ...]\n       gigafs_child_inventory --compare-bindings VIEW_ID OBJECT_ID [OBJECT_ID ...]\nCompare reports parent changes for IDs visible both before and after the fixture move.\nBindings accepts one to four IDs and reports results in request order.\nAncestry lists root through object, with capacity 0 through 4. The after-move mode relocates reports/alpha within the fixture.\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
+    const HELP: &str = "usage: gigafs_child_inventory --select LOCAL_ID\n       gigafs_child_inventory --navigate-directory [--collision]\n       gigafs_child_inventory --profile DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup DIRECTORY_ID CHILD_ID\n       gigafs_child_inventory --lookup-name DIRECTORY_ID NAME\n       gigafs_child_inventory --ancestry OBJECT_ID CAPACITY\n       gigafs_child_inventory --ancestry-after-move OBJECT_ID CAPACITY\n       gigafs_child_inventory --bindings-after-move VIEW_ID OBJECT_ID [OBJECT_ID ...]\n       gigafs_child_inventory --compare-bindings VIEW_ID OBJECT_ID [OBJECT_ID ...]\nCompare reports parent changes for IDs visible both before and after the fixture move.\nBindings accepts one to four IDs and reports results in request order.\nAncestry lists root through object, with capacity 0 through 4. The after-move mode relocates reports/alpha within the fixture.\nIn-memory fixture only. No image input or OS permission checks.\nRoot 1, reports 2, sibling 3, root file 4. Reports and sibling each contain an alpha file.";
     if selection.as_deref() == Some("--help") && args.next().is_none() {
         println!("{HELP}");
         return ExitCode::SUCCESS;
+    }
+
+    if selection.as_deref() == Some("--navigate-directory") {
+        let collision = match args.next().as_deref() {
+            None => false,
+            Some("--collision") if args.next().is_none() => true,
+            _ => {
+                eprintln!("{HELP}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match navigate_directory(collision) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(GigaFsModelError::Directory(DirectoryError::AlreadyExists)) => {
+                eprintln!("gigafs_child_inventory: directory move refused: AlreadyExists");
+                ExitCode::FAILURE
+            }
+            Err(error) => {
+                eprintln!("gigafs_child_inventory: navigation refused: {error:?}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let volume = VolumeId::new([42; 16]).unwrap();
@@ -738,4 +760,49 @@ fn authorized_binding_move_preserves_file_generation() {
     assert_eq!((moved.object(), moved.kind(), moved.metadata_generation()), (object(3), file, 7));
     assert_eq!(source.lookup(&authority, left, principal, name("draft")), Err(DirectoryError::NotFound));
     assert_eq!(destination.lookup(&authority, right, principal, name("occupied")), Ok(sibling));
+}
+
+#[cfg(any(unix, windows))]
+fn navigate_directory(collision: bool) -> Result<(), GigaFsModelError> {
+    use mrml_storage::VolumeId;
+    use std::println;
+
+    let mut model = GigaFsNestedModel::<5, 2>::new(VolumeId::new([42; 16]).unwrap())?;
+    let root = model.root();
+    let name = |text| StorageName::new(text).unwrap();
+    let dir = StorageObjectKind::Directory;
+    let file = StorageObjectKind::File;
+    let left = model.create(root, name("left"), dir)?;
+    let right = model.create(root, name("right"), dir)?;
+    let reports = name("reports");
+    let archive = name("archive");
+    let branch = model.create(left, reports, dir)?;
+    model.create(branch, name("zeta"), file)?;
+    model.create(branch, name("alpha"), file)?;
+    if collision {
+        model.create(right, archive, dir)?;
+    }
+
+    let (_, kind, id) = model.inspect(left, reports, None)?;
+    model.move_directory(left, reports, id, right, archive)?;
+    model.inspect(right, archive, Some(id))?;
+    let mut breadcrumbs = [(reports, root); 2];
+    let depth = model.ancestry_path(root, id, &mut breadcrumbs)?;
+
+    let mut page = [(reports, root, dir)];
+    let (first_count, next) = model.enumerate_page_typed(id, None, &mut page)?;
+    let first = page[0];
+    let (last_count, end) = model.enumerate_page_typed(id, Some(next.ok_or(DirectoryError::InvalidState)?), &mut page)?;
+    if first_count != 1 || last_count != 1 || end.is_some() {
+        return Err(DirectoryError::Capacity.into());
+    }
+
+    println!("selected_parent={} object={} kind={kind:?}", left.local(), id.local());
+    for (index, (_, object)) in breadcrumbs[..depth].iter().enumerate() {
+        println!("breadcrumb={} object={}", index + 1, object.local());
+    }
+    for (index, (name, object, kind)) in [first, page[0]].into_iter().enumerate() {
+        println!("page={index} name={} object={} kind={kind:?}", name.as_str(), object.local());
+    }
+    Ok(())
 }
