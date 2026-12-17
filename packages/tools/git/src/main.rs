@@ -568,7 +568,7 @@ fn help() {
         "[-C PATH] clone <url> [path]",
         "[-C PATH] log [count]",
         "[-C PATH] log --oneline --decorate {-20|--max-count=N}",
-        "[-C PATH] log {--format=%s|--format=%H%x09%s} --max-count=N [-z] [refs/heads/BRANCH]",
+        "[-C PATH] log {--format=%s|--format=%H%x09%s} --max-count=N [--first-parent] [-z] [refs/heads/BRANCH]",
         "[-C PATH] diff [--staged] [path]...",
         "[-C PATH] diff --cached --raw --no-abbrev {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
@@ -2863,6 +2863,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 }
                 value.parse::<usize>().map_err(|_| anyhow!("invalid log skip"))
             }).transpose()?.unwrap_or(0);
+            let (first_parent, options) = match options {
+                [flag, rest @ ..] if flag == "--first-parent" => (true, rest),
+                _ => (false, options),
+            };
             let (reference, nul) = match options {
                 [] => ("HEAD", false),
                 [flag] if flag == "-z" => ("HEAD", true),
@@ -2880,8 +2884,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     return Err(anyhow!("unsupported short log environment override"));
                 }
             }
-            let rows = Repository::short_subject_log_with_skip_at(
-                repository.unwrap_or("."), reference, skip, limit, tail[0] == "--format=%H%x09%s", nul,
+            let rows = Repository::short_subject_log_with_parent_selection_at(
+                repository.unwrap_or("."), reference, skip, limit, tail[0] == "--format=%H%x09%s", nul, first_parent,
             )
                 .map_err(|error| anyhow!("short log refused: {}", error))?;
             if !rows.is_empty() && !mrml_runtime::write_stdout_bytes(rows.as_bytes()) {

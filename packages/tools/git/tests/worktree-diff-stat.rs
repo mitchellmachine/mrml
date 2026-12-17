@@ -5126,6 +5126,74 @@ fn exact_ancestry_fixture(stock: &Path, native: &Path, root: &Path, format: &str
 }
 
 
+fn short_history_first_parent_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let repo = scope.join("p");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |minute: u8, args: &[&str]| {
+        let date = format!("2026-12-07T12:{minute:02}:00Z");
+        let output = checked(command(stock, &repo, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", &date).env("GIT_COMMITTER_DATE", &date)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .stdin(std::process::Stdio::null())
+            .output().unwrap());
+        String::from_utf8(output).unwrap().trim_end().to_owned()
+    };
+    git(0, &["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    fs::write(repo.join("one.txt"), b"fixture\n").unwrap();
+    git(0, &["add", "--", "one.txt"]);
+    let tree = git(0, &["write-tree"]);
+    let base = git(0, &["commit-tree", &tree, "-m", "Root"]);
+    let main = git(1, &["commit-tree", &tree, "-p", &base, "-m", "Main"]);
+    let topic = git(2, &["commit-tree", &tree, "-p", &base, "-m", "Topic"]);
+    let merge = git(3, &["commit-tree", &tree, "-p", &main, "-p", &topic, "-m", "Merge"]);
+    git(0, &["update-ref", "refs/heads/main", &merge]);
+    git(0, &["update-ref", "refs/heads/topic", &topic]);
+
+    let before = ref_inventory_snapshot(&repo);
+    let first_parent = format!("{merge}\tMerge\0{main}\tMain\0{base}\tRoot\0");
+    let record = |name: &str, tool: &str, out: &std::process::Output| {
+        fs::write(scope.join(format!("{name}.{tool}.stdout")), &out.stdout).unwrap();
+        fs::write(scope.join(format!("{name}.{tool}.stderr")), &out.stderr).unwrap();
+        fs::write(scope.join(format!("{name}.{tool}.exit")), format!("{:?}\n", out.status.code())).unwrap();
+    };
+    for (name, args, expected) in [
+        ("default", &["log", "--format=%s", "-4"][..], b"Merge\nTopic\nMain\nRoot\n".as_slice()),
+        ("bounded", &["log", "--format=%s", "-2", "--first-parent"][..], b"Merge\nMain\n".as_slice()),
+        ("nul", &["log", "--format=%H%x09%s", "-4", "--first-parent", "-z", "refs/heads/main"][..], first_parent.as_bytes()),
+        ("skip", &["log", "--format=%s", "--skip=1", "-2", "--first-parent"][..], b"Main\nRoot\n".as_slice()),
+        ("end", &["log", "--format=%s", "--skip=3", "-1", "--first-parent"][..], b"".as_slice()),
+        ("zero", &["log", "--format=%s", "-0", "--first-parent"][..], b"".as_slice()),
+        ("branch", &["log", "--format=%s", "-20", "--first-parent", "refs/heads/topic"][..], b"Topic\nRoot\n".as_slice()),
+    ] {
+        for (tool, exe) in [("stock", stock), ("mrml", native)] {
+            let out = run(exe, &repo, &scope, args);
+            record(name, tool, &out);
+            assert_eq!(out.status.code(), Some(0), "{format}: {tool} {args:?} {out:?}");
+            assert!(out.stderr.is_empty(), "{format}: {tool} {args:?} {out:?}");
+            assert_eq!(out.stdout, expected, "{format}: {tool} {args:?}");
+            assert_eq!(ref_inventory_snapshot(&repo), before);
+        }
+    }
+    for (name, args) in [
+        ("duplicate", &["log", "--format=%s", "-2", "--first-parent", "--first-parent"][..]),
+        ("duplicate-count", &["log", "--format=%s", "-2", "--first-parent", "-3"][..]),
+        ("cap", &["log", "--format=%s", "-21", "--first-parent"][..]),
+        ("skip-cap", &["log", "--format=%s", "--skip=20", "-1", "--first-parent"][..]),
+        ("expression", &["log", "--format=%s", "-2", "--first-parent", "HEAD~1"][..]),
+    ] {
+        let out = run(native, &repo, &scope, args);
+        record(name, "mrml", &out);
+        assert_eq!(out.status.code(), Some(1), "{format}: {args:?} {out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty());
+        assert_eq!(ref_inventory_snapshot(&repo), before);
+    }
+    println!("{format}: seven first-parent profile comparisons and five empty-output refusals; fixture unchanged");
+}
+
 fn short_history_count_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
     let scope = root.join(format);
     let repo = scope.join("p");
@@ -6002,6 +6070,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             utf8_tree_text_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--short-history-first-parent" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            short_history_first_parent_fixture(stock, native, root, format);
         }
         return;
     }

@@ -2573,6 +2573,12 @@ impl Repository {
     }
 
     fn log_commit_order_limited(&self, tip: ObjectId, limit: usize) -> Result<Vector<ObjectId>, RepositoryError> {
+        self.log_commit_order_with_parent_selection(tip, limit, false)
+    }
+
+    fn log_commit_order_with_parent_selection(
+        &self, tip: ObjectId, limit: usize, first_parent: bool,
+    ) -> Result<Vector<ObjectId>, RepositoryError> {
         let mut pending = Vector::from([(tip, 0u64)]);
         let mut seen = Vector::from([tip]);
         let mut ordered = Vector::new();
@@ -2586,7 +2592,9 @@ impl Repository {
             if ordered.len() == limit {
                 break;
             }
-            for parent in self.read_commit(id)?.parents {
+            let parents = self.read_commit(id)?.parents;
+            let parent_count = if first_parent { 1 } else { parents.len() };
+            for parent in parents.into_iter().take(parent_count) {
                 if seen.contains(&parent) { continue; }
                 if seen.len() >= 16_384 { return Err(RepositoryError::TooManyFiles); }
                 let raw = self.read_object(parent)?;

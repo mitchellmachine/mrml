@@ -417,6 +417,9 @@ terminate each record with NUL. Either fixed format accepts that option.
 Use one `--skip=S` or `--skip S` immediately before or after the count to omit the
 first `S` commits. Both numbers are nonnegative decimals, and their sum
 must be at most 20. Skipping past the end succeeds with empty output.
+Add one `--first-parent` after the count and any following skip option,
+before `-z` or the branch operand, to follow only the first parent at each
+merge. The same skip and count bounds apply to that chain.
 
 The recovery guide's `mrml-git log --oneline --decorate -20` form
 reads the current checkout's HEAD, including a registered linked checkout.

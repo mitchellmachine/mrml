@@ -135,6 +135,19 @@ impl Repository {
         include_id: bool,
         nul: bool,
     ) -> Result<Text, RepositoryError> {
+        Self::short_subject_log_with_parent_selection_at(start, reference, skip, limit, include_id, nul, false)
+    }
+
+    /// Read the bounded short log, optionally following only the first parent.
+    pub fn short_subject_log_with_parent_selection_at(
+        start: &str,
+        reference: &str,
+        skip: usize,
+        limit: usize,
+        include_id: bool,
+        nul: bool,
+        first_parent: bool,
+    ) -> Result<Text, RepositoryError> {
         let walk_limit = skip.checked_add(limit).ok_or(RepositoryError::UnsupportedLayout)?;
         if walk_limit > LOG_LIMIT || (reference != "HEAD" && !reference.starts_with("refs/heads/")) {
             return Err(RepositoryError::UnsupportedLayout);
@@ -152,7 +165,8 @@ impl Repository {
             .map(|(_, id)| *id).ok_or(RepositoryError::InvalidReference)?;
         let mut output = Text::new();
         if limit != 0 {
-            for id in repo.log_commit_order_limited(tip, walk_limit)?.into_iter().skip(skip) {
+            let ids = repo.log_commit_order_with_parent_selection(tip, walk_limit, first_parent)?;
+            for id in ids.into_iter().skip(skip) {
                 let commit = repo.read_commit(id)?;
                 let mut subject = Text::new();
                 decorated_subject(&commit.message, &mut subject)?;
