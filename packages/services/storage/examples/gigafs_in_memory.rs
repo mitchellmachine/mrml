@@ -1478,6 +1478,45 @@ mod tests {
     }
 
     #[test]
+    fn strict_host_name_projection_preserves_sibling_spelling() {
+        // These conversions model inputs already selected by a caller.
+        let windows_name = |units: &[u16]| {
+            let text = String::from_utf16(units).ok()?;
+            StorageName::new(&text).ok()
+        };
+        let linux_name = |bytes: &[u8]| StorageName::new(core::str::from_utf8(bytes).ok()?).ok();
+
+        let composed = windows_name(&[0x00e9]).unwrap();
+        let decomposed = windows_name(&[0x0065, 0x0301]).unwrap();
+        assert_eq!(composed.as_str().as_bytes(), &[0xc3, 0xa9]);
+        assert_eq!(decomposed.as_str().as_bytes(), &[0x65, 0xcc, 0x81]);
+        assert_eq!(linux_name(&[0xc3, 0xa9]), Some(composed));
+        assert_eq!(linux_name(&[0x65, 0xcc, 0x81]), Some(decomposed));
+        assert_eq!(windows_name(&[0x0065, 0xd800]), None);
+        assert_eq!(linux_name(&[0x65, 0xff]), None);
+
+        let mut capped = [0x00e9; 128];
+        capped[127] = 0x0065;
+        assert_eq!(windows_name(&capped).unwrap().as_str().len(), 255);
+        capped[127] = 0x00e9;
+        assert_eq!(windows_name(&capped), None);
+
+        let mut model = GigaFsNestedModel::<1, 2>::new(VolumeId::new([118; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        let composed_id = model.create(root, composed, file).unwrap();
+        let decomposed_id = model.create(root, decomposed, file).unwrap();
+        assert_ne!(composed_id, decomposed_id);
+        let mut rows = [(composed, composed_id, file); 2];
+        assert_eq!(model.enumerate_page_typed(root, None, &mut rows), Ok((2, None)));
+        assert_eq!(
+            rows,
+            [(decomposed, decomposed_id, file), (composed, composed_id, file)]
+        );
+    }
+
+
+    #[test]
     fn same_display_label_preserves_distinct_native_page_bindings() {
         let mut model = GigaFsNestedModel::<1, 2>::new(VolumeId::new([117; 16]).unwrap()).unwrap();
         let root = model.root();
