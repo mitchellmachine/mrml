@@ -66,7 +66,16 @@ generation mismatch exits 1 with `CertificateAccountPlanGenerationMismatch`
 and identifies the first mismatched field, its expected value, and its declared
 value. Both failures leave standard output empty. The check compares recorded
 declarations. Current policy, request freshness, and execution consent require
-separate evidence. Use the full-request digest check when byte identity matters.
+separate evidence.
+
+To also pin the exact reviewed bytes, add `--expected-digest HEX` before
+`--output`. Supply the 64-character lowercase SHA-256 saved from an independent
+review of the complete canonical request. This checks the same digest as
+`--check-digest` on the request read for preflight. A malformed pin gives
+`CertificateAccountPlanExpectedDigestInvalid`. A well-formed pin that differs
+after the generation checks gives `CertificateAccountPlanDigestMismatch`.
+Both refusals exit 1 with empty standard output. A matching pin keeps the
+ordinary plan summary. With the pin omitted, preflight checks generations alone.
 
 To compare a reviewed request with a second local file, read both in one pass:
 

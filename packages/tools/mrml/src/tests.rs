@@ -397,6 +397,71 @@ fn account_plan_preflight_checks_both_declared_generations() {
 
 #[test]
 #[cfg(not(mrml_stage_zero))]
+fn account_plan_preflight_pins_exact_bytes_with_matching_generations() {
+    use mrml_certificate::{AdministrationRequest, decode_administration_request, encode_administration_request};
+
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "mrml-account-preflight-pin-{}-{suffix}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let original = directory.join("reviewed.request");
+    let edited = directory.join("edited.request");
+    let original_bytes = synthetic_account_rollover_request();
+    let request = decode_administration_request(&original_bytes).unwrap();
+    let mut edited_bytes = [0; 256];
+    let length = encode_administration_request(
+        AdministrationRequest { payload: b"synthetic-edited-plan", ..request },
+        &mut edited_bytes,
+    )
+    .unwrap();
+    fs::write(&original, original_bytes).unwrap();
+    fs::write(&edited, &edited_bytes[..length]).unwrap();
+
+    let pin = "ddaa583ec96861423cb4810e98945f30dfae631adb74da2d27c7b0bf912eec44";
+    let run = |path: &Path, output: &str, digest: Option<&str>| {
+        let mut args = vec![
+            "account-rollover-plan".into(),
+            "--preflight".into(),
+            path.to_str().unwrap().into(),
+            "--expected-request-generation".into(),
+            "11".into(),
+            "--expected-policy-generation".into(),
+            "7".into(),
+        ];
+        if let Some(digest) = digest {
+            args.extend(["--expected-digest".into(), digest.into()]);
+        }
+        args.extend(["--output".into(), output.into()]);
+        cert_command(&args)
+    };
+    for output in ["human", "structured"] {
+        assert_eq!(run(&original, output, Some(pin)), Ok(()));
+        assert_eq!(run(&edited, output, None), Ok(()));
+        assert_eq!(
+            run(&edited, output, Some(pin)),
+            Err("CertificateAccountPlanDigestMismatch".into()),
+        );
+        for malformed in ["abcd", &pin.to_ascii_uppercase()] {
+            assert_eq!(
+                run(&original, output, Some(malformed)),
+                Err("CertificateAccountPlanExpectedDigestInvalid".into()),
+            );
+        }
+    }
+    assert_eq!(fs::read(&original).unwrap(), original_bytes);
+    assert_eq!(fs::read(&edited).unwrap(), edited_bytes[..length]);
+    fs::remove_file(&original).unwrap();
+    fs::remove_file(&edited).unwrap();
+    fs::remove_dir(&directory).unwrap();
+}
+
+#[test]
+#[cfg(not(mrml_stage_zero))]
 fn account_rollover_plan_structured_summary_has_versioned_public_fields() {
     let plan =
         mrml_certificate::inspect_account_rollover_plan(&synthetic_account_rollover_request())

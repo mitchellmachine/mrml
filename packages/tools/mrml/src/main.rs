@@ -364,7 +364,7 @@ fn cert_account_rollover_plan(args: &[String]) -> Result<(), String> {
     const USAGE: &str = concat!(
         "CertificateAccountPlanUsage { expected: --request FILE [--output human|structured]",
         " or --preflight FILE --expected-request-generation N --expected-policy-generation N",
-        " [--output human|structured]",
+        " [--expected-digest HEX] [--output human|structured]",
         " or --compare BASELINE CANDIDATE or --check-digest FILE --expected-digest HEX }",
     );
     match args {
@@ -378,6 +378,12 @@ fn cert_account_rollover_plan(args: &[String]) -> Result<(), String> {
                 && request_flag == "--expected-request-generation"
                 && policy_flag == "--expected-policy-generation" =>
         {
+            let (expected_digest, options) = match options {
+                [flag, digest, options @ ..] if flag == "--expected-digest" => {
+                    (Some(parse_account_plan_digest(digest)?), options)
+                }
+                _ => (None, options),
+            };
             let output = account_plan_output_mode(options, USAGE)?;
             let expected_request = parse_nonzero_generation(request)?;
             let expected_policy = parse_nonzero_generation(policy)?;
@@ -392,13 +398,17 @@ fn cert_account_rollover_plan(args: &[String]) -> Result<(), String> {
                     ));
                 }
             }
+            if let Some(expected) = expected_digest
+                && !plan.matches_request_sha256(&expected)
+            {
+                return Err("CertificateAccountPlanDigestMismatch".into());
+            }
             println!("{}", render_account_rollover_plan(plan, output));
         }
         [flag, path, digest_flag, expected]
             if flag == "--check-digest" && digest_flag == "--expected-digest" =>
         {
-            let expected =
-                decode_fixed_hex::<32>(expected).ok_or("CertificateAccountPlanExpectedDigestInvalid")?;
+            let expected = parse_account_plan_digest(expected)?;
             let plan = inspect_account_rollover_plan_file(path)?;
             if !plan.matches_request_sha256(&expected) {
                 return Err("CertificateAccountPlanDigestMismatch".into());
@@ -419,6 +429,11 @@ fn cert_account_rollover_plan(args: &[String]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+#[cfg(not(mrml_stage_zero))]
+fn parse_account_plan_digest(input: &str) -> Result<[u8; 32], String> {
+    decode_fixed_hex::<32>(input).ok_or_else(|| "CertificateAccountPlanExpectedDigestInvalid".into())
 }
 
 #[cfg(not(mrml_stage_zero))]
