@@ -144,6 +144,28 @@ mod publisher_lifetime {
         frame: [u8; WIRE_BYTES],
     }
 
+    // This borrow keeps the publication current while it is offered to readers.
+    struct CurrentPublication<'a> {
+        clock: &'a Publisher,
+        delivery: Delivery,
+    }
+
+    impl CurrentPublication<'_> {
+        fn deliver_to(&self, subscriber: &mut SubscriberStrip) -> Option<Observation> {
+            let acknowledged = subscriber.owner.current_view().map(|view| view.revision);
+            let revision = self.clock.current_revision();
+            if acknowledged == Some(revision) {
+                return None;
+            }
+            let input = if acknowledged.and_then(|last| last.checked_add(1)) == Some(revision) {
+                SubscriberInput::Update(&self.delivery)
+            } else {
+                SubscriberInput::FullSnapshot(&self.delivery)
+            };
+            subscriber.apply(input)
+        }
+    }
+
     struct Source {
         identity: Rc<()>,
         revisions: Publisher,
@@ -153,6 +175,14 @@ mod publisher_lifetime {
     impl Source {
         fn subscribe(&self, review: ControlKey) -> Owner {
             Owner::subscribed(&self.identity, review, Subscription::default())
+        }
+
+        fn publish_current(&mut self) -> CurrentPublication<'_> {
+            let delivery = self.capture();
+            CurrentPublication {
+                clock: &self.revisions,
+                delivery,
+            }
         }
 
         fn capture(&mut self) -> Delivery {
@@ -1544,12 +1574,9 @@ mod publisher_lifetime {
         let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
         peer.apply(source.connected());
         lagging.apply(source.connected());
-        let first = source.capture();
+        let first = source.publish_current();
         for strip in [&mut peer, &mut lagging] {
-            let live = strip
-                .apply(SubscriberInput::Update(&first))
-                .unwrap()
-                .expect_terminals();
+            let live = first.deliver_to(strip).unwrap().expect_terminals();
             assert_eq!(
                 live.announcements,
                 [Announcement::Focus(Control::Terminal, false)]
@@ -1558,12 +1585,9 @@ mod publisher_lifetime {
         for key in status {
             source.desktop.focused().press(key);
         }
-        let ready = source.capture();
+        let ready = source.publish_current();
         for strip in [&mut peer, &mut lagging] {
-            let live = strip
-                .apply(SubscriberInput::Update(&ready))
-                .unwrap()
-                .expect_terminals();
+            let live = ready.deliver_to(strip).unwrap().expect_terminals();
             assert_eq!(live.announcements, [Announcement::Line(PublicLine::Ready)]);
             assert_eq!(live.focused.2, "Public output cursor, row 1, column 11");
         }
@@ -1571,11 +1595,8 @@ mod publisher_lifetime {
         for key in [0x0b, 0x08, 0x0f, 0x13, 0x28] {
             source.desktop.focused().press(key);
         }
-        let missed = source.capture();
-        let live = peer
-            .apply(SubscriberInput::Update(&missed))
-            .unwrap()
-            .expect_terminals();
+        let missed = source.publish_current();
+        let live = missed.deliver_to(&mut peer).unwrap().expect_terminals();
         assert_eq!(live.announcements, [Announcement::Line(PublicLine::Help)]);
         source.desktop.focused().press(0x1b); // Unsubmitted x changes no public row.
         assert_eq!(
@@ -1589,19 +1610,13 @@ mod publisher_lifetime {
                 .input(),
             &['x']
         );
-        let full = source.capture();
-        let peer_now = peer
-            .apply(SubscriberInput::Update(&full))
-            .unwrap()
-            .expect_terminals();
+        let full = source.publish_current();
+        let peer_now = full.deliver_to(&mut peer).unwrap().expect_terminals();
         assert!(peer_now.announcements.is_empty());
         let peer_pixels = peer.pixels.clone();
         assert_eq!(lagging.owner.current_view().unwrap().revision, 2);
 
-        let resumed = lagging
-            .apply(SubscriberInput::FullSnapshot(&full))
-            .unwrap()
-            .expect_terminals();
+        let resumed = full.deliver_to(&mut lagging).unwrap().expect_terminals();
         assert_eq!(lagging.owner.current_view().unwrap().revision, 4);
         assert_eq!(resumed.focused, peer_now.focused);
         assert_eq!(
@@ -1617,11 +1632,7 @@ mod publisher_lifetime {
                 80
             )
         );
-        assert!(
-            lagging
-                .apply(SubscriberInput::FullSnapshot(&full))
-                .is_none()
-        );
+        assert!(full.deliver_to(&mut lagging).is_none());
         assert_eq!(peer.owner.current_view().unwrap().revision, 4);
         assert_eq!(peer.pixels, peer_pixels);
 
@@ -1629,12 +1640,9 @@ mod publisher_lifetime {
         for key in status {
             source.desktop.focused().press(key);
         }
-        let next = source.capture();
+        let next = source.publish_current();
         for strip in [&mut lagging, &mut peer] {
-            let live = strip
-                .apply(SubscriberInput::Update(&next))
-                .unwrap()
-                .expect_terminals();
+            let live = next.deliver_to(strip).unwrap().expect_terminals();
             assert_eq!(live.announcements, [Announcement::Line(PublicLine::Ready)]);
             assert_eq!(live.focused.2, "Public output cursor, row 3, column 11");
         }

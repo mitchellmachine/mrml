@@ -7,6 +7,10 @@ pub(super) struct Publisher {
 }
 
 impl Publisher {
+    pub(super) fn current_revision(&self) -> u32 {
+        self.revision
+    }
+
     pub(super) fn subscribe_from_now(&self) -> Subscription {
         Subscription {
             after_revision: self.revision,
