@@ -241,6 +241,12 @@ HTTPS AliasMode the question reflects the final lookup name.
 | `Ok(DiscoveryAnswer::ServiceUnavailable)` | HTTPS AliasMode returned the root target. A and AAAA observations may still be reported independently. The opt-in direct client treats this HTTPS result as terminal. |
 | `Err(DnsError)` in the observation | This lookup failed. Start and worker failures are reported separately as `DiscoveryError`. |
 
+A hosted diagnostic can report an A answer alongside “no AAAA records” when
+an AAAA lookup succeeds with an empty answer. If the AAAA lookup instead
+returns an error such as `DnsError::DnsFailure(2)` (SERVFAIL), report “AAAA
+lookup failed” and keep the A result visible. DNS names compare
+case-insensitively, including in the reply's echoed question.
+
 `next_answer` returns `None` after the batch is consumed. `poll_answer`
 distinguishes `Pending` from `Finished`. An address observation alone does
 not authorize a connection or a fallback through another resolver or route.

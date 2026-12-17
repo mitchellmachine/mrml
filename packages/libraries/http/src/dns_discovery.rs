@@ -652,6 +652,74 @@ mod tests {
     }
 
     #[test]
+    fn offline_dns_disposition_preserves_empty_aaaa_with_mixed_case_question() {
+        let origin = Url::parse("https://OrIgIn.Example:8443/resource").unwrap();
+        let name = DnsName::parse("ORIGIN.EXAMPLE.").unwrap();
+        let https = DnsQuestion::new("_8443._https.origin.example", RecordType::Https).unwrap();
+        let request_id = 9;
+
+        for aaaa_failed in [false, true] {
+            let mut discovery =
+                DnsDiscovery::start_with(&origin, None, move |question| match question.record_type() {
+                    RecordType::A => Ok(answer(question, &[&[192, 0, 2, 9]])),
+                    RecordType::Https => Ok(answer(question, &[])),
+                    RecordType::Aaaa => {
+                        let mut packet = crate::dns::tests::wire_reply_from_answers(question, &[]);
+                        let echo = b"\x06ORIgIn\x07eXaMpLe\0";
+                        packet[HEADER_LEN..HEADER_LEN + echo.len()].copy_from_slice(echo);
+                        if aaaa_failed {
+                            packet[3] = 0x82; // SERVFAIL, distinct from the valid empty answer.
+                        }
+                        DnsReply::parse(question, packet)
+                    }
+                })
+                .unwrap();
+            let mut reported = [None; QUESTION_COUNT];
+            while let Some(observation) = discovery.next_answer().unwrap() {
+                let index = match observation.question.record_type() {
+                    RecordType::Https => {
+                        assert_eq!(observation.question, https);
+                        0
+                    }
+                    RecordType::Aaaa => {
+                        assert_eq!(observation.question.name(), &name);
+                        assert_eq!(
+                            matches!(&observation.answer, Err(DnsError::DnsFailure(2))),
+                            aaaa_failed
+                        );
+                        1
+                    }
+                    RecordType::A => {
+                        assert_eq!(observation.question.name(), &name);
+                        2
+                    }
+                };
+                assert!(reported[index].is_none());
+                reported[index] = dns_disposition(request_id, Some(RequestObservation {
+                    request_id,
+                    observation: &observation,
+                }));
+            }
+            let aaaa = if aaaa_failed {
+                DnsDisposition::LookupFailed
+            } else {
+                DnsDisposition::EmptyAnswer
+            };
+            assert_eq!(
+                reported,
+                [
+                    Some(DnsDisposition::EmptyAnswer),
+                    Some(aaaa),
+                    Some(DnsDisposition::RecordsPresent),
+                ]
+            );
+            assert_eq!(discovery.status(), DnsDiscoveryStatus::Exhausted);
+            discovery.stop_and_join().unwrap();
+        }
+        assert_eq!(origin.authority().as_str(), "origin.example:8443");
+    }
+
+    #[test]
     fn discovery_reports_terminal_https_alias_alongside_address_answers() {
         use core::net::Ipv4Addr;
 
