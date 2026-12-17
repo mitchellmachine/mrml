@@ -244,21 +244,32 @@ Repeat with `format=sha256` in the same scratch directory.
     git -C "fixture-$format" -c user.name='Gitd fixture' -c user.email=fixture@example.invalid -c commit.gpgsign=false commit --allow-empty -m next
     git -C "fixture-$format" for-each-ref --sort=refname --format='%(refname) %(objectname)' >"captures/$format/moved.refs"
 
-Keep the five LF captures for each format together. On Linux, use the
-[existing manifest CLI fixture](#compare-two-exported-ref-inventories) and
-the [standalone summary](#summarize-captured-reports-offline):
+Keep the five LF captures for each format together. On Linux, build the
+two executables in the [local CLI fixture flow](#compare-two-exported-ref-inventories).
+Then build the [standalone summary](#summarize-captured-reports-offline) with
+the pinned compiler and run the selector from the workspace root. Replace the
+last argument with the absolute capture directory containing `sha1` and
+`sha256`.
 
-    mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH --first-ref-smoke ABSOLUTE_SUMMARY ABSOLUTE_STOCK_CAPTURES
+    rustc --edition 2024 -D warnings packages/services/gitd/tests/mirror_readout_summary_example.rs -o target/mirror-readout-summary
+    target/mrml-native/linux/release/mrml-gitd-ref-counts-fixture \
+      "$PWD/target/mrml-native/linux/release/mrml-gitd" \
+      --first-ref-smoke "$PWD/target/mirror-readout-summary" /absolute/scratch/captures
 
-The inspector reports an unborn HEAD, then two different declared tips for
-the same branch. The first comparison refuses with empty stdout. The summary
-reports `inventory_input=missing` when it receives that empty stdout.
-The later comparison reports one moved ref with unchanged symbolic HEAD.
-The missing-file control reports `invalid-input` in the inspector and
-`inventory_input=unavailable` in the summary of the counts error. Supply
-only stdout to the summary. The fixture checks the original capture bytes
-after the reads. Object availability stays unchecked, backing unverified, and
-admission unassessed.
+The fixture exits 0 when its checks pass. The exit codes below are for
+the commands it checks.
+
+| Capture or comparison | Expected result |
+| --- | --- |
+| Inspect before the first commit | Exit 0, `symbolic-no-ref-row`. |
+| Inspect the first and later commits | Exit 0, `symbolic-declared` with a different tip in each capture. |
+| Compare the unborn and first captures | Exit 2 and empty stdout. The stderr hint points to the HEAD inspector. The summary reads the empty stdout as `inventory_input=missing`. |
+| Compare the first and later captures | Exit 0, one moved ref, and unchanged symbolic HEAD. The summary reports `inventory_input=reported`. |
+| Supply a missing refs file | Exit 2, `invalid-input` in the inspector and `invalid-previous` in the counts command. The summary of the counts record reports `inventory_input=unavailable`. |
+
+Supply only stdout to the summary. The fixture rechecks the original capture
+bytes after the reads. Object availability stays unchecked, backing unverified,
+and admission unassessed.
 
 ### Record metadata from a verified selection
 
@@ -418,6 +429,9 @@ native compiler:
 The fixture uses the same stock-derived SHA-1 and SHA-256 inventories as the
 portable count test. It checks ten exit codes and byte-exact output records
 in a private temporary directory, including both legacy usage records.
+To run the HEAD, counts, and summary sequence on captures from a fresh
+repository, follow [the first-ref workflow](#check-a-fresh-repository-through-its-first-ref-move)
+and run the same fixture with `--first-ref-smoke`.
 
 Mirror ingestion takes local signed snapshot artifacts. A scoped HTTPS
 credential authenticates to a Git server. Network authorization and snapshot
