@@ -915,3 +915,51 @@ fn earlier_page_survives_append_while_peer_reads_new_line() {
     review.command("pan next").unwrap();
     assert_eq!(review.braille.description(after), "dy");
 }
+
+
+#[test]
+#[ignore = "opt-in unknown local command during public review"]
+fn unknown_review_command_preserves_both_readers() {
+    let output = captured_session("keyboard_workflow::two_instances::unknown_review_command_session");
+    assert_eq!(output, "Unknown command. Use status, tree, history, cells or quit.\n");
+    print!("{output}");
+}
+
+#[test]
+#[ignore = "child of unknown_review_command_preserves_both_readers"]
+fn unknown_review_command_session() {
+    let mut pane = Pane::open(0);
+    for usage in [0x0b, 0x08, 0x0f, 0x13, 0x28, 0x2b] { // help, Enter, Tab
+        pane.press(usage);
+    }
+    let view = pane.view();
+    assert_eq!(view.focus(), Control::CloseTerminal);
+    let current = Cell::new((1, view, event_batch(&mut Reader::default(), view, 1)));
+    let mut link = connection(&current);
+    let mut peer_link = connection(&current);
+    let mut reader = subscribe(&mut link, 8);
+    let mut peer = subscribe(&mut peer_link, 16);
+    reader.refresh_to(Vec::new()).unwrap();
+    peer.refresh_to(Vec::new()).unwrap();
+    reader.command("review latest").unwrap();
+    reader.command("pan next").unwrap();
+    peer.command("pan next").unwrap();
+    assert_eq!(reader.braille.description(view), ": status");
+    assert!(reader.braille.review_context().contains("First cell in public row 1: Commands: status, help, echo"));
+    assert_ne!(peer.braille.first_visible_cell(), reader.braille.first_visible_cell());
+
+    let position = |c: &Console<'_>| (
+        c.braille.review_context(), c.braille.first_visible_cell(), c.braille.cells().to_vec(),
+        c.braille.epoch(), c.revision, c.view,
+    );
+    let before = (position(&reader), position(&peer));
+    println!("BEGIN HOSTED TRANSCRIPT");
+    assert!(reader.command("review earlier").unwrap());
+    println!("END HOSTED TRANSCRIPT");
+    assert_eq!((position(&reader), position(&peer)), before);
+    for c in [&mut reader, &mut peer] {
+        let mut output = Vec::new();
+        assert!(c.refresh_to(&mut output).unwrap().is_empty());
+        assert!(output.is_empty());
+    }
+}
