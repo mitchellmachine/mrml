@@ -1226,10 +1226,17 @@ impl Repository {
     pub fn exact_object_batch_commands_at(
         start: &str, revisions: &[&str], contents: &[bool],
     ) -> Result<Vector<u8>, RepositoryError> {
+        Self::exact_object_batch_commands_framed_at(start, revisions, contents, false)
+    }
+
+    /// Return ordered metadata or raw contents with LF or NUL framing.
+    pub fn exact_object_batch_commands_framed_at(
+        start: &str, revisions: &[&str], contents: &[bool], nul: bool,
+    ) -> Result<Vector<u8>, RepositoryError> {
         if revisions.len() != contents.len() {
             return Err(RepositoryError::InvalidReference);
         }
-        Self::framed_exact_object_batch(start, revisions, false, Some(contents))
+        Self::framed_exact_object_batch(start, revisions, nul, Some(contents))
     }
 
     fn framed_exact_object_batch(

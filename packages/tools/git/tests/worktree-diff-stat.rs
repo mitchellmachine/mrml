@@ -4517,8 +4517,9 @@ fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format
 }
 
 fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, format: &str, mode: &str) {
-    let nul = mode == "--cat-file-binary-batch-nul";
-    let command_mode = mode == "--cat-file-batch-command";
+    let command_nul = mode == "--cat-file-batch-command-nul";
+    let nul = mode == "--cat-file-binary-batch-nul" || command_nul;
+    let command_mode = mode == "--cat-file-batch-command" || command_nul;
     let mixed = nul || command_mode;
     use std::{io::Write, process::Stdio};
 
@@ -4585,7 +4586,7 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
         if command_mode {
             let verb = if contents { "contents" } else { "info" };
             let request_id = if index == 6 { blob.to_ascii_uppercase() } else { selector.clone() };
-            requests.push_str(&format!("{verb} {request_id}\n"));
+            requests.push_str(&format!("{verb} {request_id}{terminator}"));
         }
         if let Some(kind) = kind {
             let body = git(&["cat-file", kind, selector]);
@@ -4631,7 +4632,12 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
         };
         let nul_cases = [(&["cat-file", "--batch", "-Z"][..], &framed)];
         let lf_cases = [(&["cat-file", "--batch"][..], &framed), (&["cat-file", "--batch-check"][..], &metadata)];
-        let command_cases = [(&["cat-file", "--batch-command"][..], &framed)];
+        let command_args = if command_nul {
+            &["cat-file", "--batch-command", "-Z"][..]
+        } else {
+            &["cat-file", "--batch-command"][..]
+        };
+        let command_cases = [(command_args, &framed)];
         let cases = if command_mode { &command_cases[..] } else if nul { &nul_cases[..] } else { &lf_cases[..] };
         for &(args, expected) in cases {
             for exe in [stock, native] {
@@ -4641,7 +4647,24 @@ fn cat_file_binary_batch_fixture(stock: &Path, native: &Path, root: &Path, forma
                 assert_eq!(result.stdout, *expected, "{format} {storage} {args:?}: exact bytes");
             }
         }
-        if command_mode {
+        if command_nul {
+            for exe in [stock, native] {
+                let result = run(exe, command_args, b"");
+                assert_eq!(result.status.code(), Some(0), "{format}: {result:?}");
+                assert!(result.stdout.is_empty() && result.stderr.is_empty(), "{format}: {result:?}");
+            }
+            for input in [
+                format!("info {blob}\0flush\0"),
+                format!("info {blob}\0contents HEAD\0"),
+                format!("info {blob}\0contents {empty}"),
+                format!("info {blob}\n"),
+            ] {
+                let result = run(native, command_args, input.as_bytes());
+                assert_eq!(result.status.code(), Some(1), "{format}: {result:?}");
+                assert!(result.stdout.is_empty(), "{format}: refused NUL batch wrote output");
+            }
+            println!("{format}: mixed NUL batch-command and empty stdin matched stock; four refusals, contents unchanged");
+        } else if command_mode {
             let args = &["cat-file", "--batch-command"];
             for invalid in [format!("info {blob}\nflush\n"), format!("info {blob}\ncontents HEAD\n"),
                 format!("info {blob}\ncontents {empty}")] {
@@ -6139,7 +6162,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul" | "--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -6147,7 +6170,7 @@ fn main() {
         for format in ["sha1", "sha256"] {
             if mode == "--ls-tree-quoted-text" {
                 quoted_tree_name_fixture(stock, native, root, format);
-            } else if matches!(mode.to_str(), Some("--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command")) {
+            } else if matches!(mode.to_str(), Some("--cat-file-binary-batch" | "--cat-file-binary-batch-nul" | "--cat-file-batch-command" | "--cat-file-batch-command-nul")) {
                 cat_file_binary_batch_fixture(stock, native, root, format, mode.to_str().unwrap());
             } else if matches!(mode.to_str(), Some("--cat-file-batch-check" | "--cat-file-batch-check-packed" | "--cat-file-batch-check-packed-nul")) {
                 cat_file_batch_check_fixture(stock, native, root, format, mode.to_str().unwrap());

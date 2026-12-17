@@ -754,12 +754,16 @@ SHA-1 or SHA-256 IDs, then close stdin. The command validates the whole
 batch before stdout. Both commands emit the usual object header.
 `contents` adds exactly the declared raw bytes and one LF; `info`
 ends after its header. Missing objects emit only the usual missing row.
+Add `-Z` to use NUL instead of LF for request delimiters, header
+terminators and payload trailers. Payload bytes are literal, so use the
+header's byte count even when the payload contains NUL or LF. Empty
+stdin yields zero output bytes with either delimiter.
 
 The local object and checkout rules are the same as for batch reads.
 Up to 64 requests and 4,736 input bytes are accepted. The 1 MiB
 per-object payload limit applies to `contents` requests, and the total
 framed output limit is 4 MiB. Format overrides, buffering and flush
-commands, NUL framing, ref expressions and extra arguments are outside
+commands, ref expressions and arguments other than `-Z` are outside
 this profile.
 
 ## Listing direct entries of a single tree

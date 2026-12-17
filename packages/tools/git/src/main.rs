@@ -667,7 +667,7 @@ fn help() {
         #[cfg(any(windows, target_os = "linux"))]
         "[-C PATH] cat-file --batch [-Z]  (full local object IDs on stdin, raw bytes)",
         #[cfg(any(windows, target_os = "linux"))]
-        "[-C PATH] cat-file --batch-command  (info or contents and a full local ID per stdin line)",
+        "[-C PATH] cat-file --batch-command [-Z]  (info or contents and a full local ID per request)",
         "[-C PATH] cat-file blob <full-blob-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
@@ -967,7 +967,7 @@ fn cat_file_batch_with_format(
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn cat_file_batch_command(repository: Option<&str>) -> Result<()> {
+fn cat_file_batch_command(repository: Option<&str>, nul: bool) -> Result<()> {
     const MAX_RECORDS: usize = Repository::EXACT_OBJECT_BATCH_LIMIT;
     const MAX_ID_BYTES: usize = 64;
     const MAX_REQUEST_BYTES: usize = "contents ".len() + MAX_ID_BYTES + 1;
@@ -975,12 +975,14 @@ fn cat_file_batch_command(repository: Option<&str>) -> Result<()> {
     check_exact_graph_query_environment()?;
     let input = mrml_runtime::read_stdin_to_end_bounded(MAX_RECORDS * MAX_REQUEST_BYTES)
         .map_err(|error| anyhow!("could not read bounded cat-file --batch-command stdin: {:?}", error))?;
-    if !input.is_empty() && !input.ends_with('\n') {
-        return Err(anyhow!("cat-file --batch-command requires LF-terminated requests"));
+    let terminator = if nul { '\0' } else { '\n' };
+    if !input.is_empty() && !input.ends_with(terminator) {
+        let framing = if nul { "NUL" } else { "LF" };
+        return Err(anyhow!("cat-file --batch-command requires {}-terminated requests", framing));
     }
     let mut revisions = Vector::new();
     let mut contents = Vector::new();
-    for line in input.split_terminator('\n') {
+    for line in input.split_terminator(terminator) {
         let (command, id) = line.split_once(' ')
             .ok_or_else(|| anyhow!("expected info or contents followed by a full local object ID"))?;
         if revisions.len() == MAX_RECORDS || id.is_empty() || id.len() > MAX_ID_BYTES {
@@ -993,7 +995,9 @@ fn cat_file_batch_command(repository: Option<&str>) -> Result<()> {
         });
         revisions.push(id);
     }
-    let output = Repository::exact_object_batch_commands_at(repository.unwrap_or("."), &revisions, &contents)
+    let output = Repository::exact_object_batch_commands_framed_at(
+        repository.unwrap_or("."), &revisions, &contents, nul,
+    )
         .map_err(|error| anyhow!("{}", error))?;
     if !output.is_empty() && !mrml_runtime::write_stdout_bytes(&output) {
         return Err(anyhow!("cat-file --batch-command output incomplete"));
@@ -4723,10 +4727,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         #[cfg(any(windows, target_os = "linux"))]
         "cat-file" if tail.first().is_some_and(|arg| arg == "--batch-command" || arg.starts_with("--batch-command=")) => {
-            if !matches!(tail, [flag] if flag == "--batch-command") {
-                return Err(anyhow!("expected cat-file --batch-command with no additional arguments"));
-            }
-            cat_file_batch_command(repository)
+            let nul = match tail {
+                [flag] if flag == "--batch-command" => false,
+                [flag, delimiter] if flag == "--batch-command" && delimiter == "-Z" => true,
+                _ => return Err(anyhow!("expected cat-file --batch-command [-Z]")),
+            };
+            cat_file_batch_command(repository, nul)
         }
         #[cfg(any(windows, target_os = "linux"))]
         "cat-file" if tail.first().is_some_and(|arg| arg == "--batch" || arg.starts_with("--batch=")) => {
