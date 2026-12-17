@@ -434,6 +434,38 @@ fn bounded_line_retains_partial_bytes_and_stops_at_lf() {
 }
 
 #[test]
+fn bounded_line_waits_for_lf_after_cr_and_preserves_both_bytes() {
+    let mut storage = [0; 3];
+    let mut line = LineBuffer::new(&mut storage).unwrap();
+    let mut source = FiniteInput::new(b"x\r\n");
+    let mut reader = ConsoleReadSession::new(&mut source);
+    let ready = ConsoleReadAvailability::Ready(NonZeroUsize::MIN);
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Partial(1)
+    );
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Partial(2)
+    );
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ConsoleReadAvailability::WouldBlock)),
+        LineStep::WouldBlock(2)
+    );
+    assert_eq!(line.buffered(), b"x\r");
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Complete(3)
+    );
+    assert_eq!(line.buffered(), b"x\r\n");
+    line.clear();
+    assert_eq!(
+        line.advance(|bytes| reader.read_into(bytes, ready)),
+        LineStep::Eof(0)
+    );
+}
+
+#[test]
 fn full_line_buffer_leaves_the_delimiter_for_the_next_chunk() {
     let mut storage = [0; 2];
     let mut line = LineBuffer::new(&mut storage).unwrap();

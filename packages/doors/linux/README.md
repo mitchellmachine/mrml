@@ -513,6 +513,14 @@ Worker exit: 7
 
 The command exits `0` with empty command stderr.
 
+Use `--worker-lines --mixed-newlines` for one LF request and one CRLF
+request. The reader keeps both CRLF bytes and can receive them on separate
+reads. The worker removes LF or CRLF only when comparing a completed text
+request with its command. A trailing CR without LF counts toward an
+incomplete request at EOF. Both complete requests produce the standard
+two-reply transcript and the same modeled exit. This framing applies to
+the hosted text fixture.
+
 ## Inspect hosted console state between operations
 
 `ConsoleReadSession::status` copies its open, last-read-would-block,

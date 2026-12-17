@@ -993,7 +993,7 @@ fn run_worker_lines(
     scripted_reply_count: usize,
     observe_wait: impl FnOnce() -> Option<LinuxWaitStatus>,
 ) -> Result<WorkerLines, &'static str> {
-    const REQUESTS: [[u8; 5]; 2] = [*b"ping\n", *b"help\n"];
+    const REQUESTS: [[u8; 4]; 2] = [*b"ping", *b"help"];
     const REPLIES: [[u8; 5]; 2] = [*b"pong\n", *b"okay\n"];
     let scripted_replies = REPLIES
         .get(..scripted_reply_count)
@@ -1010,7 +1010,8 @@ fn run_worker_lines(
     let mut event_scratch = [0; 1];
     let mut event_writer = ConsoleSession::new(&mut events, &mut event_scratch).unwrap();
 
-    let mut line_storage = [0; 5];
+    // Allow a four-byte command followed by the longest supported newline.
+    let mut line_storage = [0; 6];
     let mut line = LineBuffer::new(&mut line_storage).unwrap();
     let mut reply_storage = [0; 3];
     let mut stdout = BufferedOutput {
@@ -1036,7 +1037,11 @@ fn run_worker_lines(
         let Some(reply) = scripted_replies.get(completed) else {
             return Err("worker received an unexpected complete request");
         };
-        if line.buffered() != REQUESTS[completed] {
+        let frame = line.buffered();
+        let body = frame
+            .strip_suffix(b"\r\n")
+            .or_else(|| frame.strip_suffix(b"\n"));
+        if body != Some(REQUESTS[completed].as_slice()) {
             return Err("worker received the wrong request");
         }
         let destination = &mut received[completed];
@@ -1109,12 +1114,7 @@ fn run_worker_lines(
 }
 
 #[cfg(not(test))]
-fn print_worker_lines(partial_eof: bool) -> Result<(), &'static str> {
-    let (input, scripted_reply_count) = if partial_eof {
-        (&b"ping\nhelp"[..], 1)
-    } else {
-        (&b"ping\nhelp\n"[..], 2)
-    };
+fn print_worker_lines(input: &[u8], scripted_reply_count: usize) -> Result<(), &'static str> {
     let result = run_worker_lines(input, scripted_reply_count, || {
         LinuxWaitStatus::from_raw(7 << 8)
     })?;
@@ -1139,7 +1139,7 @@ fn print_worker_lines(partial_eof: bool) -> Result<(), &'static str> {
 fn main() -> Result<(), &'static str> {
     const USAGE: &str = concat!(
         "usage: hosted_console_workload ",
-        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --worker-lines [--partial-eof] | --terminal-summary [--signal]]"
+        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --worker-lines [--partial-eof | --mixed-newlines] | --terminal-summary [--signal]]"
     );
 
     let mut args = std::env::args_os().skip(1);
@@ -1160,12 +1160,17 @@ fn main() -> Result<(), &'static str> {
             return print_worker_io();
         }
         if mode == "--worker-lines" {
-            let partial_eof = match args.next() {
-                None => false,
-                Some(option) if option == "--partial-eof" && args.next().is_none() => true,
+            let (input, reply_count) = match args.next() {
+                None => (&b"ping\nhelp\n"[..], 2),
+                Some(option) if option == "--partial-eof" && args.next().is_none() => {
+                    (&b"ping\nhelp"[..], 1)
+                }
+                Some(option) if option == "--mixed-newlines" && args.next().is_none() => {
+                    (&b"ping\nhelp\r\n"[..], 2)
+                }
                 _ => return Err(USAGE),
             };
-            return print_worker_lines(partial_eof);
+            return print_worker_lines(input, reply_count);
         }
         if mode == "--terminal-summary" {
             let raw_wait = match args.next() {
@@ -1206,6 +1211,44 @@ mod tests {
             }
         );
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn worker_lines_drains_mixed_newlines_and_takes_one_exit() {
+        let calls = Cell::new(0);
+        let result = run_worker_lines(b"ping\nhelp\r\n", 2, || {
+            calls.set(calls.get() + 1);
+            LinuxWaitStatus::from_raw(7 << 8)
+        })
+        .unwrap();
+
+        assert_eq!(
+            result,
+            WorkerLines {
+                replies: [*b"pong\n", *b"okay\n"],
+                diagnostics: *b"12",
+                completed: 2,
+                trailing_bytes: 0,
+                completion: LinuxTermination::Exited(7),
+            }
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn worker_lines_reports_bare_cr_as_part_of_an_incomplete_request() {
+        let result =
+            run_worker_lines(b"ping\nhelp\r", 1, || LinuxWaitStatus::from_raw(7 << 8)).unwrap();
+        assert_eq!(
+            result,
+            WorkerLines {
+                replies: [*b"pong\n", [0; 5]],
+                diagnostics: *b"1\0",
+                completed: 1,
+                trailing_bytes: 5,
+                completion: LinuxTermination::Exited(7),
+            }
+        );
     }
 
     #[test]
