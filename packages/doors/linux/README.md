@@ -521,6 +521,31 @@ incomplete request at EOF. Both complete requests produce the standard
 two-reply transcript and the same modeled exit. This framing applies to
 the hosted text fixture.
 
+## Refresh a hosted view while a peer finishes
+
+Build the standalone console workload as above and pass `--fair-view`.
+The long job uses independent two-byte stdout and stderr buffers. Its
+writers encounter backpressure in stdout, stderr, then stdout order. The
+caller refreshes the view once per turn and drains at most one byte from
+each stream. The short peer completes on turn two, while the long job
+still has output to deliver. View refreshes come from the caller's
+schedule. The fixture uses in-memory streams and supplied wait values.
+
+~~~text
+view=1 refresh=output blocked=stdout stdout_read=1 stderr_read=1 stdout_total=1 stderr_total=1
+job=peer event=complete stdout_bytes=3 stderr_bytes=1 exit=19
+view=2 refresh=peer-exit blocked=stderr stdout_read=1 stderr_read=1 stdout_total=2 stderr_total=2
+view=3 refresh=output blocked=stdout stdout_read=1 stderr_read=1 stdout_total=3 stderr_total=3
+view=4 refresh=output blocked=none stdout_read=1 stderr_read=1 stdout_total=4 stderr_total=4
+view=5 refresh=output blocked=none stdout_read=1 stderr_read=1 stdout_total=5 stderr_total=5
+view=6 refresh=output blocked=none stdout_read=1 stderr_read=0 stdout_total=6 stderr_total=5
+job=long event=complete stdout_bytes=6 stderr_bytes=5 exit=7
+~~~
+
+The command exits `0` with empty stderr. The job lines show separate
+modeled exit values. The long job's exit is taken after both writers
+finish and the view drains both buffers.
+
 ## Inspect hosted console state between operations
 
 `ConsoleReadSession::status` copies its open, last-read-would-block,

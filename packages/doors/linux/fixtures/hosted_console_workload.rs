@@ -1136,10 +1136,135 @@ fn print_worker_lines(input: &[u8], scripted_reply_count: usize) -> Result<(), &
 }
 
 #[cfg(not(test))]
+fn print_fair_view() -> Result<(), &'static str> {
+    let mut input = FiniteInput::new(b"");
+    let mut stdout = FiniteInput::new(b"abcdef");
+    let mut stderr = FiniteInput::new(b"12345");
+    let mut stdout_scratch = [0; 4];
+    let mut stderr_scratch = [0; 4];
+    let mut job = HostedConsoleLifecycle::new(
+        ConsoleReadSession::new(&mut input),
+        ConsoleSession::new(&mut stdout, &mut stdout_scratch).unwrap(),
+    );
+    let mut diagnostics = ConsoleSession::new(&mut stderr, &mut stderr_scratch).unwrap();
+    assert_eq!(job.close_read(), ConsoleReadClose::Closed);
+
+    let [mut out_storage, mut err_storage] = [[0; 2]; 2];
+    let mut sinks = [
+        BufferedOutput {
+            storage: &mut out_storage,
+            occupied: 0,
+        },
+        BufferedOutput {
+            storage: &mut err_storage,
+            occupied: 0,
+        },
+    ];
+    let mut received = [[b'.'; 7]; 2];
+    let mut totals = [0; 2];
+    let mut finished = [false; 2];
+
+    for round in 1..=6 {
+        let leading = usize::from(round == 2);
+        let mut blocked = "none";
+        for channel in [leading, 1 - leading] {
+            if finished[channel] {
+                continue;
+            }
+            let sink = &mut sinks[channel];
+            let mut drive = || {
+                if channel == 0 {
+                    job.drive_write(|pending| sink.offer_available(pending))
+                } else {
+                    diagnostics.drive(|pending| sink.offer_available(pending))
+                }
+                .map_err(|_| "hosted writer refused its pending bytes")
+            };
+            let mut result = drive()?;
+            if round <= 3 && channel == leading {
+                assert!(matches!(result, ConsoleDrive::Progress(_)));
+                result = drive()?;
+            }
+            match result {
+                ConsoleDrive::Progress(_) => {}
+                ConsoleDrive::WouldBlock => {
+                    assert_eq!(blocked, "none");
+                    blocked = ["stdout", "stderr"][channel];
+                }
+                ConsoleDrive::Eof => {
+                    let finish = if channel == 0 {
+                        job.finish_write()
+                    } else {
+                        diagnostics.finish_write()
+                    };
+                    assert_eq!(finish, ConsoleWriteFinish::Finished);
+                    finished[channel] = true;
+                }
+            }
+        }
+        assert_eq!(
+            blocked,
+            ["stdout", "stderr", "stdout", "none", "none", "none"][round - 1]
+        );
+
+        // The caller refreshes once per turn, including when the peer exits.
+        let reason = if round == 2 {
+            assert_eq!(job.terminal_status(), ConsoleTerminalState::PendingDrain);
+            let peer = run_worker_io(|| LinuxWaitStatus::from_raw(19 << 8))?;
+            assert_eq!((&peer.stdout, &peer.stderr), (b"abc", b"!"));
+            let LinuxTermination::Exited(peer_exit) = peer.completion else {
+                return Err("expected a normal hosted peer exit");
+            };
+            assert_eq!(peer_exit, 19);
+            println!(
+                "job=peer event=complete stdout_bytes={} stderr_bytes={} exit={peer_exit}",
+                peer.stdout.len(),
+                peer.stderr.len()
+            );
+            assert_eq!(job.terminal_status(), ConsoleTerminalState::PendingDrain);
+            "peer-exit"
+        } else {
+            "output"
+        };
+
+        let mut read = [0; 2];
+        for (index, sink) in sinks.iter_mut().enumerate() {
+            let offset = totals[index];
+            read[index] = sink.drain_into(&mut received[index][offset..offset + 1]);
+            totals[index] += read[index];
+        }
+        assert_eq!(read, [1, usize::from(round < 6)]);
+        let [stdout_read, stderr_read] = read;
+        let [stdout_total, stderr_total] = totals;
+        println!(
+            "view={round} refresh={reason} blocked={blocked} stdout_read={stdout_read} stderr_read={stderr_read} stdout_total={stdout_total} stderr_total={stderr_total}"
+        );
+    }
+
+    assert_eq!(finished, [true, true]);
+    assert!(sinks.iter().all(|sink| sink.bytes().is_empty()));
+    assert_eq!(received, [*b"abcdef.", *b"12345.."]);
+    assert_eq!(totals, [6, 5]);
+    job.observe_terminal(|| LinuxWaitStatus::from_raw(7 << 8))
+        .map_err(terminal_error_message)?;
+    let completion = job
+        .into_completion()
+        .map_err(|_| "hosted exit was missing")?;
+    let LinuxTermination::Exited(exit) = completion else {
+        return Err("expected a normal hosted exit");
+    };
+    let [stdout_bytes, stderr_bytes] = totals;
+    println!(
+        "job=long event=complete stdout_bytes={stdout_bytes} stderr_bytes={stderr_bytes} exit={exit}"
+    );
+    Ok(())
+}
+
+#[cfg(not(test))]
 fn main() -> Result<(), &'static str> {
     const USAGE: &str = concat!(
         "usage: hosted_console_workload ",
-        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --worker-lines [--partial-eof | --mixed-newlines] | --terminal-summary [--signal]]"
+        "[--duplex | --startup-sessions | --startup-copy | --startup-to-result | --worker-io | --fair-view | --worker-lines [--partial-eof | --mixed-newlines] | --terminal-summary [--signal]]"
     );
 
     let mut args = std::env::args_os().skip(1);
@@ -1158,6 +1283,9 @@ fn main() -> Result<(), &'static str> {
         }
         if mode == "--worker-io" && args.next().is_none() {
             return print_worker_io();
+        }
+        if mode == "--fair-view" && args.next().is_none() {
+            return print_fair_view();
         }
         if mode == "--worker-lines" {
             let (input, reply_count) = match args.next() {
