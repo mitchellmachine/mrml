@@ -68,6 +68,7 @@ mod tests {
         RegistrationCapacity,
         StaleWait,
         WaitNotPending,
+        ObjectNotRegistered,
         WaitNotCancelled,
         RegistrationGenerationExhausted,
     }
@@ -140,6 +141,29 @@ mod tests {
                 return Err(Refusal::WaitNotPending);
             }
             wait.state = Wait::Cancelled;
+            Ok(())
+        }
+
+        // Check readiness eligibility under the same fixture owner borrow.
+        // This check grants no acquisition and publishes no completion.
+        fn validate_ready_reference(
+            &mut self,
+            id: WaitId,
+            object: ObjectId,
+        ) -> Result<(), Refusal> {
+            let Wait::Pending(references) = self.wait_slot_mut(id)?.state else {
+                return Err(Refusal::WaitNotPending);
+            };
+            if self.objects.get(object.slot) != Some(&object) {
+                return Err(Refusal::StaleObject);
+            }
+            if !references
+                .iter()
+                .flatten()
+                .any(|entry| entry.object == object)
+            {
+                return Err(Refusal::ObjectNotRegistered);
+            }
             Ok(())
         }
 
@@ -332,6 +356,56 @@ mod tests {
         let next = owner.queue_wait(&[PRIMARY]).unwrap();
         assert_eq!(next.slot, replacement.slot);
         assert_eq!(next.generation, replacement.generation + 1);
+        assert_eq!(owner.waits[peer.slot], peer_pending);
+    }
+
+    #[test]
+    fn ready_notification_requires_live_wait_and_object_incarnation_after_reuse() {
+        let mut owner = FixtureOwner::new();
+        let original = owner.queue_wait(&[PRIMARY]).unwrap();
+        let peer = owner.queue_wait(&[PEER]).unwrap();
+        let peer_pending = owner.waits[peer.slot];
+        assert_eq!(owner.retained_reference_count(SHARED_OBJECT), 1);
+
+        assert_eq!(owner.revoke_grant(ALIAS), Ok([None; MAX_REGISTRATIONS]));
+        assert_eq!(owner.revoke_grant(PRIMARY), Ok([Some(original), None]));
+        assert_eq!(owner.retained_reference_count(SHARED_OBJECT), 0);
+        assert_eq!(
+            owner.validate_ready_reference(original, SHARED_OBJECT),
+            Err(Refusal::WaitNotPending)
+        );
+        assert_eq!(owner.retire_cancelled(original), Ok(()));
+
+        // Model slot reuse after cancellation released the retained reference.
+        let replacement_object = ObjectId {
+            incarnation: 2,
+            ..SHARED_OBJECT
+        };
+        owner.objects[replacement_object.slot] = replacement_object;
+        owner.grants[PRIMARY.0] = Some(replacement_object);
+        let replacement = owner.queue_wait(&[PRIMARY]).unwrap();
+        assert_eq!(replacement.slot, original.slot);
+        assert_ne!(replacement.generation, original.generation);
+
+        let before = (owner.grants, owner.objects, owner.waits);
+        assert_eq!(
+            owner.validate_ready_reference(original, SHARED_OBJECT),
+            Err(Refusal::StaleWait)
+        );
+        assert_eq!(
+            owner.validate_ready_reference(replacement, SHARED_OBJECT),
+            Err(Refusal::StaleObject)
+        );
+        assert_eq!(
+            owner.validate_ready_reference(replacement, PEER_OBJECT),
+            Err(Refusal::ObjectNotRegistered)
+        );
+        assert_eq!(
+            owner.validate_ready_reference(replacement, replacement_object),
+            Ok(())
+        );
+        assert_eq!(owner.validate_ready_reference(peer, PEER_OBJECT), Ok(()));
+        assert_eq!((owner.grants, owner.objects, owner.waits), before);
         assert_eq!(owner.waits[peer.slot], peer_pending);
     }
 }
