@@ -819,6 +819,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownBareSignatureTypeName) => {
                 "unknown type name in function signature"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::BooleanNotReturnTypeMismatch) => {
+                "Boolean negation result does not match the declared return type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstantReturnTypeMismatch) => {
                 "returned constant type does not match the declared return type"
             }
