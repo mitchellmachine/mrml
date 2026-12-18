@@ -64,7 +64,7 @@ pub(crate) fn check_unselected_annotated_local_initializers<
         if core::ptr::eq(function, selected) {
             continue;
         }
-        if let Some(span) = annotated_local_initializer::scalar_call_initializer_mismatch(module, function) {
+        if let Some(span) = annotated_local_initializer::scalar_call_initializer_mismatch(module, function, false) {
             return Err(SemanticError {
                 kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
                 span,
@@ -258,7 +258,22 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             return Err(error);
         }
     }
-    check_scalar_constant_initializers(module, selected, constants, true)
+    check_scalar_constant_initializers(module, selected, constants, true)?;
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(span) =
+            annotated_local_initializer::scalar_call_initializer_mismatch(module, function, true)
+        {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
+                span,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn check_scalar_constant_initializers<

@@ -398,6 +398,7 @@ pub(super) fn parameter_initializer_mismatch<const ITEMS: usize, const PARAMETER
 pub(super) fn scalar_call_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
+    negated: bool,
 ) -> Option<Span> {
     if function.is_generic() || function.constant || function.unsafe_function
         || function.naked || function.abi != FunctionAbi::Rust
@@ -413,11 +414,24 @@ pub(super) fn scalar_call_initializer_mismatch<const ITEMS: usize, const PARAMET
     let LocalScalarTypeResolution::Resolved(expected) =
         resolve_local_signature_scalar_type(module, local.ty?, true)
     else { return None };
-    let initializer = local.parse_initializer::<1>().ok()?;
+    let initializer = local.parse_initializer::<2>().ok()?;
     let expression = initializer.expression(initializer.root())?;
-    let actual = super::local_call_arity::zero_argument_scalar_return_type(
-        module, function, local.initializer, expression.kind,
-    )?;
+    let actual = if negated {
+        let crate::ExprKind::Unary { operator: crate::UnaryOperator::Not, operand } = expression.kind
+        else { return None };
+        let operand = initializer.expression(operand)?;
+        let source = local.initializer.get(operand.span.start..operand.span.end)?;
+        if super::local_call_arity::zero_argument_scalar_return_type(
+            module, function, source, operand.kind,
+        )? != "bool" {
+            return None;
+        }
+        "bool"
+    } else {
+        super::local_call_arity::zero_argument_scalar_return_type(
+            module, function, local.initializer, expression.kind,
+        )?
+    };
     if expected == actual {
         return None;
     }
@@ -442,7 +456,7 @@ mod tests {
             let Some(Item::Function(function)) = module.value_item("helper") else {
                 panic!("expected helper function");
             };
-            let span = scalar_call_initializer_mismatch(&module, function);
+            let span = scalar_call_initializer_mismatch(&module, function, false);
             assert_eq!(span.map(|span| &source[span.start..span.end]), mismatch.then_some("step()"));
         }
     }
