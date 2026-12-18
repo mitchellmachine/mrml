@@ -1068,7 +1068,11 @@ pub(crate) fn check_direct_scalar_returns<
         }
 
         let Some(value) = direct_return_token(function.body_expression) else { continue };
-        let Some(expected) = local_signature_scalar_type(module, return_type.text) else { continue };
+        let byte_literal = value.kind == crate::TokenKind::ByteCharacter;
+        let Some(expected) = local_signature_scalar_type(module, return_type.text, byte_literal)
+        else {
+            continue;
+        };
         let (actual, mismatch) = match (value.kind, value.text) {
             (crate::TokenKind::Identifier, "true" | "false") => {
                 ("bool", SemanticErrorKind::BooleanLiteralReturnTypeMismatch)
@@ -1095,7 +1099,7 @@ pub(crate) fn check_direct_scalar_returns<
                 if bindings.next().is_some() {
                     continue;
                 }
-                let Some(actual) = local_signature_scalar_type(module, parameter.ty.text)
+                let Some(actual) = local_signature_scalar_type(module, parameter.ty.text, false)
                 else {
                     continue;
                 };
@@ -1133,6 +1137,7 @@ fn direct_return_token(source: &str) -> Option<crate::Token<'_>> {
 fn local_signature_scalar_type<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     mut source: &'source str,
+    allow_character: bool,
 ) -> Option<&'source str> {
     // Source inspection has no external type metadata. Resolution therefore
     // returns `None` for an unavailable imported type, while unrelated imports
@@ -1144,7 +1149,13 @@ fn local_signature_scalar_type<'source, const MAX_ITEMS: usize, const MAX_PARAME
         match module.type_item(name) {
             Some((_, Item::TypeAlias(alias))) => source = alias.target.text,
             Some(_) => return None,
-            None => return resolve_module_scalar_type_name(module, name).ok(),
+            None => {
+                return match resolve_module_type_name(module, name).ok()? {
+                    ResolvedSourceType::Scalar(name) => Some(name),
+                    ResolvedSourceType::Character if allow_character => Some("char"),
+                    _ => None,
+                };
+            }
         }
     }
     None

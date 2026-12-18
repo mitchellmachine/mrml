@@ -498,3 +498,21 @@ fn direct_byte_character_return_uses_u8() {
     let span = error.span.unwrap();
     assert_eq!(&mismatch[span.start..span.end], r"b'\x41'");
 }
+
+#[test]
+fn direct_byte_character_return_rejects_char_signature() {
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+
+    let valid = r"pub fn sample() -> Glyph { ((b'\x41')) } type Glyph = u8;";
+    assert_eq!(inspect_source_module::<2, 1>(valid, target, features).unwrap(), 2);
+
+    let mismatch = r"pub fn sample() -> Glyph { ((b'\x41')) } type Glyph = char;";
+    let error = inspect_source_module::<2, 1>(mismatch, target, features).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Semantic(SemanticErrorKind::IntegerLiteralReturnTypeMismatch)
+    );
+    let span = error.span.unwrap();
+    assert_eq!(&mismatch[span.start..span.end], r"b'\x41'");
+}
