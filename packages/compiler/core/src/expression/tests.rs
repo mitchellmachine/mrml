@@ -1051,6 +1051,98 @@ mod tests {
     }
 
     #[test]
+    fn parses_typed_byte_match_in_short_circuit_tail() {
+        const SOURCE: &str = concat!(
+            "fn is_unreserved(byte: u8) -> bool { ",
+            "byte.is_ascii_alphanumeric() || ",
+            "match byte { b'-' | b'.' | b'_' | b'~' => true, _ => false }",
+            " }",
+        );
+
+        let module = crate::Parser::new(SOURCE).parse_module::<1, 1>().unwrap();
+        let Some(crate::Item::Function(function)) = module.items()[0] else {
+            panic!("expected function")
+        };
+        assert_eq!(function.parameters()[0].unwrap().ty.text, "u8");
+        assert_eq!(function.return_type.unwrap().text, "bool");
+
+        let tree = function.parse_body_expression::<24>().unwrap();
+        let Some(ExprKind::Binary {
+            operator: BinaryOperator::LogicalOr,
+            left,
+            right,
+        }) = tree.expression(tree.root()).map(|expression| expression.kind)
+        else {
+            panic!("expected outer short-circuit expression")
+        };
+        let Some(ExprKind::AsciiPredicate {
+            base,
+            predicate: AsciiPredicate::Alphanumeric,
+        }) = tree.expression(left).map(|expression| expression.kind)
+        else {
+            panic!("expected ASCII predicate")
+        };
+        assert!(matches!(
+            tree.expression(base).map(|expression| expression.kind),
+            Some(ExprKind::Identifier("byte"))
+        ));
+
+        let Some(ExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        }) = tree.expression(right).map(|expression| expression.kind)
+        else {
+            panic!("expected explicit match decision")
+        };
+        assert!(matches!(
+            tree.expression(then_branch).map(|expression| expression.kind),
+            Some(ExprKind::Bool(true))
+        ));
+        assert!(matches!(
+            tree.expression(else_branch).map(|expression| expression.kind),
+            Some(ExprKind::Bool(false))
+        ));
+
+        let mut match_scrutinee = None;
+        let mut cursor = condition;
+        for index in (0..4).rev() {
+            let equality = if index == 0 {
+                cursor
+            } else {
+                let Some(ExprKind::Binary {
+                    operator: BinaryOperator::LogicalOr,
+                    left,
+                    right,
+                }) = tree.expression(cursor).map(|expression| expression.kind)
+                else {
+                    panic!("expected match alternative disjunction")
+                };
+                cursor = left;
+                right
+            };
+            let Some(ExprKind::Binary {
+                operator: BinaryOperator::Equal,
+                left,
+                ..
+            }) = tree.expression(equality).map(|expression| expression.kind)
+            else {
+                panic!("expected byte equality")
+            };
+            if let Some(expected) = match_scrutinee {
+                assert_eq!(left, expected);
+            } else {
+                match_scrutinee = Some(left);
+            }
+        }
+        assert!(matches!(
+            match_scrutinee
+                .and_then(|id| tree.expression(id).map(|expression| expression.kind)),
+            Some(ExprKind::Identifier("byte"))
+        ));
+    }
+
+    #[test]
     fn parses_closed_scalar_inline_const_blocks() {
         assert_eq!(evaluate("const { 40 + 2 }"), Ok(42));
         assert_eq!(evaluate("const { { 42 } }"), Ok(42));
