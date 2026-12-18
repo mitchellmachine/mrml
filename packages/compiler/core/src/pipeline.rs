@@ -1524,6 +1524,77 @@ pub struct HostedTypeImports<'source> {
 }
 
 #[test]
+fn hosted_array_descriptor_prepares_scalar_export() {
+    const SOURCE: &str = concat!(
+        "use ::dep::Words as Buffer;\n",
+        "const VALUE: i32 = (core::mem::size_of::<Buffer>() * 10 ",
+        "+ core::mem::align_of::<Buffer>()) as i32;\n",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }\n",
+    );
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let descriptors = [crate::semantics::ArrayDescriptor {
+        crate_name: "dep",
+        name: "Words",
+        element: crate::IntegerType::U16,
+        length: 3,
+        target,
+    }];
+    let mut module = Module::<3, 0>::empty();
+    module
+        .install_external_array_aliases_for_test(&descriptors, target)
+        .unwrap();
+    Parser::new(SOURCE)
+        .with_target_layout(target)
+        .parse_empty_module_into(&mut module)
+        .unwrap();
+
+    let (constants, entry) =
+        analyze_and_select_entry::<1, 16, 3, 0>(&module, "answer", target).unwrap();
+
+    assert_eq!(constants.resolve("VALUE"), Some(62));
+    assert_eq!(module.item_count(), 3);
+    assert_eq!(entry.object_symbol(), "answer");
+}
+
+#[test]
+fn absent_entry_in_concrete_module_has_no_span() {
+    const SOURCE: &str = "fn answer() -> i32 { 62 }";
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let module = Parser::new(SOURCE)
+        .with_target_layout(target)
+        .parse_module::<1, 0>()
+        .unwrap();
+
+    let error = analyze_and_select_entry::<0, 16, 1, 0>(&module, "absent", target)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        CompileError { kind: CompileErrorKind::FunctionNotFound, span: None },
+    );
+}
+
+#[test]
+fn const_generic_refusal_precedes_absent_entry_lookup() {
+    const SOURCE: &str = "fn answer<const N: u8>() -> i32 { 62 }";
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let module = Parser::new(SOURCE)
+        .with_target_layout(target)
+        .parse_module::<1, 0>()
+        .unwrap();
+
+    let error = analyze_and_select_entry::<0, 16, 1, 0>(&module, "absent", target)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        CompileError {
+            kind: CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedGenericFunction),
+            span: Some(Span { start: 3, end: 9 }),
+        },
+    );
+    assert_eq!(&SOURCE[3..9], "answer");
+}
+
+#[test]
 fn hosted_usize_constant_imports_resolve_in_values_and_array_lengths() {
     let target = TargetLayout::X86_64;
     let constant = ExternalUsizeConstant::parse("limits", "pub const COUNT: usize = 0x2ausize;", target)
@@ -2007,6 +2078,53 @@ pub fn compile_hosted_source_function_with_imports<
     >(source, function_name, format, target, options, true, None, imports, usize_constants)
 }
 
+fn analyze_and_select_entry<
+    'module,
+    'source: 'module,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    function_name: &str,
+    target: TargetLayout,
+) -> Result<
+    (
+        ConstantTable<'source, MAX_CONSTANTS>,
+        &'module crate::Function<'source, MAX_PARAMETERS>,
+    ),
+    CompileError,
+> {
+    let constants =
+        analyze_constants::<MAX_CONSTANTS, MAX_EXPRESSION_NODES, MAX_ITEMS, MAX_PARAMETERS>(
+            module, target,
+        )
+        .map_err(|error| CompileError {
+            kind: CompileErrorKind::Semantic(error.kind),
+            span: Some(error.span),
+        })?;
+    let function = module
+        .items()
+        .iter()
+        .flatten()
+        .find_map(|item| match item {
+            Item::Function(function) if function.name == function_name => Some(function),
+            _ => None,
+        })
+        .ok_or(CompileError {
+            kind: CompileErrorKind::FunctionNotFound,
+            span: None,
+        })?;
+    if function.is_generic() {
+        return Err(CompileError {
+            kind: CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedGenericFunction),
+            span: Some(function.name_span),
+        });
+    }
+    Ok((constants, function))
+}
+
 fn compile_source_function_with_import_storage<
     'source,
     const MAX_OBJECT_BYTES: usize,
@@ -2101,32 +2219,10 @@ fn compile_source_function_with_import_storage<
             kind: CompileErrorKind::Parse(error.kind),
             span: Some(error.span),
         })?;
-    let constants =
-        analyze_constants::<MAX_CONSTANTS, MAX_EXPRESSION_NODES, MAX_ITEMS, MAX_PARAMETERS>(
-            &module, target,
-        )
-        .map_err(|error| CompileError {
-            kind: CompileErrorKind::Semantic(error.kind),
-            span: Some(error.span),
-        })?;
-    let function = module
-        .items()
-        .iter()
-        .flatten()
-        .find_map(|item| match item {
-            Item::Function(function) if function.name == function_name => Some(function),
-            _ => None,
-        })
-        .ok_or(CompileError {
-            kind: CompileErrorKind::FunctionNotFound,
-            span: None,
-        })?;
-    if function.is_generic() {
-        return Err(CompileError {
-            kind: CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedGenericFunction),
-            span: Some(function.name_span),
-        });
-    }
+    let (constants, function) =
+        analyze_and_select_entry::<MAX_CONSTANTS, MAX_EXPRESSION_NODES, MAX_ITEMS, MAX_PARAMETERS>(
+            &module, function_name, target,
+        )?;
     validate_function_module_traits(&module, &constants, target)?;
     validate_direct_scalar_returns(&module)?;
     crate::semantics::check_direct_local_calls(&module).map_err(|error| CompileError {
