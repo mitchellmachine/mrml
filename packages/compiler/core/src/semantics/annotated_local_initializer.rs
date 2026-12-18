@@ -332,6 +332,10 @@ pub(super) fn parameter_initializer_mismatch<const ITEMS: usize, const PARAMETER
         && super::is_unambiguous_u8_parameter(module, function, expression.kind)
     {
         "u8"
+    } else if direct_parameter
+        && super::is_unambiguous_parameter_of_type(module, function, expression.kind, "u16")
+    {
+        "u16"
     } else if if direct_parameter {
         super::is_unambiguous_bool_parameter(module, function, expression.kind)
     } else {

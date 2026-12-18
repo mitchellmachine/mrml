@@ -345,6 +345,15 @@ fn is_unambiguous_u8_parameter<const ITEMS: usize, const PARAMETERS: usize>(
     function: &crate::Function<'_, PARAMETERS>,
     operand: crate::ExprKind<'_>,
 ) -> bool {
+    is_unambiguous_parameter_of_type(module, function, operand, "u8")
+}
+
+fn is_unambiguous_parameter_of_type<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &crate::Function<'_, PARAMETERS>,
+    operand: crate::ExprKind<'_>,
+    expected: &str,
+) -> bool {
     let crate::ExprKind::Identifier(name) = operand else { return false };
     if crate::parser::flat_type_name(name) != Some((name, false))
         || module.value_item(name).is_some()
@@ -357,7 +366,7 @@ fn is_unambiguous_u8_parameter<const ITEMS: usize, const PARAMETERS: usize>(
     bindings.next().is_none()
         && matches!(
             resolve_local_signature_scalar_type(module, binding.ty, false),
-            LocalScalarTypeResolution::Resolved("u8")
+            LocalScalarTypeResolution::Resolved(actual) if actual == expected
         )
 }
 
