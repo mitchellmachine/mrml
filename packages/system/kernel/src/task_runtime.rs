@@ -6295,6 +6295,87 @@ mod tests {
     }
 
     #[test]
+    fn normal_retirement_notifies_two_control_peers_and_preserves_unrelated_ipc_wait() {
+        let mut runtime = TaskRuntime::<4, 1>::new(1_000, 1).unwrap();
+        let [first, second, unrelated, retiring] = [0x20_0000, 0x30_0000, 0x40_0000, 0x50_0000]
+            .map(|root| {
+                runtime
+                    .create(Priority::NORMAL, context(root, root + 0x20_0000))
+                    .unwrap()
+            });
+        let object = ObjectId(0x73);
+        let endpoint = Endpoint::new(object);
+        let retiring_capability = runtime
+            .capabilities_mut(retiring)
+            .unwrap()
+            .insert(object, Rights::SIGNAL)
+            .unwrap();
+        for observer in [first, second] {
+            let capability = runtime
+                .capabilities_mut(observer)
+                .unwrap()
+                .insert(object, Rights::SIGNAL)
+                .unwrap();
+            runtime
+                .connect_control_peers(
+                    observer,
+                    retiring,
+                    &endpoint,
+                    capability,
+                    retiring_capability,
+                )
+                .unwrap();
+        }
+
+        assert!(matches!(runtime.start(), ScheduleOutcome::Switch { to, .. } if to == first));
+        for (observer, next) in [(first, second), (second, unrelated)] {
+            let Err(wait) = runtime.receive_control_or_block_current().unwrap() else {
+                panic!("connected observer must block on its empty control receive");
+            };
+            assert_eq!(wait.task(), observer);
+            assert!(wait.is_control());
+            assert!(matches!(wait.outcome(), ScheduleOutcome::Switch { to, .. } if to == next));
+        }
+        let unrelated_root = runtime.context(unrelated).unwrap().page_table();
+        let Err(ipc_wait) = runtime.receive_or_block_current().unwrap() else {
+            panic!("unrelated task must block on its empty IPC receive");
+        };
+        assert_eq!(ipc_wait.task(), unrelated);
+        assert!(!ipc_wait.is_control());
+        assert!(matches!(ipc_wait.outcome(), ScheduleOutcome::Switch { to, .. } if to == retiring));
+
+        let retirement = runtime.terminate_current().unwrap();
+        assert_eq!(retirement.task(), retiring);
+        assert!(
+            matches!(retirement.outcome(), ScheduleOutcome::Switch { to, .. } if to == first || to == second)
+        );
+        assert_eq!(
+            runtime.context(retiring),
+            Err(TaskRuntimeError::MissingTask)
+        );
+        for observer in [first, second] {
+            assert_eq!(runtime.scheduler.state(observer), Ok(TaskState::Runnable));
+            let ControlEvent::PeerDied(death) = runtime.receive_control(observer).unwrap() else {
+                panic!("expected the connected peer's death record");
+            };
+            assert_eq!(death.peer(), retiring);
+            assert_eq!(death.reason(), PeerDeathReason::Exited);
+            assert!(matches!(
+                runtime.receive_control(observer),
+                Err(TaskRuntimeError::InboxEmpty)
+            ));
+        }
+        assert_eq!(
+            runtime.validate_blocked_receive_context(ipc_wait, unrelated, unrelated_root),
+            Ok(())
+        );
+        assert!(matches!(
+            runtime.receive_control(unrelated),
+            Err(TaskRuntimeError::InboxEmpty)
+        ));
+    }
+
+    #[test]
     fn control_receive_deadline_uses_the_same_exact_expiry_owner() {
         let mut runtime = TaskRuntime::<2, 1>::new(1_000, 1).unwrap();
         let observer = runtime
