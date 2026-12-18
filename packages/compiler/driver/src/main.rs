@@ -476,6 +476,9 @@ fn application_main() -> Result<()> {
                 function,
                 object.len()
             );
+            if symbol != function.as_str() {
+                println!("object export: {}", symbol);
+            }
         }
         EmitKind::Pe => {
             write_linked_pe(
