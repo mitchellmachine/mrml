@@ -543,6 +543,21 @@ mod hosted_statement_retention {
             Some(3),
         ));
 
+        let mut stale_change = ConfigTransaction::<1>::new(2);
+        stale_change
+            .push(ConfigUpdate::new(setting, write, first_policy))
+            .unwrap();
+        assert_eq!(
+            owner.config.commit(&caps, control, &stale_change),
+            Err(ConfigError::RevisionConflict { current: 3 })
+        );
+        assert_eq!(owner.config.revision(), 3);
+        let active = owner.config.read(&caps, read, setting).unwrap();
+        assert_eq!(active.revision, 3);
+        assert_eq!(active.value, Some(second_policy));
+        // Refresh from the owner so a cached current report cannot hide a change.
+        assert_eq!(consumer.apply_observation(owner.observe(read)), Ok(()));
+
         assert_eq!(consumer.historical.as_bytes(), &first_bytes);
         assert_eq!(consumer.historical.read(interval), first_display);
         assert_eq!(second_saved.read(interval), second_display);
@@ -552,6 +567,43 @@ mod hosted_statement_retention {
         assert_eq!(current.read(interval), second_display);
         print_operator_report("Current after owner verification", Some(current), interval);
         print_operator_report("Saved newer report", Some(&second_saved), interval);
+
+        let second_bytes = *second_saved.as_bytes();
+        // Selecting the first policy again creates a new revision. Neither
+        // retained report can supply the current observation for it.
+        let mut restore = ConfigTransaction::<1>::new(3);
+        restore
+            .push(ConfigUpdate::new(setting, write, first_policy))
+            .unwrap();
+        assert_eq!(owner.config.commit(&caps, control, &restore), Ok(4));
+        assert_eq!(
+            consumer.apply_observation(owner.observe(read)),
+            Err(ConfigError::RevisionConflict { current: 4 })
+        );
+        assert!(consumer.current.is_none());
+        assert_eq!(consumer.historical.read(interval), first_display);
+        assert_eq!(second_saved.read(interval), second_display);
+
+        owner
+            .verify_and_retain(
+                first_roles(),
+                &first_key,
+                release,
+                &statement,
+                &first_signature,
+            )
+            .unwrap();
+        assert_eq!(consumer.apply_observation(owner.observe(read)), Ok(()));
+        assert_eq!(
+            consumer.current.as_ref().unwrap().read(interval),
+            Ok((
+                "Integrity: verified",
+                "Freshness: statement interval not evaluated",
+                Some(4),
+            ))
+        );
+        assert_eq!(consumer.historical.as_bytes(), &first_bytes);
+        assert_eq!(second_saved.as_bytes(), &second_bytes);
         std::println!("End offline update metadata fixture");
     }
 
