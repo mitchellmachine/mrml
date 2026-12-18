@@ -343,6 +343,10 @@ mod boot_sized_fixture {
     }
 
     fn build(files: [(&str, &[u8]); 2]) -> std::boxed::Box<[u8]> {
+        build_with_extent_blocks(files, IMAGE_CAP / BLOCK)
+    }
+
+    fn build_with_extent_blocks(files: [(&str, &[u8]); 2], extent_blocks: usize) -> std::boxed::Box<[u8]> {
         let first_blocks = files[0].1.len().div_ceil(BLOCK);
         let second_blocks = files[1].1.len().div_ceil(BLOCK);
         let image_len = (11 + first_blocks + second_blocks) * BLOCK;
@@ -379,17 +383,25 @@ mod boot_sized_fixture {
             let data = &mut image[start * BLOCK..(start + count) * BLOCK];
             data[..length].copy_from_slice(payload);
             let logical_digest = digest(&data[..length]);
-            let extent = ExtentRecord::data(file, 3, 0, count as u32, start as u64, digest(data)).unwrap();
-            FileMetadata::new(header, file, 3, length as u64, 1, pointer(extents), logical_digest)
+            let mut data_extents = std::vec::Vec::new();
+            for (index, bytes) in data.chunks(extent_blocks * BLOCK).enumerate() {
+                let logical = index * extent_blocks;
+                let physical = (start + logical) as u64;
+                let blocks = (bytes.len() / BLOCK) as u32;
+                data_extents.push(ExtentRecord::data(
+                    file, 3, logical as u64, blocks, physical, digest(bytes),
+                ).unwrap());
+                records.push(AllocationRecord::new(file, 3, physical, blocks, AllocationKind::FileData).unwrap());
+            }
+            FileMetadata::new(header, file, 3, length as u64, data_extents.len() as u32, pointer(extents), logical_digest)
                 .unwrap()
                 .encode(block(&mut image, metadata as usize)[..crate::FILE_METADATA_BYTES]
                     .as_mut().try_into().unwrap());
-            ExtentImage::<1>::build(header, file, 3, length as u64, pointer(extents), &[extent])
+            ExtentImage::<4>::build(header, file, 3, length as u64, pointer(extents), &data_extents)
                 .unwrap().encode(block(&mut image, extents as usize)).unwrap();
             for (first, blocks, kind) in [
                 (metadata, 1, AllocationKind::ObjectMetadata),
                 (extents, 1, AllocationKind::FileExtents),
-                (start as u64, count as u32, AllocationKind::FileData),
             ] {
                 records.push(AllocationRecord::new(file, 3, first, blocks, kind).unwrap());
             }
@@ -398,7 +410,7 @@ mod boot_sized_fixture {
         records.sort_unstable_by_key(|record| record.block());
         DirectoryImage::<2>::build(header, root, 2, pointer(4), &entries)
             .unwrap().encode(block(&mut image, 4)).unwrap();
-        AllocationImage::<10>::build(header, 5, pointer(7), &records)
+        AllocationImage::<12>::build(header, 5, pointer(7), &records)
             .unwrap().encode(block(&mut image, 7)).unwrap();
         ObjectIdAllocatorImage::build(header, 5, Some(9), pointer(8))
             .unwrap().encode(block(&mut image, 8)).unwrap();
@@ -412,7 +424,7 @@ mod boot_sized_fixture {
     fn recover(
         image: &[u8],
         expected: [u8; 32],
-    ) -> Result<(ImageBytes<'_>, RecoveredReachableState<2, 4>), OfflineImageError> {
+    ) -> Result<(ImageBytes<'_>, RecoveredReachableState<4, 4>), OfflineImageError> {
         if image.len() > IMAGE_CAP {
             return Err(OfflineImageError::ImageTooLarge);
         }
@@ -425,7 +437,7 @@ mod boot_sized_fixture {
             backing.blocks(slot, 1).map(|bytes| &bytes[..SUPERBLOCK_BYTES])
                 .map_err(|_| OfflineImageError::Image(GigaFsImageReadError::BlockOutOfRange))
         };
-        let recovered = recover_reachable_from_exact_reader::<_, 16, 2, 2, 4>(
+        let recovered = recover_reachable_from_exact_reader::<_, 16, 2, 4, 4>(
             header,
             superblock(header.primary_superblock())?,
             superblock(header.secondary_superblock())?,
@@ -458,9 +470,19 @@ mod boot_sized_fixture {
     }
     fn read_named(
         backing: ImageBytes<'_>,
-        recovered: &RecoveredReachableState<2, 4>,
+        recovered: &RecoveredReachableState<4, 4>,
         name: &str,
         length: usize,
+    ) -> Option<std::vec::Vec<u8>> {
+        read_named_with(backing, recovered, name, length, None)
+    }
+
+    fn read_named_with(
+        backing: ImageBytes<'_>,
+        recovered: &RecoveredReachableState<4, 4>,
+        name: &str,
+        length: usize,
+        stage_cap: Option<usize>,
     ) -> Option<std::vec::Vec<u8>> {
         let root = recovered.selected().superblock();
         let root_bytes = backing.blocks(root.root_metadata().block(), 1).ok()?;
@@ -478,9 +500,26 @@ mod boot_sized_fixture {
         let file = recovered.select_file(row.object())?.file_state();
         if file.length() != length as u64 { return None; }
         let mut output = std::vec![0; length];
-        for (index, chunk) in output.chunks_mut(crate::MAX_APPLICATION_FILE_READ).enumerate() {
-            let offset = (index * crate::MAX_APPLICATION_FILE_READ) as u64;
+        let mut staging = std::vec![0; stage_cap.unwrap_or(0)];
+        let chunk_size = crate::MAX_APPLICATION_FILE_READ - usize::from(stage_cap.is_some());
+        for (index, chunk) in output.chunks_mut(chunk_size).enumerate() {
+            let offset = (index * chunk_size) as u64;
             assert_eq!(file.read_verified_ranges(offset, chunk, |extent, start, destination| {
+                if stage_cap.is_some() {
+                    let bytes = backing.blocks(
+                        extent.physical_block().ok_or(OfflineBackingError::InvalidRange)?,
+                        extent.block_count(),
+                    )?;
+                    let staged = staging.get_mut(..bytes.len()).ok_or(OfflineBackingError::InvalidRange)?;
+                    staged.copy_from_slice(bytes);
+                    if digest(staged) != extent.content_digest() {
+                        return Err(OfflineBackingError::DigestMismatch);
+                    }
+                    let first = usize::try_from(start).map_err(|_| OfflineBackingError::InvalidRange)?;
+                    let end = first.checked_add(destination.len()).ok_or(OfflineBackingError::InvalidRange)?;
+                    destination.copy_from_slice(staged.get(first..end).ok_or(OfflineBackingError::InvalidRange)?);
+                    return Ok(());
+                }
                 backing.read_extent(extent, start, destination)
             }).ok()?, chunk.len());
         }
@@ -624,4 +663,50 @@ mod boot_sized_fixture {
         assert!(read_boot_pair(&missing, pin).is_none());
     }
 
+
+    #[test]
+    #[ignore = "explicit disposable signed kernel and release replay"]
+    fn recover_signed_boot_pair_in_bounded_extents() {
+        use std::io::{Read, Write};
+
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let work = root.join("target/gigafs-bounded-extents");
+        assert_eq!(work.canonicalize().unwrap(), work);
+        let read = |path: &std::path::Path, limit: usize| {
+            assert_eq!(path.canonicalize().unwrap(), path);
+            assert!(std::fs::symlink_metadata(path).unwrap().is_file());
+            let file = std::fs::File::open(path).unwrap();
+            assert!(file.metadata().unwrap().is_file());
+            let mut bytes = std::vec::Vec::new();
+            file.take((limit + 1) as u64).read_to_end(&mut bytes).unwrap();
+            assert!(bytes.len() <= limit);
+            bytes
+        };
+        let write = |name: &str, bytes: &[u8]| {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(work.join(name)).unwrap();
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+        };
+        let kernel = read(&root.join("target/gigafs-disposable-kernel-v1/kernel.mrp"), PAIRED_KERNEL_LEN);
+        let release = read(&root.join("target/gigafs-single-run-v1/SYSTEM.mrs"), RELEASE_LEN);
+        assert_eq!(kernel.len(), PAIRED_KERNEL_LEN);
+        assert_eq!(release.len(), RELEASE_LEN);
+        let image = build_with_extent_blocks(
+            [("KERNEL.mrp", &kernel), ("SYSTEM.mrs", &release)], crate::MAX_FILE_READ_BYTES / BLOCK,
+        );
+        let pin = digest(&image);
+        write("fixture.img", &image);
+        drop(image);
+        let image = read(&work.join("fixture.img"), IMAGE_CAP);
+        let (backing, recovered) = recover(&image, pin).unwrap();
+        for (name, output, expected) in [
+            ("KERNEL.mrp", "extracted-kernel.mrp", kernel),
+            ("SYSTEM.mrs", "extracted-system.mrs", release),
+        ] {
+            let bytes = read_named_with(backing, &recovered, name, expected.len(), Some(crate::MAX_FILE_READ_BYTES)).unwrap();
+            assert_eq!(bytes, expected);
+            write(output, &bytes);
+        }
+    }
 }
