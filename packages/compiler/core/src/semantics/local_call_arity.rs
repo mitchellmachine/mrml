@@ -81,7 +81,7 @@ fn copied_parameter_argument_mismatch<const ITEMS: usize, const PARAMETERS: usiz
     let mut parameters = callee.parameters().iter().flatten();
     let (argument_index, parameter) = match argument_count {
         1 => (0, parameters.next()?),
-        2 if local.ty.is_some() => {
+        2 => {
             let first = tail.expression(arguments[0]?)?;
             let ExprKind::Integer(literal) = first.kind else { return None };
             if literal.suffix != Some("u8") || literal.value > u128::from(u8::MAX)
