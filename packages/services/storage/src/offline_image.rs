@@ -152,6 +152,32 @@ impl<'view, const E: usize, const O: usize> OfflineSelectedFile<'view, '_, E, O>
         self.selected.root_generation()
     }
 
+
+    /// Stages the complete padded data extent at an index in this selected file.
+    ///
+    /// The selected view supplies both the extent record and its immutable
+    /// backing. The caller supplies exact-size private scratch, bounded by
+    /// `MAX_FILE_READ_BYTES`. Padding is included in the verified slice.
+    pub fn stage_data_extent<'scratch>(
+        &self,
+        index: usize,
+        scratch: &'scratch mut [u8],
+    ) -> Result<&'scratch [u8], OfflineBackingError> {
+        let record = self.file_state().extents().record(index)
+            .ok_or(OfflineBackingError::InvalidRange)?;
+        let physical = record.physical_block().ok_or(OfflineBackingError::InvalidRange)?;
+        let bytes = self.image.backing.blocks(physical, record.block_count())?;
+        if bytes.len() != scratch.len() || bytes.len() > crate::MAX_FILE_READ_BYTES {
+            return Err(OfflineBackingError::InvalidRange);
+        }
+        scratch.copy_from_slice(bytes);
+        if digest(scratch) != record.content_digest() {
+            scratch.fill(0);
+            return Err(OfflineBackingError::DigestMismatch);
+        }
+        Ok(scratch)
+    }
+
     /// A failed read publishes no partial bytes. The file state and backing
     /// are both borrowed from the same immutable recovered image.
     pub fn copy_bounded(&self, offset: u64, output: &mut [u8]) -> Result<usize, OfflineFileReadError> {
@@ -719,4 +745,36 @@ mod boot_sized_fixture {
             write(output, &bytes);
         }
     }
+
+    #[test]
+    fn owned_selected_file_stages_one_extent_from_its_original_view() {
+        let image = build([("KERNEL.mrp", b"retained kernel"), ("SYSTEM.mrs", b"control")]);
+        let pin = digest(&image);
+        let bytes: [u8; 13 * BLOCK] = image.as_ref().try_into().unwrap();
+        let owner = OwnedOfflineImage::new(bytes).unwrap();
+        let other = OwnedOfflineImage::new(bytes).unwrap();
+        let guard = owner.read_guard();
+        let mut metadata = [0; BLOCK];
+        let file = StorageObjectId::new(VolumeId::new([7; 16]).unwrap(), 7).unwrap();
+        assert_eq!(
+            guard.with_recovered_file::<4, 4, 16, 2, _>(
+                &other, guard.generation(), pin, file, &mut metadata, |_| (),
+            ),
+            Err(OwnedOfflineReadError::WrongProvider),
+        );
+        guard.with_recovered_file::<4, 4, 16, 2, _>(
+            &owner, guard.generation(), pin, file, &mut metadata, |selected| {
+                let mut staging = [0xcc; BLOCK];
+                assert_eq!(selected.stage_data_extent(1, &mut staging), Err(OfflineBackingError::InvalidRange));
+                assert_eq!(staging, [0xcc; BLOCK]);
+                let mut short = [0xcc; BLOCK - 1];
+                assert_eq!(selected.stage_data_extent(0, &mut short), Err(OfflineBackingError::InvalidRange));
+                assert_eq!(short, [0xcc; BLOCK - 1]);
+                let bytes = selected.stage_data_extent(0, &mut staging).unwrap();
+                assert_eq!(&bytes[..15], b"retained kernel");
+                assert!(bytes[15..].iter().all(|&byte| byte == 0));
+            },
+        ).unwrap();
+    }
+
 }
