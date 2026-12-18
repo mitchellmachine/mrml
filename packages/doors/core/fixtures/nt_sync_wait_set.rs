@@ -206,6 +206,39 @@ mod tests {
     }
 
     #[test]
+    fn wait_all_preserves_ready_members_at_mutex_recursion_limit() {
+        let at_limit = MutexState::Owned {
+            owner: PEER,
+            depth: NonZeroU32::MAX,
+        };
+        let mut objects = [automatic(true), semaphore(2), Object::Mutex(at_limit)];
+        let order = [0, 1, 2];
+        let before = snapshot(&objects);
+        assert_eq!(
+            wait_now(&mut objects, &order, WaitMode::All),
+            Ok(WaitResult::WouldBlock)
+        );
+        assert_eq!(snapshot(&objects), before);
+
+        let Object::Mutex(mutex) = &mut objects[2] else {
+            unreachable!();
+        };
+        assert_eq!(mutex.release(PEER), Ok(NonZeroU32::MAX));
+        assert_eq!(
+            wait_now(&mut objects, &order, WaitMode::All),
+            Ok(WaitResult::AllAcquired)
+        );
+        assert_eq!(
+            snapshot(&objects),
+            [
+                State::Signal(false),
+                State::Count(1),
+                State::Mutex(at_limit)
+            ]
+        );
+    }
+
+    #[test]
     fn repeated_object_identity_refuses_both_wait_modes_before_acquisition() {
         let mut objects = [automatic(true), semaphore(2)];
         let before = snapshot(&objects);
