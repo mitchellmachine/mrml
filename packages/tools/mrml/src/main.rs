@@ -1264,6 +1264,18 @@ impl ExperimentalCompileRequest<'_> {
             "-o".to_owned(),
             self.output.to_owned(),
         ]);
+        for (option, declarations) in [
+            ("--extern-enum", &self.external_enums),
+            ("--extern-record", &self.external_records),
+            ("--extern-const", &self.external_constants),
+        ] {
+            for &declaration in declarations {
+                arguments.extend([option.to_owned(), declaration.to_owned()]);
+            }
+        }
+        if let Some(os) = self.target_os {
+            arguments.extend(["--target-os".to_owned(), os.to_owned()]);
+        }
         arguments
     }
 }
@@ -1510,19 +1522,7 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
                 "compile-coff-object" => ("coff", "COFF", "none"),
                 _ => unreachable!("operation is matched above"),
             };
-            let mut arguments = request.driver_emit_arguments(emit);
-            for declaration in request.external_enums {
-                arguments.extend(["--extern-enum".to_owned(), declaration.to_owned()]);
-            }
-            for declaration in request.external_records {
-                arguments.extend(["--extern-record".to_owned(), declaration.to_owned()]);
-            }
-            for declaration in request.external_constants {
-                arguments.extend(["--extern-const".to_owned(), declaration.to_owned()]);
-            }
-            if let Some(os) = request.target_os {
-                arguments.extend(["--target-os".to_owned(), os.to_owned()]);
-            }
+            let arguments = request.driver_emit_arguments(emit);
             (
                 request.release,
                 arguments,

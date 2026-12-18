@@ -1949,6 +1949,61 @@ fn experimental_object_preflight_resolves_relative_outputs_from_workspace_root()
 }
 
 #[test]
+fn experimental_object_compile_assembles_complete_driver_arguments() {
+    let args = [
+        "mrml-rustc-experimental",
+        "compile-coff-object",
+        "--extern-const",
+        "limits=source files/count.rs",
+        "source files/input.rs",
+        "--target-os",
+        "windows",
+        "--extern-enum",
+        "types=first.rs",
+        "--function",
+        "increment",
+        "--extern-record",
+        "types=record.rs",
+        "--overflow-checks",
+        "no",
+        "--extern-enum",
+        "types=second.rs",
+        "-o",
+        "output files/result.obj",
+        "--release",
+    ]
+    .map(str::to_owned);
+    let request = parse_experimental_compile_request(&args, "compile-coff-object").unwrap();
+    assert!(request.release);
+    assert_eq!(
+        request.driver_emit_arguments("coff"),
+        [
+            "--emit",
+            "coff",
+            "--function",
+            "increment",
+            "-C",
+            "overflow-checks=no",
+            "source files/input.rs",
+            "-o",
+            "output files/result.obj",
+            "--extern-enum",
+            "types=first.rs",
+            "--extern-enum",
+            "types=second.rs",
+            "--extern-record",
+            "types=record.rs",
+            "--extern-const",
+            "limits=source files/count.rs",
+            "--target-os",
+            "windows",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    );
+}
+
+#[test]
 fn experimental_object_compile_forwards_only_explicit_overflow_policy() {
     for (operation, emit) in [("compile-coff-object", "coff"), ("compile-elf-object", "elf64")] {
         let base = [
