@@ -777,6 +777,28 @@ mod boot_sized_fixture {
     #[test]
     #[ignore = "read-only replay of the retained boot-sized image"]
     fn inventory_retained_boot_pair_from_one_owned_snapshot() {
+        inventory_retained_boot_pair("f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c");
+    }
+
+    // Developer invocation from the worktree root:
+    // Set MRML_GIGAFS_DEV_IMAGE_SHA3_256 to an independently recorded pin,
+    // then run the Storage test harness with --ignored --nocapture --exact
+    // offline_image::boot_sized_fixture::inventory_retained_boot_pair_with_operator_pin
+    #[test]
+    #[ignore = "requires an independently supplied pin for the retained boot-sized fixture"]
+    fn inventory_retained_boot_pair_with_operator_pin() {
+        let pin = std::env::var("MRML_GIGAFS_DEV_IMAGE_SHA3_256")
+            .expect("set MRML_GIGAFS_DEV_IMAGE_SHA3_256 to the independent image pin");
+        assert!(
+            pin.len() == 64 && pin.bytes().all(|byte| {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }),
+            "expected a lowercase SHA3-256 hex digest",
+        );
+        inventory_retained_boot_pair(&pin);
+    }
+
+    fn inventory_retained_boot_pair(pin: &str) {
         use std::io::Read;
 
         let path = std::path::Path::new("target/gigafs-bounded-extents/fixture.img");
@@ -792,7 +814,6 @@ mod boot_sized_fixture {
         drop(input);
         let snapshot = snapshot;
 
-        let pin = "f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c";
         assert!(matches!(recover(&snapshot, [0; 32]), Err(OfflineImageError::WrongDigest)));
         let (backing, recovered) = recover(&snapshot, hex(pin)).unwrap();
         let [kernel, release] = recovered.select_boot_files().unwrap();
