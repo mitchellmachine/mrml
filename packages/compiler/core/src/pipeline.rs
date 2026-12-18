@@ -209,6 +209,26 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         })
     }
 
+    fn resolves_direct_const_bool_call(&self, name: &str, argument_count: usize) -> bool {
+        if crate::parser::flat_type_name(name) != Some((name, false))
+            || self.module.value_name(name) != Some(name)
+        {
+            return false;
+        }
+        self.module.items().iter().flatten().any(|item| {
+            matches!(item, Item::Function(function)
+                if function.name == name
+                    && function.constant
+                    && !function.is_generic()
+                    && !function.unsafe_function
+                    && function.abi == crate::FunctionAbi::Rust
+                    && function.parameter_count() == argument_count
+                    && function.return_type.and_then(|return_type| {
+                        resolve_module_scalar_type_name(self.module, return_type.text).ok()
+                    }) == Some("bool"))
+        })
+    }
+
     fn runtime_const_argument(
         &self,
         callee: &str,
@@ -7939,4 +7959,75 @@ fn uniform_native_struct_queries_do_not_assume_field_order() {
             assert_eq!(compile(&source).unwrap_err().kind, CompileErrorKind::Semantic(error));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nested_const_bool_runtime_byte_call_reports_the_call_span() {
+    const CALL: &str = "is_unreserved_ascii(byte)";
+    const SOURCE: &str = concat!(
+        "const fn is_unreserved_ascii(byte: u8) -> bool {\n",
+        "    byte.is_ascii_alphanumeric()\n",
+        "}\n\n",
+        "#[mrml_abi::export(version = 1)]\n",
+        "pub fn encoded_len_runtime_byte(input: &str, index: u64) -> u64 {\n",
+        "    let bytes = input.as_bytes();\n",
+        "    let byte = bytes[index as usize];\n",
+        "    if is_unreserved_ascii(byte) { 1 } else { 3 }\n",
+        "}\n",
+    );
+    let compile = |source: &str| {
+        compile_source_function::<1024, 256, 12, 4, 8, 32>(
+            source,
+            "encoded_len_runtime_byte",
+            ObjectFormat::Coff,
+            TargetLayout::X86_64,
+        )
+    };
+
+    let ordinary = SOURCE.replacen("const fn", "fn", 1);
+    assert!(compile(&ordinary).is_ok());
+
+    let error = compile(SOURCE).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Codegen(CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported)
+    );
+    let span = error.span.unwrap();
+    assert_eq!(&SOURCE[span.start..span.end], CALL);
+
+    let unknown = SOURCE.replace(CALL, "missing(byte)");
+    let error = compile(&unknown).unwrap_err();
+    assert_ne!(
+        error.kind,
+        CompileErrorKind::Codegen(CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported)
+    );
+    assert_eq!(error.message(), "machine-code generation failed");
+    let wrong_type = SOURCE.replacen("byte: u8", "byte: u16", 1);
+    let error = compile(&wrong_type).unwrap_err();
+    assert_ne!(
+        error.kind,
+        CompileErrorKind::Codegen(CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported)
+    );
+    assert_eq!(error.message(), "machine-code generation failed");
+
+    let mutable = SOURCE.replacen("let byte =", "let mut byte =", 1);
+    let error = compile(&mutable).unwrap_err();
+    assert_ne!(
+        error.kind,
+        CompileErrorKind::Codegen(CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported)
+    );
+    assert_eq!(error.message(), "machine-code generation failed");
+
+    let shadowed = SOURCE.replacen(
+        "    if is_unreserved_ascii(byte)",
+        "    let is_unreserved_ascii = 0u8;\n    if is_unreserved_ascii(byte)",
+        1,
+    );
+    let error = compile(&shadowed).unwrap_err();
+    assert_ne!(
+        error.kind,
+        CompileErrorKind::Codegen(CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported)
+    );
+    assert_eq!(error.message(), "machine-code generation failed");
 }

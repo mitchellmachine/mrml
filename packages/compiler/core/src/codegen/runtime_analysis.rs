@@ -16489,6 +16489,57 @@ fn runtime_expression_type_with_locals<
     runtime_non_binary_expression_type(function, resolver, locals, tree, id, expression, depth)
 }
 
+fn direct_const_bool_runtime_byte_call_span<
+    R: ConstantResolver,
+    const MAX_PARAMETERS: usize,
+    const MAX_NODES: usize,
+>(
+    function: &Function<'_, MAX_PARAMETERS>,
+    resolver: &R,
+    locals: &[Option<RuntimeLocal<'_>>],
+    tree: &crate::ExpressionTree<'_, MAX_NODES>,
+) -> Option<Span> {
+    tree.nodes().iter().flatten().find_map(|expression| {
+        let ExprKind::Call {
+            callee,
+            arguments,
+            argument_count,
+        } = expression.kind
+        else {
+            return None;
+        };
+        if argument_count != 1
+            || !resolver.resolves_direct_const_bool_call(callee, argument_count)
+            || resolver.resolve_call_parameter_type(callee, argument_count, 0)
+                != Some(crate::IntegerType::U8)
+            || locals.iter().flatten().any(|local| local.name == callee)
+            || function
+                .parameters()
+                .iter()
+                .flatten()
+                .any(|parameter| parameter.name == callee)
+        {
+            return None;
+        }
+        let argument = arguments[0].and_then(|argument| tree.expression(argument))?;
+        let ExprKind::Identifier(name) = argument.kind else {
+            return None;
+        };
+        locals
+            .iter()
+            .flatten()
+            .rev()
+            .find(|local| local.name == name)
+            .filter(|local| {
+                local.initialized
+                    && !local.mutable
+                    && local.ty
+                        == RuntimeExpressionType::Integer(Some(crate::IntegerType::U8))
+            })
+            .map(|_| expression.span)
+    })
+}
+
 // Keep the large match frame off the stack while typing nested binary expressions.
 #[inline(never)]
 fn runtime_non_binary_expression_type<

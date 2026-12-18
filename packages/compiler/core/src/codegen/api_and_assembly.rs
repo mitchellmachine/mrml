@@ -2558,6 +2558,20 @@ fn compile_x86_64_typed_runtime_body<
         kind,
         span: translate_span(function.body_expression_span.start, body.tail_span),
     })?;
+    if let Some(span) = direct_const_bool_runtime_byte_call_span(
+        function,
+        emitter.resolver,
+        &emitter.locals[..emitter.saved_locals],
+        &tree,
+    ) {
+        return Err(CodegenError {
+            kind: CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported,
+            span: translate_span(
+                function.body_expression_span.start + body.tail_span.start,
+                span,
+            ),
+        });
+    }
     if !runtime_types_compatible(expression_type, expected_type) {
         return Err(CodegenError {
             kind: CodegenErrorKind::RuntimeTypeMismatch,
