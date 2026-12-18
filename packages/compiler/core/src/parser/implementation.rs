@@ -4083,7 +4083,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     #[cfg(test)]
-    fn set_external_array_alias_keys_for_test(
+    pub(crate) fn set_external_array_alias_keys_for_test(
         &mut self,
         keys: &'source [(&'source str, &'source str)],
     ) -> Result<(), ParseErrorKind> {
@@ -4101,6 +4101,19 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         }
         self.external_array_alias_keys = keys;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_array_alias_key_for_test(
+        &self,
+        name: &str,
+    ) -> Option<(&'source str, &'source str)> {
+        let TypeBinding::ExternalArrayAlias(index) =
+            self.imported_target(name, |targets| targets.type_binding)?
+        else {
+            return None;
+        };
+        self.external_array_alias_keys.get(index).copied()
     }
 
     fn validate_relative_external_root(&self, external: Option<ExternalUse>) -> Result<(), ParseError> {

@@ -1662,6 +1662,15 @@ pub(crate) struct CStructLayout {
     alignment: u128,
 }
 
+impl CStructLayout {
+    fn array_layout(self, byte_size: impl FnOnce(u128) -> Option<u128>) -> Option<Self> {
+        Some(Self {
+            size: byte_size(self.size)?,
+            alignment: self.alignment,
+        })
+    }
+}
+
 #[cfg(test)]
 mod hosted_array_descriptor_tests {
     include!("hosted_array_descriptor_tests.rs");
@@ -1726,10 +1735,9 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
                 }
             }
             let element = x86_64_c_field_layout(module, shape.element, target, states, constants)?;
-            let layout = CStructLayout {
-                size: array_layout_byte_size(module, shape, element.size, target, constants)?,
-                alignment: element.alignment,
-            };
+            let layout = element.array_layout(|element_size| {
+                array_layout_byte_size(module, shape, element_size, target, constants)
+            })?;
             if let Some(index) = alias_index {
                 states[index] = CLayoutState::Complete(layout);
             }
