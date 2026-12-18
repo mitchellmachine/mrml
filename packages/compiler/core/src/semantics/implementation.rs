@@ -280,6 +280,7 @@ pub enum SemanticErrorKind {
     UnknownBareSignatureTypeName,
     AnnotatedLocalInitializerTypeMismatch,
     ImmutableLocalReassignment,
+    MutableLocalAssignmentTypeMismatch,
     DirectLocalCallArgumentTypeMismatch,
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,

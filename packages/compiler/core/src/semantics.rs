@@ -31,7 +31,7 @@ pub(crate) fn check_unselected_annotated_local_initializers<
     Ok(())
 }
 
-pub(crate) fn check_immutable_reassignment_outside_parameter_return<
+pub(crate) fn check_scalar_reassignments_outside_parameter_return<
     const MAX_ITEMS: usize,
     const MAX_PARAMETERS: usize,
 >(
@@ -46,19 +46,20 @@ pub(crate) fn check_immutable_reassignment_outside_parameter_return<
         return Ok(());
     }
 
+    let mut type_mismatch = None;
     for item in module.items().iter().flatten() {
         let Item::Function(function) = item else { continue };
         if core::ptr::eq(function, selected) {
             continue;
         }
-        if let Some(span) =
-            immutable_scalar_reassignment::immutable_scalar_reassignment(module, function)
+        if let Some(error) =
+            immutable_scalar_reassignment::check_scalar_reassignments(module, function)
         {
-            return Err(SemanticError {
-                kind: SemanticErrorKind::ImmutableLocalReassignment,
-                span,
-            });
+            if error.kind == SemanticErrorKind::ImmutableLocalReassignment {
+                return Err(error);
+            }
+            type_mismatch.get_or_insert(error);
         }
     }
-    Ok(())
+    type_mismatch.map_or(Ok(()), Err)
 }

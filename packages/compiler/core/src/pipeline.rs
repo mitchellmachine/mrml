@@ -819,6 +819,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownBareSignatureTypeName) => {
                 "unknown type name in function signature"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::MutableLocalAssignmentTypeMismatch) => {
+                "assignment value type does not match its mutable local"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::ImmutableLocalReassignment) => {
                 "cannot assign to an initialized immutable local"
             }
@@ -1828,7 +1831,7 @@ fn compile_source_function_with_import_storage<
             span: Some(error.span),
         })?;
         // Keep selected-body and reachable-body diagnostics ahead of the isolated check.
-        crate::semantics::check_immutable_reassignment_outside_parameter_return(&module, function)
+        crate::semantics::check_scalar_reassignments_outside_parameter_return(&module, function)
             .map_err(|error| CompileError {
                 kind: CompileErrorKind::Semantic(error.kind),
                 span: Some(error.span),

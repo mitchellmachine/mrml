@@ -1,15 +1,15 @@
 use super::{
     infer_scalar_literal_type, resolve_local_signature_scalar_type, LocalScalarTypeResolution,
-    ScalarConstantType,
+    ScalarConstantType, SemanticError, SemanticErrorKind,
 };
 use crate::{AssignmentOperator, BodyStatement, ExpressionParser, Function, FunctionAbi, Module, Span};
 
-/// Finds a proven immutable-local reassignment in a flat ordinary function body.
+/// Checks proven scalar reassignments in a flat ordinary function body.
 /// The caller owns function selection and must exclude bodies the established path checks.
-pub(super) fn immutable_scalar_reassignment<const ITEMS: usize, const PARAMETERS: usize>(
+pub(super) fn check_scalar_reassignments<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
-) -> Option<Span> {
+) -> Option<SemanticError> {
     if function.is_generic()
         || function.constant
         || function.unsafe_function
@@ -27,6 +27,9 @@ pub(super) fn immutable_scalar_reassignment<const ITEMS: usize, const PARAMETERS
         return None;
     }
 
+    let start = function.body_expression_span.start;
+    let original = |span: Span| Span { start: start + span.start, end: start + span.end };
+    let mut type_mismatch = None;
     for (position, statement) in statements.iter().enumerate() {
         let Some(BodyStatement::Assignment(index)) = statement else { continue };
         let assignment = body.assignments().get(*index)?.as_ref()?;
@@ -41,7 +44,7 @@ pub(super) fn immutable_scalar_reassignment<const ITEMS: usize, const PARAMETERS
                 .filter(|local| local.name == assignment.binding_name())
         });
         let Some(local) = local else { continue };
-        if local.mutable || !local.initialized || module.binding_conflicts_with_value(local.name) {
+        if !local.initialized || module.binding_conflicts_with_value(local.name) {
             continue;
         }
         let Some(initializer_type) = known_scalar_literal(local.initializer) else { continue };
@@ -55,17 +58,32 @@ pub(super) fn immutable_scalar_reassignment<const ITEMS: usize, const PARAMETERS
                 continue;
             }
         }
-        if known_scalar_literal(assignment.value) != Some(initializer_type) {
+        let Some(rhs_type) = known_scalar_literal(assignment.value) else { continue };
+        if !local.mutable {
+            if rhs_type == initializer_type {
+                return Some(SemanticError {
+                    kind: SemanticErrorKind::ImmutableLocalReassignment,
+                    span: original(assignment.name_span),
+                });
+            }
             continue;
         }
 
-        let start = function.body_expression_span.start;
-        return Some(Span {
-            start: start + assignment.name_span.start,
-            end: start + assignment.name_span.end,
-        });
+        if local.ty.is_none()
+            || function.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
+            || body.locals().iter().flatten()
+                .any(|binding| binding.name == local.name && binding.name_span != local.name_span)
+        {
+            continue;
+        }
+        if rhs_type.common_type(initializer_type).is_none() {
+            type_mismatch.get_or_insert(SemanticError {
+                kind: SemanticErrorKind::MutableLocalAssignmentTypeMismatch,
+                span: original(assignment.value_span),
+            });
+        }
     }
-    None
+    type_mismatch
 }
 
 fn known_scalar_literal(source: &str) -> Option<ScalarConstantType> {
@@ -84,7 +102,7 @@ mod tests {
         let Some(Item::Function(function)) = module.value_item("helper") else {
             panic!("expected helper function");
         };
-        immutable_scalar_reassignment(&module, function)
+        check_scalar_reassignments(&module, function).map(|error| error.span)
     }
 
     #[test]
