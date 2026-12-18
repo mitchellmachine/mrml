@@ -783,6 +783,69 @@ mod paged_sha1 {
         }
 
         #[test]
+        fn paged_sha1_fixture_binds_index_and_companion_to_one_budget() {
+            // Immutable test bytes only. A mounted provider must supply its own
+            // generation-bound pair loan before this shape can be used on disk.
+            fn open_fixture_pair<'a>(
+                bytes: &'a [u8],
+                remaining: &'a mut usize,
+                expected_pack: ObjectId,
+            ) -> Result<
+                PagedIndex<'a, impl FnMut(usize, &mut [u8]) -> Result<usize, PackIndexError> + 'a>,
+                PackIndexError,
+            > {
+                const INDEX_LEN: usize = 1156;
+                if bytes.len() != INDEX_LEN {
+                    return Err(PackIndexError::Truncated);
+                }
+                // The fixture takes a separate digest pass. Charge the same
+                // allowance that the paged index borrows for later requests.
+                *remaining = (*remaining)
+                    .checked_sub(INDEX_LEN)
+                    .ok_or(PackIndexError::InputTooLarge)?;
+                let mut expected_digest = [0; 32];
+                decode_hex(
+                    "ea55f8f84208d9e6dd71a0ce6f995f1eb77750cfd650071eac8c875490bec572",
+                    &mut expected_digest,
+                );
+                if ObjectFormat::Sha256.hash_bytes(bytes) != ObjectId::Sha256(expected_digest) {
+                    return Err(PackIndexError::ChecksumMismatch);
+                }
+                let index = PagedIndex::open(slice_reader(bytes), remaining, INDEX_LEN, 336, 3)?;
+                if index.pack_checksum != expected_pack {
+                    return Err(PackIndexError::ChecksumMismatch);
+                }
+                Ok(index)
+            }
+
+            let bytes = cold();
+            let mut wrong_pair_budget = 8192;
+            assert!(matches!(
+                open_fixture_pair(
+                    &bytes,
+                    &mut wrong_pair_budget,
+                    oid("72d8c7d9725c451c0aa918af67b13703f27b24d5"),
+                ),
+                Err(PackIndexError::ChecksumMismatch),
+            ));
+
+            // 1,156 for the manifest digest, 2,292 for the ordinary open,
+            // then 56 and 28 for the two exposed pages.
+            let mut remaining = 3532;
+            {
+                let mut view = open_fixture_pair(
+                    &bytes,
+                    &mut remaining,
+                    oid("a52a5284e8cc24d7ad78dd255ca009162236ead9"),
+                ).unwrap();
+                assert_eq!(view.page(0).unwrap().row(1).unwrap().offset, 145);
+                assert_eq!(view.page(PAGE_ROWS).unwrap().row(0).unwrap().offset, 307);
+                assert!(matches!(view.page(0), Err(PackIndexError::InputTooLarge)));
+            }
+            assert_eq!(remaining, 0);
+        }
+
+        #[test]
         fn paged_sha1_open_refuses_an_unavailable_read() {
             let cold = cold();
             let mut remaining = 8192;
