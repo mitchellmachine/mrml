@@ -961,6 +961,13 @@ routes to the existing bounded COFF/PE path. A durable custom-source probe ran
 through the canonical frontend, emitted a 1,024-byte import-free PE32+ image,
 and returned exit code 42 on the Windows gnullvm host. These operations do not
 invoke rust-lld, silently fall back, or alter ordinary production builds.
+The companion `check_frontend_profile_pe.ps1` probe keeps the stages separate:
+it builds the declared experimental driver, inspects the exact source, emits a
+COFF object, explicitly links that object to PE, and checks the harmless
+program's exit status. Its receipt binds the source, driver, object, and
+executable hashes. Source inspection is the check-only stage; there is no
+separate public compiler `check` command. The probe neither selects
+`MrmlRustcProduction` nor changes ordinary `mrml build`.
 
 A durable public-route `.rlib` probe now uses exact pinned Windows gnullvm rustc
 to produce an 18,280-byte no-std archive containing `lib.rmeta`,
