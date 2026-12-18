@@ -273,6 +273,17 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             });
         }
     }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(error) =
+            immutable_scalar_reassignment::check_delayed_scalar_initialization(module, function)
+        {
+            return Err(error);
+        }
+    }
     Ok(())
 }
 

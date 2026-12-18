@@ -86,6 +86,61 @@ pub(super) fn check_scalar_reassignments<const ITEMS: usize, const PARAMETERS: u
     type_mismatch
 }
 
+pub(super) fn check_delayed_scalar_initialization<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &Function<'_, PARAMETERS>,
+) -> Option<SemanticError> {
+    if function.is_generic()
+        || function.constant
+        || function.unsafe_function
+        || function.naked
+        || function.abi != FunctionAbi::Rust
+        || module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_)))
+    {
+        return None;
+    }
+
+    let body = function.parse_body::<1>().ok()?;
+    let [Some(BodyStatement::Local(local)), Some(BodyStatement::Assignment(assignment))] =
+        body.statements()
+    else { return None };
+    let local = body.locals().get(*local)?.as_ref()?;
+    let assignment = body.assignments().get(*assignment)?.as_ref()?;
+    if local.initialized
+        || !local.mutable
+        || local.name == "_"
+        || crate::parser::flat_type_name(local.name) != Some((local.name, false))
+        || function.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
+        || module.value_item(local.name).is_some()
+        || module.binding_conflicts_with_value(local.name)
+        || assignment.operator != AssignmentOperator::Assign
+        || assignment.projection.is_some()
+        || assignment.binding_name() != local.name
+        || body.tail_diverges
+        || body.tail_expression != local.name
+    {
+        return None;
+    }
+
+    let LocalScalarTypeResolution::Resolved(annotation) =
+        resolve_local_signature_scalar_type(module, local.ty?, true)
+    else { return None };
+    let expected = ScalarConstantType::from_name(annotation)?;
+    let actual = known_scalar_literal(assignment.value)?;
+    if actual.common_type(expected).is_some() {
+        return None;
+    }
+
+    let start = function.body_expression_span.start;
+    Some(SemanticError {
+        kind: SemanticErrorKind::MutableLocalAssignmentTypeMismatch,
+        span: Span {
+            start: start + assignment.value_span.start,
+            end: start + assignment.value_span.end,
+        },
+    })
+}
+
 fn known_scalar_literal(source: &str) -> Option<ScalarConstantType> {
     let tree = ExpressionParser::<1>::new(source).parse().ok()?;
     let ty = infer_scalar_literal_type(tree.expression(tree.root())?.kind)?;
