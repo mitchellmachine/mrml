@@ -137,6 +137,18 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             });
         }
     }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(span) = annotated_local_initializer::boolean_local_not_tail_mismatch(module, function) {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::BooleanNotReturnTypeMismatch,
+                span,
+            });
+        }
+    }
     Ok(())
 }
 
