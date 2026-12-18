@@ -334,7 +334,9 @@ mod boot_sized_fixture {
     const RELEASE_LEN: usize = 98_816;
     const KERNEL_BLOCKS: usize = KERNEL_LEN.div_ceil(BLOCK);
     const RELEASE_BLOCKS: usize = RELEASE_LEN.div_ceil(BLOCK);
-    const IMAGE_CAP: usize = (11 + KERNEL_BLOCKS + RELEASE_BLOCKS) * BLOCK;
+    const SYNTHETIC_IMAGE_LEN: usize = (11 + KERNEL_BLOCKS + RELEASE_BLOCKS) * BLOCK;
+    const PAIRED_KERNEL_LEN: usize = 2_346_054;
+    const IMAGE_CAP: usize = (11 + PAIRED_KERNEL_LEN.div_ceil(BLOCK) + RELEASE_BLOCKS) * BLOCK;
 
     fn block(bytes: &mut [u8], index: usize) -> &mut [u8] {
         &mut bytes[index * BLOCK..(index + 1) * BLOCK]
@@ -439,7 +441,7 @@ mod boot_sized_fixture {
             ("KERNEL.mrp", &std::vec![b'A'; KERNEL_LEN]),
             ("SYSTEM.mrs", &std::vec![b'B'; RELEASE_LEN]),
         ]);
-        assert_eq!(image.len(), IMAGE_CAP);
+        assert_eq!(image.len(), SYNTHETIC_IMAGE_LEN);
         assert!(matches!(recover(&image, [0; 32]), Err(OfflineImageError::WrongDigest)));
         let image_digest = "f209f5daab96f14674dba7288cb8f219bed81b232634fa5687263a39d21ecf4c";
         let (backing, recovered) = recover(&image, hex(image_digest)).unwrap();
@@ -449,7 +451,7 @@ mod boot_sized_fixture {
             ("KERNEL.mrp", KERNEL_LEN, "adc77209d182d80cdf280e37676fc7031b234628759bde0ec93b8cf420af0347"),
             ("SYSTEM.mrs", RELEASE_LEN, "958b17dbc126117ffa180dd04d1934cbb717b07a2e0f745038209aabfe105909"),
         ] {
-            let output = read_named(backing, &recovered, name, length);
+            let output = read_named(backing, &recovered, name, length).unwrap();
             assert_eq!(digest(&output), hex(hash));
             std::println!("{length} bytes SHA3-256 {hash}");
         }
@@ -459,31 +461,30 @@ mod boot_sized_fixture {
         recovered: &RecoveredReachableState<2, 4>,
         name: &str,
         length: usize,
-    ) -> std::vec::Vec<u8> {
+    ) -> Option<std::vec::Vec<u8>> {
         let root = recovered.selected().superblock();
-        let root_bytes = backing.blocks(root.root_metadata().block(), 1).unwrap();
-        let metadata = DirectoryMetadata::decode(&root_bytes[..crate::DIRECTORY_METADATA_BYTES], backing.header).unwrap();
+        let root_bytes = backing.blocks(root.root_metadata().block(), 1).ok()?;
+        let metadata = DirectoryMetadata::decode(&root_bytes[..crate::DIRECTORY_METADATA_BYTES], backing.header).ok()?;
         let directory = DirectoryImage::<2>::decode(
             backing.header, metadata.object(), metadata.generation(), metadata.entries(),
-            backing.blocks(metadata.entries().block(), 1).unwrap(),
-        ).unwrap();
-        assert_eq!(directory.state().len(), 2);
-        let name = StorageName::new(name).unwrap();
+            backing.blocks(metadata.entries().block(), 1).ok()?,
+        ).ok()?;
+
+        let name = StorageName::new(name).ok()?;
         let mut rows = (0..directory.state().len()).filter_map(|i| directory.state().entry(i))
             .filter(|row| row.name() == name);
-        let row = rows.next().unwrap();
-        assert!(rows.next().is_none());
-        assert_eq!(row.kind(), StorageObjectKind::File);
-        let file = recovered.select_file(row.object()).unwrap().file_state();
-        assert_eq!(file.length(), length as u64);
+        let row = rows.next()?;
+        if rows.next().is_some() || row.kind() != StorageObjectKind::File { return None; }
+        let file = recovered.select_file(row.object())?.file_state();
+        if file.length() != length as u64 { return None; }
         let mut output = std::vec![0; length];
         for (index, chunk) in output.chunks_mut(crate::MAX_APPLICATION_FILE_READ).enumerate() {
             let offset = (index * crate::MAX_APPLICATION_FILE_READ) as u64;
             assert_eq!(file.read_verified_ranges(offset, chunk, |extent, start, destination| {
                 backing.read_extent(extent, start, destination)
-            }).unwrap(), chunk.len());
+            }).ok()?, chunk.len());
         }
-        output
+        Some(output)
     }
 
     #[test]
@@ -494,7 +495,7 @@ mod boot_sized_fixture {
 
         const CONTROL: &[u8] = b"Inert fixture control; no release data.\n";
         const MAX_RECORD_BYTES: u64 = 96;
-        const MAX_PACKAGE_LEN: usize = IMAGE_CAP - (11 + CONTROL.len().div_ceil(BLOCK)) * BLOCK;
+        const MAX_PACKAGE_LEN: usize = SYNTHETIC_IMAGE_LEN - (11 + CONTROL.len().div_ceil(BLOCK)) * BLOCK;
 
         let root = std::env::current_dir().unwrap().canonicalize().unwrap();
         let input = root.join("target/gigafs-disposable-kernel-v1/kernel.mrp");
@@ -543,12 +544,84 @@ mod boot_sized_fixture {
         let mut snapshot = std::vec::Vec::new();
         image_file.take((IMAGE_CAP + 1) as u64).read_to_end(&mut snapshot).unwrap();
         let (backing, recovered) = recover(&snapshot, expected).unwrap();
-        assert_eq!(read_named(backing, &recovered, "INERT.txt", CONTROL.len()), CONTROL);
-        let package = read_named(backing, &recovered, "KERNEL.mrp", length);
+        assert_eq!(read_named(backing, &recovered, "INERT.txt", CONTROL.len()).unwrap(), CONTROL);
+        let package = read_named(backing, &recovered, "KERNEL.mrp", length).unwrap();
         assert_eq!(digest(&package), package_hash);
         assert_eq!(package, source);
         write_new(&directory.join("extracted-kernel.mrp"), &package);
         std::println!("image bytes={} SHA3-256 {expected:02x?}", snapshot.len());
         std::println!("recovered KERNEL.mrp bytes={} SHA3-256 {hash}", package.len());
     }
+
+    #[test]
+    #[ignore = "explicit disposable signed kernel and release replay"]
+    fn recover_signed_boot_pair() {
+        use std::io::{Read, Write};
+
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let work = root.join("target/gigafs-single-run-image");
+        assert_eq!(work.canonicalize().unwrap(), work);
+        let read = |path: &std::path::Path, limit: usize| {
+            assert_eq!(path.canonicalize().unwrap(), path);
+            assert!(std::fs::symlink_metadata(path).unwrap().is_file());
+            let file = std::fs::File::open(path).unwrap();
+            assert!(file.metadata().unwrap().is_file());
+            let mut bytes = std::vec::Vec::new();
+            file.take((limit + 1) as u64).read_to_end(&mut bytes).unwrap();
+            assert!(bytes.len() <= limit);
+            bytes
+        };
+        let write = |name: &str, bytes: &[u8]| {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(work.join(name)).unwrap();
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+        };
+        let kernel = read(&root.join("target/gigafs-disposable-kernel-v1/kernel.mrp"), PAIRED_KERNEL_LEN);
+        let release = read(&root.join("target/gigafs-single-run-v1/SYSTEM.mrs"), RELEASE_LEN);
+        assert_eq!(kernel.len(), PAIRED_KERNEL_LEN);
+        assert_eq!(release.len(), RELEASE_LEN);
+        let image = build([("KERNEL.mrp", &kernel), ("SYSTEM.mrs", &release)]);
+        let pin = digest(&image);
+        write("fixture.img", &image);
+        drop(image);
+        let image = read(&work.join("fixture.img"), IMAGE_CAP);
+        let (backing, recovered) = recover(&image, pin).unwrap();
+        for (name, output, expected) in [
+            ("KERNEL.mrp", "extracted-kernel.mrp", kernel),
+            ("SYSTEM.mrs", "extracted-system.mrs", release),
+        ] {
+            let bytes = read_named(backing, &recovered, name, expected.len()).unwrap();
+            assert_eq!(bytes, expected);
+            write(output, &bytes);
+        }
+    }
+
+
+    fn read_boot_pair(image: &[u8], pin: [u8; 32]) -> Option<[std::vec::Vec<u8>; 2]> {
+        let (backing, recovered) = recover(image, pin).ok()?;
+        Some([
+            read_named(backing, &recovered, "KERNEL.mrp", PAIRED_KERNEL_LEN)?,
+            read_named(backing, &recovered, "SYSTEM.mrs", RELEASE_LEN)?,
+        ])
+    }
+
+    #[test]
+    #[ignore = "explicit replay of the retained public boot-source image"]
+    fn boot_source_requires_pinned_image_and_both_exact_names() {
+        use std::io::Read;
+        let image_file = std::fs::File::open("target/gigafs-single-run-image/fixture.img").unwrap();
+        assert!(image_file.metadata().unwrap().is_file());
+        let mut image = std::vec::Vec::new();
+        image_file.take((IMAGE_CAP + 1) as u64).read_to_end(&mut image).unwrap();
+        let pin = hex("80cc216686f42b2e8c3891081f20b165af9121b982deb64976b889b85ec85db8");
+        let [kernel, release] = read_boot_pair(&image, pin).unwrap();
+        assert_eq!(kernel, std::fs::read("target/gigafs-single-run-image/extracted-kernel.mrp").unwrap());
+        assert_eq!(release, std::fs::read("target/gigafs-single-run-image/extracted-system.mrs").unwrap());
+
+        let missing = build([("KERNEL.mrp", &kernel), ("INERT.txt", &release)]);
+        assert!(read_boot_pair(&missing, digest(&missing)).is_none());
+        assert!(read_boot_pair(&missing, pin).is_none());
+    }
+
 }
