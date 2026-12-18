@@ -3582,6 +3582,30 @@ fn primary_bare_worktree_relative_c_fixture(stock: &Path, native: &Path, root: &
     }
 }
 
+fn primary_root_prefix_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
+    let repo = root.join("sha1");
+    fs::create_dir_all(repo.join("nested space/child")).unwrap();
+    checked(run(stock, &repo, root, &["init", "-q", "--template=", "--object-format=sha1"]));
+
+    let before = ref_inventory_snapshot(&repo);
+    let top = repo.to_str().unwrap().replace('\\', "/");
+    let cases = [
+        ("--show-toplevel", "--show-prefix", format!("{top}\nnested space/child/\n")),
+        ("--show-prefix", "--show-toplevel", format!("nested space/child/\n{top}\n")),
+    ];
+    for (first, second, expected) in cases {
+        let args = ["-C", "./nested space/child/", "rev-parse", first, second];
+        for exe in [stock, native] {
+            let result = run(exe, &repo, root, &args);
+            assert_eq!(result.status.code(), Some(0), "{args:?}: {result:?}");
+            assert_eq!(result.stdout, expected.as_bytes(), "{args:?}: {result:?}");
+            assert!(result.stderr.is_empty(), "{args:?}: {result:?}");
+        }
+    }
+    assert_eq!(ref_inventory_snapshot(&repo), before);
+    println!("sha1: 2 nested relative -C root/prefix stock comparisons; metadata unchanged");
+}
+
 fn primary_absolute_git_dir_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
     for format in ["sha1", "sha256"] {
         let repo = root.join(format);
@@ -7321,6 +7345,15 @@ fn main() {
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         primary_bare_worktree_relative_c_fixture(stock, native, root);
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice()
+        && mode == "--rev-parse-root-prefix-relative-c"
+    {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        primary_root_prefix_relative_c_fixture(stock, native, root);
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
