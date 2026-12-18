@@ -237,6 +237,12 @@ impl<'a, const E: usize, const O: usize> OfflineGigaFsImage<'a, E, O> {
         Ok(Self { backing, recovered })
     }
 
+    /// Returns the exact root file bindings for KERNEL.mrp and SYSTEM.mrs,
+    /// in that order, from this image's recovered generation.
+    pub fn select_boot_files(&self) -> Option<[ReachableFileSelection<'_, E>; 2]> {
+        self.recovered.select_boot_files()
+    }
+
     /// Reads exactly the requested bytes from a file in the selected graph.
     /// The local object ID is scoped to this image. Logical holes read as zero.
     pub fn read_file(
@@ -374,6 +380,24 @@ mod boot_sized_fixture {
 
     fn build(files: [(&str, &[u8]); 2]) -> std::boxed::Box<[u8]> {
         build_with_extent_blocks(files, IMAGE_CAP / BLOCK)
+    }
+
+    #[test]
+    #[ignore = "writes only the two explicit synthetic boot-pair CLI fixtures"]
+    fn write_boot_pair_inventory_fixtures() {
+        use std::io::Write as _;
+
+        let output = std::path::Path::new("target/gigafs-boot-pair-fixtures");
+        for (file, second) in [("pair.img", "SYSTEM.mrs"), ("missing-release.img", "INERT.txt")] {
+            let image = build([
+                ("KERNEL.mrp", b"kernel fixture\n"),
+                (second, b"release fixture\n"),
+            ]);
+            assert_eq!(image.len(), 13 * BLOCK);
+            let mut target = std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(output.join(file)).unwrap();
+            target.write_all(&image).unwrap();
+        }
     }
 
     fn build_with_extent_blocks(files: [(&str, &[u8]); 2], extent_blocks: usize) -> std::boxed::Box<[u8]> {

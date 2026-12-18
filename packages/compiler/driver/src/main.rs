@@ -3933,6 +3933,47 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_resolves_self_imported_scalar_signature_types() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let mismatch = "returned parameter type does not match the declared return type";
+        for (newline, local_start) in [("\n", 96), ("\r\n", 97)]
+        {
+            let prefix = std::format!("// caf\u{e9} \u{1f980}{newline}/* \u{03bb} */ ");
+            let local = std::format!(
+                "{prefix}type Byte = u8; use self::Byte as Input; \
+                 fn read(value: Input) -> bool {{ value }}"
+            );
+            assert_source_inspection_span(
+                &request,
+                &local,
+                "value",
+                (2, 82),
+                local_start..local_start + 5,
+                mismatch,
+            );
+            let valid = local.replace("-> bool", "-> Input");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &valid), Ok(3));
+            assert_eq!(
+                parse_inspected_source::<4, 1>(
+                    &request,
+                    &valid.replace("self::Byte", "crate::Byte"),
+                ),
+                Ok(3),
+            );
+
+            let unavailable = std::format!(
+                "{prefix}use crate::Remote as Input; \
+                 fn read(value: Input) -> bool {{ value }}"
+            );
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &unavailable), Ok(2));
+        }
+    }
+
+    #[test]
     fn source_inspection_rejects_cyclic_method_signature_aliases() {
         let inspect = |source: &str| {
             inspect_source_item_count::<4, 4>(
