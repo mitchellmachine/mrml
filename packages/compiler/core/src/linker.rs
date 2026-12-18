@@ -18749,6 +18749,51 @@ mod tests {
     }
 
     #[test]
+    fn inventoried_elf_object_requires_its_selected_entry() {
+        use crate::{
+            ElfSelectedObject, LinkerError, ObjectFormat, TargetLayout, compile_source_function,
+            decode_x86_64_elf_selected_definitions, decode_x86_64_elf_selected_relocations,
+            decode_x86_64_elf_selected_sections, inventory_x86_64_elf_symbols,
+            link_x86_64_elf_selected_executable, select_x86_64_elf_sections,
+        };
+
+        let object = compile_source_function::<1024, 256, 8, 4, 8, 32>(
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+            "answer",
+            ObjectFormat::Elf64,
+            TargetLayout::X86_64,
+        )
+        .unwrap();
+        {
+            let inventory = inventory_x86_64_elf_symbols(object.bytes()).unwrap();
+            let [definition] = inventory.definitions() else {
+                panic!("expected one externally visible ELF definition");
+            };
+            assert_eq!(definition.symbol, "answer");
+            assert!(inventory.references().is_empty());
+        }
+        let selection = select_x86_64_elf_sections(object.bytes(), &["answer"]).unwrap();
+        let sections = decode_x86_64_elf_selected_sections(object.bytes(), &selection).unwrap();
+        let definitions =
+            decode_x86_64_elf_selected_definitions(object.bytes(), &selection).unwrap();
+        let relocations =
+            decode_x86_64_elf_selected_relocations(object.bytes(), &selection).unwrap();
+        let objects = [ElfSelectedObject {
+            sections: &sections,
+            definitions: &definitions,
+            relocations: &relocations,
+        }];
+        let linked = link_x86_64_elf_selected_executable::<16384, 4096>(&objects, "answer").unwrap();
+        assert_eq!(&linked.bytes()[..7], b"\x7fELF\x02\x01\x01");
+        assert_eq!(&linked.bytes()[16..20], &[2, 0, 62, 0]);
+        assert_ne!(&linked.bytes()[24..32], &[0; 8]);
+        assert!(matches!(
+            link_x86_64_elf_selected_executable::<16384, 4096>(&objects, "absent_entry"),
+            Err(LinkerError::UndefinedSymbol)
+        ));
+    }
+
+    #[test]
     fn selected_elf_process_entry_is_opt_in_and_calls_the_selected_function() {
         let code =
             MachineCode::<16>::from_bytes_for_test(&[0x48, 0xb8, 42, 0, 0, 0, 0, 0, 0, 0, 0xc3]);
