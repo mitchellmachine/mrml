@@ -1048,6 +1048,11 @@ pub(crate) fn resolve_module_scalar_type_name<
     }
 }
 
+pub(crate) enum LocalScalarTypeResolution<'source> {
+    Resolved(&'source str),
+    Unresolved,
+}
+
 pub(crate) fn check_direct_scalar_returns<
     'source,
     const MAX_ITEMS: usize,
@@ -1069,7 +1074,8 @@ pub(crate) fn check_direct_scalar_returns<
 
         let Some(value) = direct_return_token(function.body_expression) else { continue };
         let byte_literal = value.kind == crate::TokenKind::ByteCharacter;
-        let Some(expected) = local_signature_scalar_type(module, return_type.text, byte_literal)
+        let LocalScalarTypeResolution::Resolved(expected) =
+            resolve_local_signature_scalar_type(module, return_type, byte_literal)
         else {
             continue;
         };
@@ -1099,7 +1105,8 @@ pub(crate) fn check_direct_scalar_returns<
                 if bindings.next().is_some() {
                     continue;
                 }
-                let Some(actual) = local_signature_scalar_type(module, parameter.ty.text, false)
+                let LocalScalarTypeResolution::Resolved(actual) =
+                    resolve_local_signature_scalar_type(module, parameter.ty, false)
                 else {
                     continue;
                 };
@@ -1134,31 +1141,45 @@ fn direct_return_token(source: &str) -> Option<crate::Token<'_>> {
     tokens.next_token().ok()?.is_none().then_some(value)
 }
 
-fn local_signature_scalar_type<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+pub(crate) fn resolve_local_signature_scalar_type<
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
-    mut source: &'source str,
+    mut source: crate::TypeRef<'source>,
     allow_character: bool,
-) -> Option<&'source str> {
+) -> LocalScalarTypeResolution<'source> {
     // Source inspection has no external type metadata. Resolution therefore
-    // returns `None` for an unavailable imported type, while unrelated imports
-    // must not suppress checks for signatures that resolve entirely in-module.
+    // returns `Unresolved` for an unavailable imported type, while unrelated
+    // imports must not suppress checks for signatures that resolve entirely
+    // in-module. The caller retains the original TypeRef and its source span.
     for _ in 0..=module.item_count() {
-        let (name, false) = crate::parser::flat_type_name(crate::parser::ungrouped_type(source))? else {
-            return None;
+        let Some((name, false)) =
+            crate::parser::flat_type_name(crate::parser::ungrouped_type(source.text))
+        else {
+            return LocalScalarTypeResolution::Unresolved;
         };
         match module.type_item(name) {
-            Some((_, Item::TypeAlias(alias))) => source = alias.target.text,
-            Some(_) => return None,
+            Some((_, Item::TypeAlias(alias))) => source = alias.target,
+            Some(_) => return LocalScalarTypeResolution::Unresolved,
             None => {
-                return match resolve_module_type_name(module, name).ok()? {
-                    ResolvedSourceType::Scalar(name) => Some(name),
-                    ResolvedSourceType::Character if allow_character => Some("char"),
-                    _ => None,
+                let Ok(resolved) = resolve_module_type_name(module, name) else {
+                    return LocalScalarTypeResolution::Unresolved;
+                };
+                return match resolved {
+                    ResolvedSourceType::Scalar(name) => {
+                        LocalScalarTypeResolution::Resolved(name)
+                    }
+                    ResolvedSourceType::Character if allow_character => {
+                        LocalScalarTypeResolution::Resolved("char")
+                    }
+                    _ => LocalScalarTypeResolution::Unresolved,
                 };
             }
         }
     }
-    None
+    LocalScalarTypeResolution::Unresolved
 }
 
 fn resolve_expression_scalar_type<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
