@@ -1105,6 +1105,17 @@ impl Repository {
             .filter(|suffix| !suffix.is_empty() && !suffix.chars().any(char::is_control))
             .ok_or(RepositoryError::UnsupportedLayout)?;
         #[cfg(windows)]
+        let relative = if self.linked_admin.is_none() {
+            // A selected Windows directory may retain a trailing separator.
+            let relative = relative.trim_end_matches(separator);
+            if relative.is_empty() {
+                return Ok(Text::new());
+            }
+            relative
+        } else {
+            relative
+        };
+        #[cfg(windows)]
         let mut prefix = Text::from(relative).replace("\\", "/");
         #[cfg(not(windows))]
         let mut prefix = Text::from(relative);

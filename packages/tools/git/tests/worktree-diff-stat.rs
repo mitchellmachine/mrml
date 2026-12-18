@@ -3578,6 +3578,26 @@ fn primary_absolute_git_dir_relative_c_fixture(stock: &Path, native: &Path, root
     }
 }
 
+fn primary_prefix_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
+    for format in ["sha1", "sha256"] {
+        let repo = root.join(format);
+        fs::create_dir_all(repo.join("nested space/child")).unwrap();
+        let object_format = format!("--object-format={format}");
+        checked(run(stock, &repo, root, &["init", "-q", "--template=", &object_format]));
+
+        let before = ref_inventory_snapshot(&repo);
+        let args = ["-C", "./nested space/child/", "rev-parse", "--show-prefix"];
+        for exe in [stock, native] {
+            let result = run(exe, &repo, root, &args);
+            assert_eq!(result.status.code(), Some(0), "{format}: {exe:?}: {result:?}");
+            assert_eq!(result.stdout, b"nested space/child/\n", "{format}: {exe:?}: {result:?}");
+            assert!(result.stderr.is_empty(), "{format}: {exe:?}: {result:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&repo), before);
+        println!("{format}: nested relative -C prefix stock comparison; metadata unchanged");
+    }
+}
+
 fn primary_unicode_location_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let repo = scope.join("étude checkout");
@@ -7238,6 +7258,15 @@ fn main() {
         for format in ["sha1", "sha256"] {
             git_common_dir_fixture(stock, native, root, format);
         }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice()
+        && mode == "--rev-parse-show-prefix-relative-c"
+    {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        primary_prefix_relative_c_fixture(stock, native, root);
         return;
     }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--rev-parse-primary-unicode-location" {
