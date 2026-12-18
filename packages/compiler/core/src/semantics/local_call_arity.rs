@@ -52,10 +52,12 @@ fn copied_parameter_argument_mismatch<const ITEMS: usize, const PARAMETERS: usiz
         || caller.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
         || module.value_item(local.name).is_some()
         || module.binding_conflicts_with_value(local.name)
-        || !matches!(
-            resolve_local_signature_scalar_type(module, local.ty?, true),
-            LocalScalarTypeResolution::Resolved("u8")
-        )
+        || local.ty.is_some_and(|ty| {
+            !matches!(
+                resolve_local_signature_scalar_type(module, ty, true),
+                LocalScalarTypeResolution::Resolved("u8")
+            )
+        })
     {
         return None;
     }
