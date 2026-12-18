@@ -41,6 +41,7 @@ struct Reading {
     focused: (String, String, String),
     reviewed: std::result::Result<(String, String, String), MissingReview>,
     announcements: Vec<Announcement>,
+    review_notice: Option<&'static str>,
 }
 
 impl LocalReader {
@@ -57,6 +58,7 @@ impl LocalReader {
             focused: public_terminal_fields(focused),
             reviewed,
             announcements: Vec::new(),
+            review_notice: None,
         }
     }
 
@@ -951,16 +953,33 @@ mod publisher_lifetime {
         revision: u32,
         focused: ControlKey,
         reviewed: ControlKey,
+        sequence: u64,
         lines: &'a [PublicLine],
     }
 
     impl ReviewPreview<'_> {
-        fn label(&self) -> String {
+        fn heading(&self) -> String {
             let role = self.reviewed.0;
             let mut label = format!("{} {}", role.accessible_name(), role.role());
             if self.focused == self.reviewed {
                 label.push_str(" focused");
             }
+            label
+        }
+
+        // The decoded history is bounded to six rows and its sequence covers all of them.
+        fn rows(&self) -> impl Iterator<Item = (u64, usize, PublicLine)> + '_ {
+            let base = self.sequence - self.lines.len() as u64;
+            let mut start = self.heading().len() + 1;
+            self.lines.iter().enumerate().map(move |(index, &line)| {
+                let row = (base + index as u64 + 1, start, line);
+                start += line.text().len() + 1;
+                row
+            })
+        }
+
+        fn label(&self) -> String {
+            let mut label = self.heading();
             for line in self.lines {
                 label.push(' ');
                 label.push_str(line.text());
@@ -1143,13 +1162,15 @@ mod publisher_lifetime {
             };
             let view = revisions.current()?;
             Some(
-                view.terminal_lines(reader.review)
+                view.histories.iter()
+                    .find(|h| reader.review == (Control::Terminal, h.owner.get()))
                     .ok_or(MissingReview(reader.review))
-                    .map(|lines| ReviewPreview {
+                    .map(|h| ReviewPreview {
                         revision: view.revision,
                         focused: view.focus,
                         reviewed: reader.review,
-                        lines,
+                        sequence: h.sequence,
+                        lines: &h.lines,
                     }),
             )
         }
@@ -1387,6 +1408,36 @@ mod publisher_lifetime {
         }
     }
 
+    struct ReviewAnchor {
+        revision: u32,
+        focused: ControlKey,
+        reviewed: ControlKey,
+        oldest: u64,
+        row: u64,
+        column: usize,
+        line: PublicLine,
+    }
+
+    impl ReviewAnchor {
+        fn after_rollover(&self, preview: &ReviewPreview<'_>) -> Option<(usize, bool)> {
+            if self.revision.checked_add(1) != Some(preview.revision)
+                || (self.focused, self.reviewed) != (preview.focused, preview.reviewed)
+            {
+                return None;
+            }
+            let (oldest, start, _) = preview.rows().next()?;
+            if oldest <= self.oldest {
+                return None;
+            }
+            if self.row < oldest {
+                return Some((start, true));
+            }
+            let (_, start, _) = preview.rows()
+                .find(|&(row, _, line)| row == self.row && line == self.line)?;
+            Some((start + self.column, false))
+        }
+    }
+
     struct SubscriberStrip {
         publisher: Rc<()>,
         review: ControlKey,
@@ -1434,6 +1485,30 @@ mod publisher_lifetime {
             true
         }
 
+        fn row_anchor(&self) -> Option<ReviewAnchor> {
+            let preview = self.owner.review_preview()?.ok()?;
+            let oldest = preview.rows().next()?.0;
+            let (row, start, line) = preview.rows().find(|&(_, start, line)| {
+                (start..=start + line.text().len()).contains(&self.first_cell)
+            })?;
+            Some(ReviewAnchor {
+                revision: preview.revision,
+                focused: preview.focused,
+                reviewed: preview.reviewed,
+                oldest,
+                row,
+                column: self.first_cell - start,
+                line,
+            })
+        }
+
+        fn review_latest(&mut self) -> Option<()> {
+            let start = self.owner.review_preview()?.ok()?.rows().last()?.1;
+            self.first_cell = start;
+            self.paint_page();
+            Some(())
+        }
+
         fn follow_focus(&mut self) -> Option<Observation> {
             let focus = self.owner.current_view()?.focus;
             let observation = self.owner.review_focus()?;
@@ -1470,6 +1545,7 @@ mod publisher_lifetime {
                     } else {
                         self.reviewed_label()
                     };
+                    let anchor = self.row_anchor();
                     let mut observation = self.owner.receive(delivery)?;
                     // A full snapshot restores readable history. Only a changed focus
                     // is an announcement; historical rows are not new submissions.
@@ -1478,7 +1554,15 @@ mod publisher_lifetime {
                     {
                         reading.announcements.retain(|event| matches!(event, Announcement::Focus(..)));
                     }
-                    if self.first_cell != 0 && previous != self.reviewed_label() {
+                    let rollover = anchor.and_then(|anchor| {
+                        anchor.after_rollover(&self.owner.review_preview()?.ok()?)
+                    });
+                    if let Some((offset, expired)) = rollover {
+                        self.first_cell = offset;
+                        if expired && let Observation::Terminals(reading) = &mut observation {
+                            reading.review_notice = Some("Review: earlier row expired; showing oldest retained row");
+                        }
+                    } else if self.first_cell != 0 && previous != self.reviewed_label() {
                         self.first_cell = 0;
                     }
                     self.paint_page();
@@ -1762,6 +1846,54 @@ mod publisher_lifetime {
         let current = strip.owner.review_preview().unwrap().unwrap();
         assert_eq!((current.revision, current.reviewed), (3, a));
         assert!(strip.pixels == expected_pixels(&current.label(), 32));
+    }
+
+    #[test]
+    #[ignore = "opt-in private split-focus rollover and reader-local latest"]
+    fn split_review_reports_expiry_then_selects_latest_on_the_reviewed_terminal() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&help, &status.repeat(6)));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let mut reviewer = SubscriberStrip::new(&source.identity, b, 8);
+        let mut peer = SubscriberStrip::new(&source.identity, a, 80);
+        reviewer.apply(source.connected());
+        peer.apply(source.connected());
+        let first = source.publish_current();
+        first.deliver_to(&mut reviewer).unwrap();
+        let original = first.deliver_to(&mut peer).unwrap().expect_terminals();
+        let peer_pixels = peer.pixels.clone();
+        let peer_start = peer.first_cell;
+        for _ in 0..3 {
+            assert!(reviewer.next_review_page());
+        }
+        assert_eq!(reviewer.row_anchor().unwrap().row, 1);
+
+        for key in status {
+            source.desktop.panes[1].press(key);
+        }
+        let seventh = source.publish_current();
+        let update = seventh.deliver_to(&mut reviewer).unwrap().expect_terminals();
+        assert_eq!(update.review_notice, Some("Review: earlier row expired; showing oldest retained row"));
+        assert!(update.announcements.is_empty());
+        assert_eq!(reviewer.first_cell, 18); // First character of retained row 2.
+        assert_eq!(reviewer.row_anchor().unwrap().row, 2);
+        assert_eq!(reviewer.pixels, expected_pixels("Shell re", 8));
+        assert!(seventh.deliver_to(&mut reviewer).is_none());
+        assert!(reviewer.owner.redraw().unwrap().expect_terminals().review_notice.is_none());
+
+        let live = seventh.deliver_to(&mut peer).unwrap().expect_terminals();
+        assert_eq!(live.focused, original.focused); // Includes A's public history and output cursor.
+        assert!(live.announcements.is_empty() && live.review_notice.is_none());
+        reviewer.review_latest().unwrap();
+        let page = reviewer.current_page().unwrap();
+        assert_eq!((page.reviewed, page.focused, page.first_cell), (b, a, 78));
+        assert_eq!(reviewer.row_anchor().unwrap().row, 7);
+        assert_eq!(reviewer.pixels, expected_pixels("Shell re", 8));
+        let peer_page = peer.current_page().unwrap();
+        assert_eq!((peer_page.reviewed, peer_page.focused, peer_page.first_cell), (a, a, peer_start));
+        assert_eq!(peer.pixels, peer_pixels);
     }
 
     #[test]
