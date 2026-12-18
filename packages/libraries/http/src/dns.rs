@@ -5,7 +5,7 @@
 mod doq;
 pub use doq::{DOQ_DEFAULT_PORT, DoqResolver};
 #[cfg(test)]
-pub(crate) use doq::DoqAaaaProgress;
+pub(crate) use doq::DoqClientProgress;
 
 #[path = "dns_discovery.rs"]
 mod discovery;

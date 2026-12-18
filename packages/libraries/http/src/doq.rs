@@ -16,10 +16,10 @@ const LENGTH_LEN: usize = 2;
 
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct DoqAaaaProgress(core::sync::atomic::AtomicU8);
+pub(crate) struct DoqClientProgress(core::sync::atomic::AtomicU8);
 
 #[cfg(test)]
-impl DoqAaaaProgress {
+impl DoqClientProgress {
     pub(crate) fn connecting(&self) {
         self.0.store(1, core::sync::atomic::Ordering::Release);
     }
@@ -28,9 +28,19 @@ impl DoqAaaaProgress {
         self.0.store(if connected { 2 } else { 3 }, core::sync::atomic::Ordering::Release);
     }
 
+    fn sending(&self) {
+        self.0.store(4, core::sync::atomic::Ordering::Release);
+    }
+
+    fn send_result(&self, sent: bool) {
+        self.0.store(if sent { 5 } else { 6 }, core::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn label(&self) -> &'static str {
-        ["not entered", "connecting", "connected", "connect failed"]
-            [usize::from(self.0.load(core::sync::atomic::Ordering::Acquire))]
+        [
+            "not entered", "connecting", "connected", "connect failed",
+            "sending query", "query sent", "query send failed",
+        ][usize::from(self.0.load(core::sync::atomic::Ordering::Acquire))]
     }
 }
 
@@ -41,7 +51,9 @@ pub struct DoqResolver {
     endpoint: SocketAddr,
     version: QuicVersion,
     #[cfg(test)]
-    aaaa_progress: Option<mrml_runtime::Shared<DoqAaaaProgress>>,
+    a_progress: Option<mrml_runtime::Shared<DoqClientProgress>>,
+    #[cfg(test)]
+    aaaa_progress: Option<mrml_runtime::Shared<DoqClientProgress>>,
 }
 
 impl DoqResolver {
@@ -78,14 +90,22 @@ impl DoqResolver {
             endpoint,
             version: QuicVersion::V1,
             #[cfg(test)]
+            a_progress: None,
+            #[cfg(test)]
             aaaa_progress: None,
         })
     }
 
     #[cfg(test)]
+    pub(crate) fn with_a_progress(mut self, progress: mrml_runtime::Shared<DoqClientProgress>) -> Self {
+        self.a_progress = Some(progress);
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_aaaa_progress(
         mut self,
-        progress: mrml_runtime::Shared<DoqAaaaProgress>,
+        progress: mrml_runtime::Shared<DoqClientProgress>,
     ) -> Self {
         self.aaaa_progress = Some(progress);
         self
@@ -119,12 +139,18 @@ impl DoqResolver {
         budget: Option<(mrml_runtime::IoBudget, &crate::direct_socket::SocketRoute)>,
     ) -> Result<DnsReply, DnsError> {
         #[cfg(test)]
-        let aaaa_progress = self
-            .aaaa_progress
+        let a_progress = self
+            .a_progress
             .as_deref()
-            .filter(|_| question.record_type() == super::RecordType::Aaaa);
+            .filter(|_| question.record_type() == super::RecordType::A);
         #[cfg(test)]
-        if let Some(progress) = aaaa_progress {
+        let connect_progress = a_progress.or_else(|| {
+            self.aaaa_progress
+                .as_deref()
+                .filter(|_| question.record_type() == super::RecordType::Aaaa)
+        });
+        #[cfg(test)]
+        if let Some(progress) = connect_progress {
             progress.connecting();
         }
 
@@ -145,11 +171,16 @@ impl DoqResolver {
             ),
         };
         #[cfg(test)]
-        if let Some(progress) = aaaa_progress {
+        if let Some(progress) = connect_progress {
             progress.connect_result(connection.is_ok());
         }
         let mut connection = connection.map_err(DnsError::Quic)?;
-        let result = exchange(&mut connection, question);
+        let result = exchange(
+            &mut connection,
+            question,
+            #[cfg(test)]
+            a_progress,
+        );
         let code = match &result {
             Ok(_) | Err(DnsError::DnsFailure(_)) => NO_ERROR,
             Err(DnsError::Allocation | DnsError::Quic(QuicError::Allocation)) => INTERNAL_ERROR,
@@ -165,7 +196,11 @@ impl DoqResolver {
     }
 }
 
-fn exchange(connection: &mut QuicConnection, question: &DnsQuestion) -> Result<DnsReply, DnsError> {
+fn exchange(
+    connection: &mut QuicConnection,
+    question: &DnsQuestion,
+    #[cfg(test)] a_progress: Option<&DoqClientProgress>,
+) -> Result<DnsReply, DnsError> {
     let mut question_wire = [0; HEADER_LEN + MAX_NAME + 4];
     let len = question.encode(&mut question_wire);
     let mut framed_query = Vector::new();
@@ -175,14 +210,21 @@ fn exchange(connection: &mut QuicConnection, question: &DnsQuestion) -> Result<D
         .map_err(|_| DnsError::Allocation)?;
 
     let id = connection.open_bidi_stream().map_err(DnsError::Quic)?;
-    connection
-        .send_frames_flow_controlled(&[QuicFrame::Stream {
-            id,
-            offset: 0,
-            fin: true,
-            data: framed_query,
-        }])
-        .map_err(DnsError::Quic)?;
+    #[cfg(test)]
+    if let Some(progress) = a_progress {
+        progress.sending();
+    }
+    let send = connection.send_frames_flow_controlled(&[QuicFrame::Stream {
+        id,
+        offset: 0,
+        fin: true,
+        data: framed_query,
+    }]);
+    #[cfg(test)]
+    if let Some(progress) = a_progress {
+        progress.send_result(send.is_ok());
+    }
+    send.map_err(DnsError::Quic)?;
 
     let mut response = QuicStreamAssembler::new(MAX_MESSAGE + LENGTH_LEN);
     loop {

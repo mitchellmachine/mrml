@@ -1,3 +1,5 @@
+extern crate std;
+
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -8,7 +10,7 @@ use mrml_runtime::{
 };
 use mrml_tls::{QuicAlpn, TlsServerConfig};
 
-use crate::dns::{DnsQuestion, DoqAaaaProgress, DoqResolver, EncryptedResolver, RecordType};
+use crate::dns::{DnsQuestion, DoqClientProgress, DoqResolver, EncryptedResolver, RecordType};
 use crate::happy_eyeballs::{
     DirectNetworkOwner, DirectNetworkSnapshot, DirectResponse, DirectRoutePolicy,
     DirectSocketProvider, DirectSocketPurpose, DirectTransport, HappyEyeballsError, Nat64Prefix,
@@ -66,7 +68,7 @@ impl RoutedDoqProgress {
         &self,
         error: &HappyEyeballsError,
         approvals: usize,
-        aaaa: &DoqAaaaProgress,
+        aaaa: &DoqClientProgress,
     ) -> mrml_runtime::Text {
         let aaaa_client = aaaa.label();
         mrml_runtime::mrml_format!(
@@ -89,7 +91,7 @@ impl RoutedDoqProgress {
 fn routed_doq_failure_report_distinguishes_milestones_before_cleanup() {
     let progress = RoutedDoqProgress::default();
     let error = HappyEyeballsError::Deadline;
-    let aaaa = DoqAaaaProgress::default();
+    let aaaa = DoqClientProgress::default();
     let ready = progress.failure_message(&error, 0, &aaaa);
     assert_eq!(
         ready.as_str(),
@@ -118,7 +120,7 @@ fn routed_doq_failure_report_distinguishes_milestones_before_cleanup() {
     assert!(failed.as_str().contains("AAAA client: connect failed;"));
     assert!(failed.as_str().contains("AAAA: query not received;"));
 
-    let aaaa = DoqAaaaProgress::default();
+    let aaaa = DoqClientProgress::default();
     aaaa.connecting();
     aaaa.connect_result(true);
     progress.dns_initials.store(3, Ordering::Release);
@@ -552,8 +554,8 @@ fn owned_doq_retirement_leaves_an_independent_loopback_peer_available() {
         second.service.local_port().unwrap()
     );
 
-    exercise_routed_doq_with(true, first, b"first owned response");
-    exercise_routed_doq_with(true, second, b"second owned response");
+    exercise_routed_doq_with(true, first, b"first owned response", Some("first"));
+    exercise_routed_doq_with(true, second, b"second owned response", Some("second"));
 }
 
 struct RoutedDoqListeners {
@@ -574,10 +576,18 @@ impl RoutedDoqListeners {
 }
 
 fn exercise_routed_doq(owned: bool) {
-    exercise_routed_doq_with(owned, RoutedDoqListeners::bind(), b"routed-doq");
+    exercise_routed_doq_with(owned, RoutedDoqListeners::bind(), b"routed-doq", None);
 }
 
-fn exercise_routed_doq_with(owned: bool, listeners: RoutedDoqListeners, body: &'static [u8]) {
+fn exercise_routed_doq_with(
+    owned: bool,
+    listeners: RoutedDoqListeners,
+    body: &'static [u8],
+    exchange_label: Option<&'static str>,
+) {
+    if let Some(label) = exchange_label {
+        std::eprintln!("owned DoQ exchange={label}; starting");
+    }
     let dns_config = super::fixture().expect("disposable localhost fixture");
     let h3_config = super::fixture()
         .expect("disposable localhost fixture")
@@ -632,10 +642,15 @@ fn exercise_routed_doq_with(owned: bool, listeners: RoutedDoqListeners, body: &'
 
     let resolver_endpoint = SocketAddr::from((LOOPBACK, resolver_port));
     let service_endpoint = SocketAddr::from((LOOPBACK, service_port));
-    let aaaa = Shared::new(DoqAaaaProgress::default());
+    let aaaa = Shared::new(DoqClientProgress::default());
     let doq = DoqResolver::new("localhost", resolver_endpoint)
         .unwrap()
         .with_aaaa_progress(aaaa.clone());
+    let a = exchange_label.map(|_| Shared::new(DoqClientProgress::default()));
+    let doq = match &a {
+        Some(progress) => doq.with_a_progress(progress.clone()),
+        None => doq,
+    };
     let mut route = ExactServiceRoute {
         origin_port,
         service: service_endpoint,
@@ -658,7 +673,11 @@ fn exercise_routed_doq_with(owned: bool, listeners: RoutedDoqListeners, body: &'
     };
     if let Err(error) = &response {
         resolver.stop.store(true, Ordering::Release);
-        panic!("{}", resolver.progress.failure_message(error, route.approved, &aaaa));
+        let failure = resolver.progress.failure_message(error, route.approved, &aaaa);
+        if let (Some(label), Some(progress)) = (exchange_label, &a) {
+            panic!("owned DoQ exchange={label}; A client: {}; {failure}", progress.label());
+        }
+        panic!("{failure}");
     }
     let DirectResponse::Http3(response) = response.unwrap() else {
         panic!("expected HTTP/3");
@@ -675,6 +694,10 @@ fn exercise_routed_doq_with(owned: bool, listeners: RoutedDoqListeners, body: &'
     assert_eq!(resolver.progress.dns_initials.load(Ordering::Acquire), SESSION_COUNT);
     assert!(resolver.progress.resolver_finished.load(Ordering::Acquire));
     assert_eq!(resolver.progress.h3_stage(), "response sent");
+    if let (Some(label), Some(progress)) = (exchange_label, &a) {
+        std::eprintln!("owned DoQ exchange={label}; A client: {}; complete", progress.label());
+        assert_eq!(progress.label(), "query sent");
+    }
     drop(origin_guard);
 }
 
