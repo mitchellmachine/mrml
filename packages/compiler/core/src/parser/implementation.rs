@@ -4119,23 +4119,52 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         Ok(())
     }
 
-    fn validate_function_signature_aliases(&self) -> Result<(), ParseError> {
-        for item in self.items().iter().flatten() {
-            let Item::Function(function) = item else {
-                continue;
-            };
-            if function.is_generic() {
-                continue;
+    fn validate_signature_alias_cycles(
+        &self,
+        annotations: impl Iterator<Item = TypeRef<'source>>,
+    ) -> Result<(), ParseError> {
+        for annotation in annotations {
+            let annotation = annotation.ungrouped();
+            if self.is_cyclic_local_signature_alias(annotation) {
+                return Err(ParseError {
+                    kind: ParseErrorKind::CyclicLocalSignatureTypeAlias,
+                    span: annotation.span,
+                });
             }
-            let parameter_types = function.parameters().iter().flatten().map(|parameter| parameter.ty);
-            for annotation in parameter_types.chain(function.return_type) {
-                let annotation = annotation.ungrouped();
-                if self.is_cyclic_local_signature_alias(annotation) {
-                    return Err(ParseError {
-                        kind: ParseErrorKind::CyclicLocalSignatureTypeAlias,
-                        span: annotation.span,
-                    });
+        }
+        Ok(())
+    }
+
+    fn validate_signature_aliases(&self) -> Result<(), ParseError> {
+        for item in self.items().iter().flatten() {
+            match item {
+                Item::Function(function) if !function.is_generic() => {
+                    let parameter_types = function
+                        .parameters()
+                        .iter()
+                        .flatten()
+                        .map(|parameter| parameter.ty);
+                    self.validate_signature_alias_cycles(
+                        parameter_types.chain(function.return_type),
+                    )?;
                 }
+                Item::Trait(declaration) if declaration.generic_parameter_count() == 0 => {
+                    for method in declaration.methods().iter().flatten() {
+                        if method.generic_parameters().is_empty() {
+                            self.validate_signature_alias_cycles(method.non_receiver_types())?;
+                        }
+                    }
+                }
+                Item::TraitImplementation(implementation)
+                    if implementation.generic_parameter_count() == 0 =>
+                {
+                    for method in implementation.methods().iter().flatten() {
+                        if method.generic_parameters().is_empty() {
+                            self.validate_signature_alias_cycles(method.non_receiver_types())?;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -11509,7 +11538,7 @@ impl<'source> Parser<'source> {
         }
         module.resolve_import_targets();
         module.validate_imports()?;
-        module.validate_function_signature_aliases()?;
+        module.validate_signature_aliases()?;
         module.resolve_enum_payloads()?;
         module.validate_inherent_records()?;
         self.validate_derived_clone_implementations(module)?;

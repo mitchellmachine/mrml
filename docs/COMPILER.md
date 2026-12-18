@@ -517,13 +517,14 @@ checks for it.
 
 ## Single-module imports
 
-An active non-generic free function can name a local type alias in a
-parameter or return annotation. Forward alias references and ordinary
-or raw spellings use the module's type namespace. Source inspection
-reports an alias cycle at the signature's type name when every link is
-an unqualified module-local alias, with optional grouping parentheses.
-This check leaves qualified names, imports, and type constructors to
-their existing resolution and validation paths.
+An active non-generic free function or method in a non-generic trait or trait
+implementation can name a local type alias in a parameter or return
+annotation. Forward alias references and ordinary or raw spellings use the
+module's type namespace. Source inspection reports an alias cycle at the
+signature's type name when every link is an unqualified module-local alias,
+with optional grouping parentheses. This check leaves qualified names,
+imports, type constructors, and generic signatures to their existing
+resolution and validation paths.
 
 The experimental source pipeline supports private `use name as alias;`,
 `use self::name as alias;`, and `use crate::name as alias;` declarations for

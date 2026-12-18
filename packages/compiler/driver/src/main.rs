@@ -3901,6 +3901,33 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_rejects_cyclic_method_signature_aliases() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<4, 4>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        let valid = "type First = Second; type Second = u8; \
+            trait Inspect { fn read(&self, value: First) -> Second; }";
+        assert_eq!(inspect(valid).unwrap(), 3);
+
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ ";
+        let source = std::format!(
+            "{prefix}type First = Second; type Second = First; \
+                trait Inspect {{ fn read(&self, value: ((First))) -> u8; }}"
+        );
+        assert_eq!(
+            inspect(&source).unwrap_err().as_str(),
+            "example.rs:2:91: cyclic local type alias in function signature at bytes 101..106",
+        );
+    }
+
+    #[test]
     fn source_inspection_checks_direct_boolean_literal_returns() {
         let inspect = |source: &str, enabled: &[&str]| {
             inspect_source_item_count::<4, 2>(
