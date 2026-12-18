@@ -1223,10 +1223,7 @@ pub fn inspect_source_module<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
     };
     let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
     let parsed = parse_source_session_into(session, &mut module)?;
-    crate::semantics::check_direct_scalar_returns(parsed.module).map_err(|error| CompileError {
-        kind: CompileErrorKind::Semantic(error.kind),
-        span: Some(error.span),
-    })?;
+    validate_direct_scalar_returns(parsed.module)?;
     Ok(parsed.module.item_count())
 }
 
@@ -1333,6 +1330,15 @@ fn validate_function_module_traits<
             span: Some(error.span),
         })?;
     Ok(())
+}
+
+fn validate_direct_scalar_returns<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+) -> Result<(), CompileError> {
+    crate::semantics::check_direct_scalar_returns(module).map_err(|error| CompileError {
+        kind: CompileErrorKind::Semantic(error.kind),
+        span: Some(error.span),
+    })
 }
 
 /// Compiles the selected Rust function and returns its emitted object symbol.
@@ -1685,6 +1691,7 @@ fn compile_source_function_with_import_storage<
         });
     }
     validate_function_module_traits(&module, &constants, target)?;
+    validate_direct_scalar_returns(&module)?;
     let abi = match format {
         ObjectFormat::Elf64 => X86_64Abi::SystemV,
         ObjectFormat::Coff => X86_64Abi::Windows,

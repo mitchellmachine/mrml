@@ -539,3 +539,35 @@ fn direct_character_return_uses_char() {
     assert_eq!((span.start, span.end), (44, 54));
     assert_eq!(&mismatch[span.start..span.end], r"'\u{03BB}'");
 }
+
+#[test]
+fn object_compilation_checks_direct_returns_in_unselected_functions() {
+    let valid = concat!(
+        "#[mrml_abi::export(version = 1)] pub fn answer(value: u64) -> u64 { value }\n",
+        "pub fn helper(value: bool) -> bool { value }\n",
+    );
+    let invalid = concat!(
+        "#[mrml_abi::export(version = 1)] pub fn answer(value: u64) -> u64 { value }\n",
+        "pub fn helper(value: u8) -> bool { value }\n",
+    );
+    for (format, host) in [
+        (ObjectFormat::Coff, HostedTargetOs::Windows),
+        (ObjectFormat::Elf64, HostedTargetOs::Linux),
+    ] {
+        let target = TargetLayout::hosted_x86_64(host);
+        let compile = |source| {
+            compile_source_function::<4096, 4096, 8, 4, 8, 32>(
+                source, "answer", format, target,
+            )
+        };
+        assert!(!compile(valid).unwrap().is_empty());
+        let error = compile(invalid).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::ScalarParameterReturnTypeMismatch)
+        );
+        let span = error.span.unwrap();
+        let start = invalid.rfind("value").unwrap();
+        assert_eq!((span.start, span.end), (start, start + "value".len()));
+    }
+}
