@@ -216,6 +216,14 @@ impl<'a, const E: usize, const O: usize> OfflineGigaFsImage<'a, E, O> {
         if bytes.len() > MAX_OFFLINE_IMAGE_BYTES {
             return Err(OfflineImageError::ImageTooLarge);
         }
+        Self::open_snapshot::<A, D>(bytes, expected_digest, scratch)
+    }
+
+    fn open_snapshot<const A: usize, const D: usize>(
+        bytes: &'a [u8],
+        expected_digest: [u8; 32],
+        scratch: &mut [u8],
+    ) -> Result<Self, OfflineImageError> {
         if digest(bytes) != expected_digest {
             return Err(OfflineImageError::WrongDigest);
         }
@@ -256,9 +264,32 @@ impl<'a, const E: usize, const O: usize> OfflineGigaFsImage<'a, E, O> {
             .and_then(|id| self.recovered.file(id))
             .ok_or(OfflineFileReadError::FileNotFound)?;
         file.read_verified_ranges(offset, output, |record, offset, destination| {
+            if u64::from(record.block_count()) * u64::from(self.backing.header.block_size())
+                > crate::MAX_FILE_READ_BYTES as u64
+            {
+                return Err(OfflineBackingError::InvalidRange);
+            }
             self.backing.read_extent(record, offset, destination)
         })
         .map_err(OfflineFileReadError::Read)
+    }
+}
+
+pub const BOOT_VOLUME_SNAPSHOT_BYTES: usize = 2_494_464;
+
+impl<'a> OfflineGigaFsImage<'a, 4, 4> {
+    /// Open the separate fixed-size host boot-pair inventory snapshot.
+    /// The caller owns the bytes and supplies an independently recorded pin.
+    /// Successful recovery conveys byte integrity only.
+    pub fn open_boot_volume_snapshot(
+        bytes: &'a [u8],
+        expected_digest: [u8; 32],
+        scratch: &mut [u8],
+    ) -> Result<Self, OfflineImageError> {
+        if bytes.len() != BOOT_VOLUME_SNAPSHOT_BYTES {
+            return Err(OfflineImageError::Image(GigaFsImageReadError::InvalidExtent));
+        }
+        Self::open_snapshot::<16, 2>(bytes, expected_digest, scratch)
     }
 }
 

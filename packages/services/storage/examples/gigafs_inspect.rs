@@ -7,12 +7,14 @@ use std::{
     process::ExitCode,
 };
 use mrml_crypto::Sha3_256;
+#[cfg(any(test, target_os = "linux"))]
+use mrml_storage::BOOT_VOLUME_SNAPSHOT_BYTES;
 use mrml_storage::{DIRECTORY_METADATA_BYTES, GigaFsImageReader, GigaFsReadAt, GigaFsReadAtError, GigaFsRootEntriesError, MAX_OFFLINE_IMAGE_BYTES, OfflineGigaFsImage, SUPERBLOCK_BYTES};
 
 const MAX_IMAGE_BYTES: u64 = MAX_OFFLINE_IMAGE_BYTES as u64;
 const ROOT_ENTRY_LIMIT: usize = 8;
 const PAGE_SIZE: usize = 4;
-const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-root SHA3_256 SLOT IMAGE\n       gigafs_inspect --offline-boot-pair [--receipt] SHA3_256 IMAGE\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-root: report the selected root prefix of a digest-pinned image. SLOT is primary or secondary.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\n--offline-boot-pair: report checked bytes for KERNEL.mrp and SYSTEM.mrs in one recovered image; --receipt includes image length and verified digest. No signature or trust check.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
+const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-root SHA3_256 SLOT IMAGE\n       gigafs_inspect --offline-boot-pair [--receipt] SHA3_256 IMAGE\n       gigafs_inspect --offline-boot-volume SHA3_256 BASENAME (Linux only)\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\nInspect a synthetic regular file up to 1 MiB. --offline-boot-volume separately accepts an exact 2494464-byte regular image from the current directory on Linux for byte inventory only.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-root: report the selected root prefix of a digest-pinned image. SLOT is primary or secondary.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\n--offline-boot-pair: report checked bytes for KERNEL.mrp and SYSTEM.mrs in one recovered image; --receipt includes image length and verified digest. No signature or trust check.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
 
 #[derive(Clone, Copy)]
 enum Inspection {
@@ -125,19 +127,115 @@ fn read_bounded_image(
     Ok(bytes)
 }
 
-fn report_boot_pair(bytes: &[u8], digest: [u8; 32], receipt: bool) -> Result<Vec<u8>, &'static str> {
-    use std::fmt::Write as _;
+#[cfg(any(test, target_os = "linux"))]
+fn read_boot_volume_snapshot(
+    source: &mut impl GigaFsReadAt,
+    bytes: &mut [u8],
+) -> Result<(), &'static str> {
+    if bytes.len() != BOOT_VOLUME_SNAPSHOT_BYTES {
+        return Err("expected a 2494464-byte boot-volume image");
+    }
+    const BLOCK: usize = 4096;
+    for (index, chunk) in bytes.chunks_mut(BLOCK).enumerate() {
+        let count = source.read_at((index * BLOCK) as u64, chunk)
+            .map_err(|_| "cannot read boot-volume image")?;
+        if count != chunk.len() {
+            return Err("short boot-volume image read");
+        }
+    }
+    Ok(())
+}
 
+#[cfg(target_os = "linux")]
+fn inspect_boot_volume(
+    directory: &Path,
+    name: &OsStr,
+    pin: [u8; 32],
+) -> Result<Vec<u8>, &'static str> {
+    let name = name.to_str().ok_or("expected an ordinary image basename")?;
+    if !name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return Err("expected an ordinary image basename");
+    }
+
+    let directory = directory.to_str().ok_or("cannot encode image directory")?;
+    let root = mrml_runtime::DirectoryCapability::open_root(directory)
+        .map_err(|_| "cannot open image directory")?;
+    let file = root.open_regular(name).map_err(|_| "cannot open regular image in directory")?;
+
+    struct CheckedImage(mrml_runtime::File);
+    impl GigaFsReadAt for CheckedImage {
+        type Error = mrml_runtime::FileError;
+
+        fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Self::Error> {
+            self.0.seek(offset)?;
+            self.0.read_exact(output)?;
+            Ok(output.len())
+        }
+    }
+
+    let mut input = CheckedImage(file);
+    let check_extent = |file: &mrml_runtime::File| {
+        let length = file.len().map_err(|_| "cannot inspect open file")?;
+        if length != BOOT_VOLUME_SNAPSHOT_BYTES as u64 {
+            return Err("expected a 2494464-byte boot-volume image");
+        }
+        Ok(())
+    };
+    check_extent(&input.0)?;
+    let mut bytes = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES];
+    read_boot_volume_snapshot(&mut input, &mut bytes)?;
+    check_extent(&input.0)?;
+    let image = OfflineGigaFsImage::open_boot_volume_snapshot(&bytes, pin, &mut [0; 4096])
+        .map_err(boot_pair_open_error)?;
+    format_boot_pair(&image, bytes.len(), pin, true)
+}
+
+fn boot_volume_command(operands: &[std::ffi::OsString]) -> Result<Vec<u8>, &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        let [digest, name] = operands else {
+            return Err("expected SHA3_256 BASENAME; see --help");
+        };
+        let pin = digest.to_str().and_then(parse_digest)
+            .ok_or("expected SHA3_256 BASENAME; see --help")?;
+        let directory = env::current_dir().map_err(|_| "cannot locate image directory")?;
+        inspect_boot_volume(&directory, name, pin)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = operands;
+        Err("offline boot-volume inventory requires a checked directory-relative file opener")
+    }
+}
+
+fn boot_pair_open_error(error: mrml_storage::OfflineImageError) -> &'static str {
+    match error {
+        mrml_storage::OfflineImageError::WrongDigest => "image SHA3-256 does not match",
+        _ => "offline image recovery refused",
+    }
+}
+
+fn report_boot_pair(bytes: &[u8], digest: [u8; 32], receipt: bool) -> Result<Vec<u8>, &'static str> {
     let mut scratch = vec![0; bytes.len()];
     let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(bytes, digest, &mut scratch)
-        .map_err(|error| match error {
-            mrml_storage::OfflineImageError::WrongDigest => "image SHA3-256 does not match",
-            _ => "offline image recovery refused",
-        })?;
+        .map_err(boot_pair_open_error)?;
+    format_boot_pair(&image, bytes.len(), digest, receipt)
+}
+
+fn format_boot_pair<const E: usize, const O: usize>(
+    image: &OfflineGigaFsImage<'_, E, O>,
+    image_bytes: usize,
+    digest: [u8; 32],
+    receipt: bool,
+) -> Result<Vec<u8>, &'static str> {
+    use std::fmt::Write as _;
+
     let files = image.select_boot_files().ok_or("exact root boot pair is absent")?;
     let mut report = String::new();
     if receipt {
-        write!(report, "image_bytes={} image_sha3_256=", bytes.len())
+        write!(report, "image_bytes={} image_sha3_256=", image_bytes)
             .expect("writing to String cannot fail");
         for byte in digest {
             write!(report, "{byte:02x}").expect("writing to String cannot fail");
@@ -152,7 +250,7 @@ fn report_boot_pair(bytes: &[u8], digest: [u8; 32], receipt: bool) -> Result<Vec
     for (name, file) in ["KERNEL.mrp", "SYSTEM.mrs"].into_iter().zip(files) {
         let object = file.object().local();
         let length = file.file_state().length();
-        if length > bytes.len() as u64 {
+        if length > image_bytes as u64 {
             return Err("boot file exceeds the offline image byte bound");
         }
         let mut hash = Sha3_256::new();
@@ -344,6 +442,10 @@ fn offline_root(args: &[std::ffi::OsString]) -> Result<Vec<u8>, &'static str> {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
+
+    if args.next_if(|arg| arg == "--offline-boot-volume").is_some() {
+        return print_result(boot_volume_command(&args.take(3).collect::<Vec<_>>()));
+    }
     if args.next_if(|arg| arg == "--offline-boot-pair").is_some() {
         let receipt = args.next_if(|arg| arg == "--receipt").is_some();
         let operands: Vec<_> = args.take(3).collect();
@@ -1287,5 +1389,66 @@ fn offline_boot_pair_receipt_matches_pinned_image_and_refuses_incomplete_results
     assert_eq!(
         run(&directory.join("missing-release.img"), missing_digest, true),
         Err("exact root boot pair is absent"),
+    );
+}
+
+#[test]
+fn boot_volume_snapshot_stops_on_short_read() {
+    struct Short;
+    impl GigaFsReadAt for Short {
+        type Error = ();
+
+        fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Self::Error> {
+            assert_eq!(offset, 0);
+            assert_eq!(output.len(), 4096);
+            Ok(output.len() - 1)
+        }
+    }
+
+    let mut bytes = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES];
+    assert_eq!(
+        read_boot_volume_snapshot(&mut Short, &mut bytes),
+        Err("short boot-volume image read"),
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires the retained regular boot-volume image"]
+fn offline_boot_volume_reports_only_a_verified_pair() {
+    let directory = env::current_dir().unwrap().join("target/gigafs-bounded-extents");
+    let path = directory.join("fixture.img");
+    let pin = offline_fixture::hex(
+        "f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c",
+    );
+    assert_eq!(
+        inspect_boot_volume(&directory, OsStr::new("fixture.img"), pin).unwrap().as_slice(),
+        concat!(
+            "image_bytes=2494464 image_sha3_256=f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c\n",
+            "boot-pair root_generation=5 verification=bytes-only\n",
+            "file name=KERNEL.mrp object=7 generation=3 bytes=2346054 sha3-256=df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e\n",
+            "file name=SYSTEM.mrs object=8 generation=3 bytes=98816 sha3-256=dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4\n",
+        ).as_bytes(),
+    );
+    assert_eq!(
+        inspect_boot_volume(&directory, OsStr::new("fixture.img"), [0; 32]),
+        Err("image SHA3-256 does not match"),
+    );
+    assert_eq!(
+        inspect(&path, true, Inspection::OfflineBootPair { digest: pin, receipt: true }),
+        Err("input exceeds 1 MiB"),
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn offline_boot_volume_without_scoped_opener_refuses() {
+    let operands = [
+        std::ffi::OsString::from("0".repeat(64)),
+        std::ffi::OsString::from("fixture.img"),
+    ];
+    assert_eq!(
+        boot_volume_command(&operands),
+        Err("offline boot-volume inventory requires a checked directory-relative file opener"),
     );
 }

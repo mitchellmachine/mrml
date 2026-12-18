@@ -79,6 +79,13 @@ package = "org.mrml.library.crypto"
 provider_profile = "core"
 scope = "compile"
 
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"
+targets = ["LINUX"]
+
 [[binary]]
 crate_name = "gigafs_inspect"
 output = "gigafs_inspect"
