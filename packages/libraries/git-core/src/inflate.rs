@@ -185,7 +185,7 @@ impl InflateOutput for Vector<u8> {
     fn checksum(&self) -> u32 { adler_update(1, self) }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "direct_id_fixture"))]
 struct ChunkOutput<F> {
     history: [u8; 32768],
     chunk: [u8; 1024],
@@ -195,7 +195,7 @@ struct ChunkOutput<F> {
     sink: F,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "direct_id_fixture"))]
 impl<F: FnMut(&[u8]) -> Result<(), InflateError>> InflateOutput for ChunkOutput<F> {
     fn len(&self) -> usize { self.len }
     fn back(&self, distance: usize) -> u8 {
@@ -219,7 +219,7 @@ impl<F: FnMut(&[u8]) -> Result<(), InflateError>> InflateOutput for ChunkOutput<
 }
 
 /// Full chunks are provisional until the wrapper has verified the trailer.
-#[cfg(test)]
+#[cfg(any(test, feature = "direct_id_fixture"))]
 fn inflate_zlib_chunks(
     reader: &mut impl InflateByteReader,
     max_output: usize,
@@ -237,8 +237,8 @@ fn inflate_zlib_chunks(
 
 // Only the typed result leaves this test adapter. The caller retains its
 // packed-byte cursor and closes its work/CRC accounting through finish.
-#[cfg(test)]
-pub(super) fn hash_non_delta_payload<R: InflateByteReader>(
+#[cfg(any(test, feature = "direct_id_fixture"))]
+pub fn hash_non_delta_payload<R: InflateByteReader>(
     reader: &mut R,
     format: crate::ObjectFormat,
     kind: crate::ObjectKind,

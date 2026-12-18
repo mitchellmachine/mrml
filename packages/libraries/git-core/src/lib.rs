@@ -15,6 +15,8 @@ mod sha1;
 mod pkt_line;
 
 pub use deflate::{DeflateOutput, STREAM_SCRATCH_BYTES, encode_zlib, stream_zlib};
+#[cfg(feature = "direct_id_fixture")]
+pub use inflate::hash_non_delta_payload;
 pub use inflate::{InflateByteReader, InflateError, inflate_zlib_reader};
 pub use object::{
     Commit, Object, ObjectError, ObjectKind, TreeEntry, decode_loose_object,

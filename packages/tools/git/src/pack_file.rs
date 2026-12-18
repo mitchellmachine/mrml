@@ -932,6 +932,80 @@ mod tests {
     use super::*;
     use crate::{ObjectKind, PackObject, encode_pack_with_format};
 
+    #[cfg(feature = "direct_id_fixture")]
+    #[test]
+    fn direct_id_fixture_uses_real_pack_cursor() {
+        fn verify(
+            file: &mut File, work: u64, expanded: usize, charged: &mut u64,
+        ) -> Result<ObjectId, PackError> {
+            let format = ObjectFormat::Sha1;
+            file.seek(0).map_err(|_| PackError::Truncated)?;
+            let scan = scan_open_pack_file(file, format, 333, 1, work)?;
+            if scan.bytes != 333 || scan.object_count != 1 {
+                return Err(PackError::TooLarge);
+            }
+            let data_end = checked_replay_end(&scan, format, work)?;
+            file.seek(12).map_err(|_| PackError::Truncated)?;
+            let mut cursor = FileCursor {
+                file, position: 12, data_end, work_remaining: work - scan.bytes - 12,
+                crc: None, buffer: [0; PACK_FILE_READ_BUFFER_BYTES], buffer_at: 0, buffer_len: 0,
+            };
+
+            cursor.start_crc();
+            let mut byte = cursor.read_protocol_byte()?;
+            if (byte >> 4) & 7 != 3 {
+                return Err(PackError::ObjectType);
+            }
+            let mut size = usize::from(byte & 15);
+            let mut shift = 4;
+            while byte & 0x80 != 0 {
+                byte = cursor.read_protocol_byte()?;
+                if shift >= usize::BITS {
+                    return Err(PackError::TooLarge);
+                }
+                size |= usize::from(byte & 0x7f).checked_shl(shift).ok_or(PackError::TooLarge)?;
+                shift += 7;
+            }
+            if size != 98_304 {
+                return Err(PackError::TooLarge);
+            }
+            let mut remaining = expanded;
+            let id = mrml_git_core::hash_non_delta_payload(
+                &mut cursor, format, ObjectKind::Blob, size, &mut remaining, |cursor, count| {
+                    cursor.work_remaining = cursor.work_remaining.checked_sub(count as u64)
+                        .ok_or(PackError::TooLarge)?;
+                    if cursor.finish_crc()? != 0x6ef0_4b37 {
+                        return Err(PackError::Checksum);
+                    }
+                    charge_expanded(0, count as u64, expanded as u64)?;
+                    if cursor.position != data_end {
+                        return Err(PackError::TrailingData);
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(remaining, expanded - size);
+            assert_eq!(cursor.position, 313);
+            *charged = work - cursor.work_remaining;
+            Ok(id)
+        }
+
+        let path = mrml_runtime::environment_variable("MRML_DIRECT_ID_FIXTURE_PACK")
+            .expect("path to the retained stock Git pack");
+        let mut file = File::open_regular(&path).unwrap();
+        let expected = ObjectId::parse_for(ObjectFormat::Sha1, "22f2a621b24c764d1deb6124d1335c676c34df0e").unwrap();
+        let mut charged = 0;
+        assert_eq!(verify(&mut file, 100_000, 98_304, &mut charged), Ok(expected));
+        let exact = charged;
+        assert_eq!(verify(&mut file, exact, 98_304, &mut charged), Ok(expected));
+        assert_eq!(charged, exact);
+        charged = 0;
+        assert_eq!(verify(&mut file, exact - 1, 98_304, &mut charged), Err(PackError::TooLarge));
+        assert_eq!(verify(&mut file, exact, 98_303, &mut charged), Err(PackError::TooLarge));
+        assert_eq!(charged, 0);
+        mrml_runtime::mrml_println!("direct ID {expected}; consumed entry 301 bytes; decoded 98304; CRC 6ef04b37; charged work {exact}; both one-short limits refused");
+    }
+
     fn stored(source: &[u8]) -> Vector<u8> {
         let mut output = Vector::from([0x78, 0x01]);
         output.push(1);

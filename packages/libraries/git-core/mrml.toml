@@ -38,5 +38,12 @@ compile_name = "mrml-runtime"
 package = "org.mrml.library.runtime"
 scope = "compile"
 
+[[feature_set]]
+features = []
+targets = ["LINUX", "WINDOWS"]
+
+[[feature]]
+name = "direct_id_fixture"
+
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
