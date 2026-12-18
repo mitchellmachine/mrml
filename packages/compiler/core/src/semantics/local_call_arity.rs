@@ -77,7 +77,35 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
         .zip(function.parameters().iter().flatten())
     {
         let Some(operand) = body.expression(*argument) else { continue };
-        let Some(actual) = infer_scalar_literal_type(operand.kind) else { continue };
+        let actual = if let ExprKind::Identifier(name) = operand.kind {
+            // The complete bare-call body has no preceding local declaration.
+            if caller.body_expression.get(operand.span.start..operand.span.end) != Some(name)
+                || crate::parser::flat_type_name(name) != Some((name, false))
+                || module.value_item(name).is_some()
+                || module.binding_conflicts_with_value(name)
+                || module.members().any(|(_, member)| {
+                    matches!(member, ModuleMember::Import(import) if import.name == name)
+                })
+            {
+                continue;
+            }
+            let mut bindings =
+                caller.parameters().iter().flatten().filter(|binding| binding.name == name);
+            let Some(binding) = bindings.next() else { continue };
+            if bindings.next().is_some() {
+                continue;
+            }
+            match resolve_local_signature_scalar_type(module, binding.ty, false) {
+                LocalScalarTypeResolution::Resolved("bool") => ScalarConstantType::Bool,
+                LocalScalarTypeResolution::Resolved("u8") => {
+                    ScalarConstantType::Integer(Some(crate::IntegerType::U8))
+                }
+                _ => continue,
+            }
+        } else {
+            let Some(actual) = infer_scalar_literal_type(operand.kind) else { continue };
+            actual
+        };
         if matches!(actual, ScalarConstantType::Integer(None)) {
             continue;
         }
