@@ -612,3 +612,29 @@ fn object_compilation_checks_direct_call_arity_in_unselected_functions() {
     assert_eq!((span.start, span.end), (138, 144));
     assert_eq!(&invalid[span.start..span.end], "step()");
 }
+
+#[test]
+fn object_compilation_checks_second_named_call_argument_in_unselected_functions() {
+    let valid = concat!(
+        "#[mrml_abi::export(version = 1)] pub fn answer(value: u64) -> u64 { value }\n",
+        "fn step(left: bool, right: u8) -> u8 { right }\n",
+        "pub fn helper(first: bool, second: u8) -> u8 { step(first, second) }\n",
+    );
+    let invalid = valid.replace("second: u8", "second: bool");
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let compile = |source: &str| {
+        compile_source_function::<4096, 4096, 8, 4, 8, 32>(
+            source, "answer", ObjectFormat::Coff, target,
+        )
+    };
+    assert!(!compile(valid).unwrap().is_empty());
+
+    let error = compile(&invalid).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Semantic(SemanticErrorKind::DirectLocalCallArgumentTypeMismatch),
+    );
+    let span = error.span.unwrap();
+    assert_eq!((span.start, span.end), (184, 190));
+    assert_eq!(&invalid[span.start..span.end], "second");
+}
