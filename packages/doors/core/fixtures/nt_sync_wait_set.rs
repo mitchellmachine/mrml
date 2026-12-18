@@ -337,4 +337,37 @@ mod tests {
         assert_eq!(mutex.release(PEER), Ok(NonZeroU32::MIN));
         assert_eq!(mutex.try_acquire(PEER), Acquisition::Acquired);
     }
+
+    #[test]
+    fn wait_all_reports_first_abandoned_mutex_in_request_order() {
+        let mut objects = [
+            Object::Mutex(MutexState::Free),
+            automatic(true),
+            Object::Mutex(MutexState::Free),
+        ];
+        for index in [0, 2] {
+            let Object::Mutex(mutex) = &mut objects[index] else {
+                unreachable!();
+            };
+            assert_eq!(mutex.try_acquire(OWNER), Acquisition::Acquired);
+            assert!(mutex.observe_lifecycle(FixtureLifecycle::CommittedRetirement(OWNER)));
+        }
+
+        assert_eq!(
+            wait_now(&mut objects, &[1, 2, 0], WaitMode::All),
+            Ok(WaitResult::AllAcquiredAbandoned { first_index: 1 })
+        );
+        let acquired = MutexState::Owned {
+            owner: PEER,
+            depth: NonZeroU32::MIN,
+        };
+        assert_eq!(
+            snapshot(&objects),
+            [
+                State::Mutex(acquired),
+                State::Signal(false),
+                State::Mutex(acquired)
+            ]
+        );
+    }
 }
