@@ -1,7 +1,10 @@
+use mrml_crypto::Sha3_256;
+
 use crate::{
     AllocationImage, AllocationKind, DIRECTORY_METADATA_BYTES, DirectoryImage, DirectoryMetadata,
-    ExtentImage, FILE_METADATA_BYTES, FileMetadata, FileState, MetadataPointer,
-    ObjectIdAllocatorImage, StorageObjectId, StorageObjectKind, Superblock, VolumeHeader,
+    ExtentImage, ExtentRecord, FILE_METADATA_BYTES, FileMetadata, FileReadBackend, FileReadError,
+    FileState, MAX_FILE_READ_BYTES, MetadataPointer, ObjectIdAllocatorImage, StorageObjectId,
+    StorageObjectKind, Superblock, VolumeHeader,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +30,48 @@ pub struct RecoveredReachableState<const E: usize, const O: usize> {
 pub struct ReachableFileSelection<'a, const E: usize> {
     selected: &'a RecoveredSuperblock,
     file: &'a FileState<E>,
+}
+
+/// A bounded byte observation of one selected root member. This is not a file
+/// handle, a signed-member verification, or an immutable-generation lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProvisionalBootMemberObservation {
+    object: StorageObjectId,
+    generation: u64,
+    length: u64,
+    digest: [u8; 32],
+}
+
+impl ProvisionalBootMemberObservation {
+    pub const fn object(self) -> StorageObjectId {
+        self.object
+    }
+
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    pub const fn length(self) -> u64 {
+        self.length
+    }
+
+    pub const fn digest(self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+/// Local work bound for each provisional member. The caller supplies a much
+/// smaller scratch slice; no complete member is materialized by this helper.
+pub const MAX_PROVISIONAL_BOOT_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ProvisionalBootPairError<E> {
+    MissingMember,
+    DuplicateMember,
+    InvalidScratch,
+    TooLarge,
+    IncompleteRead,
+    Read(FileReadError<E>),
 }
 
 impl<'a, const E: usize> ReachableFileSelection<'a, E> {
@@ -86,6 +131,74 @@ impl<const E: usize, const O: usize> RecoveredReachableState<E, O> {
             self.select_file(self.boot_files[0]?)?,
             self.select_file(self.boot_files[1]?)?,
         ])
+    }
+
+    /// Observe both exact root members through one caller-owned, already
+    /// checked reader. The same mutable borrow spans both files. The returned
+    /// digests are provisional until the caller's enclosing read scope closes
+    /// successfully and an independent signed-member verifier accepts them.
+    /// This method does not acquire a file grant or pin a device generation.
+    pub fn observe_boot_pair<B: FileReadBackend>(
+        &self,
+        reader: &mut B,
+        scratch: &mut [u8],
+    ) -> Result<[ProvisionalBootMemberObservation; 2], ProvisionalBootPairError<B::Error>> {
+        self.observe_boot_pair_with(scratch, |record, offset, output| {
+            reader.read_verified_extent(record, offset, output)
+        })
+    }
+
+    // Kept private: only the checked FileReadBackend method above can expose
+    // this operation outside Storage. Tests use an inert exact-range reader.
+    fn observe_boot_pair_with<T>(
+        &self,
+        scratch: &mut [u8],
+        mut read_extent: impl FnMut(ExtentRecord, u64, &mut [u8]) -> Result<(), T>,
+    ) -> Result<[ProvisionalBootMemberObservation; 2], ProvisionalBootPairError<T>> {
+        let result = (|| {
+            if scratch.is_empty() || scratch.len() > MAX_FILE_READ_BYTES {
+                return Err(ProvisionalBootPairError::InvalidScratch);
+            }
+            let [kernel, release] = self
+                .select_boot_files()
+                .ok_or(ProvisionalBootPairError::MissingMember)?;
+            if kernel.object() == release.object() || !kernel.same_recovered_root(&release) {
+                return Err(ProvisionalBootPairError::DuplicateMember);
+            }
+            let mut observe = |selection: ReachableFileSelection<'_, E>| {
+                let file = selection.file_state();
+                if file.length() > MAX_PROVISIONAL_BOOT_MEMBER_BYTES {
+                    return Err(ProvisionalBootPairError::TooLarge);
+                }
+                let mut digest = Sha3_256::new();
+                let mut offset = 0;
+                while offset < file.length() {
+                    let remaining = file.length() - offset;
+                    let count = usize::try_from(remaining.min(scratch.len() as u64))
+                        .map_err(|_| ProvisionalBootPairError::TooLarge)?;
+                    let output = &mut scratch[..count];
+                    let read = file
+                        .read_verified_ranges(offset, output, &mut read_extent)
+                        .map_err(ProvisionalBootPairError::Read)?;
+                    if read != count {
+                        return Err(ProvisionalBootPairError::IncompleteRead);
+                    }
+                    digest.update(output);
+                    offset += count as u64;
+                }
+                Ok(ProvisionalBootMemberObservation {
+                    object: selection.object(),
+                    generation: selection.generation(),
+                    length: file.length(),
+                    digest: digest.finalize(),
+                })
+            };
+            let kernel = observe(kernel)?;
+            let release = observe(release)?;
+            Ok([kernel, release])
+        })();
+        scratch.fill(0);
+        result
     }
 
     pub const fn file_count(&self) -> usize {
@@ -1149,6 +1262,100 @@ mod tests {
             StorageObjectId::new(volume(), 7).unwrap()
         );
         assert_eq!(selection.generation(), 3);
+    }
+
+    fn provisional_pair_state() -> RecoveredReachableState<1, 2> {
+        let kernel = StorageObjectId::new(volume(), 7).unwrap();
+        let release = StorageObjectId::new(volume(), 8).unwrap();
+        let file = |object, block, byte| {
+            let mut hash = Sha3_256::new();
+            hash.update(&[byte; 4096]);
+            let record = ExtentRecord::data(object, 3, 0, 1, block, hash.finalize()).unwrap();
+            let extents = crate::ExtentMap::<1>::build(header(), object, 3, 4, &[record]).unwrap();
+            FileState::new(object, 3, 4, extents).unwrap()
+        };
+        RecoveredReachableState {
+            selected: RecoveredSuperblock {
+                block: header().primary_superblock(),
+                superblock: superblock(5, 10),
+                fallback: false,
+            },
+            files: [Some(file(kernel, 30, b'K')), Some(file(release, 31, b'S'))],
+            file_count: 2,
+            boot_files: [Some(kernel), Some(release)],
+        }
+    }
+
+    #[test]
+    fn provisional_pair_uses_one_reader_and_publishes_only_complete_distinct_members() {
+        let mut state = provisional_pair_state();
+        let mut scratch = [0xa5; 3];
+        let mut calls = 0;
+        let pair = state
+            .observe_boot_pair_with(&mut scratch, |record, offset, output| {
+                calls += 1;
+                let byte = if record.file().local() == 7 {
+                    b'K'
+                } else {
+                    b'S'
+                };
+                let block = [byte; 4096];
+                let mut hash = Sha3_256::new();
+                hash.update(&block);
+                assert_eq!(hash.finalize(), record.content_digest());
+                let start = usize::try_from(offset).unwrap();
+                let count = output.len();
+                output.copy_from_slice(&block[start..start + count]);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(pair[0].object().local(), 7);
+        assert_eq!(pair[1].object().local(), 8);
+        assert_eq!(pair[0].generation(), 3);
+        assert_eq!(pair[1].length(), 4);
+        for (observed, byte) in pair.into_iter().zip([b'K', b'S']) {
+            let mut hash = Sha3_256::new();
+            hash.update(&[byte; 4]);
+            assert_eq!(observed.digest(), hash.finalize());
+        }
+        assert_eq!(scratch, [0; 3]);
+
+        state.boot_files[1] = None;
+        scratch.fill(0xa5);
+        assert_eq!(
+            state.observe_boot_pair_with(&mut scratch, |_, _, _| panic!("missing member read")),
+            Err(ProvisionalBootPairError::<()>::MissingMember)
+        );
+        assert_eq!(scratch, [0; 3]);
+
+        state.boot_files[1] = state.boot_files[0];
+        scratch.fill(0xa5);
+        assert_eq!(
+            state.observe_boot_pair_with(&mut scratch, |_, _, _| panic!("duplicate member read")),
+            Err(ProvisionalBootPairError::<()>::DuplicateMember)
+        );
+        assert_eq!(scratch, [0; 3]);
+    }
+
+    #[test]
+    fn provisional_pair_discards_first_observation_when_second_read_fails() {
+        let state = provisional_pair_state();
+        let mut scratch = [0xa5; 4];
+        let mut calls = 0;
+        assert_eq!(
+            state.observe_boot_pair_with(&mut scratch, |record, _, output| {
+                calls += 1;
+                if record.file().local() == 8 {
+                    return Err(());
+                }
+                output.fill(b'K');
+                Ok(())
+            }),
+            Err(ProvisionalBootPairError::Read(FileReadError::Backend(())))
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(scratch, [0; 4]);
     }
 
     #[test]

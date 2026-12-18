@@ -214,7 +214,8 @@ pub use object_id_allocator::{
 };
 pub use offline_image::{BOOT_VOLUME_SNAPSHOT_BYTES, MAX_OFFLINE_IMAGE_BYTES, OfflineBackingError, OfflineFileReadError, OfflineGigaFsImage, OfflineImageError, OfflineSelectedFile, OwnedOfflineImage, OwnedOfflineRead, OwnedOfflineReadError};
 pub use recovery::{
-    CandidateValidationError, CowRecoveryValidator, ReachableFileSelection,
+    CandidateValidationError, CowRecoveryValidator, ProvisionalBootMemberObservation,
+    ProvisionalBootPairError, ReachableFileSelection, MAX_PROVISIONAL_BOOT_MEMBER_BYTES,
     ReachableRecoveryValidator, RecoveredReachableState, RecoveredSuperblock, RecoveryError,
     RecoveryMetadataBackend, recover_reachable_state, recover_reachable_superblock,
     recover_superblock,
