@@ -33,28 +33,7 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     let expression = body.expression(body.root())?;
     let ExprKind::Call { callee, arguments, argument_count } = expression.kind else { return None };
 
-    // Require an original bare callee followed by an opening parenthesis.
-    let mut tokens = Lexer::new(caller.body_expression);
-    let token = tokens.next_token().ok()??;
-    if token.kind != TokenKind::Identifier
-        || token.text != callee
-        || tokens.next_token().ok()??.kind != TokenKind::OpenParen
-    {
-        return None;
-    }
-    let name = token.text;
-    if caller.parameters().iter().flatten().any(|parameter| parameter.name == name)
-        || module.members().any(|(_, member)| {
-            matches!(member, ModuleMember::Import(import) if import.name == name)
-        })
-        || module.binding_conflicts_with_value(name)
-    {
-        return None;
-    }
-    let Item::Function(function) = module.value_item(name)? else { return None };
-    if !has_scalar_signature(module, function) {
-        return None;
-    }
+    let function = resolve_bare_scalar_callee(module, caller, caller.body_expression, callee)?;
 
     let original_span = |span: Span| Span {
         start: caller.body_expression_span.start + span.start,
@@ -139,6 +118,38 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
         }
     }
     None
+}
+
+pub(super) fn resolve_bare_scalar_callee<'module, 'source, const ITEMS: usize, const PARAMETERS: usize>(
+    module: &'module Module<'source, ITEMS, PARAMETERS>,
+    caller: &Function<'source, PARAMETERS>,
+    source: &str,
+    callee: &str,
+) -> Option<&'module Function<'source, PARAMETERS>> {
+    // Require an original bare callee followed by an opening parenthesis.
+    let mut tokens = Lexer::new(source);
+    let token = tokens.next_token().ok()??;
+    if token.kind != TokenKind::Identifier
+        || token.text != callee
+        || tokens.next_token().ok()??.kind != TokenKind::OpenParen
+    {
+        return None;
+    }
+    let name = token.text;
+    if caller.parameters().iter().flatten().any(|parameter| parameter.name == name)
+        || module.members().any(|(_, member)| {
+            matches!(member, ModuleMember::Import(import) if import.name == name)
+        })
+        || module.binding_conflicts_with_value(name)
+    {
+        return None;
+    }
+    let Item::Function(function) = module.value_item(name)? else { return None };
+    if !has_scalar_signature(module, function) {
+        return None;
+    }
+
+    Some(function)
 }
 
 fn has_scalar_signature<const ITEMS: usize, const PARAMETERS: usize>(

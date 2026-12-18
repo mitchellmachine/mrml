@@ -304,10 +304,65 @@ pub(super) fn boolean_local_not_tail_mismatch<const ITEMS: usize, const PARAMETE
     Some(Span { start: offset + expression.span.start, end: offset + expression.span.end })
 }
 
+pub(super) fn scalar_call_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &Function<'_, PARAMETERS>,
+) -> Option<Span> {
+    if function.is_generic() || function.constant || function.unsafe_function
+        || function.naked || function.abi != FunctionAbi::Rust
+    {
+        return None;
+    }
+    let body = function.parse_body::<1>().ok()?;
+    let [Some(crate::BodyStatement::Local(index))] = body.statements() else { return None };
+    let local = body.locals().get(*index)?.as_ref()?;
+    if local.mutable || !local.initialized {
+        return None;
+    }
+    let LocalScalarTypeResolution::Resolved(expected) =
+        resolve_local_signature_scalar_type(module, local.ty?, true)
+    else { return None };
+    let initializer = local.parse_initializer::<1>().ok()?;
+    let expression = initializer.expression(initializer.root())?;
+    let crate::ExprKind::Call { callee, argument_count: 0, .. } = expression.kind
+    else { return None };
+    let callee = super::local_call_arity::resolve_bare_scalar_callee(
+        module, function, local.initializer, callee,
+    )?;
+    if callee.parameter_count() != 0 {
+        return None;
+    }
+    let LocalScalarTypeResolution::Resolved(actual) =
+        resolve_local_signature_scalar_type(module, callee.return_type?, true)
+    else { return None };
+    if expected == actual {
+        return None;
+    }
+    let offset = function.body_expression_span.start + local.initializer_span.start;
+    Some(Span { start: offset + expression.span.start, end: offset + expression.span.end })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Item, Parser};
+
+    #[test]
+    fn checks_the_result_of_a_resolved_zero_argument_initializer() {
+        for (source, mismatch) in [
+            ("fn step() -> u8 { 1u8 } fn helper() -> u8 { let received: u8 = step(); 0u8 }", false),
+            ("fn step() -> u8 { 1u8 } fn helper() -> u8 { let received: bool = step(); 0u8 }", true),
+            ("fn step() -> u8 { 1u8 } fn helper() -> u8 { let received: bool = missing(); 0u8 }", false),
+            ("fn step() -> u8 { 1u8 } fn helper() -> u8 { let mut received: bool = step(); 0u8 }", false),
+        ] {
+            let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+            let Some(Item::Function(function)) = module.value_item("helper") else {
+                panic!("expected helper function");
+            };
+            let span = scalar_call_initializer_mismatch(&module, function);
+            assert_eq!(span.map(|span| &source[span.start..span.end]), mismatch.then_some("step()"));
+        }
+    }
 
     fn mismatch(source: &str) -> Option<Span> {
         let module = Parser::new(source).parse_module::<4, 2>().unwrap();
