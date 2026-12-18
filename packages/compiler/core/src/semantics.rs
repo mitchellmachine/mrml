@@ -42,19 +42,21 @@ pub(crate) fn check_unselected_annotated_local_initializers<
             });
         }
     }
-    // Finish the existing literal checks before considering binary initializers.
-    for item in module.items().iter().flatten() {
-        let Item::Function(function) = item else { continue };
-        if core::ptr::eq(function, selected) {
-            continue;
-        }
-        if let Some(span) =
-            annotated_local_initializer::u8_binary_local_initializer_mismatch(module, function)
-        {
-            return Err(SemanticError {
-                kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
-                span,
-            });
+    // Preserve literal and parameter-literal diagnostic precedence across the module.
+    for compare_parameters in [false, true] {
+        for item in module.items().iter().flatten() {
+            let Item::Function(function) = item else { continue };
+            if core::ptr::eq(function, selected) {
+                continue;
+            }
+            if let Some(span) = annotated_local_initializer::u8_binary_local_initializer_mismatch(
+                module, function, compare_parameters,
+            ) {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
+                    span,
+                });
+            }
         }
     }
     Ok(())
@@ -274,24 +276,31 @@ fn u8_parameter_literal_binary_span<const ITEMS: usize, const PARAMETERS: usize>
     if literal.suffix != Some("u8") || literal.value > u128::from(u8::MAX) {
         return None;
     }
-    let crate::ExprKind::Identifier(name) = body.expression(left)?.kind else { return None };
+    if !is_unambiguous_u8_parameter(module, function, body.expression(left)?.kind) {
+        return None;
+    }
+    Some(expression.span)
+}
+
+fn is_unambiguous_u8_parameter<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &crate::Function<'_, PARAMETERS>,
+    operand: crate::ExprKind<'_>,
+) -> bool {
+    let crate::ExprKind::Identifier(name) = operand else { return false };
     if crate::parser::flat_type_name(name) != Some((name, false))
         || module.value_item(name).is_some()
         || module.binding_conflicts_with_value(name)
     {
-        return None;
+        return false;
     }
     let mut bindings = function.parameters().iter().flatten().filter(|binding| binding.name == name);
-    let binding = bindings.next()?;
-    if bindings.next().is_some()
-        || !matches!(
+    let Some(binding) = bindings.next() else { return false };
+    bindings.next().is_none()
+        && matches!(
             resolve_local_signature_scalar_type(module, binding.ty, false),
             LocalScalarTypeResolution::Resolved("u8")
         )
-    {
-        return None;
-    }
-    Some(expression.span)
 }
 
 fn check_unbound_scalar_return_names<const ITEMS: usize, const PARAMETERS: usize>(

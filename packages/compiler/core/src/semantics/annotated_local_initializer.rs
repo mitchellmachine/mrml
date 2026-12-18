@@ -146,6 +146,7 @@ fn two_local_mismatches<const ITEMS: usize, const PARAMETERS: usize>(
 pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
+    compare_parameters: bool,
 ) -> Option<Span> {
     if function.is_generic()
         || function.constant
@@ -169,8 +170,8 @@ pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PAR
     else { return None };
     let expected = ScalarConstantType::from_name(name)?;
     let initializer = local.parse_initializer::<3>().ok()?;
-    let crate::ExprKind::Binary { operator, .. } = initializer.expression(initializer.root())?.kind
-    else { return None };
+    let expression = initializer.expression(initializer.root())?;
+    let crate::ExprKind::Binary { operator, left, right } = expression.kind else { return None };
     let actual = match operator {
         crate::BinaryOperator::Less
         | crate::BinaryOperator::LessEqual
@@ -187,7 +188,17 @@ pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PAR
         return None;
     }
 
-    let span = super::u8_parameter_literal_binary_span(module, function, &initializer, operator)?;
+    let span = if compare_parameters {
+        if local.mutable || operator != crate::BinaryOperator::Less
+            || !super::is_unambiguous_u8_parameter(module, function, initializer.expression(left)?.kind)
+            || !super::is_unambiguous_u8_parameter(module, function, initializer.expression(right)?.kind)
+        {
+            return None;
+        }
+        expression.span
+    } else {
+        super::u8_parameter_literal_binary_span(module, function, &initializer, operator)?
+    };
     let offset = function.body_expression_span.start + local.initializer_span.start;
     Some(Span { start: offset + span.start, end: offset + span.end })
 }
@@ -304,6 +315,29 @@ mod tests {
             panic!("expected helper function");
         };
         annotated_local_initializer_mismatch(&module, function)
+    }
+
+    #[test]
+    fn compares_two_typed_u8_parameters_in_an_immutable_initializer() {
+        let valid = "fn helper(left: u8, right: u8) -> u8 { let compared: bool = left < right; 0u8 }";
+        let invalid = "fn helper(left: u8, right: u8) -> u8 { let compared: u8 = left < right; 0u8 }";
+        let check = |source| {
+            let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+            let Some(Item::Function(function)) = module.value_item("helper") else {
+                panic!("expected helper function");
+            };
+            u8_binary_local_initializer_mismatch(&module, function, true)
+        };
+        assert_eq!(check(valid), None);
+        let span = check(invalid).unwrap();
+        assert_eq!(&invalid[span.start..span.end], "left < right");
+        for source in [
+            "fn helper(left: u8, right: u8) -> u8 { let compared: u8 = left < missing; 0u8 }",
+            "fn helper(left: u8, right: bool) -> u8 { let compared: u8 = left < right; 0u8 }",
+            "fn helper(left: u8, right: u8) -> u8 { let mut compared: u8 = left < right; 0u8 }",
+        ] {
+            assert_eq!(check(source), None);
+        }
     }
 
     #[test]
