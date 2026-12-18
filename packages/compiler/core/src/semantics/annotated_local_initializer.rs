@@ -323,17 +323,9 @@ pub(super) fn scalar_call_initializer_mismatch<const ITEMS: usize, const PARAMET
     else { return None };
     let initializer = local.parse_initializer::<1>().ok()?;
     let expression = initializer.expression(initializer.root())?;
-    let crate::ExprKind::Call { callee, argument_count: 0, .. } = expression.kind
-    else { return None };
-    let callee = super::local_call_arity::resolve_bare_scalar_callee(
-        module, function, local.initializer, callee,
+    let actual = super::local_call_arity::zero_argument_scalar_return_type(
+        module, function, local.initializer, expression.kind,
     )?;
-    if callee.parameter_count() != 0 {
-        return None;
-    }
-    let LocalScalarTypeResolution::Resolved(actual) =
-        resolve_local_signature_scalar_type(module, callee.return_type?, true)
-    else { return None };
     if expected == actual {
         return None;
     }

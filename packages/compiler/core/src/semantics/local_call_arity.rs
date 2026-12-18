@@ -99,6 +99,13 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
             }
         } else if super::is_u8_parameter_less_than(module, caller, &body, operand.kind) {
             ScalarConstantType::Bool
+        } else if matches!(operand.kind, ExprKind::Call { .. }) {
+            let Some(source) = caller.body_expression.get(operand.span.start..operand.span.end)
+            else { continue };
+            let Some(name) = zero_argument_scalar_return_type(module, caller, source, operand.kind)
+            else { continue };
+            let Some(actual) = ScalarConstantType::from_name(name) else { continue };
+            actual
         } else {
             let Some(actual) = infer_scalar_literal_type(operand.kind) else { continue };
             actual
@@ -122,7 +129,24 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     None
 }
 
-pub(super) fn resolve_bare_scalar_callee<'module, 'source, const ITEMS: usize, const PARAMETERS: usize>(
+pub(super) fn zero_argument_scalar_return_type<'source, const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'source, ITEMS, PARAMETERS>,
+    caller: &Function<'source, PARAMETERS>,
+    source: &str,
+    expression: ExprKind<'_>,
+) -> Option<&'source str> {
+    let ExprKind::Call { callee, argument_count: 0, .. } = expression else { return None };
+    let callee = resolve_bare_scalar_callee(module, caller, source, callee)?;
+    if callee.parameter_count() != 0 {
+        return None;
+    }
+    let LocalScalarTypeResolution::Resolved(actual) =
+        resolve_local_signature_scalar_type(module, callee.return_type?, true)
+    else { return None };
+    Some(actual)
+}
+
+fn resolve_bare_scalar_callee<'module, 'source, const ITEMS: usize, const PARAMETERS: usize>(
     module: &'module Module<'source, ITEMS, PARAMETERS>,
     caller: &Function<'source, PARAMETERS>,
     source: &str,
