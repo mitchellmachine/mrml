@@ -1917,3 +1917,47 @@ mod tests {
         remove_dir_all(&root).unwrap();
     }
 }
+
+#[cfg(all(test, windows))]
+mod retained_windows_child_review {
+    use super::FileError;
+
+    // Admission-only review scaffold. A validated name conveys no file or
+    // directory access. A future platform owner must resolve it through the
+    // original checked directory handle and validate the returned handle.
+    #[derive(Debug, Eq, PartialEq)]
+    struct OrdinaryChildName<'a>(&'a str);
+
+    impl<'a> OrdinaryChildName<'a> {
+        fn parse(name: &'a str) -> Result<Self, FileError> {
+            let bytes = name.as_bytes();
+            if bytes.len() > 255
+                || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                || !bytes.last().is_some_and(|byte| *byte != b'.')
+                || !bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
+            {
+                return Err(FileError::InvalidPath);
+            }
+
+            let stem = name.split('.').next().unwrap_or("");
+            let reserved = ["CON", "PRN", "AUX", "NUL"]
+                .iter().any(|word| stem.eq_ignore_ascii_case(word));
+            let numbered_device = stem.len() == 4
+                && stem.as_bytes()[3].is_ascii_digit()
+                && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"));
+            if reserved || numbered_device {
+                return Err(FileError::InvalidPath);
+            }
+            Ok(Self(name))
+        }
+    }
+
+    #[test]
+    fn checked_child_basename_admission_is_pure() {
+        assert_eq!(OrdinaryChildName::parse("fixture.img"), Ok(OrdinaryChildName("fixture.img")));
+        assert_eq!(OrdinaryChildName::parse("Child-2.bin"), Ok(OrdinaryChildName("Child-2.bin")));
+        for name in ["", "two/names", "trailing.", "name with spaces"] {
+            assert_eq!(OrdinaryChildName::parse(name), Err(FileError::InvalidPath));
+        }
+    }
+}
