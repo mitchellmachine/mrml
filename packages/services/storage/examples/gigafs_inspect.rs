@@ -6,15 +6,17 @@ use std::{
     path::Path,
     process::ExitCode,
 };
+#[cfg(any(target_os = "linux", windows))]
+use std::io::IsTerminal;
 use mrml_crypto::Sha3_256;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 use mrml_storage::BOOT_VOLUME_SNAPSHOT_BYTES;
 use mrml_storage::{DIRECTORY_METADATA_BYTES, GigaFsImageReader, GigaFsReadAt, GigaFsReadAtError, GigaFsRootEntriesError, MAX_OFFLINE_IMAGE_BYTES, OfflineGigaFsImage, SUPERBLOCK_BYTES};
 
 const MAX_IMAGE_BYTES: u64 = MAX_OFFLINE_IMAGE_BYTES as u64;
 const ROOT_ENTRY_LIMIT: usize = 8;
 const PAGE_SIZE: usize = 4;
-const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-root SHA3_256 SLOT IMAGE\n       gigafs_inspect --offline-boot-pair [--receipt] SHA3_256 IMAGE\n       gigafs_inspect --offline-boot-volume SHA3_256 BASENAME (Linux only)\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\nInspect a synthetic regular file up to 1 MiB. --offline-boot-volume separately accepts an exact 2494464-byte regular image from the current directory on Linux for byte inventory only.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-root: report the selected root prefix of a digest-pinned image. SLOT is primary or secondary.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\n--offline-boot-pair: report checked bytes for KERNEL.mrp and SYSTEM.mrs in one recovered image; --receipt includes image length and verified digest. No signature or trust check.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
+const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-root SHA3_256 SLOT IMAGE\n       gigafs_inspect --offline-boot-pair [--receipt] SHA3_256 IMAGE\n       gigafs_inspect --offline-boot-volume SHA3_256 BASENAME (Linux only)\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\n       gigafs_inspect --offline-boot-volume-stdin SHA3_256\nInspect a synthetic regular file up to 1 MiB. --offline-boot-volume separately accepts an exact 2494464-byte regular image from the current directory on Linux for byte inventory only.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-root: report the selected root prefix of a digest-pinned image. SLOT is primary or secondary.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\n--offline-boot-pair: report checked bytes for KERNEL.mrp and SYSTEM.mrs in one recovered image; --receipt includes image length and verified digest. No signature or trust check.\n--offline-boot-volume-stdin: accept exactly 2494464 raw image bytes and EOF on stdin for bytes-only inventory on Linux and Windows. Use a binary producer, close stdin, and enforce a timeout in the caller. Interactive stdin is refused. This mode checks byte integrity only.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
 
 #[derive(Clone, Copy)]
 enum Inspection {
@@ -215,11 +217,57 @@ fn inspect_boot_volume(
     report_boot_volume_snapshot(&bytes, pin)
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 fn report_boot_volume_snapshot(bytes: &[u8], pin: [u8; 32]) -> Result<Vec<u8>, BootInventoryError> {
     let image = OfflineGigaFsImage::open_boot_volume_snapshot(bytes, pin, &mut [0; 4096])
         .map_err(boot_pair_open_error)?;
     format_boot_pair(&image, bytes.len(), pin, true)
+}
+
+#[cfg(any(test, target_os = "linux", windows))]
+fn inspect_boot_volume_stream(mut input: impl Read, pin: [u8; 32]) -> Result<Vec<u8>, BootInventoryError> {
+    let mut bytes = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES];
+    input.read_exact(&mut bytes).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            "short boot-volume image read"
+        } else {
+            "cannot read boot-volume image"
+        }
+    })?;
+    match input.read_exact(&mut [0; 1]) {
+        Ok(()) => return Err("trailing bytes after boot-volume image".into()),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+        Err(_) => return Err("cannot read boot-volume image".into()),
+    }
+    report_boot_volume_snapshot(&bytes, pin)
+}
+
+fn boot_volume_stdin_command(pin: [u8; 32]) -> Result<Vec<u8>, &'static str> {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        #[cfg(target_os = "linux")]
+        use std::os::fd::AsFd;
+        #[cfg(windows)]
+        use std::os::windows::io::AsHandle;
+
+        let stdin = io::stdin();
+        if stdin.is_terminal() {
+            return Err("boot-volume stdin must be a binary stream");
+        }
+        // Duplicate inherited stdin without resolving a path. File reads avoid
+        // StdinLock read-ahead beyond the single-byte EOF probe.
+        #[cfg(target_os = "linux")]
+        let handle = stdin.as_fd().try_clone_to_owned();
+        #[cfg(windows)]
+        let handle = stdin.as_handle().try_clone_to_owned();
+        let input = fs::File::from(handle.map_err(|_| "cannot read boot-volume stdin")?);
+        inspect_boot_volume_stream(input, pin).map_err(BootInventoryError::message)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = pin;
+        Err("boot-volume stdin inventory requires Linux or Windows")
+    }
 }
 
 fn boot_volume_command(operands: &[std::ffi::OsString]) -> Result<Vec<u8>, BootInventoryError> {
@@ -473,6 +521,16 @@ fn offline_root(args: &[std::ffi::OsString]) -> Result<Vec<u8>, &'static str> {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
 
+    if args.next_if(|arg| arg == "--offline-boot-volume-stdin").is_some() {
+        let operands: Vec<_> = args.take(2).collect();
+        let result = match operands.as_slice() {
+            [digest] => digest.to_str().and_then(parse_digest),
+            _ => None,
+        }
+        .ok_or("expected exactly one SHA3_256 pin; see --help")
+        .and_then(boot_volume_stdin_command);
+        return print_result(result);
+    }
     if args.next_if(|arg| arg == "--offline-boot-volume").is_some() {
         let result = boot_volume_command(&args.take(3).collect::<Vec<_>>());
         return print_result(result.map_err(BootInventoryError::message));
@@ -1491,6 +1549,28 @@ fn supplied_boot_volume_snapshots_share_inventory_contract() {
     assert_eq!(
         report_boot_volume_snapshot(&snapshot, kernel_only_pin),
         Err(BootInventoryError::AbsentRootPair),
+    );
+}
+
+#[test]
+fn proposed_boot_volume_stream_requires_exact_frame_before_recovery() {
+    let mut inert = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES + 2];
+    let mut pin = Sha3_256::digest(&inert[..BOOT_VOLUME_SNAPSHOT_BYTES]);
+    pin[0] ^= 1;
+    assert_eq!(
+        inspect_boot_volume_stream(Cursor::new(&inert[..BOOT_VOLUME_SNAPSHOT_BYTES - 1]), pin),
+        Err(BootInventoryError::Other("short boot-volume image read")),
+    );
+    let mut oversized = Cursor::new(inert.as_slice());
+    assert_eq!(
+        inspect_boot_volume_stream(&mut oversized, pin),
+        Err(BootInventoryError::Other("trailing bytes after boot-volume image")),
+    );
+    assert_eq!(oversized.position(), (BOOT_VOLUME_SNAPSHOT_BYTES + 1) as u64);
+    inert.truncate(BOOT_VOLUME_SNAPSHOT_BYTES);
+    assert_eq!(
+        inspect_boot_volume_stream(Cursor::new(inert), pin),
+        Err(BootInventoryError::DigestMismatch),
     );
 }
 
