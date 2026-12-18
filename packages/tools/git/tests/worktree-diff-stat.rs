@@ -3556,6 +3556,32 @@ fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     println!("{format}: 40 index-listing stock comparisons; 20 empty-output refusals; metadata unchanged");
 }
 
+fn primary_bare_worktree_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
+    let cases = [
+        ("--is-bare-repository", "--is-inside-work-tree", b"false\ntrue\n"),
+        ("--is-inside-work-tree", "--is-bare-repository", b"true\nfalse\n"),
+    ];
+    for format in ["sha1", "sha256"] {
+        let repo = root.join(format);
+        fs::create_dir_all(repo.join("nested space/child")).unwrap();
+        let object_format = format!("--object-format={format}");
+        checked(run(stock, &repo, root, &["init", "-q", "--template=", &object_format]));
+
+        let before = ref_inventory_snapshot(&repo);
+        for (first, second, expected) in cases {
+            let args = ["-C", "./nested space/child/", "rev-parse", first, second];
+            for exe in [stock, native] {
+                let result = run(exe, &repo, root, &args);
+                assert_eq!(result.status.code(), Some(0), "{format}: {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected.as_slice(), "{format}: {args:?}: {result:?}");
+                assert!(result.stderr.is_empty(), "{format}: {args:?}: {result:?}");
+            }
+        }
+        assert_eq!(ref_inventory_snapshot(&repo), before);
+        println!("{format}: 2 nested relative -C bare/worktree stock comparisons; metadata unchanged");
+    }
+}
+
 fn primary_absolute_git_dir_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
     for format in ["sha1", "sha256"] {
         let repo = root.join(format);
@@ -7288,6 +7314,15 @@ fn main() {
         return;
     }
 
+    if let [stock, native, root, mode] = args.as_slice()
+        && mode == "--rev-parse-bare-worktree-relative-c"
+    {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        primary_bare_worktree_relative_c_fixture(stock, native, root);
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice()
         && mode == "--rev-parse-common-dir-relative-c"
     {
