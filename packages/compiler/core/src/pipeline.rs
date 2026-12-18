@@ -872,6 +872,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstantReturnTypeMismatch) => {
                 "returned constant type does not match the declared return type"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::ScalarCallReturnTypeMismatch) => {
+                "returned call type does not match the declared return type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::ScalarLocalReturnTypeMismatch) => {
                 "returned local type does not match the declared return type"
             }

@@ -191,6 +191,37 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             });
         }
     }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Some(return_type) = function.return_type else { continue };
+        let LocalScalarTypeResolution::Resolved(expected) =
+            resolve_local_signature_scalar_type(module, return_type, true)
+        else { continue };
+        let Ok(body) = function.parse_body_expression::<1>() else { continue };
+        let Some(expression) = body.expression(body.root()) else { continue };
+        let Some(actual) = local_call_arity::zero_argument_scalar_return_type(
+            module, function, function.body_expression, expression.kind,
+        ) else { continue };
+        if actual != expected {
+            let offset = function.body_expression_span.start;
+            return Err(SemanticError {
+                kind: SemanticErrorKind::ScalarCallReturnTypeMismatch,
+                span: crate::Span {
+                    start: offset + expression.span.start,
+                    end: offset + expression.span.end,
+                },
+            });
+        }
+    }
     Ok(())
 }
 
