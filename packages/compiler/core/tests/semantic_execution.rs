@@ -6334,14 +6334,21 @@ fn inclusive_slice_subslice_then_index_bounds_report_isolated_traps() {
 }
 
 #[test]
-fn nested_branch_initializedness_matches_oracle() {
+fn nested_branch_initializedness_and_scalar_if_expressions_execute_lazily() {
     let code = compile(
-        "#[unsafe(no_mangle)] pub extern \"C\" fn probe(input: u32, choose: bool) -> u32 { let mut value: u32 = input; 'outer: loop { loop { if choose { value += 1; break 'outer; } else { value += 2; break 'outer; } } } value }",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn probe(input: u32, choose: bool, select: bool) -> u32 { let mut value: u32 = input; 'outer: loop { loop { if choose { value += 1; break 'outer; } else { value += 2; break 'outer; } } } if select { value } else { value + 80 / input } }",
     );
-    let probe: unsafe extern "C" fn(u32, bool) -> u32 =
+    let probe: unsafe extern "C" fn(u32, bool, bool) -> u32 =
         unsafe { std::mem::transmute(code.pointer) };
-    assert_eq!(unsafe { probe(40, true) }, 41);
-    assert_eq!(unsafe { probe(40, false) }, 42);
+
+    assert_eq!(
+        unsafe { [probe(0, true, true), probe(40, true, true)] },
+        [1, 41]
+    );
+    assert_eq!(
+        unsafe { [probe(2, false, false), probe(1, false, false)] },
+        [44, 83]
+    );
 }
 
 #[test]
