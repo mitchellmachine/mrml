@@ -423,6 +423,7 @@ mod tests {
 mod paged_sha1 {
     use super::{MAGIC, PackIndexEntry, PackIndexError, VERSION};
     use crate::{ObjectId, Sha1};
+    use core::cell::Cell;
     use core::cmp::Ordering;
 
     const SHA1_BYTES: usize = 20;
@@ -460,7 +461,7 @@ mod paged_sha1 {
     // A successful open checks index metadata only. It does not verify a pack or its objects.
     struct PagedIndex<'a, R> {
         read_at: R,
-        remaining: &'a mut usize,
+        remaining: &'a Cell<usize>,
         index_len: usize,
         fanout: [usize; 256],
         count: usize,
@@ -475,7 +476,7 @@ mod paged_sha1 {
     {
         fn open(
             read_at: R,
-            remaining: &'a mut usize,
+            remaining: &'a Cell<usize>,
             index_len: usize,
             pack_len: usize,
             max_objects: u32,
@@ -584,10 +585,12 @@ mod paged_sha1 {
             if offset > self.index_len || output.len() > self.index_len - offset {
                 return Err(PackIndexError::Truncated);
             }
-            *self.remaining = self
+            let remaining = self
                 .remaining
+                .get()
                 .checked_sub(output.len())
                 .ok_or(PackIndexError::InputTooLarge)?;
+            self.remaining.set(remaining);
             if (self.read_at)(offset, output)? != output.len() {
                 return Err(PackIndexError::Truncated);
             }
@@ -710,7 +713,7 @@ mod paged_sha1 {
         fn paged_sha1_rows_preserve_stock_ids_crcs_and_offsets() {
             let cold = cold();
             let incremental = incremental();
-            let mut remaining = 8192;
+            let remaining = Cell::new(8192);
             let shared = oid("36d523c2bdbad462d28b3872ae505ddc5fce9f1b");
             let expected_first = PackIndexEntry {
                 id: oid("2e65268ea0ef831df056ebadd124f4f378202220"),
@@ -724,7 +727,7 @@ mod paged_sha1 {
                 offset: 307,
             };
             {
-                let mut index = PagedIndex::open(slice_reader(&cold), &mut remaining, cold.len(), 336, 3).unwrap();
+                let mut index = PagedIndex::open(slice_reader(&cold), &remaining, cold.len(), 336, 3).unwrap();
                 assert_eq!(index.count, 3);
                 assert_eq!(index.pack_checksum, oid("a52a5284e8cc24d7ad78dd255ca009162236ead9"));
                 let first = index.page(0).unwrap();
@@ -738,7 +741,7 @@ mod paged_sha1 {
                 assert_eq!(index.find(expected_last.id).unwrap(), Some(expected_last));
             }
             let mut index = PagedIndex::open(
-                slice_reader(&incremental), &mut remaining, incremental.len(), 194, 1,
+                slice_reader(&incremental), &remaining, incremental.len(), 194, 1,
             ).unwrap();
             assert_eq!(index.count, 1);
             assert_eq!(index.pack_checksum, oid("72d8c7d9725c451c0aa918af67b13703f27b24d5"));
@@ -752,7 +755,7 @@ mod paged_sha1 {
             fn lookup(
                 cold: &[u8],
                 incremental: &[u8],
-                remaining: &mut usize,
+                remaining: &Cell<usize>,
             ) -> Result<(PackIndexEntry, PackIndexEntry), PackIndexError> {
                 let shared = oid("36d523c2bdbad462d28b3872ae505ddc5fce9f1b");
                 let absent = oid("36d523c2bdbad462d28b3872ae505ddc5fce9f1c");
@@ -770,16 +773,16 @@ mod paged_sha1 {
             let cold = cold();
             let incremental = incremental();
             let initial = 8192;
-            let mut remaining = initial;
-            let rows = lookup(&cold, &incremental, &mut remaining).unwrap();
+            let remaining = Cell::new(initial);
+            let rows = lookup(&cold, &incremental, &remaining).unwrap();
             assert_eq!(rows.0.offset, 145);
             assert_eq!(rows.1.offset, 12);
             assert_eq!(rows.0.id, rows.1.id);
-            let mut exact = initial - remaining;
-            let mut short = exact - 1;
-            assert_eq!(lookup(&cold, &incremental, &mut exact), Ok(rows));
-            assert_eq!(exact, 0);
-            assert_eq!(lookup(&cold, &incremental, &mut short), Err(PackIndexError::InputTooLarge));
+            let exact = Cell::new(initial - remaining.get());
+            let short = Cell::new(exact.get() - 1);
+            assert_eq!(lookup(&cold, &incremental, &exact), Ok(rows));
+            assert_eq!(exact.get(), 0);
+            assert_eq!(lookup(&cold, &incremental, &short), Err(PackIndexError::InputTooLarge));
         }
 
         #[test]
@@ -788,7 +791,7 @@ mod paged_sha1 {
             // generation-bound pair loan before this shape can be used on disk.
             fn open_fixture_pair<'a>(
                 bytes: &'a [u8],
-                remaining: &'a mut usize,
+                remaining: &'a Cell<usize>,
                 expected_pack: ObjectId,
             ) -> Result<
                 PagedIndex<'a, impl FnMut(usize, &mut [u8]) -> Result<usize, PackIndexError> + 'a>,
@@ -800,9 +803,11 @@ mod paged_sha1 {
                 }
                 // The fixture takes a separate digest pass. Charge the same
                 // allowance that the paged index borrows for later requests.
-                *remaining = (*remaining)
+                let after_digest = remaining
+                    .get()
                     .checked_sub(INDEX_LEN)
                     .ok_or(PackIndexError::InputTooLarge)?;
+                remaining.set(after_digest);
                 let mut expected_digest = [0; 32];
                 decode_hex(
                     "ea55f8f84208d9e6dd71a0ce6f995f1eb77750cfd650071eac8c875490bec572",
@@ -819,11 +824,11 @@ mod paged_sha1 {
             }
 
             let bytes = cold();
-            let mut wrong_pair_budget = 8192;
+            let wrong_pair_budget = Cell::new(8192);
             assert!(matches!(
                 open_fixture_pair(
                     &bytes,
-                    &mut wrong_pair_budget,
+                    &wrong_pair_budget,
                     oid("72d8c7d9725c451c0aa918af67b13703f27b24d5"),
                 ),
                 Err(PackIndexError::ChecksumMismatch),
@@ -831,24 +836,62 @@ mod paged_sha1 {
 
             // 1,156 for the manifest digest, 2,292 for the ordinary open,
             // then 56 and 28 for the two exposed pages.
-            let mut remaining = 3532;
+            let remaining = Cell::new(3532);
             {
                 let mut view = open_fixture_pair(
                     &bytes,
-                    &mut remaining,
+                    &remaining,
                     oid("a52a5284e8cc24d7ad78dd255ca009162236ead9"),
                 ).unwrap();
                 assert_eq!(view.page(0).unwrap().row(1).unwrap().offset, 145);
                 assert_eq!(view.page(PAGE_ROWS).unwrap().row(0).unwrap().offset, 307);
                 assert!(matches!(view.page(0), Err(PackIndexError::InputTooLarge)));
             }
-            assert_eq!(remaining, 0);
+            assert_eq!(remaining.get(), 0);
+        }
+
+        #[test]
+        fn paged_sha1_interleaves_open_readers_on_one_budget() {
+            fn compare(
+                cold: &[u8],
+                incremental: &[u8],
+                remaining: &Cell<usize>,
+            ) -> Result<(PackIndexEntry, PackIndexEntry), PackIndexError> {
+                let mut cold_index = PagedIndex::open(slice_reader(cold), remaining, cold.len(), 336, 3)?;
+                let mut incremental_index = PagedIndex::open(
+                    slice_reader(incremental), remaining, incremental.len(), 194, 1,
+                )?;
+
+                let cold_tail = cold_index.page(PAGE_ROWS)?.row(0).unwrap();
+                assert_eq!(cold_tail.offset, 307);
+                let incremental_row = incremental_index.page(0)?.row(0).unwrap();
+                let cold_row = cold_index.page(0)?.row(1).unwrap();
+                assert_eq!(cold_row.id, incremental_row.id);
+                assert_eq!(cold_row.crc32, incremental_row.crc32);
+                Ok((cold_row, incremental_row))
+            }
+
+            let cold = cold();
+            let incremental = incremental();
+            // Opens charge 2,292 and 2,180 bytes. The interleaved pages
+            // charge 28, 28 and 56 bytes on the same allowance.
+            let exact = Cell::new(4584);
+            let (cold_row, incremental_row) = compare(&cold, &incremental, &exact).unwrap();
+            assert_eq!(cold_row.id, oid("36d523c2bdbad462d28b3872ae505ddc5fce9f1b"));
+            assert_eq!(cold_row.crc32, 0xda61_ea2d);
+            assert_eq!((cold_row.offset, incremental_row.offset), (145, 12));
+            assert_eq!(exact.get(), 0);
+
+            let short = Cell::new(4583);
+            assert_eq!(compare(&cold, &incremental, &short), Err(PackIndexError::InputTooLarge));
+            // Seven bytes remain when the final eight-byte offset read refuses.
+            assert_eq!(short.get(), 7);
         }
 
         #[test]
         fn paged_sha1_open_refuses_an_unavailable_read() {
             let cold = cold();
-            let mut remaining = 8192;
+            let remaining = Cell::new(8192);
             let mut read = slice_reader(&cold);
             let short_read = |offset, output: &mut [u8]| {
                 if offset == cold.len() - SHA1_BYTES {
@@ -858,7 +901,7 @@ mod paged_sha1 {
                 read(offset, output)
             };
             assert!(matches!(
-                PagedIndex::open(short_read, &mut remaining, cold.len(), 336, 3),
+                PagedIndex::open(short_read, &remaining, cold.len(), 336, 3),
                 Err(PackIndexError::Truncated),
             ));
         }
