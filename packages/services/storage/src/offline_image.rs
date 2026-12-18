@@ -853,8 +853,9 @@ mod boot_sized_fixture {
     ) -> std::io::Result<std::boxed::Box<[u8]>> {
         use std::io::{Error, ErrorKind};
 
-        assert_eq!(kernel.len(), PAIRED_KERNEL_LEN);
-        assert_eq!(release.len(), RELEASE_LEN);
+        if kernel.len() != PAIRED_KERNEL_LEN || release.len() != RELEASE_LEN {
+            return Err(Error::new(ErrorKind::InvalidData, "boot fixture payload length mismatch"));
+        }
         if digest(kernel) != pins[0] || digest(release) != pins[1] {
             return Err(Error::new(ErrorKind::InvalidData, "boot fixture payload digest mismatch"));
         }
@@ -868,6 +869,20 @@ mod boot_sized_fixture {
         assert_eq!(digest(&image), hex("f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c"));
 
         Ok(image)
+    }
+
+    #[test]
+    fn pinned_boot_pair_encoder_refuses_wrong_length_without_a_sink() {
+        let kernel = std::vec![0; PAIRED_KERNEL_LEN];
+        let release = std::vec![0; RELEASE_LEN];
+        for (kernel, release) in [
+            (&kernel[..PAIRED_KERNEL_LEN - 1], release.as_slice()),
+            (kernel.as_slice(), &release[..RELEASE_LEN - 1]),
+        ] {
+            let error = encode_pinned_boot_pair_fixture(kernel, release, [[0; 32]; 2]).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::format!("{error}"), "boot fixture payload length mismatch");
+        }
     }
 
     fn create_pinned_boot_pair_fixture(
