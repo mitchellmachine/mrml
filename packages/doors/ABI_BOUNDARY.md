@@ -137,6 +137,25 @@ four-entry bound. It covers ordered selection, a failed wait-all and
 retry, duplicate identities, invalid trailing identities, and invalid
 set sizes. It has no live handle resolver or queued waits.
 
+The Doors Core test module also exercises one immediate transaction on a
+bounded, ordered slice of disjoint mutable event and semaphore borrows.
+It reuses the single-object transitions under the same exclusive borrow
+for readiness and commit. Wait-any returns a request position. Wait-all
+leaves every member intact until the entire set is ready.
+[Private Core checks](core/src/nt_sync.rs)
+
+Lending those borrows to a live caller requires an admitted application
+synchronization registry. Its owner must resolve every handle under a
+live wait grant, match each object incarnation, and refuse aliases
+before lending any mutable references. Handle revocation and registry
+replacement must be excluded for the duration of the transaction.
+The guest probe authenticates its current task and the kernel runtime
+checks capability generations and rights. The current probe lacks
+admitted synchronization objects. The new transaction is available
+only to the Core test harness.
+[Guest task owner](../system/bootloader/src/application_task.rs#L8) ·
+[Runtime capability check](../system/kernel/src/task_runtime.rs#L1286)
+
 | Further deterministic case | Required result |
 | --- | --- |
 | An earlier ordinary event and a later abandoned mutex are ready | Wait-any consumes the event and leaves the abandoned mutex unchanged. An abandoned mutex placed first acquires at depth one and reports abandonment. |

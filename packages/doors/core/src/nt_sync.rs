@@ -109,6 +109,170 @@ impl Semaphore {
 }
 
 #[cfg(test)]
+mod wait_set {
+    use core::num::NonZeroU32;
+
+    use super::{Event, EventResetMode, Semaphore};
+
+    const MAX_WAIT_OBJECTS: usize = 4;
+
+    // The owner must resolve every handle under its wait grant and reject
+    // duplicate object identities before lending disjoint references.
+    enum ResolvedWaitObject<'a> {
+        Event(&'a mut Event),
+        Semaphore(&'a mut Semaphore),
+    }
+
+    impl ResolvedWaitObject<'_> {
+        fn is_ready(&self) -> bool {
+            match self {
+                Self::Event(event) => event.is_signaled(),
+                Self::Semaphore(semaphore) => semaphore.count() != 0,
+            }
+        }
+
+        fn acquire_ready(&mut self) {
+            let acquired = match self {
+                Self::Event(event) => event.try_acquire(),
+                Self::Semaphore(semaphore) => semaphore.try_acquire(),
+            };
+            assert!(acquired, "the exclusive borrows preserve checked readiness");
+        }
+    }
+
+    enum WaitMode {
+        Any,
+        All,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum WaitOutcome {
+        AcquiredOne(usize),
+        AcquiredAll,
+        WouldBlock,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct InvalidWaitCount;
+
+    // One exclusive owner scope supplies the borrows for both readiness
+    // and commit. The only reported index is a position in request order.
+    fn try_wait(
+        ordered: &mut [ResolvedWaitObject<'_>],
+        mode: WaitMode,
+    ) -> Result<WaitOutcome, InvalidWaitCount> {
+        if ordered.is_empty() || ordered.len() > MAX_WAIT_OBJECTS {
+            return Err(InvalidWaitCount);
+        }
+
+        let outcome = match mode {
+            WaitMode::Any => {
+                let Some(position) = ordered.iter().position(ResolvedWaitObject::is_ready) else {
+                    return Ok(WaitOutcome::WouldBlock);
+                };
+                ordered[position].acquire_ready();
+                WaitOutcome::AcquiredOne(position)
+            }
+            WaitMode::All => {
+                if !ordered.iter().all(ResolvedWaitObject::is_ready) {
+                    return Ok(WaitOutcome::WouldBlock);
+                }
+                for object in ordered {
+                    object.acquire_ready();
+                }
+                WaitOutcome::AcquiredAll
+            }
+        };
+        Ok(outcome)
+    }
+
+    #[test]
+    fn borrowed_wait_any_consumes_only_the_first_ready_request() {
+        let mut blocked = Event::new(EventResetMode::Automatic, false);
+        let mut semaphore = Semaphore::new(2, NonZeroU32::new(2).unwrap()).unwrap();
+        let mut later = Event::new(EventResetMode::Automatic, true);
+
+        assert_eq!(
+            try_wait(
+                &mut [
+                    ResolvedWaitObject::Event(&mut blocked),
+                    ResolvedWaitObject::Semaphore(&mut semaphore),
+                    ResolvedWaitObject::Event(&mut later),
+                ],
+                WaitMode::Any,
+            ),
+            Ok(WaitOutcome::AcquiredOne(1))
+        );
+        assert!(!blocked.is_signaled());
+        assert_eq!(semaphore.count(), 1);
+        assert!(later.is_signaled());
+    }
+
+    #[test]
+    fn borrowed_wait_all_preserves_objects_on_refusal_then_commits_together() {
+        let mut automatic = Event::new(EventResetMode::Automatic, true);
+        let mut manual = Event::new(EventResetMode::Manual, true);
+        let mut semaphore = Semaphore::new(0, NonZeroU32::MIN).unwrap();
+
+        assert_eq!(
+            try_wait(
+                &mut [
+                    ResolvedWaitObject::Event(&mut automatic),
+                    ResolvedWaitObject::Event(&mut manual),
+                    ResolvedWaitObject::Semaphore(&mut semaphore),
+                ],
+                WaitMode::All,
+            ),
+            Ok(WaitOutcome::WouldBlock)
+        );
+        assert!(automatic.is_signaled());
+        assert!(manual.is_signaled());
+        assert_eq!(semaphore.count(), 0);
+
+        assert_eq!(semaphore.release(NonZeroU32::MIN), Ok(0));
+        assert_eq!(
+            try_wait(
+                &mut [
+                    ResolvedWaitObject::Event(&mut automatic),
+                    ResolvedWaitObject::Event(&mut manual),
+                    ResolvedWaitObject::Semaphore(&mut semaphore),
+                ],
+                WaitMode::All,
+            ),
+            Ok(WaitOutcome::AcquiredAll)
+        );
+        assert!(!automatic.is_signaled());
+        assert!(manual.is_signaled());
+        assert_eq!(semaphore.count(), 0);
+    }
+
+    #[test]
+    fn borrowed_wait_refuses_invalid_count_without_consuming_signals() {
+        let [mut first, mut second, mut third, mut fourth, mut fifth] =
+            core::array::from_fn(|_| Event::new(EventResetMode::Automatic, true));
+        assert_eq!(try_wait(&mut [], WaitMode::Any), Err(InvalidWaitCount));
+        assert_eq!(
+            try_wait(
+                &mut [
+                    ResolvedWaitObject::Event(&mut first),
+                    ResolvedWaitObject::Event(&mut second),
+                    ResolvedWaitObject::Event(&mut third),
+                    ResolvedWaitObject::Event(&mut fourth),
+                    ResolvedWaitObject::Event(&mut fifth),
+                ],
+                WaitMode::All,
+            ),
+            Err(InvalidWaitCount)
+        );
+        assert!(
+            [first, second, third, fourth, fifth]
+                .iter()
+                .all(Event::is_signaled)
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
