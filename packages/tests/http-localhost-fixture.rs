@@ -210,14 +210,23 @@ mod phase_receipt_tests {
     // The caller supplies the combined output of one exact local harness invocation.
     // The child result, exchange snapshots, and wrapper cleanup are independent.
     fn parse_receipt(log: &str) -> Option<Receipt> {
+        parse_records(log.lines(), "harness-child")
+    }
+
+    fn parse_records<'a>(
+        records: impl Iterator<Item = &'a str>,
+        child_phase: &str,
+    ) -> Option<Receipt> {
         let mut receipt = Receipt::default();
         let mut child_started = false;
-        for line in log.lines() {
+        let mut first_started = false;
+        let mut second_started = false;
+        for line in records {
             if let Some(phase) = line.strip_prefix(FIXTURE) {
                 match phase {
                     "create-fixture-directory" if child_started => return None,
-                    "harness-child" if child_started => return None,
-                    "harness-child" => child_started = true,
+                    "harness-child" | "suite-child" if child_started => return None,
+                    phase if phase == child_phase => child_started = true,
                     "child-passed" if child_started => receipt.child_passed = Some(true),
                     "child-failed" if child_started => receipt.child_passed = Some(false),
                     "cleanup" if child_started => receipt.cleanup = Some(Cleanup::Started),
@@ -240,11 +249,18 @@ mod phase_receipt_tests {
             else {
                 continue;
             };
-            let slot = match label {
-                "first" => &mut receipt.first,
-                "second" => &mut receipt.second,
+            let (started, slot) = match label {
+                "first" => (&mut first_started, &mut receipt.first),
+                "second" => (&mut second_started, &mut receipt.second),
                 _ => continue,
             };
+            if record == "starting" {
+                if *started || slot.is_some() {
+                    return None;
+                }
+                *started = true;
+                continue;
+            }
             let outcome = match field(record, "routed DoQ fixture: ") {
                 Some("Deadline") => Outcome::Deadline,
                 Some(_) => Outcome::OtherFailure,
@@ -276,6 +292,153 @@ mod phase_receipt_tests {
             });
         }
         child_started.then_some(receipt)
+    }
+
+    /// The retained hosted step covers the whole suite. HTTP component status, DoQ
+    /// exchange evidence and suite status must remain separate.
+    #[derive(Debug, PartialEq, Eq)]
+    struct HostedReceipt {
+        http_passed: Option<bool>,
+        fixture: Receipt,
+    }
+
+    fn retained_payload(line: &str) -> &str {
+        let Some((stamp, payload)) = line.split_once(' ') else {
+            return line;
+        };
+        let stamp = stamp.as_bytes();
+        if stamp.len() >= 20
+            && stamp.get(4) == Some(&b'-')
+            && stamp.get(7) == Some(&b'-')
+            && stamp.get(10) == Some(&b'T')
+            && stamp.get(13) == Some(&b':')
+            && stamp.get(16) == Some(&b':')
+            && stamp.last() == Some(&b'Z')
+        {
+            payload
+        } else {
+            line
+        }
+    }
+
+    fn read_hosted_step(log: &str) -> Option<HostedReceipt> {
+        const HTTP_COMPONENT: &str = "result|operation=test|component=org.mrml.library.http|";
+        let mut suite_started = false;
+        let mut http_started = false;
+        let mut in_http = false;
+        let mut http_passed = None;
+        let mut duplicate_http = false;
+        let records = log.lines().map(retained_payload).filter(|line| {
+            if let Some(phase) = line.strip_prefix(FIXTURE) {
+                if phase == "suite-child" {
+                    suite_started = true;
+                } else if matches!(phase, "child-passed" | "child-failed") {
+                    in_http = false;
+                }
+                return true;
+            }
+            if !suite_started {
+                return false;
+            }
+            if let Some((_, status)) = line.strip_prefix(HTTP_COMPONENT)
+                .and_then(|rest| rest.rsplit_once("|status="))
+            {
+                match status {
+                    "START" => {
+                        duplicate_http |= http_started;
+                        http_started = true;
+                        in_http = true;
+                    }
+                    "PASS" | "FAIL" if in_http => {
+                        http_passed = Some(status == "PASS");
+                        in_http = false;
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            if line.starts_with("result|operation=test|") && line.ends_with("|status=START") {
+                in_http = false;
+            }
+            in_http || line.starts_with("could not remove disposable HTTP fixture: ")
+        });
+        let fixture = parse_records(records, "suite-child")?;
+        (!duplicate_http).then_some(HostedReceipt { http_passed, fixture })
+    }
+
+    #[test]
+    fn retained_hosted_step_keeps_exchange_ids_and_cleanup_evidence() {
+        let step = concat!(
+            "2026-01-01T00:00:00.0000000Z localhost HTTP test fixture phase=create-fixture-directory\n",
+            "2026-01-01T00:00:01.0000000Z localhost HTTP test fixture phase=suite-child\n",
+            "2026-01-01T00:00:02.0000000Z result|operation=test|component=org.mrml.library.http|target=WINDOWS|compiler=upstream-rustc|builder=native-rustc|status=START\n",
+            "2026-01-01T00:00:03.0000000Z ---- ipv6_tests::direct_doq::owned_doq_retirement_leaves_an_independent_loopback_peer_available stderr ----\n",
+            "2026-01-01T00:00:04.0000000Z owned DoQ exchange=first; A client: query sent; HTTPS client: query sent; complete\n",
+            "2026-01-01T00:00:05.0000000Z owned DoQ exchange=second; A client: query sent; HTTPS client: sending query; routed DoQ fixture: Deadline; HTTPS: query not received; H3: accept entered\n",
+            "2026-01-01T00:00:06.0000000Z result|operation=test|component=org.mrml.library.http|target=WINDOWS|compiler=upstream-rustc|builder=native-rustc|status=FAIL\n",
+            "2026-01-01T00:00:07.0000000Z localhost HTTP test fixture phase=child-failed\n",
+        );
+        let truncated = read_hosted_step(step).unwrap();
+        assert_eq!(truncated.http_passed, Some(false));
+        assert_eq!(truncated.fixture.child_passed, Some(false));
+        let first = truncated.fixture.first.as_ref().unwrap();
+        let second = truncated.fixture.second.as_ref().unwrap();
+        assert_eq!((&first.outcome, first.query_sent), (&Outcome::Complete, Some(true)));
+        assert_eq!((&second.outcome, second.query_sent), (&Outcome::Deadline, None));
+        assert_eq!(second.reply_acknowledged, Some(false));
+        assert_eq!(truncated.fixture.cleanup, None);
+
+        let cleaned = format!(
+            "{step}2026-01-01T00:00:08.0000000Z localhost HTTP test fixture phase=cleanup\n\
+             2026-01-01T00:00:09.0000000Z localhost HTTP test fixture phase=cleanup-complete\n"
+        );
+        let mut expected = truncated;
+        expected.fixture.cleanup = Some(Cleanup::Complete);
+        assert_eq!(read_hosted_step(&cleaned), Some(expected));
+    }
+
+    #[test]
+    fn retained_hosted_step_refuses_a_restarted_exchange_within_one_component() {
+        let prefix = concat!(
+            "localhost HTTP test fixture phase=suite-child\n",
+            "result|operation=test|component=org.mrml.library.http|target=WINDOWS|compiler=upstream-rustc|builder=native-rustc|status=START\n",
+            "owned DoQ exchange=first; starting\n",
+            "owned DoQ exchange=first; A client: query sent; HTTPS client: query sent; complete\n",
+        );
+        let suffix = concat!(
+            "owned DoQ exchange=second; starting\n",
+            "owned DoQ exchange=second; A client: query sent; HTTPS client: query sent; complete\n",
+            "result|operation=test|component=org.mrml.library.http|target=WINDOWS|compiler=upstream-rustc|builder=native-rustc|status=PASS\n",
+            "localhost HTTP test fixture phase=child-passed\n",
+            "localhost HTTP test fixture phase=cleanup-complete\n",
+        );
+        let healthy = read_hosted_step(&format!("{prefix}{suffix}")).unwrap();
+        assert_eq!(healthy.http_passed, Some(true));
+        assert_eq!(healthy.fixture.first.unwrap().query_sent, Some(true));
+        assert_eq!(healthy.fixture.second.unwrap().query_sent, Some(true));
+
+        // A partial concatenation retains the repeated start, but not a second
+        // fixture boundary or a new completion for the first exchange.
+        let combined = format!("{prefix}owned DoQ exchange=first; starting\n{suffix}");
+        assert_eq!(read_hosted_step(&combined), None);
+    }
+
+    #[test]
+    fn retained_hosted_step_keeps_suite_failure_outside_http_evidence() {
+        let receipt = read_hosted_step(concat!(
+            "localhost HTTP test fixture phase=suite-child\n",
+            "result|operation=test|component=org.mrml.library.http|target=LINUX|compiler=upstream-rustc|builder=native-rustc|status=START\n",
+            "test ipv6_tests::direct_doq::owned_doq_retirement_leaves_an_independent_loopback_peer_available ... ok\n",
+            "result|operation=test|component=org.mrml.library.http|target=LINUX|compiler=upstream-rustc|builder=native-rustc|status=PASS\n",
+            "result|operation=test|component=org.mrml.test.gitd-offline-intake|target=LINUX|compiler=upstream-rustc|builder=native-rustc|status=FAIL\n",
+            "localhost HTTP test fixture phase=child-failed\n",
+            "localhost HTTP test fixture phase=cleanup\n",
+        )).unwrap();
+        assert_eq!(receipt.http_passed, Some(true));
+        assert_eq!(receipt.fixture.child_passed, Some(false));
+        assert_eq!(receipt.fixture.first, None);
+        assert_eq!(receipt.fixture.second, None);
+        assert_eq!(receipt.fixture.cleanup, Some(Cleanup::Started));
     }
 
     #[test]
