@@ -434,8 +434,20 @@ mod boot_sized_fixture {
     fn build_with_extent_blocks(files: [(&str, &[u8]); 2], extent_blocks: usize) -> std::boxed::Box<[u8]> {
         let first_blocks = files[0].1.len().div_ceil(BLOCK);
         let second_blocks = files[1].1.len().div_ceil(BLOCK);
-        let image_len = (11 + first_blocks + second_blocks) * BLOCK;
-        assert!(first_blocks != 0 && second_blocks != 0 && image_len <= IMAGE_CAP);
+        build_with_geometry(&files, 11 + first_blocks + second_blocks, extent_blocks)
+    }
+
+    fn build_with_geometry(
+        files: &[(&str, &[u8])],
+        total_blocks: usize,
+        extent_blocks: usize,
+    ) -> std::boxed::Box<[u8]> {
+        assert!((1..=2).contains(&files.len()));
+        assert!(files.iter().all(|(_, payload)| !payload.is_empty()));
+        let first_blocks = files[0].1.len().div_ceil(BLOCK);
+        let populated_blocks = files.iter().map(|(_, payload)| payload.len().div_ceil(BLOCK)).sum::<usize>();
+        assert!(11 + populated_blocks <= total_blocks && total_blocks <= IMAGE_CAP / BLOCK);
+        let image_len = total_blocks * BLOCK;
         let mut image = std::vec![0; image_len];
         let volume = VolumeId::new([7; 16]).unwrap();
         let header = VolumeHeader::new(volume, BLOCK as u32, (image_len / BLOCK) as u64, 1, 2).unwrap();
@@ -452,15 +464,16 @@ mod boot_sized_fixture {
         for slot in [1, 2] {
             sb.encode(block(&mut image, slot)[..SUPERBLOCK_BYTES].as_mut().try_into().unwrap());
         }
-        DirectoryMetadata::new(header, root, 2, None, 2, pointer(4)).unwrap()
+        DirectoryMetadata::new(header, root, 2, None, files.len() as u32, pointer(4)).unwrap()
             .encode(block(&mut image, 3)[..crate::DIRECTORY_METADATA_BYTES].as_mut().try_into().unwrap());
 
         let mut entries = std::vec::Vec::new();
-        for ((name, payload), (id, metadata, extents, start, count)) in files.into_iter().zip([
-            (7, 5, 6, 11, first_blocks),
-            (8, 9, 10, 11 + first_blocks, second_blocks),
+        for ((name, payload), (id, metadata, extents, start)) in files.iter().copied().zip([
+            (7, 5, 6, 11),
+            (8, 9, 10, 11 + first_blocks),
         ]) {
             let length = payload.len();
+            let count = length.div_ceil(BLOCK);
             let file = StorageObjectId::new(volume, id).unwrap();
             entries.push(DirectoryEntry::new(
                 StorageName::new(name).unwrap(), file, StorageObjectKind::File, 3,
@@ -796,6 +809,41 @@ mod boot_sized_fixture {
         build_with_extent_blocks(
             [("KERNEL.mrp", kernel), ("SYSTEM.mrs", release)], crate::MAX_FILE_READ_BYTES / BLOCK,
         )
+    }
+
+    #[test]
+    #[ignore = "requires the exact retained public kernel fixture"]
+    fn full_size_boot_volume_recovers_kernel_without_system() {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let kernel = read_fixture_file(
+            &root.join("target/gigafs-disposable-kernel-v1/kernel.mrp"), PAIRED_KERNEL_LEN,
+        );
+        assert_eq!(kernel.len(), PAIRED_KERNEL_LEN);
+        assert_eq!(digest(&kernel), hex("df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e"));
+
+        let bytes = build_with_geometry(&[("KERNEL.mrp", &kernel)], 609, crate::MAX_FILE_READ_BYTES / BLOCK);
+        assert_eq!(bytes.len(), 2_494_464);
+        let header = GigaFsImageView::new(&bytes).unwrap().header();
+        assert_eq!((header.block_size(), header.block_count()), (4096, 609));
+        let image = OfflineGigaFsImage::open_boot_volume_snapshot(&bytes, digest(&bytes), &mut [0; BLOCK]).unwrap();
+        assert_eq!(image.recovered.selected().superblock().generation(), 5);
+        assert_eq!(image.recovered.file_count(), 1);
+        assert!(image.select_boot_files().is_none());
+        let recovered_kernel = read_named_with(
+            image.backing, &image.recovered, "KERNEL.mrp", kernel.len(), Some(crate::MAX_FILE_READ_BYTES),
+        ).unwrap();
+        assert_eq!(recovered_kernel, kernel);
+        let root_pointer = image.recovered.selected().superblock().root_metadata();
+        let root_metadata = image.backing.blocks(root_pointer.block(), 1).unwrap();
+        let metadata = DirectoryMetadata::decode(&root_metadata[..crate::DIRECTORY_METADATA_BYTES], header).unwrap();
+        let directory = DirectoryImage::<2>::decode(
+            header, metadata.object(), metadata.generation(), metadata.entries(),
+            image.backing.blocks(metadata.entries().block(), 1).unwrap(),
+        ).unwrap();
+        assert_eq!(directory.state().len(), 1);
+        let row = directory.state().entry(0).unwrap();
+        assert_eq!(row.name(), StorageName::new("KERNEL.mrp").unwrap());
+        assert_eq!(row.object().local(), 7);
     }
 
     #[test]
