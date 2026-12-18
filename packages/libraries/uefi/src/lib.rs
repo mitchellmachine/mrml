@@ -1174,6 +1174,198 @@ fn exact_observer_route(
         .ok_or(UefiBlockDescriptorError::SelectedDeviceChanged)
 }
 
+// This stage classifies parsed observations only. A matching candidate still
+// needs the live owner's checked reopen, exact read, and successful close.
+#[cfg(all(test, feature = "dev-route-observer", not(feature = "uefi-image"), not(feature = "package-boot")))]
+mod diagnostic_route_classification {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct CandidateFacts {
+        route: CanonicalUefiSataBlockRoute,
+        media: UefiBlockMediaSnapshot,
+        header_readable_and_valid: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RouteClassification {
+        Absent,
+        Ambiguous,
+        IneligibleMedia,
+        InvalidOrUnreadableHeader,
+        AwaitingScopedReadAndClose { index: usize },
+    }
+
+    // The future owner supplies the complete bounded scan before filtering
+    // out headers. Count matches before inspecting any media or header facts.
+    fn classify(
+        expected: &CanonicalUefiSataBlockRoute,
+        candidates: &[CandidateFacts],
+    ) -> RouteClassification {
+        let mut matches = candidates.iter().enumerate().filter(|(_, fact)| &fact.route == expected);
+        let Some((index, fact)) = matches.next() else {
+            return RouteClassification::Absent;
+        };
+        if matches.next().is_some() {
+            return RouteClassification::Ambiguous;
+        }
+        if exact_observer_route(Some(fact.route), expected, fact.media).is_err() {
+            return RouteClassification::IneligibleMedia;
+        }
+        if !fact.header_readable_and_valid {
+            return RouteClassification::InvalidOrUnreadableHeader;
+        }
+        RouteClassification::AwaitingScopedReadAndClose { index }
+    }
+
+    fn fixture_routes() -> (CanonicalUefiSataBlockRoute, CanonicalUefiSataBlockRoute, UefiBlockMediaSnapshot) {
+        let mut path = [0; 32];
+        path[..4].copy_from_slice(&[2, 1, 12, 0]);
+        path[4..8].copy_from_slice(&0x0a03_41d0u32.to_le_bytes());
+        path[8..12].copy_from_slice(&7u32.to_le_bytes());
+        path[12..18].copy_from_slice(&[1, 1, 6, 0, 2, 5]);
+        path[18..28].copy_from_slice(&[3, 18, 10, 0, 3, 0, 0xff, 0xff, 1, 0]);
+        path[28..].copy_from_slice(&[0x7f, 0xff, 4, 0]);
+        let expected = parse_canonical_uefi_sata_block_route(&path).unwrap();
+        path[17] = 6;
+        let other = parse_canonical_uefi_sata_block_route(&path).unwrap();
+        let media = UefiBlockMediaSnapshot {
+            media_id: 7,
+            block_size: 512,
+            block_count: 4872,
+            io_align: 1,
+            removable: false,
+            logical_partition: false,
+            read_only: true,
+        };
+        (expected, other, media)
+    }
+
+    #[test]
+    fn route_classification_counts_matches_before_header_and_requires_owner_close() {
+        let (expected, other, media) = fixture_routes();
+        let valid = || CandidateFacts { route: expected, media, header_readable_and_valid: true };
+        let bad_header = || CandidateFacts { header_readable_and_valid: false, ..valid() };
+        let unrelated = || CandidateFacts { route: other, ..valid() };
+        assert_eq!(classify(&expected, &[unrelated()]), RouteClassification::Absent);
+        assert_eq!(
+            classify(&expected, &[unrelated(), bad_header()]),
+            RouteClassification::InvalidOrUnreadableHeader,
+        );
+        assert_eq!(
+            classify(&expected, &[valid(), bad_header()]),
+            RouteClassification::Ambiguous,
+        );
+        assert_eq!(
+            classify(&expected, &[bad_header(), valid()]),
+            RouteClassification::Ambiguous,
+        );
+        assert_eq!(
+            classify(&expected, &[unrelated(), valid()]),
+            RouteClassification::AwaitingScopedReadAndClose { index: 1 },
+        );
+        let writable = CandidateFacts {
+            media: UefiBlockMediaSnapshot { read_only: false, ..media },
+            ..bad_header()
+        };
+        assert_eq!(classify(&expected, &[writable]), RouteClassification::IneligibleMedia);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum FixtureObservationError {
+        IncompleteScan,
+        Route(RouteClassification),
+        Close,
+    }
+
+    #[derive(Clone, Copy)]
+    struct FixtureCandidate {
+        facts: CandidateFacts,
+        byte: [u8; 1],
+    }
+
+    // Inert owner model for the existing nested callback/close Result shape.
+    // The fixture owns both the observations and the slots they index.
+    struct FixtureOwner {
+        candidates: [FixtureCandidate; 2],
+        observed: usize,
+        close: Result<(), FixtureObservationError>,
+    }
+
+    impl FixtureOwner {
+        fn observe(
+            &self,
+            expected: &CanonicalUefiSataBlockRoute,
+            read: impl FnOnce(&[u8; 1]) -> Result<u8, FixtureObservationError>,
+        ) -> Result<u8, FixtureObservationError> {
+            if self.observed != self.candidates.len() {
+                return Err(FixtureObservationError::IncompleteScan);
+            }
+            let facts = self.candidates.map(|candidate| candidate.facts);
+            let index = match classify(expected, &facts) {
+                RouteClassification::AwaitingScopedReadAndClose { index } => index,
+                refusal => return Err(FixtureObservationError::Route(refusal)),
+            };
+            self.with_closed_slot(index, read)?
+        }
+
+        fn with_closed_slot(
+            &self,
+            index: usize,
+            read: impl FnOnce(&[u8; 1]) -> Result<u8, FixtureObservationError>,
+        ) -> Result<Result<u8, FixtureObservationError>, FixtureObservationError> {
+            let provisional = read(&self.candidates[index].byte);
+            self.close.as_ref().map_err(|_| FixtureObservationError::Close)?;
+            Ok(provisional)
+        }
+    }
+
+    #[test]
+    fn complete_owner_scan_reopens_its_own_slot_and_close_gates_read_result() {
+        let (expected, other, media) = fixture_routes();
+        let candidate = |route, byte| FixtureCandidate {
+            facts: CandidateFacts { route, media, header_readable_and_valid: true },
+            byte: [byte],
+        };
+        let mut owner = FixtureOwner {
+            candidates: [candidate(other, 11), candidate(expected, 22)],
+            observed: 1,
+            close: Ok(()),
+        };
+        let read = |bytes: &[u8; 1]| {
+            assert_eq!(bytes, &[22]);
+            Ok(bytes[0])
+        };
+        assert_eq!(
+            owner.observe(&expected, |_| panic!("partial scan must not read")),
+            Err(FixtureObservationError::IncompleteScan),
+        );
+        owner.observed = 2;
+        assert_eq!(owner.observe(&expected, read), Ok(22));
+
+        // A separate owner can populate the same slot with the same route,
+        // but observation resolves its own bytes through its own scan.
+        let other_owner = FixtureOwner {
+            candidates: [candidate(other, 33), candidate(expected, 44)],
+            observed: 2,
+            close: Ok(()),
+        };
+        assert_eq!(other_owner.observe(&expected, |bytes| Ok(bytes[0])), Ok(44));
+
+        owner.close = Err(FixtureObservationError::Close);
+        let read_called = core::cell::Cell::new(false);
+        assert_eq!(
+            owner.observe(&expected, |bytes| {
+                read_called.set(true);
+                read(bytes)
+            }),
+            Err(FixtureObservationError::Close),
+        );
+        assert!(read_called.get());
+    }
+
+}
+
 impl Drop for UefiRecoveryStorageDevice<'_> {
     fn drop(&mut self) {
         self.transfer.erase();

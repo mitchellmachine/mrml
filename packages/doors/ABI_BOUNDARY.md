@@ -11,6 +11,59 @@ resources, and retirement. [Architecture](../../docs/WINE_MICROVM.md#architectur
 | Windows startup and exit | [Windows Core](core/src/lib.rs) re-exports the Common modules and owns Win32 handles, accepted UTF-16 parameters, and the full unsigned Windows exit value. The existing offline fixture selects stdout using STD_OUTPUT_HANDLE and checks a separate buffer grant. A caller preparing a fixture can limit that borrow to the smaller of the logical stdout budget and the available owner-lent storage. An absent budget or grant leaves stdout unavailable in this model. A granted zero-length window permits selection with zero byte capacity. An accepted command line carries no right to open a path or device. [Command-line intake](core/src/command_line.rs#L57) · [Hosted replay](core/fixtures/replay_x64_calls.rs#L176) |
 | Linux termination | [Doors Linux](linux/src/lib.rs) owns wait-facing termination values for x86-64. Normal completion carries an eight-bit exit value. Signal termination carries a distinct signal number. The ordinary child wait decoder also distinguishes a stop and a continuation without converting them into terminal results. Linux consumers can opt into Common separately for layout and bytes. ELF validation, entry conventions and syscall decoding remain planned. [Linux wait semantics](https://man7.org/linux/man-pages/man2/wait.2.html) |
 
+## Windows NT synchronization state
+
+[Windows Core](core/src/nt_sync.rs) implements allocation-free event and
+semaphore state for a Windows personality owner. The state operations
+take an exclusive Rust borrow. They operate on one object and never
+register, block, or wake a task.
+
+A manual event remains signaled across acquisitions until reset. An
+automatic event clears its signal after one successful acquisition.
+Setting an already signaled event leaves one signal. Set and reset
+return the previous signal. A semaphore holds a 32-bit count, a positive
+maximum, and releases a positive number of permits. Each successful
+acquisition consumes one permit. A release returns the previous count.
+Creation above the maximum and a release above the maximum are refused.
+An unsuccessful release preserves the count, including when addition
+would overflow. [Linux ntsync behavior](https://docs.kernel.org/userspace-api/ntsync.html)
+
+Doors' current console handles are fixture-local. The live application
+route identifies a launch and its projected resources. Neither gives a
+Windows application an admitted synchronization handle. The Gigakernel
+scheduler can block or wake a task, and `TaskRuntime` already retains
+exact task and wait generations for blocked IPC receives. That receive
+path owns its own registration and cancellation.
+[Doors handles](core/src/lib.rs) ·
+[Application owner](../system/kernel/src/application_microvm.rs) ·
+[Scheduler transitions](../system/kernel/src/scheduler.rs#L649) ·
+[Blocked receive ownership](../system/kernel/src/task_runtime.rs#L3007)
+
+Native integration needs these steps in order.
+
+1. Admit typed synchronization objects with bounded storage and distinct
+   wait and modification rights. Resolve every handle under the selected
+   application and object lifetime before taking the exclusive owner
+   borrow. Derive mutex ownership from the runtime's current live task.
+   Add recursive acquisition, final release, and an explicit abandoned
+   acquisition result.
+2. Resolve and validate every object in a bounded wait set before changing
+   any object. Wait-any returns one selected entry. Wait-all commits all
+   successful acquisitions under one owner transaction. Cover repeated
+   handles and equivalent references before either operation can consume
+   permits or automatic signals.
+3. Give each pending wait an owner-issued registration bound to the
+   runtime and task generation. Coordinate registration and signaling with
+   the scheduler so a wake cannot be lost. Resolve success, timeout, or
+   cancellation exactly once and detach the registration from every
+   object. Use the runtime's clock and cancellation ownership.
+4. On task retirement, withdraw pending waits and mark held mutexes
+   abandoned before reusing the task identity. Revoke synchronization
+   handles and release their objects under the application owner. Verify
+   scheduler and retirement behavior separately from hosted state tests.
+
+Hosted unit tests exercise the single-object state transitions.
+
 ## Linux timespec values
 
 [Doors Linux](linux/src/time.rs) accepts supplied x86-64 Linux timespec

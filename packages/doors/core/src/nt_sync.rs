@@ -1,0 +1,185 @@
+//! NT event and semaphore state transitions on exclusively borrowed objects.
+//!
+//! A native owner must resolve a live, authorized handle before borrowing
+//! an object and serialize waits and signals. These values contain no handles,
+//! waiter identities, or scheduler state.
+
+use core::num::NonZeroU32;
+
+/// Determines whether a successful acquisition consumes an event's signal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventResetMode {
+    Manual,
+    Automatic,
+}
+
+/// A binary signal with a fixed reset mode.
+#[derive(Debug)]
+pub struct Event {
+    reset_mode: EventResetMode,
+    signaled: bool,
+}
+
+impl Event {
+    pub const fn new(reset_mode: EventResetMode, signaled: bool) -> Self {
+        Self {
+            reset_mode,
+            signaled,
+        }
+    }
+
+    pub const fn is_signaled(&self) -> bool {
+        self.signaled
+    }
+
+    /// Sets the signal and returns its previous state. Repeated sets leave
+    /// only one signal available to an automatic event.
+    pub const fn set(&mut self) -> bool {
+        core::mem::replace(&mut self.signaled, true)
+    }
+
+    /// Clears the signal and returns its previous state.
+    pub const fn reset(&mut self) -> bool {
+        core::mem::replace(&mut self.signaled, false)
+    }
+
+    /// Tries to satisfy one wait immediately, without blocking or waking tasks.
+    pub const fn try_acquire(&mut self) -> bool {
+        let acquired = self.signaled;
+        if matches!(self.reset_mode, EventResetMode::Automatic) {
+            self.signaled = false;
+        }
+        acquired
+    }
+}
+
+/// A supplied initial or released count would exceed the maximum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SemaphoreLimitExceeded;
+
+/// A bounded count with one permit consumed per successful acquisition.
+#[derive(Debug)]
+pub struct Semaphore {
+    count: u32,
+    maximum_count: NonZeroU32,
+}
+
+impl Semaphore {
+    pub const fn new(
+        initial_count: u32,
+        maximum_count: NonZeroU32,
+    ) -> Result<Self, SemaphoreLimitExceeded> {
+        if initial_count > maximum_count.get() {
+            return Err(SemaphoreLimitExceeded);
+        }
+        Ok(Self {
+            count: initial_count,
+            maximum_count,
+        })
+    }
+
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub const fn maximum_count(&self) -> NonZeroU32 {
+        self.maximum_count
+    }
+
+    /// Tries to consume one permit immediately.
+    pub const fn try_acquire(&mut self) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        self.count -= 1;
+        true
+    }
+
+    /// Adds permits and returns the previous count. If the result exceeds
+    /// the maximum, the stored count stays unchanged.
+    pub const fn release(&mut self, permits: NonZeroU32) -> Result<u32, SemaphoreLimitExceeded> {
+        let Some(count) = self.count.checked_add(permits.get()) else {
+            return Err(SemaphoreLimitExceeded);
+        };
+        if count > self.maximum_count.get() {
+            return Err(SemaphoreLimitExceeded);
+        }
+        Ok(core::mem::replace(&mut self.count, count))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_event_stays_signaled_until_reset() {
+        let mut event = Event::new(EventResetMode::Manual, true);
+        let mut peer = Event::new(EventResetMode::Manual, false);
+        assert!(event.try_acquire());
+        assert!(event.try_acquire());
+        assert!(!peer.try_acquire());
+        assert!(event.reset());
+        assert!(!event.reset());
+        assert!(!event.try_acquire());
+        assert!(!peer.set());
+        assert!(peer.try_acquire());
+        assert!(peer.is_signaled());
+        assert!(!event.is_signaled());
+    }
+
+    #[test]
+    fn automatic_event_has_one_signal_even_after_repeated_sets() {
+        let mut event = Event::new(EventResetMode::Automatic, false);
+        assert!(!event.try_acquire());
+        assert!(!event.set());
+        assert!(event.set());
+        assert!(event.try_acquire());
+        assert!(!event.is_signaled());
+        assert!(!event.try_acquire());
+
+        let mut initially_signaled = Event::new(EventResetMode::Automatic, true);
+        assert!(initially_signaled.try_acquire());
+        assert!(!initially_signaled.try_acquire());
+        assert!(!event.set());
+        assert!(event.reset());
+        assert!(!event.try_acquire());
+    }
+
+    #[test]
+    fn semaphore_releases_to_its_limit_and_drains_one_per_wait() {
+        let limit = NonZeroU32::new(3).unwrap();
+        assert!(matches!(
+            Semaphore::new(4, limit),
+            Err(SemaphoreLimitExceeded)
+        ));
+        let mut semaphore = Semaphore::new(1, limit).unwrap();
+        assert_eq!(semaphore.maximum_count(), limit);
+        assert_eq!(semaphore.release(NonZeroU32::new(2).unwrap()), Ok(1));
+        assert_eq!(
+            semaphore.release(NonZeroU32::MIN),
+            Err(SemaphoreLimitExceeded)
+        );
+        assert_eq!(semaphore.count(), 3);
+        for remaining in [2, 1, 0] {
+            assert!(semaphore.try_acquire());
+            assert_eq!(semaphore.count(), remaining);
+        }
+        assert!(!semaphore.try_acquire());
+        assert_eq!(semaphore.release(NonZeroU32::MIN), Ok(0));
+        assert!(semaphore.try_acquire());
+        assert!(!semaphore.try_acquire());
+    }
+
+    #[test]
+    fn semaphore_overflow_keeps_maximum_count_intact() {
+        let mut semaphore = Semaphore::new(u32::MAX, NonZeroU32::MAX).unwrap();
+        assert_eq!(
+            semaphore.release(NonZeroU32::MIN),
+            Err(SemaphoreLimitExceeded)
+        );
+        assert_eq!(semaphore.count(), u32::MAX);
+        assert!(semaphore.try_acquire());
+        assert_eq!(semaphore.release(NonZeroU32::MIN), Ok(u32::MAX - 1));
+    }
+}

@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub mod command_line;
 pub mod current_directory;
 pub mod hosted;
+pub mod nt_sync;
 pub mod x64;
 
 pub use console_bytes::MAX_CONSOLE_BYTES;
