@@ -42,6 +42,46 @@ pub(super) fn annotated_local_initializer_mismatch<const ITEMS: usize, const PAR
     None
 }
 
+pub(super) fn comparison_local_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &Function<'_, PARAMETERS>,
+) -> Option<Span> {
+    if function.is_generic()
+        || function.constant
+        || function.unsafe_function
+        || function.naked
+        || function.abi != FunctionAbi::Rust
+        || module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_)))
+    {
+        return None;
+    }
+
+    // A sole top-level local has no earlier statement that could shadow its parameter.
+    let body = function.parse_body::<1>().ok()?;
+    let [Some(crate::BodyStatement::Local(index))] = body.statements() else { return None };
+    let local = body.locals().get(*index)?.as_ref()?;
+    if !local.initialized {
+        return None;
+    }
+    let LocalScalarTypeResolution::Resolved(name) =
+        resolve_local_signature_scalar_type(module, local.ty?, true)
+    else { return None };
+    let expected = ScalarConstantType::from_name(name)?;
+    if expected == ScalarConstantType::Bool {
+        return None;
+    }
+
+    let initializer = local.parse_initializer::<3>().ok()?;
+    let span = super::u8_parameter_literal_binary_span(
+        module,
+        function,
+        &initializer,
+        crate::BinaryOperator::Less,
+    )?;
+    let offset = function.body_expression_span.start + local.initializer_span.start;
+    Some(Span { start: offset + span.start, end: offset + span.end })
+}
+
 pub(super) fn scalar_local_tail_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,

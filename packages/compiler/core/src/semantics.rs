@@ -28,6 +28,21 @@ pub(crate) fn check_unselected_annotated_local_initializers<
             });
         }
     }
+    // Finish the existing literal checks before considering comparison initializers.
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(span) =
+            annotated_local_initializer::comparison_local_initializer_mismatch(module, function)
+        {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
+                span,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -190,47 +205,54 @@ fn check_u8_binary_return_types<const ITEMS: usize, const PARAMETERS: usize>(
         }
 
         let Ok(body) = function.parse_body_expression::<3>() else { continue };
-        let Some(expression) = body.expression(body.root()) else { continue };
-        let crate::ExprKind::Binary { operator, left: operand, right } =
-            expression.kind
+        let Some(span) = u8_parameter_literal_binary_span(module, function, &body, checked_operator)
         else { continue };
-        if operator != checked_operator {
-            continue;
-        }
-        let Some(right) = body.expression(right) else { continue };
-        let crate::ExprKind::Integer(literal) = right.kind else { continue };
-        if literal.suffix != Some("u8") || literal.value > u128::from(u8::MAX) {
-            continue;
-        }
-        let Some(operand) = body.expression(operand) else { continue };
-        let crate::ExprKind::Identifier(name) = operand.kind else { continue };
-        if crate::parser::flat_type_name(name) != Some((name, false))
-            || module.value_item(name).is_some()
-            || module.binding_conflicts_with_value(name)
-        {
-            continue;
-        }
-        let mut bindings = function.parameters().iter().flatten().filter(|binding| binding.name == name);
-        let Some(binding) = bindings.next() else { continue };
-        if bindings.next().is_some()
-            || !matches!(
-                resolve_local_signature_scalar_type(module, binding.ty, false),
-                LocalScalarTypeResolution::Resolved("u8")
-            )
-        {
-            continue;
-        }
 
         let offset = function.body_expression_span.start;
         return Err(SemanticError {
             kind: mismatch,
             span: crate::Span {
-                start: offset + expression.span.start,
-                end: offset + expression.span.end,
+                start: offset + span.start,
+                end: offset + span.end,
             },
         });
     }
     Ok(())
+}
+
+fn u8_parameter_literal_binary_span<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &crate::Function<'_, PARAMETERS>,
+    body: &crate::ExpressionTree<'_, 3>,
+    checked_operator: crate::BinaryOperator,
+) -> Option<Span> {
+    let expression = body.expression(body.root())?;
+    let crate::ExprKind::Binary { operator, left, right } = expression.kind else { return None };
+    if operator != checked_operator {
+        return None;
+    }
+    let crate::ExprKind::Integer(literal) = body.expression(right)?.kind else { return None };
+    if literal.suffix != Some("u8") || literal.value > u128::from(u8::MAX) {
+        return None;
+    }
+    let crate::ExprKind::Identifier(name) = body.expression(left)?.kind else { return None };
+    if crate::parser::flat_type_name(name) != Some((name, false))
+        || module.value_item(name).is_some()
+        || module.binding_conflicts_with_value(name)
+    {
+        return None;
+    }
+    let mut bindings = function.parameters().iter().flatten().filter(|binding| binding.name == name);
+    let binding = bindings.next()?;
+    if bindings.next().is_some()
+        || !matches!(
+            resolve_local_signature_scalar_type(module, binding.ty, false),
+            LocalScalarTypeResolution::Resolved("u8")
+        )
+    {
+        return None;
+    }
+    Some(expression.span)
 }
 
 fn check_unbound_scalar_return_names<const ITEMS: usize, const PARAMETERS: usize>(
