@@ -347,3 +347,69 @@ mod tests {
         assert_eq!(semaphore.release(NonZeroU32::MIN), Ok(u32::MAX - 1));
     }
 }
+
+// Win32 LONG inputs for new unnamed semaphores and already borrowed releases.
+#[cfg(test)]
+mod win32_semaphore {
+    use core::num::NonZeroU32;
+
+    use super::Semaphore;
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Refusal {
+        NonPositiveMaximum,
+        InvalidInitial,
+        NonPositiveRelease,
+        LimitExceeded,
+    }
+
+    fn create(initial: i32, maximum: i32) -> Result<Semaphore, Refusal> {
+        if maximum <= 0 {
+            return Err(Refusal::NonPositiveMaximum);
+        }
+        if !(0..=maximum).contains(&initial) {
+            return Err(Refusal::InvalidInitial);
+        }
+        let maximum = NonZeroU32::new(maximum as u32).expect("positive LONG");
+        Semaphore::new(initial as u32, maximum).map_err(|_| Refusal::InvalidInitial)
+    }
+
+    fn release(semaphore: &mut Semaphore, delta: i32) -> Result<u32, Refusal> {
+        if delta <= 0 {
+            return Err(Refusal::NonPositiveRelease);
+        }
+        let permits = NonZeroU32::new(delta as u32).expect("positive LONG");
+        semaphore
+            .release(permits)
+            .map_err(|_| Refusal::LimitExceeded)
+    }
+
+    #[test]
+    fn signed_long_counts_are_checked_before_semaphore_conversion() {
+        for maximum in [i32::MIN, -1, 0] {
+            assert!(matches!(
+                create(0, maximum),
+                Err(Refusal::NonPositiveMaximum)
+            ));
+        }
+        for initial in [i32::MIN, -1, 2] {
+            assert!(matches!(create(initial, 1), Err(Refusal::InvalidInitial)));
+        }
+        let empty = create(0, 1).unwrap();
+        assert_eq!(empty.count(), 0);
+        assert_eq!(empty.maximum_count(), NonZeroU32::MIN);
+
+        let mut semaphore = create(0, i32::MAX).unwrap();
+        assert_eq!(release(&mut semaphore, 1), Ok(0));
+        for delta in [i32::MIN, -1, 0] {
+            assert_eq!(
+                release(&mut semaphore, delta),
+                Err(Refusal::NonPositiveRelease)
+            );
+            assert_eq!(semaphore.count(), 1);
+        }
+        assert_eq!(release(&mut semaphore, i32::MAX - 1), Ok(1));
+        assert_eq!(release(&mut semaphore, 1), Err(Refusal::LimitExceeded));
+        assert_eq!(semaphore.count(), i32::MAX as u32);
+    }
+}
