@@ -318,18 +318,28 @@ fn check_scalar_constant_initializers<
             ) => {
                 let (Some(left), Some(right)) = (initializer.expression(left), initializer.expression(right))
                 else { continue };
-                let (name, name_span, literal) = match (left.kind, right.kind) {
-                    (crate::ExprKind::Identifier(name), crate::ExprKind::Integer(literal)) =>
-                        (name, left.span, literal),
-                    (crate::ExprKind::Integer(literal), crate::ExprKind::Identifier(name)) =>
-                        (name, right.span, literal),
-                    _ => continue,
+                let is_checked_u8_name = |name, span: crate::Span| {
+                    local.initializer.get(span.start..span.end) == Some(name)
+                        && checked_scalar_constant_type(module, function, constants, name) == Some("u8")
                 };
-                if local.initializer.get(name_span.start..name_span.end) != Some(name)
-                    || literal.suffix != Some("u8")
-                    || literal.value > u128::from(u8::MAX)
-                    || checked_scalar_constant_type(module, function, constants, name) != Some("u8")
-                {
+                let operands_checked = match (left.kind, right.kind) {
+                    (crate::ExprKind::Identifier(left_name), crate::ExprKind::Identifier(right_name)) => {
+                        is_checked_u8_name(left_name, left.span)
+                            && is_checked_u8_name(right_name, right.span)
+                    }
+                    (crate::ExprKind::Identifier(name), crate::ExprKind::Integer(literal)) => {
+                        is_checked_u8_name(name, left.span)
+                            && literal.suffix == Some("u8")
+                            && literal.value <= u128::from(u8::MAX)
+                    }
+                    (crate::ExprKind::Integer(literal), crate::ExprKind::Identifier(name)) => {
+                        is_checked_u8_name(name, right.span)
+                            && literal.suffix == Some("u8")
+                            && literal.value <= u128::from(u8::MAX)
+                    }
+                    _ => false,
+                };
+                if !operands_checked {
                     continue;
                 }
                 "bool"
