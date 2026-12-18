@@ -3317,6 +3317,50 @@ mod tests {
     }
 
     #[test]
+    fn hosted_array_alias_key_uses_exact_root_and_type_namespace() {
+        let keys = [("other", "Words"), ("dep", "Words")];
+
+        let mut absolute = Module::<4, 0>::empty();
+        absolute.set_external_array_alias_keys_for_test(&keys).unwrap();
+        Parser::new("type dep = u8; const F: usize = 7; use ::dep::Words as F;")
+            .parse_empty_module_into(&mut absolute)
+            .unwrap();
+        assert_eq!(
+            absolute.imported_target("F", |targets| targets.type_binding),
+            Some(TypeBinding::ExternalArrayAlias(1)),
+        );
+        assert!(absolute.value_item("F").is_some());
+
+        let mut relative = Module::<4, 0>::empty();
+        relative.set_external_array_alias_keys_for_test(&keys).unwrap();
+        let error = Parser::new("type dep = u8; use dep::Words as F;")
+            .parse_empty_module_into(&mut relative)
+            .unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::UnsupportedUsePath);
+        assert_eq!((error.span.start, error.span.end), (19, 22));
+
+        let mut wrong_crate = Module::<4, 0>::empty();
+        wrong_crate.set_external_array_alias_keys_for_test(&keys[..1]).unwrap();
+        let error = Parser::new("use ::dep::Words as F;")
+            .parse_empty_module_into(&mut wrong_crate)
+            .unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::UnsupportedUsePath);
+
+        let mut duplicate = Module::<4, 0>::empty();
+        duplicate.external_unit_enum = Some(
+            ExternalUnitEnum::parse(
+                "dep", "pub enum Words { First, Second }", crate::TargetLayout::X86_64,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            duplicate.set_external_array_alias_keys_for_test(&keys),
+            Err(ParseErrorKind::DuplicateExternalTypeInput),
+        );
+        assert!(duplicate.external_array_alias_keys.is_empty());
+    }
+
+    #[test]
     fn native_enum_layout_requires_one_local_niche_payload() {
         let source = concat!(
             "enum EmitKind { Pe, Object(#[cfg(any())] Missing, Output), ElfExecutable } ",

@@ -1440,6 +1440,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 _ => continue,
             };
             let target = match binding {
+                #[cfg(test)]
+                crate::parser::TypeBinding::ExternalArrayAlias(_) => continue,
                 crate::parser::TypeBinding::Primitive(primitive) => primitive,
                 crate::parser::TypeBinding::SizedMarker
                 | crate::parser::TypeBinding::ExternalUnitEnum(_)

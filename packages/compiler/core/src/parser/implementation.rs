@@ -1646,6 +1646,8 @@ enum ExternalUse {
     Assertion { relative_root: Option<Span> },
     UnitEnum { declaration: usize, relative_root: Option<Span> },
     Record { declaration: usize, relative_root: Option<Span> },
+    #[cfg(test)]
+    ArrayAlias { declaration: usize, relative_root: Option<Span> },
     Constant { declaration: u8, relative_root: Option<Span> },
 }
 
@@ -3602,6 +3604,8 @@ pub(crate) enum TypeBinding<'source> {
     SizedMarker,
     ExternalUnitEnum(usize),
     ExternalRecord(usize),
+    #[cfg(test)]
+    ExternalArrayAlias(usize),
     EnumVariant {
         declaration: usize,
         source_import: usize,
@@ -3641,6 +3645,8 @@ pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> 
     pub(crate) external_unit_enum: Option<ExternalUnitEnum<'source>>,
     pub(crate) additional_external_enums: &'source [ExternalUnitEnum<'source>],
     pub(crate) external_records: &'source [ExternalRecord<'source>],
+    #[cfg(test)]
+    external_array_alias_keys: &'source [(&'source str, &'source str)],
     pub(crate) external_constants: &'source [ExternalUsizeConstant<'source>],
     pub(crate) relative_core_layout_import: Option<Span>,
     pub(crate) relative_core_primitive_import: Option<Span>,
@@ -3658,6 +3664,8 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             external_unit_enum: None,
             additional_external_enums: &[],
             external_records: &[],
+            #[cfg(test)]
+            external_array_alias_keys: &[],
             external_constants: &[],
             relative_core_layout_import: None,
             relative_core_primitive_import: None,
@@ -4074,6 +4082,27 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         Ok(())
     }
 
+    #[cfg(test)]
+    fn set_external_array_alias_keys_for_test(
+        &mut self,
+        keys: &'source [(&'source str, &'source str)],
+    ) -> Result<(), ParseErrorKind> {
+        for (index, &key) in keys.iter().enumerate() {
+            if keys[..index].contains(&key)
+                || self.external_enums().any(|item| {
+                    key == (item.crate_name, item.declaration.name)
+                })
+                || self.external_records.iter().any(|item| {
+                    key == (item.crate_name, item.declaration.name)
+                })
+            {
+                return Err(ParseErrorKind::DuplicateExternalTypeInput);
+            }
+        }
+        self.external_array_alias_keys = keys;
+        Ok(())
+    }
+
     fn validate_relative_external_root(&self, external: Option<ExternalUse>) -> Result<(), ParseError> {
         let relative_external_root = match external {
             Some(ExternalUse::UnitEnum { declaration, relative_root: Some(span) }) => {
@@ -4081,6 +4110,10 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             }
             Some(ExternalUse::Record { declaration, relative_root: Some(span) }) => {
                 self.external_records.get(declaration).map(|item| (item.crate_name, span))
+            }
+            #[cfg(test)]
+            Some(ExternalUse::ArrayAlias { declaration, relative_root: Some(span) }) => {
+                self.external_array_alias_keys.get(declaration).map(|&(root, _)| (root, span))
             }
             Some(ExternalUse::Constant { declaration, relative_root: Some(span) }) => {
                 self.external_constants.get(usize::from(declaration)).map(|item| (item.crate_name, span))
@@ -4229,6 +4262,12 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                         },
                         ExternalUse::Record { declaration, .. } => ImportTargets {
                             type_binding: Some(TypeBinding::ExternalRecord(declaration)),
+                            public_type: alias.public,
+                            ..ImportTargets::default()
+                        },
+                        #[cfg(test)]
+                        ExternalUse::ArrayAlias { declaration, .. } => ImportTargets {
+                            type_binding: Some(TypeBinding::ExternalArrayAlias(declaration)),
                             public_type: alias.public,
                             ..ImportTargets::default()
                         },
