@@ -247,6 +247,42 @@ mod wait_set {
     }
 
     #[test]
+    fn borrowed_wait_any_preserves_automatic_signal_until_manual_reset() {
+        let mut manual = Event::new(EventResetMode::Manual, true);
+        let mut automatic = Event::new(EventResetMode::Automatic, true);
+        let wait_any = |manual: &mut Event, automatic: &mut Event| {
+            try_wait(
+                &mut [
+                    ResolvedWaitObject::Event(manual),
+                    ResolvedWaitObject::Event(automatic),
+                ],
+                WaitMode::Any,
+            )
+        };
+
+        for _ in 0..2 {
+            assert_eq!(
+                wait_any(&mut manual, &mut automatic),
+                Ok(WaitOutcome::AcquiredOne(0))
+            );
+            assert!(manual.is_signaled());
+            assert!(automatic.is_signaled());
+        }
+
+        assert!(manual.reset());
+        assert_eq!(
+            wait_any(&mut manual, &mut automatic),
+            Ok(WaitOutcome::AcquiredOne(1))
+        );
+        assert!(!manual.is_signaled());
+        assert!(!automatic.is_signaled());
+        assert_eq!(
+            wait_any(&mut manual, &mut automatic),
+            Ok(WaitOutcome::WouldBlock)
+        );
+    }
+
+    #[test]
     fn borrowed_wait_refuses_invalid_count_without_consuming_signals() {
         let [mut first, mut second, mut third, mut fourth, mut fifth] =
             core::array::from_fn(|_| Event::new(EventResetMode::Automatic, true));
