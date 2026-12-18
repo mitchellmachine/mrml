@@ -658,7 +658,17 @@ mod boot_sized_fixture {
         assert_eq!(kernel, std::fs::read("target/gigafs-single-run-image/extracted-kernel.mrp").unwrap());
         assert_eq!(release, std::fs::read("target/gigafs-single-run-image/extracted-system.mrs").unwrap());
 
+        let (_, recovered) = recover(&image, pin).unwrap();
+        let [kernel_file, release_file] = recovered.select_boot_files().unwrap();
+        assert_eq!(kernel_file.object().local(), 7);
+        assert_eq!(release_file.object().local(), 8);
+        assert!(kernel_file.same_recovered_root(&release_file));
+        assert_eq!(kernel_file.file_state().length(), kernel.len() as u64);
+        assert_eq!(release_file.file_state().length(), release.len() as u64);
+
         let missing = build([("KERNEL.mrp", &kernel), ("INERT.txt", &release)]);
+        let (_, incomplete) = recover(&missing, digest(&missing)).unwrap();
+        assert!(incomplete.select_boot_files().is_none());
         assert!(read_boot_pair(&missing, digest(&missing)).is_none());
         assert!(read_boot_pair(&missing, pin).is_none());
     }

@@ -18,6 +18,7 @@ pub struct RecoveredReachableState<const E: usize, const O: usize> {
     selected: RecoveredSuperblock,
     files: [Option<FileState<E>>; O],
     file_count: usize,
+    boot_files: [Option<StorageObjectId>; 2],
 }
 
 /// Borrowed, non-authorizing proof that one exact file state was present in the
@@ -76,6 +77,15 @@ impl<const E: usize, const O: usize> RecoveredReachableState<E, O> {
             selected: &self.selected,
             file,
         })
+    }
+
+    /// Exact root files observed during validation of the selected graph.
+    /// The pair is ordered kernel then release and carries no read authority.
+    pub fn select_boot_files(&self) -> Option<[ReachableFileSelection<'_, E>; 2]> {
+        Some([
+            self.select_file(self.boot_files[0]?)?,
+            self.select_file(self.boot_files[1]?)?,
+        ])
     }
 
     pub const fn file_count(&self) -> usize {
@@ -194,6 +204,7 @@ pub struct ReachableRecoveryValidator<
     scratch: &'a mut [u8],
     files: [Option<FileState<E>>; O],
     file_count: usize,
+    boot_files: [Option<StorageObjectId>; 2],
 }
 
 impl<'a, B, const A: usize, const D: usize, const E: usize, const O: usize>
@@ -206,6 +217,7 @@ impl<'a, B, const A: usize, const D: usize, const E: usize, const O: usize>
             scratch,
             files: [const { None }; O],
             file_count: 0,
+            boot_files: [None; 2],
         }
     }
 
@@ -258,6 +270,7 @@ impl<B, const A: usize, const D: usize, const E: usize, const O: usize>
     {
         self.files = [const { None }; O];
         self.file_count = 0;
+        let mut boot_files = [None; 2];
         let header = self.header;
         if O == 0 || candidate.volume() != header.volume() {
             return Err(CandidateValidationError::Invalid);
@@ -396,6 +409,13 @@ impl<B, const A: usize, const D: usize, const E: usize, const O: usize>
                         {
                             return Err(CandidateValidationError::Invalid);
                         }
+                        if node.object == candidate.root() && entry.kind() == StorageObjectKind::File {
+                            match entry.name().as_str() {
+                                "KERNEL.mrp" => boot_files[0] = Some(entry.object()),
+                                "SYSTEM.mrs" => boot_files[1] = Some(entry.object()),
+                                _ => {}
+                            }
+                        }
                         let metadata_pointer = allocation
                             .index()
                             .object_metadata(entry.object(), entry.metadata_generation())
@@ -513,6 +533,7 @@ impl<B, const A: usize, const D: usize, const E: usize, const O: usize>
         {
             return Err(CandidateValidationError::Invalid);
         }
+        self.boot_files = boot_files;
         Ok(())
     }
 }
@@ -653,7 +674,7 @@ pub(crate) fn recover_reachable_from_exact_reader<
             select_pair((primary.0, primary.1), (secondary.0, secondary.1))?
         }
     };
-    let (_, _, files, file_count) = if primary
+    let (_, _, files, file_count, boot_files) = if primary
         .as_ref()
         .is_some_and(|candidate| candidate.0 == selected.block)
     {
@@ -665,11 +686,12 @@ pub(crate) fn recover_reachable_from_exact_reader<
         selected,
         files,
         file_count,
+        boot_files,
     })
 }
 
 type ReachableCandidate<const E: usize, const O: usize> =
-    (u64, Superblock, [Option<FileState<E>>; O], usize);
+    (u64, Superblock, [Option<FileState<E>>; O], usize, [Option<StorageObjectId>; 2]);
 
 fn decode_reachable_candidate<
     B: ExactMetadataReader,
@@ -690,7 +712,7 @@ fn decode_reachable_candidate<
     match validator.validate_graph(candidate) {
         Ok(()) => {
             let (files, file_count) = validator.take_files();
-            Ok(Some((block, candidate, files, file_count)))
+            Ok(Some((block, candidate, files, file_count, validator.boot_files)))
         }
         Err(CandidateValidationError::Invalid) => Ok(None),
         Err(CandidateValidationError::Backend(error)) => Err(RecoveryError::Backend(error)),
