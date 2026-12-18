@@ -171,7 +171,7 @@ pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PAR
     let expected = ScalarConstantType::from_name(name)?;
     let initializer = local.parse_initializer::<3>().ok()?;
     let expression = initializer.expression(initializer.root())?;
-    let crate::ExprKind::Binary { operator, left, right } = expression.kind else { return None };
+    let crate::ExprKind::Binary { operator, .. } = expression.kind else { return None };
     let actual = match operator {
         crate::BinaryOperator::Less
         | crate::BinaryOperator::LessEqual
@@ -189,9 +189,8 @@ pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PAR
     }
 
     let span = if compare_parameters {
-        if local.mutable || operator != crate::BinaryOperator::Less
-            || !super::is_unambiguous_u8_parameter(module, function, initializer.expression(left)?.kind)
-            || !super::is_unambiguous_u8_parameter(module, function, initializer.expression(right)?.kind)
+        if local.mutable
+            || !super::is_u8_parameter_less_than(module, function, &initializer, expression.kind)
         {
             return None;
         }

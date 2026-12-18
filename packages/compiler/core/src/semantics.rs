@@ -294,6 +294,21 @@ fn u8_parameter_literal_binary_span<const ITEMS: usize, const PARAMETERS: usize>
     Some(expression.span)
 }
 
+fn is_u8_parameter_less_than<const ITEMS: usize, const PARAMETERS: usize, const NODES: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &crate::Function<'_, PARAMETERS>,
+    body: &crate::ExpressionTree<'_, NODES>,
+    expression: crate::ExprKind<'_>,
+) -> bool {
+    let crate::ExprKind::Binary { operator: crate::BinaryOperator::Less, left, right } = expression
+    else { return false };
+    [left, right].into_iter().all(|operand| {
+        body.expression(operand).is_some_and(|operand| {
+            is_unambiguous_u8_parameter(module, function, operand.kind)
+        })
+    })
+}
+
 fn is_unambiguous_u8_parameter<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &crate::Function<'_, PARAMETERS>,

@@ -97,6 +97,8 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
                 }
                 _ => continue,
             }
+        } else if super::is_u8_parameter_less_than(module, caller, &body, operand.kind) {
+            ScalarConstantType::Bool
         } else {
             let Some(actual) = infer_scalar_literal_type(operand.kind) else { continue };
             actual
