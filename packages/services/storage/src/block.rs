@@ -110,6 +110,45 @@ impl<'a, D: StorageBlockDevice> BlockVolume<'a, D> {
         self.read_block(self.header.secondary_superblock(), secondary)
     }
 
+
+    /// Stages one complete data extent and returns the exact bytes verified.
+    ///
+    /// The caller supplies a private buffer of the full padded extent length,
+    /// at most `MAX_FILE_READ_BYTES`. This method allocates no storage. The
+    /// caller must bind the record to its admitted file and recovered view.
+    /// A failed transfer or digest check clears the staging buffer.
+    pub fn stage_verified_data_extent<'b>(
+        &mut self,
+        record: ExtentRecord,
+        staging: &'b mut [u8],
+    ) -> Result<&'b [u8], BlockVolumeError<D::Error>> {
+        self.ensure_open()?;
+        let first = record.physical_block().ok_or(BlockVolumeError::InvalidImage)?;
+        let blocks = record.block_count();
+        let block_size = self.header.block_size() as usize;
+        let length = block_size.checked_mul(blocks as usize)
+            .ok_or(BlockVolumeError::InvalidRange)?;
+        if record.kind() != ExtentKind::Data
+            || first.checked_add(u64::from(blocks)).is_none_or(|end| end > self.header.block_count())
+            || length != staging.len()
+            || length > crate::MAX_FILE_READ_BYTES
+        {
+            return Err(BlockVolumeError::InvalidRange);
+        }
+
+        for (offset, block) in staging.chunks_exact_mut(block_size).enumerate() {
+            if let Err(error) = self.device.read_blocks(first + offset as u64, block) {
+                staging.fill(0);
+                return Err(BlockVolumeError::Device(error));
+            }
+        }
+        if digest(staging) != record.content_digest() {
+            staging.fill(0);
+            return Err(BlockVolumeError::DigestMismatch);
+        }
+        Ok(staging)
+    }
+
     fn flush_staged(&mut self) -> Result<(), BlockVolumeError<D::Error>> {
         if self.poisoned || self.pending_superblock.is_some() {
             return Err(BlockVolumeError::InvalidState);
@@ -1050,6 +1089,30 @@ mod tests {
             BlockVolume::new(header(), 3, Device::new(), &mut scratch),
             Err(BlockVolumeError::ActiveSuperblock)
         ));
+    }
+
+
+    #[test]
+    fn stages_exact_extent_bytes_before_returning_them() {
+        let mut device = Device::new();
+        device.bytes[10 * BLOCK_SIZE..11 * BLOCK_SIZE].fill(b'A');
+        device.bytes[11 * BLOCK_SIZE..12 * BLOCK_SIZE].fill(b'B');
+        let mut expected = [b'A'; 2 * BLOCK_SIZE];
+        expected[BLOCK_SIZE..].fill(b'B');
+        let valid = ExtentRecord::data(object(9), 3, 0, 2, 10, digest(&expected)).unwrap();
+        let wrong = ExtentRecord::data(object(9), 3, 0, 2, 10, [0; 32]).unwrap();
+        let mut scratch = [0; BLOCK_SIZE];
+        let mut volume = BlockVolume::new(header(), 1, device, &mut scratch).unwrap();
+        let mut short = [0xcc; BLOCK_SIZE];
+        assert_eq!(volume.stage_verified_data_extent(valid, &mut short), Err(BlockVolumeError::InvalidRange));
+        assert_eq!(short, [0xcc; BLOCK_SIZE]);
+        assert_eq!(volume.device().reads, 0);
+        let mut staging = [0xcc; 2 * BLOCK_SIZE];
+        assert_eq!(volume.stage_verified_data_extent(valid, &mut staging).unwrap(), expected);
+        assert_eq!(volume.device().reads, 2);
+        assert_eq!(volume.stage_verified_data_extent(wrong, &mut staging), Err(BlockVolumeError::DigestMismatch));
+        assert_eq!(staging, [0; 2 * BLOCK_SIZE]);
+        assert_eq!(volume.device().reads, 4);
     }
 
     #[test]
