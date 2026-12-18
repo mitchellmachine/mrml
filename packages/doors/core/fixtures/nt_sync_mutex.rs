@@ -2,33 +2,33 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use core::num::NonZeroU32;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct FixtureTask {
+    pub(crate) struct FixtureTask {
         runtime: u64,
         slot: u32,
         generation: u32,
     }
 
-    const OWNER: FixtureTask = FixtureTask {
+    pub(crate) const OWNER: FixtureTask = FixtureTask {
         runtime: 1,
         slot: 0,
         generation: 1,
     };
-    const PEER: FixtureTask = FixtureTask { slot: 1, ..OWNER };
+    pub(crate) const PEER: FixtureTask = FixtureTask { slot: 1, ..OWNER };
     const NEXT: FixtureTask = FixtureTask { slot: 2, ..OWNER };
 
     #[derive(Clone, Copy)]
-    enum FixtureLifecycle {
+    pub(crate) enum FixtureLifecycle {
         CommittedRetirement(FixtureTask),
         RetirementNotCommitted,
         LiveDetach,
     }
 
     #[derive(Debug, Eq, PartialEq)]
-    enum Acquisition {
+    pub(crate) enum Acquisition {
         Acquired,
         AcquiredAbandoned,
         WouldBlock,
@@ -36,10 +36,10 @@ mod tests {
     }
 
     #[derive(Debug, Eq, PartialEq)]
-    struct NotOwner;
+    pub(crate) struct NotOwner;
 
-    #[derive(Debug, Eq, PartialEq)]
-    enum MutexState {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum MutexState {
         Free,
         Owned {
             owner: FixtureTask,
@@ -49,7 +49,7 @@ mod tests {
     }
 
     impl MutexState {
-        fn try_acquire(&mut self, caller: FixtureTask) -> Acquisition {
+        pub(crate) fn try_acquire(&mut self, caller: FixtureTask) -> Acquisition {
             match self {
                 Self::Free | Self::Abandoned => {
                     let outcome = if matches!(self, Self::Abandoned) {
@@ -74,7 +74,7 @@ mod tests {
             }
         }
 
-        fn release(&mut self, caller: FixtureTask) -> Result<NonZeroU32, NotOwner> {
+        pub(crate) fn release(&mut self, caller: FixtureTask) -> Result<NonZeroU32, NotOwner> {
             let Self::Owned { owner, depth } = self else {
                 return Err(NotOwner);
             };
@@ -90,7 +90,7 @@ mod tests {
             Ok(previous)
         }
 
-        fn observe_lifecycle(&mut self, event: FixtureLifecycle) -> bool {
+        pub(crate) fn observe_lifecycle(&mut self, event: FixtureLifecycle) -> bool {
             let FixtureLifecycle::CommittedRetirement(retired) = event else {
                 return false;
             };

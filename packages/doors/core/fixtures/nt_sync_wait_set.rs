@@ -1,10 +1,14 @@
-//! Immediate NT wait-set fixture using the published event and semaphore state.
+//! Immediate NT wait-set fixture using published primitives and an inert mutex.
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod nt_sync_mutex;
 
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU32;
 
+    use super::nt_sync_mutex::tests::{Acquisition, FixtureLifecycle, MutexState, OWNER, PEER};
     use mrml_windows_compat::nt_sync::{Event, EventResetMode, Semaphore};
 
     const MAX_WAIT_OBJECTS: usize = 4;
@@ -12,6 +16,7 @@ mod tests {
     enum Object {
         Event(Event),
         Semaphore(Semaphore),
+        Mutex(MutexState),
     }
 
     impl Object {
@@ -19,15 +24,30 @@ mod tests {
             match self {
                 Self::Event(event) => event.is_signaled(),
                 Self::Semaphore(semaphore) => semaphore.count() != 0,
+                Self::Mutex(mutex) => {
+                    // Check the exact acquisition on a copy of this inert state.
+                    let mut prospective = *mutex;
+                    matches!(
+                        prospective.try_acquire(PEER),
+                        Acquisition::Acquired | Acquisition::AcquiredAbandoned
+                    )
+                }
             }
         }
 
-        fn acquire_ready(&mut self) {
+        // Reports whether the committed acquisition consumed abandonment.
+        fn acquire_ready(&mut self) -> bool {
             let acquired = match self {
                 Self::Event(event) => event.try_acquire(),
                 Self::Semaphore(semaphore) => semaphore.try_acquire(),
+                Self::Mutex(mutex) => match mutex.try_acquire(PEER) {
+                    Acquisition::Acquired => return false,
+                    Acquisition::AcquiredAbandoned => return true,
+                    Acquisition::WouldBlock | Acquisition::RecursionLimit => false,
+                },
             };
             assert!(acquired, "exclusive borrow preserves validated readiness");
+            false
         }
     }
 
@@ -40,7 +60,9 @@ mod tests {
     #[derive(Debug, Eq, PartialEq)]
     enum WaitResult {
         AnyAcquired(usize),
+        AnyAcquiredAbandoned(usize),
         AllAcquired,
+        AllAcquiredAbandoned { first_index: usize },
         WouldBlock,
     }
 
@@ -52,7 +74,8 @@ mod tests {
     }
 
     // An index is the identity of one already-resolved object in this private
-    // fixture. The fixture table has no handle admission or slot reuse.
+    // fixture. The fixture table has no handle admission or slot reuse. PEER
+    // is its single waiting task in both readiness and acquisition.
     fn wait_now(
         objects: &mut [Object],
         order: &[usize],
@@ -74,8 +97,11 @@ mod tests {
             WaitMode::Any => {
                 for (position, &index) in order.iter().enumerate() {
                     if objects[index].ready() {
-                        objects[index].acquire_ready();
-                        return Ok(WaitResult::AnyAcquired(position));
+                        return Ok(if objects[index].acquire_ready() {
+                            WaitResult::AnyAcquiredAbandoned(position)
+                        } else {
+                            WaitResult::AnyAcquired(position)
+                        });
                     }
                 }
                 Ok(WaitResult::WouldBlock)
@@ -86,10 +112,16 @@ mod tests {
                 }
                 // Every entry is distinct and the exclusive table borrow spans
                 // both passes. Acquiring one entry cannot invalidate another.
-                for &index in order {
-                    objects[index].acquire_ready();
+                let mut first_abandoned = None;
+                for (position, &index) in order.iter().enumerate() {
+                    if objects[index].acquire_ready() && first_abandoned.is_none() {
+                        first_abandoned = Some(position);
+                    }
                 }
-                Ok(WaitResult::AllAcquired)
+                Ok(match first_abandoned {
+                    Some(first_index) => WaitResult::AllAcquiredAbandoned { first_index },
+                    None => WaitResult::AllAcquired,
+                })
             }
         }
     }
@@ -98,12 +130,14 @@ mod tests {
     enum State {
         Signal(bool),
         Count(u32),
+        Mutex(MutexState),
     }
 
     fn snapshot<const N: usize>(objects: &[Object; N]) -> [State; N] {
         core::array::from_fn(|index| match &objects[index] {
             Object::Event(event) => State::Signal(event.is_signaled()),
             Object::Semaphore(semaphore) => State::Count(semaphore.count()),
+            Object::Mutex(mutex) => State::Mutex(*mutex),
         })
     }
 
@@ -216,5 +250,58 @@ mod tests {
             Err(Refusal::InvalidCount)
         );
         assert_eq!(snapshot(&objects), before);
+    }
+
+    #[test]
+    fn wait_all_preserves_abandonment_until_every_member_can_acquire() {
+        let mut mutex = MutexState::Free;
+        assert_eq!(mutex.try_acquire(OWNER), Acquisition::Acquired);
+        assert!(mutex.observe_lifecycle(FixtureLifecycle::CommittedRetirement(OWNER)));
+        let mut objects = [
+            automatic(true),
+            Object::Mutex(mutex),
+            semaphore(2),
+            semaphore(0),
+        ];
+        let order = [2, 0, 1, 3];
+        let before = [
+            State::Signal(true),
+            State::Mutex(MutexState::Abandoned),
+            State::Count(2),
+            State::Count(0),
+        ];
+        assert_eq!(snapshot(&objects), before);
+        assert_eq!(
+            wait_now(&mut objects, &order, WaitMode::All),
+            Ok(WaitResult::WouldBlock)
+        );
+        assert_eq!(snapshot(&objects), before);
+
+        let Object::Semaphore(blocked) = &mut objects[3] else {
+            unreachable!();
+        };
+        assert_eq!(blocked.release(NonZeroU32::MIN), Ok(0));
+        assert_eq!(
+            wait_now(&mut objects, &order, WaitMode::All),
+            Ok(WaitResult::AllAcquiredAbandoned { first_index: 2 })
+        );
+        assert_eq!(
+            snapshot(&objects),
+            [
+                State::Signal(false),
+                State::Mutex(MutexState::Owned {
+                    owner: PEER,
+                    depth: NonZeroU32::MIN,
+                }),
+                State::Count(1),
+                State::Count(0),
+            ]
+        );
+
+        let Object::Mutex(mutex) = &mut objects[1] else {
+            unreachable!();
+        };
+        assert_eq!(mutex.release(PEER), Ok(NonZeroU32::MIN));
+        assert_eq!(mutex.try_acquire(PEER), Acquisition::Acquired);
     }
 }
