@@ -161,17 +161,20 @@ pub(super) fn constant_argument_mismatch<
     };
     let argument = body.expression(arguments[argument_index]?)?;
     let ExprKind::Identifier(name) = argument.kind else { return None };
-    if caller.body_expression.get(argument.span.start..argument.span.end) != Some(name)
-        || super::checked_scalar_constant_type(module, caller, constants, name) != Some("u8")
-    {
+    if caller.body_expression.get(argument.span.start..argument.span.end) != Some(name) {
         return None;
     }
+    let integer_type = match super::checked_scalar_constant_type(module, caller, constants, name)? {
+        "u8" => crate::IntegerType::U8,
+        "u16" if argument_count == 1 => crate::IntegerType::U16,
+        _ => return None,
+    };
 
     let parameter = parameters.next()?;
     let LocalScalarTypeResolution::Resolved(expected) =
         resolve_local_signature_scalar_type(module, parameter.ty, true)
     else { return None };
-    let actual = ScalarConstantType::Integer(Some(crate::IntegerType::U8));
+    let actual = ScalarConstantType::Integer(Some(integer_type));
     if actual.common_type(ScalarConstantType::from_name(expected)?).is_some() {
         return None;
     }
