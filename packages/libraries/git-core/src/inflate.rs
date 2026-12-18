@@ -168,46 +168,123 @@ pub(crate) fn inflate_zlib_prefix_bounded(
     Ok((output, reader.consumed()))
 }
 
+trait InflateOutput {
+    fn len(&self) -> usize;
+    fn back(&self, distance: usize) -> u8;
+    fn emit(&mut self, byte: u8) -> Result<(), InflateError>;
+    fn checksum(&self) -> u32;
+}
+
+impl InflateOutput for Vector<u8> {
+    fn len(&self) -> usize { self.as_ref().len() }
+    fn back(&self, distance: usize) -> u8 { self[self.len() - distance] }
+    fn emit(&mut self, byte: u8) -> Result<(), InflateError> {
+        self.push(byte);
+        Ok(())
+    }
+    fn checksum(&self) -> u32 { adler_update(1, self) }
+}
+
+#[cfg(test)]
+struct ChunkOutput<F> {
+    history: [u8; 32768],
+    chunk: [u8; 1024],
+    used: usize,
+    len: usize,
+    adler: u32,
+    sink: F,
+}
+
+#[cfg(test)]
+impl<F: FnMut(&[u8]) -> Result<(), InflateError>> InflateOutput for ChunkOutput<F> {
+    fn len(&self) -> usize { self.len }
+    fn back(&self, distance: usize) -> u8 {
+        self.history[(self.len - distance) % self.history.len()]
+    }
+    fn emit(&mut self, byte: u8) -> Result<(), InflateError> {
+        self.history[self.len % self.history.len()] = byte;
+        self.len += 1;
+        self.chunk[self.used] = byte;
+        self.used += 1;
+        if self.used == self.chunk.len() {
+            (self.sink)(&self.chunk)?;
+            self.adler = adler_update(self.adler, &self.chunk);
+            self.used = 0;
+        }
+        Ok(())
+    }
+    fn checksum(&self) -> u32 {
+        adler_update(self.adler, &self.chunk[..self.used])
+    }
+}
+
+/// Full chunks are provisional until the wrapper has verified the trailer.
+#[cfg(test)]
+fn inflate_zlib_chunks(
+    reader: &mut impl InflateByteReader,
+    max_output: usize,
+    sink: impl FnMut(&[u8]) -> Result<(), InflateError>,
+) -> Result<usize, InflateError> {
+    let mut out = ChunkOutput {
+        history: [0; 32768], chunk: [0; 1024], used: 0, len: 0, adler: 1, sink,
+    };
+    inflate_zlib_into(reader, max_output, &mut out)?;
+    if out.used != 0 {
+        (out.sink)(&out.chunk[..out.used])?;
+    }
+    Ok(out.len)
+}
+
 pub fn inflate_zlib_reader<R: InflateByteReader>(
     reader: &mut R,
     max_output: usize,
 ) -> Result<Vector<u8>, InflateError> {
+    let mut out = Vector::new();
+    inflate_zlib_into(reader, max_output, &mut out)?;
+    Ok(out)
+}
+
+fn inflate_zlib_into(
+    reader: &mut impl InflateByteReader,
+    max_output: usize,
+    out: &mut impl InflateOutput,
+) -> Result<(), InflateError> {
     let cmf = reader.read_byte()?;
     let flg = reader.read_byte()?;
     let h = u16::from_be_bytes([cmf, flg]);
     if h % 31 != 0 || cmf & 15 != 8 || cmf >> 4 > 7 || flg & 0x20 != 0 {
         return Err(InflateError::Header);
     }
-    let out = inflate_raw_reader(reader, max_output)?;
+    inflate_raw_reader(reader, max_output, out)?;
     let checksum = u32::from_be_bytes([
         reader.read_byte()?,
         reader.read_byte()?,
         reader.read_byte()?,
         reader.read_byte()?,
     ]);
-    if adler(&out) != checksum {
+    if out.checksum() != checksum {
         return Err(InflateError::Checksum);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn inflate_raw_reader<R: InflateByteReader>(
-    reader: &mut R,
+fn inflate_raw_reader(
+    reader: &mut impl InflateByteReader,
     max_output: usize,
-) -> Result<Vector<u8>, InflateError> {
+    out: &mut impl InflateOutput,
+) -> Result<(), InflateError> {
     let mut b = Bits::new(reader);
-    let mut out = Vector::new();
     loop {
         let last = b.read(1)? != 0;
         match b.read(2)? {
-            0 => stored(&mut b, &mut out, max_output)?,
+            0 => stored(&mut b, out, max_output)?,
             1 => {
                 let (l, d) = fixed()?;
-                compressed(&mut b, &mut out, &l, &d, max_output)?
+                compressed(&mut b, out, &l, &d, max_output)?
             }
             2 => {
                 let (l, d) = dynamic(&mut b)?;
-                compressed(&mut b, &mut out, &l, &d, max_output)?
+                compressed(&mut b, out, &l, &d, max_output)?
             }
             _ => return Err(InflateError::Block),
         }
@@ -215,9 +292,9 @@ fn inflate_raw_reader<R: InflateByteReader>(
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
-fn room(out: &Vector<u8>, n: usize, max_output: usize) -> Result<(), InflateError> {
+fn room(out: &impl InflateOutput, n: usize, max_output: usize) -> Result<(), InflateError> {
     out.len()
         .checked_add(n)
         .filter(|v| *v <= max_output)
@@ -226,7 +303,7 @@ fn room(out: &Vector<u8>, n: usize, max_output: usize) -> Result<(), InflateErro
 }
 fn stored<R: InflateByteReader>(
     b: &mut Bits<'_, R>,
-    out: &mut Vector<u8>,
+    out: &mut impl InflateOutput,
     max_output: usize,
 ) -> Result<(), InflateError> {
     b.align();
@@ -236,7 +313,7 @@ fn stored<R: InflateByteReader>(
     }
     room(out, n, max_output)?;
     for _ in 0..n {
-        out.push(b.read(8)? as u8)
+        out.emit(b.read(8)? as u8)?;
     }
     Ok(())
 }
@@ -299,7 +376,7 @@ fn repeat(v: &mut Vector<u8>, x: u8, n: usize, total: usize) -> Result<(), Infla
 }
 fn compressed(
     b: &mut Bits<'_, impl InflateByteReader>,
-    out: &mut Vector<u8>,
+    out: &mut impl InflateOutput,
     l: &Huff,
     d: &Huff,
     max_output: usize,
@@ -308,7 +385,7 @@ fn compressed(
         match l.decode(b)? {
             v @ 0..=255 => {
                 room(out, 1, max_output)?;
-                out.push(v as u8)
+                out.emit(v as u8)?;
             }
             256 => return Ok(()),
             v @ 257..=285 => {
@@ -324,15 +401,15 @@ fn compressed(
                 }
                 room(out, n, max_output)?;
                 for _ in 0..n {
-                    out.push(out[out.len() - distance])
+                    out.emit(out.back(distance))?;
                 }
             }
             _ => return Err(InflateError::Code),
         }
     }
 }
-fn adler(s: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
+fn adler_update(state: u32, s: &[u8]) -> u32 {
+    let (mut a, mut b) = (state & 0xffff, state >> 16);
     for c in s.chunks(5552) {
         for x in c {
             a += *x as u32;
@@ -369,6 +446,49 @@ mod tests {
         let mut bytes = Vector::from([0x78, 0x01, 1, 0, 0, 0xff, 0xff, 0, 0, 0, 1]);
         bytes[10] ^= 1;
         assert_eq!(inflate_zlib(&bytes), Err(InflateError::Checksum));
+    }
+
+    #[test]
+    fn chunk_output_matches_ordinary_zlib_blocks_and_exact_budget() {
+        // zlib deflate with level 0, Z_FIXED, and default settings, respectively.
+        for (kind, hex, unit, repeats) in [
+            (0, "7801010c00f3ff73746f7265642062797465731fcf04d9", &b"stored bytes"[..], 1),
+            (1, "78014bcbac484d514843270167b708a1", &b"fixed fixed fixed fixed"[..], 1),
+            (2, "789cedc9c10d80201000b0556e3509447908099c0fb777032768bf2df319b5d5d8b9da71f771c6d577cef546b69d51b4d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d65a6badb5d6faaf3fb4704287",
+                &b"bounded streaming history test "[..], 1500),
+        ] {
+            let mut encoded: Vector<u8> = hex.as_bytes().chunks_exact(2).map(|pair| {
+                u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap()
+            }).collect();
+            assert_eq!((encoded[2] >> 1) & 3, kind);
+            let compressed = encoded.len();
+            encoded.extend(*b"next");
+            let expanded = unit.len() * repeats;
+            for limit in [expanded, expanded - 1] {
+                let mut delivered = 0;
+                let mut reader = SliceReader { source: &encoded, position: 0 };
+                let result = inflate_zlib_chunks(&mut reader, limit, |chunk| {
+                    assert!(!chunk.is_empty() && chunk.len() <= 1024);
+                    for &byte in chunk {
+                        assert_eq!(byte, unit[delivered % unit.len()]);
+                        delivered += 1;
+                    }
+                    Ok(())
+                });
+                let mut reference = SliceReader { source: &encoded, position: 0 };
+                let buffered = inflate_zlib_reader(&mut reference, limit);
+                assert_eq!(reader.consumed(), reference.consumed());
+                assert_eq!(result, buffered.map(|bytes| bytes.len()));
+                if limit == expanded {
+                    assert_eq!(result, Ok(expanded));
+                    assert_eq!(delivered, expanded);
+                    assert_eq!(reader.consumed(), compressed);
+                } else {
+                    assert_eq!(result, Err(InflateError::TooLarge));
+                    assert!(delivered <= limit);
+                }
+            }
+        }
     }
 
     #[test]
