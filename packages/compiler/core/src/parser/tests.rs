@@ -3290,6 +3290,33 @@ mod tests {
     }
 
     #[test]
+    fn shadowed_external_enum_root_requires_an_absolute_import() {
+        let descriptor = ExternalUnitEnum::parse(
+            "dep",
+            "pub enum Format { Elf, Coff }",
+            crate::TargetLayout::X86_64,
+        )
+        .unwrap();
+
+        let relative = "type dep = u8; use dep::Format as F;";
+        let mut module = Module::<4, 0>::empty();
+        module.external_unit_enum = Some(descriptor);
+        let error = Parser::new(relative)
+            .parse_empty_module_into(&mut module)
+            .unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::UnsupportedUsePath);
+        assert_eq!((error.span.start, error.span.end), (19, 22));
+        assert_eq!(&relative[error.span.start..error.span.end], "dep");
+
+        let mut module = Module::<4, 0>::empty();
+        module.external_unit_enum = Some(descriptor);
+        Parser::new("type dep = u8; use ::dep::Format as F;")
+            .parse_empty_module_into(&mut module)
+            .unwrap();
+        assert!(module.imported_external_type("F"));
+    }
+
+    #[test]
     fn native_enum_layout_requires_one_local_niche_payload() {
         let source = concat!(
             "enum EmitKind { Pe, Object(#[cfg(any())] Missing, Output), ElfExecutable } ",

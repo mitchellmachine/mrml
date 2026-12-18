@@ -4074,6 +4074,28 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         Ok(())
     }
 
+    fn validate_relative_external_root(&self, external: Option<ExternalUse>) -> Result<(), ParseError> {
+        let relative_external_root = match external {
+            Some(ExternalUse::UnitEnum { declaration, relative_root: Some(span) }) => {
+                self.external_enums().nth(declaration).map(|item| (item.crate_name, span))
+            }
+            Some(ExternalUse::Record { declaration, relative_root: Some(span) }) => {
+                self.external_records.get(declaration).map(|item| (item.crate_name, span))
+            }
+            Some(ExternalUse::Constant { declaration, relative_root: Some(span) }) => {
+                self.external_constants.get(usize::from(declaration)).map(|item| (item.crate_name, span))
+            }
+            _ => None,
+        };
+        if let Some((root, span)) = relative_external_root
+            && (self.declared_type_index(root).is_some()
+                || self.imported_target(root, |targets| targets.type_binding).is_some())
+        {
+            return Err(ParseError { kind: ParseErrorKind::UnsupportedUsePath, span });
+        }
+        Ok(())
+    }
+
     fn validate_imports(&self) -> Result<(), ParseError> {
         for (index, member) in self.members() {
             let ModuleMember::Import(alias) = member else {
@@ -4087,24 +4109,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     span: owner.span,
                 });
             }
-            let relative_external_root = match alias.external {
-                Some(ExternalUse::UnitEnum { declaration, relative_root: Some(span) }) => {
-                    self.external_enums().nth(declaration).map(|item| (item.crate_name, span))
-                }
-                Some(ExternalUse::Record { declaration, relative_root: Some(span) }) => {
-                    self.external_records.get(declaration).map(|item| (item.crate_name, span))
-                }
-                Some(ExternalUse::Constant { declaration, relative_root: Some(span) }) => {
-                    self.external_constants.get(usize::from(declaration)).map(|item| (item.crate_name, span))
-                }
-                _ => None,
-            };
-            if let Some((root, span)) = relative_external_root
-                && (self.declared_type_index(root).is_some()
-                    || self.imported_target(root, |targets| targets.type_binding).is_some())
-            {
-                return Err(ParseError { kind: ParseErrorKind::UnsupportedUsePath, span });
-            }
+            self.validate_relative_external_root(alias.external)?;
             if !alias.public {
                 continue;
             }
