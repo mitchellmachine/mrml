@@ -117,7 +117,15 @@ operations route supported Rust source or explicit COFF inputs through the same
 custom compiler and MRML-owned ELF64 or PE32+ serializer.
 `compile-elf-object` and `compile-coff-object` take the same `INPUT --function
 NAME -o OUTPUT [--release]` arguments and emit relocatable objects that can be
-passed to the corresponding link command. All build the declared
+passed to the corresponding link command.
+
+Only `compile-elf-object` and `compile-coff-object` accept
+`--overflow-checks yes|no`. The default is `yes` (checked arithmetic).
+Use `no` to emit wrapping arithmetic. `--release` selects the compiler
+driver's build profile. The emitted arithmetic policy is set independently
+by `--overflow-checks`.
+
+These experimental commands build the declared
 compiler driver through the native dependency graph; Linux child execution
 receives the driver's explicit bounded 32 MiB stack requirement. The mode name
 is mandatory, and `MrmlRustcProduction` fails as unavailable. The experimental
