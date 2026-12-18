@@ -846,17 +846,21 @@ mod boot_sized_fixture {
         assert_eq!(row.object().local(), 7);
     }
 
-    #[test]
-    #[ignore = "explicit create-new replay using the exact retained public fixture inputs"]
-    fn create_retained_boot_pair_image_without_extraction() {
-        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
-        let work = root.join("target/gigafs-bounded-extents");
-        assert_eq!(work.canonicalize().unwrap(), work);
-        let [kernel, release] = read_boot_pair_fixture_inputs(&root);
-        assert_eq!(digest(&kernel), hex("df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e"));
-        assert_eq!(digest(&release), hex("dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4"));
+    fn create_pinned_boot_pair_fixture(
+        output: &std::path::Path,
+        kernel: &[u8],
+        release: &[u8],
+        pins: [[u8; 32]; 2],
+    ) -> std::io::Result<std::boxed::Box<[u8]>> {
+        use std::io::{Error, ErrorKind};
 
-        let image = encode_bounded_boot_pair(&kernel, &release);
+        assert_eq!(kernel.len(), PAIRED_KERNEL_LEN);
+        assert_eq!(release.len(), RELEASE_LEN);
+        if digest(kernel) != pins[0] || digest(release) != pins[1] {
+            return Err(Error::new(ErrorKind::InvalidData, "boot fixture payload digest mismatch"));
+        }
+
+        let image = encode_bounded_boot_pair(kernel, release);
         assert_eq!(image.len(), 2_494_464);
         let header = GigaFsImageView::new(&image).unwrap().header();
         assert_eq!(header.block_size(), 4096);
@@ -864,13 +868,47 @@ mod boot_sized_fixture {
         assert_eq!((header.primary_superblock(), header.secondary_superblock()), (1, 2));
         assert_eq!(digest(&image), hex("f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c"));
 
+        create_fixture_file(output, &image)?;
+        Ok(image)
+    }
+
+    #[test]
+    #[ignore = "explicit create-new replay using the exact retained public fixture inputs"]
+    fn create_retained_boot_pair_image_without_extraction() {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let work = root.join("target/gigafs-bounded-extents");
+        assert_eq!(work.canonicalize().unwrap(), work);
+        let [kernel, release] = read_boot_pair_fixture_inputs(&root);
+        let pins = [
+            hex("df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e"),
+            hex("dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4"),
+        ];
         let output = work.join("creation-only.img");
-        create_fixture_file(&output, &image).unwrap();
+        let image = create_pinned_boot_pair_fixture(&output, &kernel, &release, pins).unwrap();
         assert_eq!(
             create_fixture_file(&output, b"replacement must be refused").unwrap_err().kind(),
             std::io::ErrorKind::AlreadyExists,
         );
         assert_eq!(read_fixture_file(&output, IMAGE_CAP).as_slice(), image.as_ref());
+    }
+
+    #[test]
+    #[ignore = "requires an empty worktree writer-wrong-digest scratch directory"]
+    fn boot_pair_fixture_writer_refuses_wrong_pin_before_creation() {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let work = root.join("target/gigafs-bounded-extents/writer-wrong-digest");
+        assert_eq!(work.canonicalize().unwrap(), work);
+        assert!(std::fs::read_dir(&work).unwrap().next().is_none());
+        let output = work.join("wrong-digest.img");
+        let kernel = std::vec![b'A'; PAIRED_KERNEL_LEN];
+        let release = std::vec![b'B'; RELEASE_LEN];
+        let mut pins = [digest(&kernel), digest(&release)];
+        pins[1][0] ^= 1;
+
+        let error = create_pinned_boot_pair_fixture(&output, &kernel, &release, pins).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::format!("{error}"), "boot fixture payload digest mismatch");
+        assert!(std::fs::read_dir(&work).unwrap().next().is_none());
     }
 
     #[test]
