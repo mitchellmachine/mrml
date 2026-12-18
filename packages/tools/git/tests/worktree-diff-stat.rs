@@ -3536,6 +3536,28 @@ fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     println!("{format}: 40 index-listing stock comparisons; 20 empty-output refusals; metadata unchanged");
 }
 
+fn primary_absolute_git_dir_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
+    for format in ["sha1", "sha256"] {
+        let repo = root.join(format);
+        fs::create_dir_all(repo.join("nested space/child")).unwrap();
+        let object_format = format!("--object-format={format}");
+        checked(run(stock, &repo, root, &["init", "-q", "--template=", &object_format]));
+        let before = ref_inventory_snapshot(&repo);
+        let expected = format!("{}/.git\n", repo.to_str().unwrap().replace('\\', "/"));
+        for location in ["./", "./nested space/child/"] {
+            let args = ["-C", location, "rev-parse", "--absolute-git-dir"];
+            for exe in [stock, native] {
+                let result = run(exe, &repo, root, &args);
+                assert_eq!(result.status.code(), Some(0), "{format}: {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected.as_bytes(), "{format}: {args:?}: {result:?}");
+                assert!(result.stderr.is_empty(), "{format}: {args:?}: {result:?}");
+            }
+        }
+        assert_eq!(ref_inventory_snapshot(&repo), before);
+        println!("{format}: 2 absolute Git directory comparisons with relative -C; metadata unchanged");
+    }
+}
+
 fn primary_unicode_location_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let repo = scope.join("étude checkout");
@@ -7196,6 +7218,15 @@ fn main() {
         for format in ["sha1", "sha256"] {
             primary_unicode_location_fixture(stock, native, root, format);
         }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice()
+        && mode == "--rev-parse-absolute-git-dir-relative-c"
+    {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        primary_absolute_git_dir_relative_c_fixture(stock, native, root);
         return;
     }
     if let [stock, native, root, mode] = args.as_slice()
