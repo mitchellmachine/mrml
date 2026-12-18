@@ -400,6 +400,8 @@ fn check_declared<'a>(
 
 #[cfg(test)]
 mod tests {
+    use mrml_git_core::{ObjectFormat, ObjectId, PackIndex, parse_pack_index_v2};
+
     use super::{OFFLINE_LIMITS, Refusal, add_pack_entries};
 
     const LEFT: u8 = 1;
@@ -535,6 +537,90 @@ mod tests {
         ] {
             assert_eq!(check(&expected, limits), Err(refusal));
         }
+    }
+
+    fn read_stock_index<const BYTES: usize>(
+        root: &std::path::Path,
+        name: &str,
+        sha256: &str,
+        entries: u32,
+    ) -> PackIndex {
+        let path = root.join(name);
+        let mut file = mrml_runtime::File::open_regular(path.to_str().unwrap()).unwrap();
+        assert_eq!(file.len().unwrap(), BYTES as u64);
+        let mut bytes = [0; BYTES];
+        file.read_exact(&mut bytes).unwrap();
+        assert_eq!(ObjectFormat::Sha256.hash_bytes(&bytes).to_hex().as_str(), sha256);
+        parse_pack_index_v2(ObjectFormat::Sha1, &bytes, entries).unwrap()
+    }
+
+    fn sha1_id(id: ObjectId) -> Id {
+        id.as_bytes().try_into().unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires the exact retained stock indexes in MRML_GITD_STOCK_INDEX_ROOT"]
+    fn stock_index_rows_preserve_both_locations_in_bounded_merge() {
+        let root = std::path::PathBuf::from(std::env::var_os("MRML_GITD_STOCK_INDEX_ROOT").unwrap());
+        assert!(root.is_absolute());
+        let cold = read_stock_index::<1156>(
+            &root,
+            "sizing-00199fd77-lf-cold.idx",
+            "ea55f8f84208d9e6dd71a0ce6f995f1eb77750cfd650071eac8c875490bec572",
+            3,
+        );
+        let incremental = read_stock_index::<1100>(
+            &root,
+            "sizing-00199fd77-lf-incremental.idx",
+            "1a22f8df7889237ac6c07f8755d310e93e90a2d85203f05457b554b3b8f10f33",
+            1,
+        );
+        assert_eq!(cold.pack_checksum(), ObjectId::parse("a52a5284e8cc24d7ad78dd255ca009162236ead9").unwrap());
+        assert_eq!(incremental.pack_checksum(), ObjectId::parse("72d8c7d9725c451c0aa918af67b13703f27b24d5").unwrap());
+
+        let expected_id = |hex| sha1_id(ObjectId::parse(hex).unwrap());
+        let first = expected_id("2e65268ea0ef831df056ebadd124f4f378202220");
+        let shared = expected_id("36d523c2bdbad462d28b3872ae505ddc5fce9f1b");
+        let absent = expected_id("36d523c2bdbad462d28b3872ae505ddc5fce9f1c");
+        let last = expected_id("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+        let [cold_first, cold_shared, cold_last] = cold.entries() else {
+            panic!("expected three cold index rows");
+        };
+        let [incremental_shared] = incremental.entries() else {
+            panic!("expected one incremental index row");
+        };
+        assert_eq!((sha1_id(cold_shared.id), cold_shared.offset, cold_shared.crc32), (shared, 145, 0xda61_ea2d));
+        assert_eq!(
+            (sha1_id(incremental_shared.id), incremental_shared.offset, incremental_shared.crc32),
+            (shared, 12, 0xda61_ea2d),
+        );
+
+        // Use parsed per-input rows for the merge and the stock receipt for the oracle.
+        let first_page = [sha1_id(cold_first.id), sha1_id(cold_shared.id)];
+        let last_page = [sha1_id(cold_last.id)];
+        let incremental_page = [sha1_id(incremental_shared.id)];
+        let left: &[&[Id]] = &[&first_page, &last_page];
+        let right: &[&[Id]] = &[&incremental_page];
+        let expected = [(first, LEFT), (shared, LEFT | RIGHT), (last, LEFT)];
+        let limits = MergeLimits {
+            row_bytes: 112,
+            pack_entries: 4,
+            unique_objects: 3,
+            head_slots: 2,
+        };
+        assert_eq!(
+            check_sorted_fixture_merge(left, right, &expected, limits),
+            Ok(MergeTotals { row_bytes: 112, pack_entries: 4, unique_objects: 3 }),
+        );
+        assert_eq!(
+            check_sorted_fixture_merge(
+                left,
+                right,
+                &[expected[0], expected[1], (absent, LEFT), expected[2]],
+                limits,
+            ),
+            Err(MergeRefusal::MissingRequired(absent)),
+        );
     }
 
     #[test]
