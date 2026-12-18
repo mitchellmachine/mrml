@@ -235,6 +235,34 @@ fn inflate_zlib_chunks(
     Ok(out.len)
 }
 
+// Only the typed result leaves this test adapter. The caller retains its
+// packed-byte cursor and closes its work/CRC accounting through finish.
+#[cfg(test)]
+pub(super) fn hash_non_delta_payload<R: InflateByteReader>(
+    reader: &mut R,
+    format: crate::ObjectFormat,
+    kind: crate::ObjectKind,
+    declared: usize,
+    expanded_remaining: &mut usize,
+    finish: impl FnOnce(&mut R, usize) -> Result<(), crate::PackError>,
+) -> Result<crate::ObjectId, crate::PackError> {
+    use crate::{GitObjectHasher, PackError};
+
+    *expanded_remaining = expanded_remaining.checked_sub(declared).ok_or(PackError::TooLarge)?;
+    let mut hash = GitObjectHasher::new(format);
+    let header = mrml_runtime::mrml_format!("{} {declared}\0", kind.name());
+    hash.update(header.as_bytes());
+    let count = inflate_zlib_chunks(reader, declared, |bytes| {
+        hash.update(bytes);
+        Ok(())
+    }).map_err(|_| PackError::Compression)?;
+    if count != declared {
+        return Err(PackError::TooLarge);
+    }
+    finish(reader, count)?;
+    Ok(hash.finalize())
+}
+
 pub fn inflate_zlib_reader<R: InflateByteReader>(
     reader: &mut R,
     max_output: usize,

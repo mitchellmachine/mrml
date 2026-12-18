@@ -496,6 +496,65 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg(test)]
+#[test]
+fn provisional_non_delta_hash_waits_for_size_and_accounting() {
+    use crate::inflate::{InflateByteReader, InflateError, hash_non_delta_payload};
+
+    // Existing stock Git direct blob entry (pack header plus its zlib stream).
+    let entry = [
+        0xb8, 0x01, 0x78, 0x9c, 0xf3, 0x2f, 0x4a, 0xc9, 0xcc, 0x4b, 0x2c, 0xaa,
+        0x54, 0xc8, 0x4b, 0x2d, 0x2e, 0x49, 0x4d, 0x51, 0x28, 0x48, 0xac, 0xcc,
+        0xc9, 0x4f, 0x4c, 0xe1, 0x02, 0x00, 0x74, 0x33, 0x09, 0x00,
+    ];
+    let payload = b"Ordinary nested payload\n";
+    struct EntryReader<'a> {
+        entry: &'a [u8],
+        cursor: usize,
+        work: usize,
+    }
+    impl InflateByteReader for EntryReader<'_> {
+        fn read_byte(&mut self) -> Result<u8, InflateError> {
+            let byte = *self.entry.get(self.cursor).ok_or(InflateError::Truncated)?;
+            self.work = self.work.checked_sub(1).ok_or(InflateError::TooLarge)?;
+            self.cursor += 1;
+            Ok(byte)
+        }
+        fn consumed(&self) -> usize { self.cursor }
+    }
+
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        for (declared, budget, work, expected, closes) in [
+            (24, 24, 58, Ok(hash_object(format, ObjectKind::Blob, payload)), true),
+            (24, 23, 58, Err(PackError::TooLarge), false),
+            (23, 24, 58, Err(PackError::Compression), false),
+            (25, 25, 59, Err(PackError::TooLarge), false),
+            (24, 24, 57, Err(PackError::TooLarge), true),
+        ] {
+            // Model the caller having already consumed the two entry header bytes.
+            let mut reader = EntryReader { entry: &entry, cursor: 2, work: work - 2 };
+            let mut expanded = budget;
+            let mut closed = false;
+            let result = hash_non_delta_payload(
+                &mut reader, format, ObjectKind::Blob, declared, &mut expanded, |reader, size| {
+                    closed = true;
+                    assert_eq!(reader.consumed(), entry.len());
+                    assert_eq!(crc32(&entry[..reader.consumed()]), 0x1f7a9fb2);
+                    reader.work = reader.work.checked_sub(size).ok_or(PackError::TooLarge)?;
+                    assert_eq!(reader.work, 0);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, expected);
+            assert_eq!(closed, closes);
+            assert_eq!(expanded, budget.checked_sub(declared).unwrap_or(budget));
+            if budget < declared {
+                assert_eq!(reader.consumed(), 2);
+            }
+        }
+    }
+}
+
 pub fn encode_pack(objects: &[PackObject]) -> Result<Vector<u8>, PackError> {
     encode_pack_with_format(objects, ObjectFormat::Sha1)
 }
