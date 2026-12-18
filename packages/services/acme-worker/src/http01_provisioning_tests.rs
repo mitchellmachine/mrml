@@ -447,6 +447,44 @@ fn admitted_fixture_publisher_completes_signed_http01_order_and_retirement() {
 }
 
 #[test]
+fn active_http01_publisher_refuses_non_get_without_changing_verification_bytes() {
+    let config = tests::local_http01_config();
+    let mut lifecycle = tests::local_http01_lifecycle(&config);
+    let account = JwkThumbprint([9; 32]);
+    let generation = config.policy_generation;
+    lifecycle.request.publisher_policy_generation = generation;
+    let (owner, publisher) = provisioning::provision(config.identifiers[0].unwrap(), generation);
+    owner.approve_order(lifecycle.request, account).unwrap();
+    let mut admission = owner.admit(&publisher).unwrap();
+    let receipt = lifecycle.publish(&mut admission).unwrap();
+    let now = 150;
+
+    let mut expected = [0; MAX_KEY_AUTHORIZATION];
+    let len = mrml_acme::write_key_authorization(
+        &lifecycle.request.token, account, &mut expected,
+    ).unwrap();
+    assert_eq!(publisher.response(REQUEST, now).as_deref(), Some(&expected[..len]));
+
+    let request_suffix = REQUEST.strip_prefix(b"GET ").unwrap();
+    for method in [b"HEAD ".as_slice(), b"POST ".as_slice(), b"OPTIONS ".as_slice()] {
+        let mut request = std::vec::Vec::from(method);
+        request.extend_from_slice(request_suffix);
+        assert_eq!(
+            mrml_acme::validate_http01_identifier_request(
+                &request, &lifecycle.request.identifier, &lifecycle.request.token,
+            ),
+            Err(mrml_acme::Http01Error::WrongMethod),
+        );
+        assert!(publisher.response(&request, now).is_none());
+    }
+
+    let service = b"GET /service HTTP/1.1\r\nHost: git.example\r\n\r\n";
+    assert!(publisher.response(service, now).is_none());
+    assert_eq!(admission.authoritative_state(receipt), Ok(PublicationState::Active));
+    assert_eq!(publisher.response(REQUEST, now).as_deref(), Some(&expected[..len]));
+}
+
+#[test]
 fn fixture_publisher_refuses_superseded_admission_and_order_record() {
     let config = tests::local_http01_config();
     let mut lifecycle = tests::local_http01_lifecycle(&config);
