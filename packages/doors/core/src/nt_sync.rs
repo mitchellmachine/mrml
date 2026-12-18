@@ -247,6 +247,58 @@ mod wait_set {
     }
 
     #[test]
+    fn borrowed_wait_all_rechecks_reset_member_before_consuming_the_set() {
+        let limit = NonZeroU32::new(2).unwrap();
+        let mut semaphore = Semaphore::new(2, limit).unwrap();
+        let mut automatic = Event::new(EventResetMode::Automatic, true);
+        let mut manual = Event::new(EventResetMode::Manual, false);
+        let wait_all = |semaphore: &mut Semaphore, automatic: &mut Event, manual: &mut Event| {
+            try_wait(
+                &mut [
+                    ResolvedWaitObject::Semaphore(semaphore),
+                    ResolvedWaitObject::Event(automatic),
+                    ResolvedWaitObject::Event(manual),
+                ],
+                WaitMode::All,
+            )
+        };
+
+        assert_eq!(
+            wait_all(&mut semaphore, &mut automatic, &mut manual),
+            Ok(WaitOutcome::WouldBlock)
+        );
+        assert_eq!(semaphore.count(), 2);
+        assert!(automatic.is_signaled());
+        assert!(!manual.is_signaled());
+
+        assert!(automatic.reset());
+        assert!(!manual.set());
+        assert_eq!(
+            wait_all(&mut semaphore, &mut automatic, &mut manual),
+            Ok(WaitOutcome::WouldBlock)
+        );
+        assert_eq!(semaphore.count(), 2);
+        assert!(!automatic.is_signaled());
+        assert!(manual.is_signaled());
+
+        assert!(!automatic.set());
+        assert_eq!(
+            wait_all(&mut semaphore, &mut automatic, &mut manual),
+            Ok(WaitOutcome::AcquiredAll)
+        );
+        assert_eq!(semaphore.count(), 1);
+        assert!(!automatic.is_signaled());
+        assert!(manual.is_signaled());
+        assert_eq!(
+            wait_all(&mut semaphore, &mut automatic, &mut manual),
+            Ok(WaitOutcome::WouldBlock)
+        );
+        assert_eq!(semaphore.count(), 1);
+        assert!(!automatic.is_signaled());
+        assert!(manual.is_signaled());
+    }
+
+    #[test]
     fn borrowed_wait_any_preserves_automatic_signal_until_manual_reset() {
         let mut manual = Event::new(EventResetMode::Manual, true);
         let mut automatic = Event::new(EventResetMode::Automatic, true);
