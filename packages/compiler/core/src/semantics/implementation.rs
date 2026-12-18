@@ -241,6 +241,7 @@ pub enum SemanticErrorKind {
     ScalarParameterReturnTypeMismatch,
     BooleanLiteralReturnTypeMismatch,
     IntegerLiteralReturnTypeMismatch,
+    CharacterLiteralReturnTypeMismatch,
     UnknownUseTarget,
     PrimitiveTypeImportShadow,
     CyclicImport,
@@ -1073,15 +1074,24 @@ pub(crate) fn check_direct_scalar_returns<
         }
 
         let Some(value) = direct_return_token(function.body_expression) else { continue };
-        let byte_literal = value.kind == crate::TokenKind::ByteCharacter;
+        let allow_character = matches!(
+            value.kind,
+            crate::TokenKind::Character | crate::TokenKind::ByteCharacter
+        );
         let LocalScalarTypeResolution::Resolved(expected) =
-            resolve_local_signature_scalar_type(module, return_type, byte_literal)
+            resolve_local_signature_scalar_type(module, return_type, allow_character)
         else {
             continue;
         };
         let (actual, mismatch) = match (value.kind, value.text) {
             (crate::TokenKind::Identifier, "true" | "false") => {
                 ("bool", SemanticErrorKind::BooleanLiteralReturnTypeMismatch)
+            }
+            (crate::TokenKind::Character, _) => {
+                if crate::expression::decode_character(value).is_err() {
+                    continue;
+                }
+                ("char", SemanticErrorKind::CharacterLiteralReturnTypeMismatch)
             }
             (crate::TokenKind::ByteCharacter, _) => {
                 if crate::expression::decode_byte_character(value).is_err() {

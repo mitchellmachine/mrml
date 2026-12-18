@@ -516,3 +516,26 @@ fn direct_byte_character_return_rejects_char_signature() {
     let span = error.span.unwrap();
     assert_eq!(&mismatch[span.start..span.end], r"b'\x41'");
 }
+
+#[test]
+fn direct_character_return_uses_char() {
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+
+    let valid = concat!("// caf\u{00e9}\n", r"pub fn character_value() -> char { (('\u{03BB}')) }", "\n");
+    assert_eq!(inspect_source_module::<1, 1>(valid, target, features).unwrap(), 1);
+
+    let mismatch = concat!("// caf\u{00e9}\n", r"pub fn character_value() -> u8 { (('\u{03BB}')) }", "\n");
+    let error = inspect_source_module::<1, 1>(mismatch, target, features).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Semantic(SemanticErrorKind::CharacterLiteralReturnTypeMismatch)
+    );
+    assert_eq!(
+        error.message(),
+        "returned character literal type does not match the declared return type"
+    );
+    let span = error.span.unwrap();
+    assert_eq!((span.start, span.end), (44, 54));
+    assert_eq!(&mismatch[span.start..span.end], r"'\u{03BB}'");
+}

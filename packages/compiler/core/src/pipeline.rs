@@ -688,6 +688,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::BooleanLiteralReturnTypeMismatch) => {
                 "returned Boolean literal does not match the declared return type"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::CharacterLiteralReturnTypeMismatch) => {
+                "returned character literal type does not match the declared return type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::IntegerLiteralReturnTypeMismatch) => {
                 "returned integer literal type does not match the declared return type"
             }

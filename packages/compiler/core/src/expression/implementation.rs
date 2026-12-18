@@ -8217,7 +8217,7 @@ fn decode_unescaped_character(inner: &str) -> Option<char> {
     Some(character)
 }
 
-fn decode_character(token: Token<'_>) -> Result<u32, ExpressionError> {
+pub(crate) fn decode_character(token: Token<'_>) -> Result<u32, ExpressionError> {
     let invalid = || ExpressionError {
         kind: ExpressionErrorKind::InvalidCharacter,
         span: token.span,
