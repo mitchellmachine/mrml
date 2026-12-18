@@ -64,6 +64,87 @@ Native integration needs these steps in order.
 
 Hosted unit tests exercise the single-object state transitions.
 
+### Atomic NT wait-set contract
+
+Use the Windows NT personality's object waits as the target. Microsoft
+documents the Win32 `WaitForMultipleObjects` entry point's caller-order
+selection, wait rights, no repeated handle, and no acquisition until a
+wait-all set is ready. Linux ntsync documents acquisition of one ready
+object for wait-any and an atomic batch for wait-all. Its wait-any
+permits repeated object identities and specifies the lowest matching
+index for that repeated object. Its wait-all refuses repeated identities.
+[Windows object waits](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitformultipleobjects) ·
+[Linux ntsync waits](https://docs.kernel.org/userspace-api/ntsync.html)
+
+For the first Doors slice, reject an empty or oversized request and
+resolve every entry with wait rights in the current application and
+object lifetime before inspecting readiness. Reject duplicate resolved
+identities in both modes, including two distinct handles to the same
+object. This is a conservative Doors decision for aliases. The
+published Windows entry-point contract expressly rules out repeated
+handles. Never merge duplicate entries or acquire an earlier ready
+entry while a later entry still awaits validation.
+
+- **Wait-any** scans the supplied order and selects the lowest ready
+  request index. Only the selected object advances. A consumed
+  automatic event clears, a semaphore loses one permit, and a manual
+  event stays signaled. Return the selected request index.
+- **Wait-all** checks simultaneous readiness, prepares each acquisition,
+  and commits all changes inside the same exclusive owner transaction.
+  An unavailable entry or a refused preparation leaves every member
+  untouched. For example, a recursion limit discovered during
+  preparation cannot consume an earlier automatic event. Two public
+  single-object operations with intervening unlocks cannot implement
+  the batch. [Single-object transitions](core/src/nt_sync.rs)
+- **Abandonment** qualifies a successful acquisition. It grants the
+  mutex at depth one and clears the marker only when that acquisition
+  commits. Wait-any reports abandonment only for its selected object.
+  A lower-index ordinary ready object wins over a later abandoned one.
+  Wait-all commits its whole ready set and carries an abandoned result
+  if any acquired mutex was abandoned. Keep the first abandoned index
+  by request order for local diagnostics. Windows documents the
+  abandoned return range for a successful wait-all. Linux ntsync can
+  return `EOWNERDEAD` after acquisition and does not identify which
+  mutexes in a wait-all batch were abandoned.
+  [Windows return values](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitformultipleobjects#return-value) ·
+  [Linux abandonment](https://docs.kernel.org/userspace-api/ntsync.html)
+
+For future queued waits, the Windows-facing adapter converts the
+relative interval once through the clock owner. A zero interval
+attempts the validated acquisition immediately and reports timeout if
+it would block. Linux supports absolute monotonic or realtime
+deadlines. Its additional alert event is separate from cancellation
+and takes lower priority than ready primary objects.
+[Windows timeout behavior](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitformultipleobjects#parameters) ·
+[Linux deadline and alert](https://docs.kernel.org/userspace-api/ntsync.html)
+
+For the Doors queue design, one owner serializes acquisition, expiry
+and cancellation against the exact wait registration. A terminal
+result already committed wins. For a pending finite wait, an owner
+observation at or after the deadline commits expiry before trying
+acquisition or cancellation. Before the deadline, whichever action
+first commits against the still-pending registration wins. A separate
+signal can leave its object ready after the wait expires or is
+cancelled. Remove the registration from every object exactly once and
+discard stale completions. This tie rule is a Doors design decision.
+The runtime's blocked IPC receipt provides an existing example of
+exact-generation cancellation and expiry, with its own receive
+authority. [IPC wait ownership](../system/kernel/src/task_runtime.rs#L2911)
+
+The first [immediate fixture](core/fixtures/nt_sync_wait_set.rs)
+uses published event and semaphore values, a private table, and a
+four-entry bound. It covers ordered selection, a failed wait-all and
+retry, duplicate identities, invalid trailing identities, and invalid
+set sizes. It has no live handle resolver or queued waits.
+
+| Further deterministic case | Required result |
+| --- | --- |
+| An earlier ordinary event and a later abandoned mutex are ready | Wait-any consumes the event and leaves the abandoned mutex unchanged. An abandoned mutex placed first acquires at depth one and reports abandonment. |
+| A ready event, an abandoned mutex and a later unavailable or refused acquisition | Wait-all preserves all three, including the abandoned marker. After the obstruction clears, all acquire together and the result carries abandonment. |
+| Commit at tick 9, then timeout at deadline 10 or cancellation | The first acquisition persists. Each later action leaves the recorded result and peer registrations untouched. |
+| Signal and cancellation reach a pending registration at deadline 10 | Expiry wins, the signal stays available, and no acquisition is reported. |
+| Cancellation commits at tick 9, then signal and expiry arrive | Cancellation remains the only result. The signal stays available and a stale registration cannot consume it. |
+
 ## Linux timespec values
 
 [Doors Linux](linux/src/time.rs) accepts supplied x86-64 Linux timespec

@@ -1073,6 +1073,12 @@ pub(crate) fn check_direct_scalar_returns<
             (crate::TokenKind::Identifier, "true" | "false") => {
                 ("bool", SemanticErrorKind::BooleanLiteralReturnTypeMismatch)
             }
+            (crate::TokenKind::ByteCharacter, _) => {
+                if crate::expression::decode_byte_character(value).is_err() {
+                    continue;
+                }
+                ("u8", SemanticErrorKind::IntegerLiteralReturnTypeMismatch)
+            }
             (crate::TokenKind::Integer, _) => {
                 let Ok(literal) = crate::expression::decode_integer(value) else { continue };
                 let Some(suffix) = literal.suffix else { continue };

@@ -728,41 +728,84 @@ mod boot_sized_fixture {
     }
 
 
-    #[test]
-    #[ignore = "explicit disposable signed kernel and release replay"]
-    fn recover_signed_boot_pair_in_bounded_extents() {
-        use std::io::{Read, Write};
+    fn read_fixture_file(path: &std::path::Path, limit: usize) -> std::vec::Vec<u8> {
+        use std::io::Read as _;
 
+        assert_eq!(path.canonicalize().unwrap(), path);
+        assert!(std::fs::symlink_metadata(path).unwrap().is_file());
+        let file = std::fs::File::open(path).unwrap();
+        assert!(file.metadata().unwrap().is_file());
+        let mut bytes = std::vec::Vec::new();
+        file.take((limit + 1) as u64).read_to_end(&mut bytes).unwrap();
+        assert!(bytes.len() <= limit);
+        bytes
+    }
+
+    fn create_fixture_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    fn read_boot_pair_fixture_inputs(root: &std::path::Path) -> [std::vec::Vec<u8>; 2] {
+        let kernel = read_fixture_file(
+            &root.join("target/gigafs-disposable-kernel-v1/kernel.mrp"), PAIRED_KERNEL_LEN,
+        );
+        let release = read_fixture_file(
+            &root.join("target/gigafs-single-run-v1/SYSTEM.mrs"), RELEASE_LEN,
+        );
+        assert_eq!(kernel.len(), PAIRED_KERNEL_LEN);
+        assert_eq!(release.len(), RELEASE_LEN);
+        [kernel, release]
+    }
+
+    fn encode_bounded_boot_pair(kernel: &[u8], release: &[u8]) -> std::boxed::Box<[u8]> {
+        build_with_extent_blocks(
+            [("KERNEL.mrp", kernel), ("SYSTEM.mrs", release)], crate::MAX_FILE_READ_BYTES / BLOCK,
+        )
+    }
+
+    #[test]
+    #[ignore = "explicit create-new replay using the exact retained public fixture inputs"]
+    fn create_retained_boot_pair_image_without_extraction() {
         let root = std::env::current_dir().unwrap().canonicalize().unwrap();
         let work = root.join("target/gigafs-bounded-extents");
         assert_eq!(work.canonicalize().unwrap(), work);
-        let read = |path: &std::path::Path, limit: usize| {
-            assert_eq!(path.canonicalize().unwrap(), path);
-            assert!(std::fs::symlink_metadata(path).unwrap().is_file());
-            let file = std::fs::File::open(path).unwrap();
-            assert!(file.metadata().unwrap().is_file());
-            let mut bytes = std::vec::Vec::new();
-            file.take((limit + 1) as u64).read_to_end(&mut bytes).unwrap();
-            assert!(bytes.len() <= limit);
-            bytes
-        };
-        let write = |name: &str, bytes: &[u8]| {
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
-                .open(work.join(name)).unwrap();
-            file.write_all(bytes).unwrap();
-            file.sync_all().unwrap();
-        };
-        let kernel = read(&root.join("target/gigafs-disposable-kernel-v1/kernel.mrp"), PAIRED_KERNEL_LEN);
-        let release = read(&root.join("target/gigafs-single-run-v1/SYSTEM.mrs"), RELEASE_LEN);
-        assert_eq!(kernel.len(), PAIRED_KERNEL_LEN);
-        assert_eq!(release.len(), RELEASE_LEN);
-        let image = build_with_extent_blocks(
-            [("KERNEL.mrp", &kernel), ("SYSTEM.mrs", &release)], crate::MAX_FILE_READ_BYTES / BLOCK,
+        let [kernel, release] = read_boot_pair_fixture_inputs(&root);
+        assert_eq!(digest(&kernel), hex("df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e"));
+        assert_eq!(digest(&release), hex("dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4"));
+
+        let image = encode_bounded_boot_pair(&kernel, &release);
+        assert_eq!(image.len(), 2_494_464);
+        let header = GigaFsImageView::new(&image).unwrap().header();
+        assert_eq!(header.block_size(), 4096);
+        assert_eq!(header.block_count(), 609);
+        assert_eq!((header.primary_superblock(), header.secondary_superblock()), (1, 2));
+        assert_eq!(digest(&image), hex("f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c"));
+
+        let output = work.join("creation-only.img");
+        create_fixture_file(&output, &image).unwrap();
+        assert_eq!(
+            create_fixture_file(&output, b"replacement must be refused").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists,
         );
+        assert_eq!(read_fixture_file(&output, IMAGE_CAP).as_slice(), image.as_ref());
+    }
+
+    #[test]
+    #[ignore = "explicit disposable signed kernel and release replay"]
+    fn recover_signed_boot_pair_in_bounded_extents() {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let work = root.join("target/gigafs-bounded-extents");
+        assert_eq!(work.canonicalize().unwrap(), work);
+        let [kernel, release] = read_boot_pair_fixture_inputs(&root);
+        let image = encode_bounded_boot_pair(&kernel, &release);
         let pin = digest(&image);
-        write("fixture.img", &image);
+        create_fixture_file(&work.join("fixture.img"), &image).unwrap();
         drop(image);
-        let image = read(&work.join("fixture.img"), IMAGE_CAP);
+        let image = read_fixture_file(&work.join("fixture.img"), IMAGE_CAP);
         let (backing, recovered) = recover(&image, pin).unwrap();
         for (name, output, expected) in [
             ("KERNEL.mrp", "extracted-kernel.mrp", kernel),
@@ -770,7 +813,7 @@ mod boot_sized_fixture {
         ] {
             let bytes = read_named_with(backing, &recovered, name, expected.len(), Some(crate::MAX_FILE_READ_BYTES)).unwrap();
             assert_eq!(bytes, expected);
-            write(output, &bytes);
+            create_fixture_file(&work.join(output), &bytes).unwrap();
         }
     }
 

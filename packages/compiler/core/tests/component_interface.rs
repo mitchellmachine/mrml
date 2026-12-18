@@ -1,6 +1,9 @@
 #![no_std]
 
-use mrml_rustc::{ObjectFormat, TargetLayout, compile_source_function};
+use mrml_rustc::{
+    CompileErrorKind, HostedTargetOs, ObjectFormat, SemanticErrorKind, SourceFeatures, TargetLayout,
+    compile_source_function, inspect_source_module,
+};
 
 const INTERFACE_GENERATION: u32 = 3;
 const DECOMPRESS_OPERATION: u32 = 1;
@@ -476,4 +479,22 @@ fn mrml_v1_scalar_facade_has_independently_parsed_native_object_evidence() {
         1,
         "symbol is defined in .text"
     );
+}
+
+#[test]
+fn direct_byte_character_return_uses_u8() {
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+
+    let valid = r"pub fn sample() -> u8 { ((b'\x41')) }";
+    assert_eq!(inspect_source_module::<1, 1>(valid, target, features).unwrap(), 1);
+
+    let mismatch = r"pub fn sample() -> u16 { ((b'\x41')) }";
+    let error = inspect_source_module::<1, 1>(mismatch, target, features).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Semantic(SemanticErrorKind::IntegerLiteralReturnTypeMismatch)
+    );
+    let span = error.span.unwrap();
+    assert_eq!(&mismatch[span.start..span.end], r"b'\x41'");
 }
