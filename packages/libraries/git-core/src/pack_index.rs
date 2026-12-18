@@ -417,3 +417,387 @@ mod tests {
         );
     }
 }
+
+
+#[cfg(test)]
+mod paged_sha1 {
+    use super::{MAGIC, PackIndexEntry, PackIndexError, VERSION};
+    use crate::{ObjectId, Sha1};
+    use core::cmp::Ordering;
+
+    const SHA1_BYTES: usize = 20;
+    const FANOUT_BYTES: usize = 256 * 4;
+    const NAMES_START: usize = 8 + FANOUT_BYTES;
+    const PAGE_ROWS: usize = 2;
+    const CHECKSUM_PAGE_BYTES: usize = 256;
+    const FILE_LIMIT: usize = 16 * 1024 * 1024;
+
+    struct RowPage {
+        len: usize,
+        names: [u8; PAGE_ROWS * SHA1_BYTES],
+        crcs: [u8; PAGE_ROWS * 4],
+        offsets: [u8; PAGE_ROWS * 4],
+    }
+
+    impl RowPage {
+        fn row(&self, slot: usize) -> Option<PackIndexEntry> {
+            if slot >= self.len {
+                return None;
+            }
+            let name = slot * SHA1_BYTES;
+            let word = slot * 4;
+            Some(PackIndexEntry {
+                id: ObjectId::Sha1(self.names[name..name + SHA1_BYTES].try_into().unwrap()),
+                crc32: u32::from_be_bytes(self.crcs[word..word + 4].try_into().unwrap()),
+                offset: u64::from(u32::from_be_bytes(
+                    self.offsets[word..word + 4].try_into().unwrap(),
+                )),
+            })
+        }
+    }
+
+    // This fixture seam requires a single immutable input for the lifetime of the view.
+    // A successful open checks index metadata only. It does not verify a pack or its objects.
+    struct PagedIndex<'a, R> {
+        read_at: R,
+        remaining: &'a mut usize,
+        index_len: usize,
+        fanout: [usize; 256],
+        count: usize,
+        crc_start: usize,
+        offsets_start: usize,
+        pack_checksum: ObjectId,
+    }
+
+    impl<'a, R> PagedIndex<'a, R>
+    where
+        R: FnMut(usize, &mut [u8]) -> Result<usize, PackIndexError>,
+    {
+        fn open(
+            read_at: R,
+            remaining: &'a mut usize,
+            index_len: usize,
+            pack_len: usize,
+            max_objects: u32,
+        ) -> Result<Self, PackIndexError> {
+            if max_objects == 0 || index_len > FILE_LIMIT || pack_len > FILE_LIMIT {
+                return Err(PackIndexError::InputTooLarge);
+            }
+            if index_len < NAMES_START + 2 * SHA1_BYTES || pack_len < 12 + SHA1_BYTES {
+                return Err(PackIndexError::Truncated);
+            }
+            let mut index = Self {
+                read_at,
+                remaining,
+                index_len,
+                fanout: [0; 256],
+                count: 0,
+                crc_start: 0,
+                offsets_start: 0,
+                pack_checksum: ObjectId::Sha1([0; SHA1_BYTES]),
+            };
+            let mut header = [0; 8];
+            index.read_exact(0, &mut header)?;
+            if header[..4] != MAGIC || header[4..] != VERSION.to_be_bytes() {
+                return Err(PackIndexError::UnsupportedVersion);
+            }
+            let mut previous = 0;
+            let mut words = [0; CHECKSUM_PAGE_BYTES];
+            for offset in (0..FANOUT_BYTES).step_by(CHECKSUM_PAGE_BYTES) {
+                index.read_exact(8 + offset, &mut words)?;
+                for (slot, word) in words.as_chunks::<4>().0.iter().enumerate() {
+                    let value = u32::from_be_bytes(*word);
+                    if value < previous {
+                        return Err(PackIndexError::InvalidFanout);
+                    }
+                    index.fanout[offset / 4 + slot] =
+                        usize::try_from(value).map_err(|_| PackIndexError::InputTooLarge)?;
+                    previous = value;
+                }
+            }
+            if previous > max_objects {
+                return Err(PackIndexError::InputTooLarge);
+            }
+            index.count = index.fanout[255];
+            index.crc_start = table_end(NAMES_START, index.count, SHA1_BYTES)?;
+            index.offsets_start = table_end(index.crc_start, index.count, 4)?;
+            let pack_checksum_at = table_end(index.offsets_start, index.count, 4)?;
+            match table_end(pack_checksum_at, 2, SHA1_BYTES)?.cmp(&index_len) {
+                Ordering::Greater => return Err(PackIndexError::Truncated),
+                Ordering::Less => return Err(PackIndexError::TrailingData),
+                Ordering::Equal => {}
+            }
+
+            let index_checksum_at = pack_checksum_at + SHA1_BYTES;
+            let mut hash = Sha1::new();
+            for offset in (0..index_checksum_at).step_by(CHECKSUM_PAGE_BYTES) {
+                let chunk = &mut words[..(index_checksum_at - offset).min(CHECKSUM_PAGE_BYTES)];
+                index.read_exact(offset, chunk)?;
+                hash.update(chunk);
+            }
+            let mut checksum = [0; SHA1_BYTES];
+            index.read_exact(index_checksum_at, &mut checksum)?;
+            if hash.finalize() != checksum {
+                return Err(PackIndexError::ChecksumMismatch);
+            }
+            index.read_exact(pack_checksum_at, &mut checksum)?;
+            index.pack_checksum = ObjectId::Sha1(checksum);
+            if index.pack_checksum.is_zero() {
+                return Err(PackIndexError::InvalidObjectId);
+            }
+
+            let mut previous_id: Option<ObjectId> = None;
+            for first in (0..index.count).step_by(PAGE_ROWS) {
+                let page = index.page(first)?;
+                for slot in 0..page.len {
+                    let entry = page.row(slot).unwrap();
+                    if entry.id.is_zero() {
+                        return Err(PackIndexError::InvalidObjectId);
+                    }
+                    if let Some(previous) = previous_id {
+                        match previous.as_bytes().cmp(entry.id.as_bytes()) {
+                            Ordering::Less => {}
+                            Ordering::Equal => return Err(PackIndexError::DuplicateObjectId),
+                            Ordering::Greater => return Err(PackIndexError::InvalidObjectId),
+                        }
+                    }
+                    let bucket = usize::from(entry.id.as_bytes()[0]);
+                    let (start, end) = index.bucket(bucket);
+                    if !(start..end).contains(&(first + slot)) {
+                        return Err(PackIndexError::InvalidFanout);
+                    }
+                    if !(12..(pack_len - SHA1_BYTES) as u64).contains(&entry.offset) {
+                        return Err(PackIndexError::InvalidOffset);
+                    }
+                    previous_id = Some(entry.id);
+                }
+            }
+            Ok(index)
+        }
+
+        fn bucket(&self, byte: usize) -> (usize, usize) {
+            let start = if byte == 0 { 0 } else { self.fanout[byte - 1] };
+            (start, self.fanout[byte])
+        }
+
+        fn read_exact(&mut self, offset: usize, output: &mut [u8]) -> Result<(), PackIndexError> {
+            if offset > self.index_len || output.len() > self.index_len - offset {
+                return Err(PackIndexError::Truncated);
+            }
+            *self.remaining = self
+                .remaining
+                .checked_sub(output.len())
+                .ok_or(PackIndexError::InputTooLarge)?;
+            if (self.read_at)(offset, output)? != output.len() {
+                return Err(PackIndexError::Truncated);
+            }
+            Ok(())
+        }
+
+        fn page(&mut self, first: usize) -> Result<RowPage, PackIndexError> {
+            let len = self.count.saturating_sub(first).min(PAGE_ROWS);
+            let mut page = RowPage {
+                len,
+                names: [0; PAGE_ROWS * SHA1_BYTES],
+                crcs: [0; PAGE_ROWS * 4],
+                offsets: [0; PAGE_ROWS * 4],
+            };
+            if len != 0 {
+                self.read_exact(
+                    NAMES_START + first * SHA1_BYTES,
+                    &mut page.names[..len * SHA1_BYTES],
+                )?;
+                self.read_exact(self.crc_start + first * 4, &mut page.crcs[..len * 4])?;
+                self.read_exact(
+                    self.offsets_start + first * 4,
+                    &mut page.offsets[..len * 4],
+                )?;
+            }
+            Ok(page)
+        }
+
+        fn find(&mut self, id: ObjectId) -> Result<Option<PackIndexEntry>, PackIndexError> {
+            let ObjectId::Sha1(bytes) = id else {
+                return Ok(None);
+            };
+            let (mut low, mut high) = self.bucket(usize::from(bytes[0]));
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let row = self.page(middle)?.row(0).unwrap();
+                match row.id.as_bytes().cmp(&bytes) {
+                    Ordering::Less => low = middle + 1,
+                    Ordering::Greater => high = middle,
+                    Ordering::Equal => return Ok(Some(row)),
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    fn table_end(start: usize, count: usize, width: usize) -> Result<usize, PackIndexError> {
+        count.checked_mul(width)
+            .and_then(|size| start.checked_add(size))
+            .ok_or(PackIndexError::InputTooLarge)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::ObjectFormat;
+
+        // The non-repeating bytes of the retained stock indexes are copied verbatim.
+        // Expand the fanout runs and compare the complete bytes to the archived digests.
+        const COLD: &str = concat!(
+            "2e65268ea0ef831df056ebadd124f4f378202220",
+            "36d523c2bdbad462d28b3872ae505ddc5fce9f1b",
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "d47d997cda61ea2dc2b642580000000c0000009100000133",
+            "a52a5284e8cc24d7ad78dd255ca009162236ead9",
+            "477dea284ffab07a69bd4311a40a9d6e8c1e278e",
+        );
+        const INCREMENTAL: &str = concat!(
+            "36d523c2bdbad462d28b3872ae505ddc5fce9f1b",
+            "da61ea2d0000000c",
+            "72d8c7d9725c451c0aa918af67b13703f27b24d5",
+            "fd88593269dd04ee82983f915b593126136809fb",
+        );
+
+        fn decode_hex(text: &str, output: &mut [u8]) {
+            assert_eq!(text.len(), output.len() * 2);
+            for (hex, byte) in text.as_bytes().as_chunks::<2>().0.iter().zip(output) {
+                let hex = core::str::from_utf8(hex).unwrap();
+                *byte = u8::from_str_radix(hex, 16).unwrap();
+            }
+        }
+
+        fn fixture<const LEN: usize>(buckets: &[u8], suffix: &str, digest: &str) -> [u8; LEN] {
+            let mut bytes = [0; LEN];
+            decode_hex("ff744f6300000002", &mut bytes[..8]);
+            for (bucket, word) in bytes[8..NAMES_START].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let count = buckets.iter().filter(|&&value| usize::from(value) <= bucket).count();
+                *word = (count as u32).to_be_bytes();
+            }
+            decode_hex(suffix, &mut bytes[NAMES_START..]);
+            let mut expected = [0; 32];
+            decode_hex(digest, &mut expected);
+            assert_eq!(ObjectFormat::Sha256.hash_bytes(&bytes).as_bytes(), &expected);
+            bytes
+        }
+
+        fn cold() -> [u8; 1156] {
+            fixture(&[46, 54, 75], COLD, "ea55f8f84208d9e6dd71a0ce6f995f1eb77750cfd650071eac8c875490bec572")
+        }
+
+        fn incremental() -> [u8; 1100] {
+            fixture(&[54], INCREMENTAL, "1a22f8df7889237ac6c07f8755d310e93e90a2d85203f05457b554b3b8f10f33")
+        }
+
+        fn slice_reader(input: &[u8]) -> impl FnMut(usize, &mut [u8]) -> Result<usize, PackIndexError> + '_ {
+            move |offset, output| {
+                let source = input.get(offset..offset + output.len()).ok_or(PackIndexError::Truncated)?;
+                output.copy_from_slice(source);
+                Ok(output.len())
+            }
+        }
+
+        fn oid(hex: &str) -> ObjectId {
+            let mut id = [0; SHA1_BYTES];
+            decode_hex(hex, &mut id);
+            ObjectId::Sha1(id)
+        }
+
+        #[test]
+        fn paged_sha1_rows_preserve_stock_ids_crcs_and_offsets() {
+            let cold = cold();
+            let incremental = incremental();
+            let mut remaining = 8192;
+            let shared = oid("36d523c2bdbad462d28b3872ae505ddc5fce9f1b");
+            let expected_first = PackIndexEntry {
+                id: oid("2e65268ea0ef831df056ebadd124f4f378202220"),
+                crc32: 0xd47d_997c,
+                offset: 12,
+            };
+            let expected_shared = PackIndexEntry { id: shared, crc32: 0xda61_ea2d, offset: 145 };
+            let expected_last = PackIndexEntry {
+                id: oid("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+                crc32: 0xc2b6_4258,
+                offset: 307,
+            };
+            {
+                let mut index = PagedIndex::open(slice_reader(&cold), &mut remaining, cold.len(), 336, 3).unwrap();
+                assert_eq!(index.count, 3);
+                assert_eq!(index.pack_checksum, oid("a52a5284e8cc24d7ad78dd255ca009162236ead9"));
+                let first = index.page(0).unwrap();
+                assert_eq!(first.row(0), Some(expected_first));
+                assert_eq!(first.row(1), Some(expected_shared));
+                assert_eq!(first.row(2), None);
+                let last = index.page(PAGE_ROWS).unwrap();
+                assert_eq!(last.row(0), Some(expected_last));
+                assert_eq!(last.row(1), None);
+                assert_eq!(index.find(shared).unwrap(), Some(expected_shared));
+                assert_eq!(index.find(expected_last.id).unwrap(), Some(expected_last));
+            }
+            let mut index = PagedIndex::open(
+                slice_reader(&incremental), &mut remaining, incremental.len(), 194, 1,
+            ).unwrap();
+            assert_eq!(index.count, 1);
+            assert_eq!(index.pack_checksum, oid("72d8c7d9725c451c0aa918af67b13703f27b24d5"));
+            let repeated = PackIndexEntry { offset: 12, ..expected_shared };
+            assert_eq!(index.page(0).unwrap().row(0), Some(repeated));
+            assert_eq!(index.find(shared).unwrap(), Some(repeated));
+        }
+
+        #[test]
+        fn paged_sha1_lookup_matches_stock_rows_and_meters_two_batches() {
+            fn lookup(
+                cold: &[u8],
+                incremental: &[u8],
+                remaining: &mut usize,
+            ) -> Result<(PackIndexEntry, PackIndexEntry), PackIndexError> {
+                let shared = oid("36d523c2bdbad462d28b3872ae505ddc5fce9f1b");
+                let absent = oid("36d523c2bdbad462d28b3872ae505ddc5fce9f1c");
+                let first = {
+                    let mut index = PagedIndex::open(slice_reader(cold), remaining, cold.len(), 336, 3)?;
+                    assert_eq!(index.find(absent)?, None);
+                    index.find(shared)?.unwrap()
+                };
+                let mut index = PagedIndex::open(
+                    slice_reader(incremental), remaining, incremental.len(), 194, 1,
+                )?;
+                Ok((first, index.find(shared)?.unwrap()))
+            }
+
+            let cold = cold();
+            let incremental = incremental();
+            let initial = 8192;
+            let mut remaining = initial;
+            let rows = lookup(&cold, &incremental, &mut remaining).unwrap();
+            assert_eq!(rows.0.offset, 145);
+            assert_eq!(rows.1.offset, 12);
+            assert_eq!(rows.0.id, rows.1.id);
+            let mut exact = initial - remaining;
+            let mut short = exact - 1;
+            assert_eq!(lookup(&cold, &incremental, &mut exact), Ok(rows));
+            assert_eq!(exact, 0);
+            assert_eq!(lookup(&cold, &incremental, &mut short), Err(PackIndexError::InputTooLarge));
+        }
+
+        #[test]
+        fn paged_sha1_open_refuses_an_unavailable_read() {
+            let cold = cold();
+            let mut remaining = 8192;
+            let mut read = slice_reader(&cold);
+            let short_read = |offset, output: &mut [u8]| {
+                if offset == cold.len() - SHA1_BYTES {
+                    let available = output.len() - 1;
+                    return read(offset, &mut output[..available]);
+                }
+                read(offset, output)
+            };
+            assert!(matches!(
+                PagedIndex::open(short_read, &mut remaining, cold.len(), 336, 3),
+                Err(PackIndexError::Truncated),
+            ));
+        }
+    }
+}
