@@ -1897,6 +1897,61 @@ mod publisher_lifetime {
     }
 
     #[test]
+    #[ignore = "opt-in independent review selection after row expiry"]
+    fn follow_focus_after_expiry_reanchors_only_the_requesting_reader() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&help, &status.repeat(6)));
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let mut reader = SubscriberStrip::new(&source.identity, b, 20);
+        let mut peer = SubscriberStrip::new(&source.identity, b, 24);
+        reader.apply(source.connected());
+        peer.apply(source.connected());
+        let first = source.publish_current();
+        for strip in [&mut reader, &mut peer] {
+            first.deliver_to(strip).unwrap();
+            assert!(strip.next_review_page());
+            assert_eq!(strip.row_anchor().unwrap().row, 1);
+        }
+        let peer_page = peer.current_page().unwrap();
+        let peer_pixels = peer.pixels.clone();
+
+        // B rolls while A retains keyboard focus. Only the first reader takes delivery yet.
+        for key in status {
+            source.desktop.panes[1].press(key);
+        }
+        let rolled = source.publish_current();
+        let expired = rolled.deliver_to(&mut reader).unwrap().expect_terminals();
+        let notice = Some("Review: earlier row expired; showing oldest retained row");
+        assert_eq!(expired.review_notice, notice);
+        let previous = reader.row_anchor().unwrap();
+        assert_eq!((previous.reviewed, previous.row), (b, 2));
+
+        let switched = reader.follow_focus().unwrap().expect_terminals();
+        assert_eq!(switched.focused, expired.focused);
+        assert_eq!(switched.reviewed, Ok(switched.focused));
+        assert_eq!(switched.review_notice, None);
+        assert!(switched.announcements.is_empty());
+        let heading = reader.current_page().unwrap();
+        assert_eq!((heading.reviewed, heading.focused, heading.first_cell), (a, a, 0));
+        assert!(reader.row_anchor().is_none()); // The heading is outside A's history.
+        reader.review_latest().unwrap();
+        let current = reader.row_anchor().unwrap();
+        assert_eq!((current.reviewed, current.focused, current.row, current.column), (a, a, 1, 0));
+        assert_eq!(current.revision, previous.revision);
+        assert_eq!(reader.pixels, expected_pixels("Commands: status, he", 20));
+
+        assert_eq!(peer.current_page(), Some(peer_page));
+        assert_eq!(peer.pixels, peer_pixels);
+        // Switching the first reader cannot consume the second reader's own expiry.
+        let independent = rolled.deliver_to(&mut peer).unwrap().expect_terminals();
+        assert_eq!(independent.review_notice, notice);
+        let anchor = peer.row_anchor().unwrap();
+        assert_eq!((anchor.reviewed, anchor.focused, anchor.row), (b, a, 2));
+    }
+
+    #[test]
     #[ignore = "opt-in private split-focus review at a narrower width"]
     fn narrower_strip_keeps_older_row_with_focus_in_peer_terminal() {
         let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
