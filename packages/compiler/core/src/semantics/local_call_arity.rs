@@ -77,9 +77,19 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
         .zip(function.parameters().iter().flatten())
     {
         let Some(operand) = body.expression(*argument) else { continue };
-        let actual = if let ExprKind::Identifier(name) = operand.kind {
+        let (binding_operand, boolean_not) = match operand.kind {
+            ExprKind::Unary { operator: crate::UnaryOperator::Not, operand: inner } => {
+                let Some(inner) = body.expression(inner) else { continue };
+                if !matches!(inner.kind, ExprKind::Identifier(_)) {
+                    continue;
+                }
+                (inner, true)
+            }
+            _ => (operand, false),
+        };
+        let actual = if let ExprKind::Identifier(name) = binding_operand.kind {
             // The complete bare-call body has no preceding local declaration.
-            if caller.body_expression.get(operand.span.start..operand.span.end) != Some(name)
+            if caller.body_expression.get(binding_operand.span.start..binding_operand.span.end) != Some(name)
                 || crate::parser::flat_type_name(name) != Some((name, false))
                 || module.value_item(name).is_some()
                 || module.binding_conflicts_with_value(name)
@@ -97,7 +107,7 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
             }
             match resolve_local_signature_scalar_type(module, binding.ty, false) {
                 LocalScalarTypeResolution::Resolved("bool") => ScalarConstantType::Bool,
-                LocalScalarTypeResolution::Resolved("u8") => {
+                LocalScalarTypeResolution::Resolved("u8") if !boolean_not => {
                     ScalarConstantType::Integer(Some(crate::IntegerType::U8))
                 }
                 _ => continue,
