@@ -1708,6 +1708,95 @@ fn hosted_cross_module_bounds_preserve_independent_alias_layouts() {
 }
 
 #[test]
+fn hosted_type_and_value_imports_may_share_a_local_identifier() {
+    const SOURCE: &str = concat!(
+        "use types::Pair as Shared; ",
+        "use values::VALUE as Shared; ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn layout_answer() -> i32 ",
+        "{ core::mem::size_of::<Shared>() as i32 } ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn value_answer() -> i32 ",
+        "{ Shared as i32 }",
+    );
+    const LAYOUT_CONTROL: &str =
+        "#[unsafe(no_mangle)] pub extern \"C\" fn layout_answer() -> i32 { 4 }";
+    const VALUE_CONTROL: &str =
+        "#[unsafe(no_mangle)] pub extern \"C\" fn value_answer() -> i32 { 38 }";
+
+    let target = TargetLayout::X86_64;
+    let records = [ExternalRecord::parse(
+        "types",
+        "#[derive(Clone, Copy)] pub struct Pair { low: u16, high: u16 }",
+        target,
+    )
+    .unwrap()];
+    let constants = [ExternalUsizeConstant::parse(
+        "values",
+        "pub const VALUE: usize = 38usize;",
+        target,
+    )
+    .unwrap()];
+
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let imports = HostedTypeImports {
+            unit_enums: &[],
+            records: &records,
+        };
+
+        let layout =
+            compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                SOURCE,
+                "layout_answer",
+                format,
+                target,
+                CodegenOptions::CHECKED,
+                imports,
+                &constants,
+            )
+            .unwrap()
+            .0;
+        let expected_layout =
+            compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                LAYOUT_CONTROL,
+                "layout_answer",
+                format,
+                target,
+                CodegenOptions::CHECKED,
+                HostedTypeImports::default(),
+                &[],
+            )
+            .unwrap()
+            .0;
+        assert_eq!(layout.bytes(), expected_layout.bytes());
+
+        let value =
+            compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                SOURCE,
+                "value_answer",
+                format,
+                target,
+                CodegenOptions::CHECKED,
+                imports,
+                &constants,
+            )
+            .unwrap()
+            .0;
+        let expected_value =
+            compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                VALUE_CONTROL,
+                "value_answer",
+                format,
+                target,
+                CodegenOptions::CHECKED,
+                HostedTypeImports::default(),
+                &[],
+            )
+            .unwrap()
+            .0;
+        assert_eq!(value.bytes(), expected_value.bytes());
+    }
+}
+
+#[test]
 fn hosted_constant_alias_collision_reports_second_binding() {
     const SOURCE: &str = concat!(
         "use first::VALUE as SHARED; ",
