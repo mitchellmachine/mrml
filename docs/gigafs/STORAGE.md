@@ -492,6 +492,61 @@ The existing eight-entry total limit still applies. Refusals exit 1 with a
 diagnostic on stderr and no page on stdout. The digest pins the supplied bytes
 and the command reads only immediate root records.
 
+### Inventory a boot pair from binary stdin
+
+Use the hosted inspector and a prepared 2,494,464-byte regular image. Set
+the pin to the expected 64-digit SHA3-256 from a separate fixture receipt.
+For the verified generation-5 rehearsal image the pin is
+`f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c`.
+The inspector takes only the pin. The caller supplies one binary image,
+closes stdin to signal EOF, and sets the timeout.
+
+On Debian, set `PIN` and `IMAGE` and run the inspector from the build output.
+
+~~~sh
+timeout 15s ./gigafs_inspect --offline-boot-volume-stdin "$PIN" < "$IMAGE"
+~~~
+
+On Windows, use PowerShell 7 or later for ProcessStartInfo.ArgumentList. Set `$inspect` to the built executable, `$image` to the
+prepared image, and `$pin` to the expected digest. Use the child process's
+binary stdin stream. A PowerShell text pipeline can change image bytes.
+The transfer and process exit each have a separate 15-second wait.
+
+~~~powershell
+$start = [Diagnostics.ProcessStartInfo]::new($inspect)
+$start.UseShellExecute = $false
+$start.RedirectStandardInput = $true
+$start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+$start.ArgumentList.Add('--offline-boot-volume-stdin')
+$start.ArgumentList.Add($pin)
+$source = [IO.File]::OpenRead($image)
+try {
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        if (!$source.CopyToAsync($child.StandardInput.BaseStream).Wait(15000)) {
+            throw 'Image transfer timed out'
+        }
+        $child.StandardInput.Close()
+        if (!$child.WaitForExit(15000)) { throw 'Inspector timed out' }
+        if ($child.ExitCode -ne 0) { throw 'Inspector refused the input' }
+    } finally {
+        if (!$child.HasExited) {
+            $child.Kill()
+            $child.WaitForExit()
+        }
+        $child.Dispose()
+    }
+} finally {
+    $source.Dispose()
+}
+~~~
+
+Success prints four lines with the image size and digest, the root generation
+marked `verification=bytes-only`, and one record each for `KERNEL.mrp` and
+`SYSTEM.mrs`. A refused input exits 1 with a diagnostic on stderr and empty
+stdout. The report establishes byte integrity for the supplied image. It
+provides no native volume access, signature verification, or boot authority.
+
 ### Reproduce the synthetic offline images
 
 The hosted inspector's test harness generates the images into the worktree's
