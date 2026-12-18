@@ -1169,26 +1169,59 @@ impl core::fmt::Display for CompileError {
     }
 }
 
+struct SourceSession<'source> {
+    source: &'source str,
+    target: TargetLayout,
+    features: crate::SourceFeatures<'source>,
+}
+
+struct ParsedSource<
+    'module,
+    'source: 'module,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+> {
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+}
+
+fn parse_source_session_into<
+    'module,
+    'source: 'module,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    session: SourceSession<'source>,
+    module: &'module mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+) -> Result<ParsedSource<'module, 'source, MAX_ITEMS, MAX_PARAMETERS>, CompileError> {
+    Parser::new(session.source)
+        .with_target_layout(session.target)
+        .with_source_features(session.features)
+        .parse_empty_module_into(module)
+        .map_err(|error| CompileError {
+            kind: CompileErrorKind::Parse(error.kind),
+            span: Some(error.span),
+        })?;
+    Ok(ParsedSource { module })
+}
+
 /// Inspects active source and checks the supported direct scalar returns without compiling it.
 pub fn inspect_source_module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     source: &'source str,
     target: TargetLayout,
     features: crate::SourceFeatures<'source>,
 ) -> Result<usize, CompileError> {
+    let session = SourceSession {
+        source,
+        target,
+        features,
+    };
     let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
-    Parser::new(source)
-        .with_target_layout(target)
-        .with_source_features(features)
-        .parse_empty_module_into(&mut module)
-        .map_err(|error| CompileError {
-            kind: CompileErrorKind::Parse(error.kind),
-            span: Some(error.span),
-        })?;
-    crate::semantics::check_direct_scalar_returns(&module).map_err(|error| CompileError {
+    let parsed = parse_source_session_into(session, &mut module)?;
+    crate::semantics::check_direct_scalar_returns(parsed.module).map_err(|error| CompileError {
         kind: CompileErrorKind::Semantic(error.kind),
         span: Some(error.span),
     })?;
-    Ok(module.item_count())
+    Ok(parsed.module.item_count())
 }
 
 pub fn compile_source_function<

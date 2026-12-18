@@ -5730,6 +5730,42 @@ fn exact_tree_nul_fixture(
     println!("{format}: 7 exact tree stock comparisons; 14 empty-output refusals; metadata unchanged");
 }
 
+fn unborn_symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let branch = "Release/2026.12-rc_1";
+    let repo = root.join(format);
+    let nested = repo.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let object_format = format!("--object-format={format}");
+    checked(run(stock, &repo, root, &[
+        "init", "-q", "--template=", "--ref-format=files", "-b", branch, &object_format,
+    ]));
+    let full_ref = format!("refs/heads/{branch}");
+    let head = format!("ref: {full_ref}\n");
+    assert_eq!(fs::read(repo.join(".git/HEAD")).unwrap(), head.as_bytes());
+    assert!(!repo.join(".git").join(&full_ref).exists());
+    assert!(!repo.join(".git/index").exists());
+
+    let before = ref_inventory_snapshot(&repo);
+    let full_line = format!("{full_ref}\n");
+    let short_line = format!("{branch}\n");
+    let queries: &[(&[&str], &[u8])] = &[
+        (&["symbolic-ref", "HEAD"], full_line.as_bytes()),
+        (&["symbolic-ref", "--short", "-q", "HEAD"], short_line.as_bytes()),
+    ];
+    for cwd in [&repo, &nested] {
+        for &(args, expected) in queries {
+            for exe in [stock, native] {
+                let result = run(exe, cwd, root, args);
+                assert_eq!(result.status.code(), Some(0), "{cwd:?}: {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected, "{cwd:?}: {args:?}");
+                assert!(result.stderr.is_empty(), "{cwd:?}: {args:?}: {result:?}");
+            }
+        }
+    }
+    assert_eq!(ref_inventory_snapshot(&repo), before);
+    println!("{format}: 4 unborn symbolic HEAD comparisons; metadata unchanged");
+}
+
 fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str, abbrev: bool) {
     let scope = root.join(format);
     let primary = scope.join("primary checkout");
@@ -7101,6 +7137,17 @@ fn main() {
         return;
     }
 
+    if let [stock, native, root, mode] = args.as_slice()
+        && mode == "--symbolic-head-unborn-primary"
+    {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            unborn_symbolic_head_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice()
         && (mode == "--symbolic-head" || mode == "--abbreviated-head")
     {
