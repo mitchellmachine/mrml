@@ -318,22 +318,26 @@ fn check_scalar_constant_initializers<
             ) => {
                 let (Some(left), Some(right)) = (initializer.expression(left), initializer.expression(right))
                 else { continue };
-                let is_checked_u8_name = |name, span: crate::Span| {
-                    local.initializer.get(span.start..span.end) == Some(name)
-                        && checked_scalar_constant_type(module, function, constants, name) == Some("u8")
+                let checked_name_type = |name, span: crate::Span| {
+                    if local.initializer.get(span.start..span.end) != Some(name) {
+                        return None;
+                    }
+                    checked_scalar_constant_type(module, function, constants, name)
                 };
                 let operands_checked = match (left.kind, right.kind) {
                     (crate::ExprKind::Identifier(left_name), crate::ExprKind::Identifier(right_name)) => {
-                        is_checked_u8_name(left_name, left.span)
-                            && is_checked_u8_name(right_name, right.span)
+                        matches!(
+                            (checked_name_type(left_name, left.span), checked_name_type(right_name, right.span)),
+                            (Some("u8"), Some("u8")) | (Some("i16"), Some("i16"))
+                        )
                     }
                     (crate::ExprKind::Identifier(name), crate::ExprKind::Integer(literal)) => {
-                        is_checked_u8_name(name, left.span)
+                        checked_name_type(name, left.span) == Some("u8")
                             && literal.suffix == Some("u8")
                             && literal.value <= u128::from(u8::MAX)
                     }
                     (crate::ExprKind::Integer(literal), crate::ExprKind::Identifier(name)) => {
-                        is_checked_u8_name(name, right.span)
+                        checked_name_type(name, right.span) == Some("u8")
                             && literal.suffix == Some("u8")
                             && literal.value <= u128::from(u8::MAX)
                     }
