@@ -816,6 +816,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::DirectLocalCallArityMismatch { .. }) => {
                 "incorrect number of arguments for local function call"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnknownBareSignatureTypeName) => {
+                "unknown type name in function signature"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstCallArityMismatch) => {
                 "incorrect number of arguments for scalar const call"
             }
@@ -1699,6 +1702,10 @@ fn compile_source_function_with_import_storage<
     validate_function_module_traits(&module, &constants, target)?;
     validate_direct_scalar_returns(&module)?;
     crate::semantics::check_direct_local_calls(&module).map_err(|error| CompileError {
+        kind: CompileErrorKind::Semantic(error.kind),
+        span: Some(error.span),
+    })?;
+    crate::semantics::check_bare_signature_type_names(&module).map_err(|error| CompileError {
         kind: CompileErrorKind::Semantic(error.kind),
         span: Some(error.span),
     })?;

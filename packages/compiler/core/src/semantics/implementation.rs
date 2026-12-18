@@ -277,6 +277,7 @@ pub enum SemanticErrorKind {
     InvalidScalarConstCallTarget,
     ScalarConstCallArityMismatch,
     DirectLocalCallArityMismatch { expected: usize, actual: usize },
+    UnknownBareSignatureTypeName,
     DirectLocalCallArgumentTypeMismatch,
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,
@@ -1054,6 +1055,44 @@ pub(crate) fn resolve_module_scalar_type_name<
 pub(crate) enum LocalScalarTypeResolution<'source> {
     Resolved(&'source str),
     Unresolved,
+}
+
+pub(crate) fn check_bare_signature_type_names<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+) -> Result<(), SemanticError> {
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+
+        let types = function.parameters().iter().flatten().map(|parameter| parameter.ty)
+            .chain(function.return_type);
+        for source in types {
+            let Some((name, false)) = crate::parser::flat_type_name(source.text) else { continue };
+            if name != source.text
+                || matches!(name, "_" | "Self" | "Option" | "Result" | "String" | "Vec" | "Box")
+                || module.type_item(name).is_some()
+                || resolve_module_type_name(module, name).is_ok()
+                || module.items().iter().flatten().any(|item| {
+                    matches!(item, Item::UseAlias(alias)
+                        if alias.target.contains('*') || (alias.binds_name() && alias.name == name))
+                })
+            {
+                continue;
+            }
+            return Err(SemanticError {
+                kind: SemanticErrorKind::UnknownBareSignatureTypeName,
+                span: source.span,
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_direct_scalar_returns<
