@@ -1460,6 +1460,10 @@ fn boot_inventory_error_messages_are_stable() {
     assert_eq!(BootInventoryError::AbsentRootPair.message(), "exact root boot pair is absent");
 }
 
+// With the Oracle panic-abort harness, run this stdin-fed selector alone:
+// -Z unstable-options --force-run-in-process --ignored --exact supplied_boot_volume_snapshots_share_inventory_contract
+// Send the raw positive image, then the raw kernel-only image, 2,494,464
+// bytes each, then close stdin for EOF. The default test subprocess drops stdin.
 #[test]
 #[ignore = "supply the retained positive image followed by the kernel-only image on stdin"]
 fn supplied_boot_volume_snapshots_share_inventory_contract() {
