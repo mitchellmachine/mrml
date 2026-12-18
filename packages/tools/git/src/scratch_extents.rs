@@ -517,6 +517,97 @@ mod tests {
     use super::*;
     use crate::{PackObject, encode_pack_with_format};
 
+    #[cfg(feature = "direct_id_fixture")]
+    #[test]
+    fn stock_delta_fixture_meters_verified_base_read() {
+        use core::cell::{Cell, RefCell};
+
+        let dir = mrml_runtime::environment_variable("MRML_DELTA_FIXTURE_DIR")
+            .expect("directory with the retained stock packs and indexes");
+        let format = ObjectFormat::Sha1;
+        let base = ObjectId::parse_for(format, "615e3d7c1134ed3edad090c85eba3884ffca589f").unwrap();
+        let leaf = ObjectId::parse_for(format, "405a0f16159ec936bb9f7fce164ee4b1cc299942").unwrap();
+        for (name, crc) in [("two-ref", 0x5665_1992), ("two", 0x87d8_889c)] {
+            let path = mrml_runtime::mrml_format!("{dir}/{name}");
+            let mut pack = File::open_regular(&mrml_runtime::mrml_format!("{path}.pack")).unwrap();
+            let stock_bytes = mrml_runtime::read_file_bounded(
+                &mrml_runtime::mrml_format!("{path}.idx"), 1128,
+            ).unwrap();
+            let stock = crate::parse_pack_index_v2(format, &stock_bytes, 2).unwrap();
+            let base_entry = stock.find(base).unwrap();
+            assert_eq!((base_entry.offset, base_entry.crc32), (12, 0xffb9_e72e));
+            let leaf_entry = stock.find(leaf).unwrap();
+            assert_eq!((leaf_entry.offset, leaf_entry.crc32), (5305, crc));
+
+            let file = RefCell::new(File::create_new_read_write(
+                &mrml_runtime::mrml_format!("{path}.verified-body"),
+            ).unwrap());
+            let extent = Extent { member: 0, offset: 0, payload: 88_064, kind: ObjectKind::Blob };
+            let mut run = |read_limit: u64| -> Result<(ObjectId, u64, u64), PackError> {
+                let base_verified = Cell::new(false);
+                let leaf_seen = Cell::new(false);
+                let read_count = Cell::new(0);
+                let read_work = Cell::new(0);
+                let mut decode_remaining = 88_064 + 26 + 88_063;
+                let validated = validate_open_pack_file_with_metered_bases(
+                    &mut pack, format, 5382, 2, 88_064 + 88_063, 88_064, 1_000_000,
+                    Some(&mut decode_remaining),
+                    &mut |id, kind, body| {
+                        if id == base {
+                            assert_eq!(kind, extent.kind);
+                            assert_eq!(body.len() as u64, extent.payload);
+                            let mut file = file.borrow_mut();
+                            file.seek(0).and_then(|_| file.write_all(&[kind_byte(kind)]))
+                                .and_then(|_| file.write_all(body)).map_err(|_| PackError::Truncated)?;
+                            base_verified.set(true);
+                        } else {
+                            assert_eq!(id, leaf);
+                            assert_eq!(kind, ObjectKind::Blob);
+                            assert_eq!(body.len(), 88_063);
+                            leaf_seen.set(true);
+                        }
+                        Ok(())
+                    },
+                    |id, maximum, remaining_work| {
+                        assert_eq!(id, base, "the full indexed base ID");
+                        assert!(base_verified.get());
+                        let available = (*remaining_work).min(read_limit);
+                        let mut remaining_read = available;
+                        let mut member = file.borrow_mut();
+                        let output = read_metered_body(extent, format, id, maximum, &mut remaining_read, || {
+                            read_count.set(read_count.get() + 1);
+                            Ok(&mut *member)
+                        });
+                        let debit = available - remaining_read;
+                        *remaining_work -= debit;
+                        read_work.set(debit);
+                        output.map(Some)
+                    },
+                );
+                if validated.is_err() {
+                    assert_eq!(read_count.get(), 0);
+                    assert!(!leaf_seen.get());
+                }
+                let validated = validated?;
+                assert_eq!(read_count.get(), 1);
+                assert!(leaf_seen.get());
+                assert_eq!(decode_remaining, 0);
+                let rebuilt = crate::build_pack_index_v2(format, &validated.entries, validated.checksum)
+                    .map_err(|_| PackError::ObjectId)?;
+                assert_eq!(&rebuilt[..], &stock_bytes[..]);
+                Ok((leaf, read_work.get(), validated.accounting.charged_work))
+            };
+            let (actual, exact, total) = run(u64::MAX).unwrap();
+            assert_eq!(actual, leaf);
+            assert!(exact > extent.payload);
+            assert_eq!(run(exact), Ok((leaf, exact, total)));
+            assert_eq!(run(exact - 1), Err(PackError::TooLarge));
+            mrml_runtime::mrml_println!(
+                "{name}: verified {leaf} CRC {crc:08x}; base read work {exact}, total {total}; one-short refused before read",
+            );
+        }
+    }
+
     struct PrivateFiles(PathBuf);
 
     impl Drop for PrivateFiles {
