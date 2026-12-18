@@ -1648,6 +1648,114 @@ fn hosted_same_named_usize_constants_preserve_supplied_crate_identity() {
 }
 
 #[test]
+fn hosted_cross_module_bounds_preserve_independent_alias_layouts() {
+    const SOURCE: &str = concat!(
+        "use {first::VALUE as BASE, second::VALUE as DELTA}; ",
+        "type First = [u8; BASE]; ",
+        "type Second = [u16; DELTA]; ",
+        "const FIRST_SIZE: usize = core::mem::size_of::<First>(); ",
+        "const SECOND_SIZE: usize = core::mem::size_of::<Second>(); ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+        "{ (FIRST_SIZE + SECOND_SIZE) as i32 }",
+    );
+    const CORRECT: &str =
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 65 }";
+    const SWAPPED: &str =
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 61 }";
+
+    let target = TargetLayout::X86_64;
+    let first = ExternalUsizeConstant::parse(
+        "first",
+        "pub const VALUE: usize = 19usize;",
+        target,
+    )
+    .unwrap();
+    let second = ExternalUsizeConstant::parse(
+        "second",
+        "pub const VALUE: usize = 23usize;",
+        target,
+    )
+    .unwrap();
+
+    // Keep descriptors alive across every borrowed builder invocation.
+    let orders = [[first, second], [second, first]];
+
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let compile = |source, constants| {
+            compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                source,
+                "answer",
+                format,
+                target,
+                CodegenOptions::CHECKED,
+                HostedTypeImports::default(),
+                constants,
+            )
+            .map(|(object, _)| object)
+        };
+
+        let correct = compile(CORRECT, &[]).unwrap();
+        let swapped = compile(SWAPPED, &[]).unwrap();
+        assert_ne!(correct.bytes(), swapped.bytes());
+
+        for constants in &orders {
+            assert_eq!(
+                compile(SOURCE, constants).unwrap().bytes(),
+                correct.bytes(),
+            );
+        }
+    }
+}
+
+#[test]
+fn hosted_constant_alias_collision_reports_second_binding() {
+    const SOURCE: &str = concat!(
+        "use first::VALUE as SHARED; ",
+        "use second::VALUE as SHARED; ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+        "{ SHARED as i32 }",
+    );
+
+    let target = TargetLayout::X86_64;
+    let constants = [
+        ExternalUsizeConstant::parse(
+            "first",
+            "pub const VALUE: usize = 19usize;",
+            target,
+        )
+        .unwrap(),
+        ExternalUsizeConstant::parse(
+            "second",
+            "pub const VALUE: usize = 23usize;",
+            target,
+        )
+        .unwrap(),
+    ];
+
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let error =
+            compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                SOURCE,
+                "answer",
+                format,
+                target,
+                CodegenOptions::CHECKED,
+                HostedTypeImports::default(),
+                &constants,
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition),
+        );
+        let span = error.span.unwrap();
+        assert_eq!((span.start, span.end), (49, 55));
+        assert_eq!(&SOURCE[span.start..span.end], "SHARED");
+    }
+}
+
+#[test]
 fn hosted_cross_module_usize_alias_drives_layout_and_value_resolution() {
     const SOURCE: &str = concat!(
         "use {first::VALUE as BASE, second::VALUE as DELTA}; ",
@@ -7716,7 +7824,7 @@ mod tests {
             CompileErrorKind::Codegen(CodegenErrorKind::RuntimeExpressionUnsupported)
         );
 
-        let character = "#[unsafe(no_mangle)] pub extern \"C\" fn answer(value: char, choose: bool) -> char { select(value, choose) } fn select(value: char, choose: bool) -> char { if choose { identity(value) } else { identity('╬ô├½├¡Γò₧├åΓö¼┬¼Γö£├º') } } fn identity(value: char) -> char { value }";
+        let character = "#[unsafe(no_mangle)] pub extern \"C\" fn answer(value: char, choose: bool) -> char { select(value, choose) } fn select(value: char, choose: bool) -> char { if choose { identity(value) } else { identity('🦀') } } fn identity(value: char) -> char { value }";
         assert!(compile(character, "answer", ObjectFormat::Coff).is_ok());
 
         let wrong_character = "fn identity(value: char) -> char { value } #[unsafe(no_mangle)] pub extern \"C\" fn answer(value: u64) -> char { identity(value) }";
