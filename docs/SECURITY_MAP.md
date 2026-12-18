@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 04d7ba10a49cc1ec687f9ae68e6e8448fc9e0050 (committed 2026-12-17T21:39:51-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
+Source revision b4c536da6afed22f6151810d3310c33e2773b4e5 (committed 2026-12-17T21:53:25-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 240 | 224923 | 8214432 | 8214436 | 1642887–4107216 | 82.144–205.361 | Uncalibrated |
-| High | 723 | 553652 | 21097266 | 21097420 | 4219454–10548633 | 210.973–527.432 | Uncalibrated |
-| Medium | 221 | 111675 | 3987307 | 3987782 | 797462–1993654 | 39.873–99.683 | Uncalibrated |
+| High | 724 | 553871 | 21107557 | 21107711 | 4221512–10553779 | 211.076–527.689 | Uncalibrated |
+| Medium | 222 | 111800 | 3992171 | 3992646 | 798435–1996086 | 39.922–99.804 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 266 | 83094 | 3366904 | 3367479 | 673381–1683452 | 33.669–84.173 | Uncalibrated |
+| Very Low | 267 | 83346 | 3374891 | 3375466 | 674979–1687446 | 33.749–84.372 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1456 | 974643 | 36707672 | 36708947 | 7341535–18353836 | 367.077–917.692 | Uncalibrated |
+| **Total** | 1459 | 975239 | 36730814 | 36732089 | 7346163–18365407 | 367.308–918.270 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -46,16 +46,16 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Signing and release authority | 96 | 55708 | 407111–1017776 | 20.356–50.889 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 167870 | 1401867–3504667 | 70.093–175.233 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 83 | 41233 | 293268–733168 | 14.663–36.658 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 201 | 129888 | 984044–2460109 | 49.202–123.005 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Network and repository inputs | 201 | 129979 | 985041–2462602 | 49.252–123.130 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 156 | 65372 | 465452–1163629 | 23.273–58.181 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 40033 | 304809–762021 | 15.240–38.101 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
-| High | Storage and devices | 184 | 109256 | 770016–1925040 | 38.501–96.252 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
+| High | Storage and devices | 185 | 109384 | 771077–1927693 | 38.554–96.385 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 16094 | 112399–280997 | 5.620–14.050 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 64 | 25991 | 181640–454099 | 9.082–22.705 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
-| Medium | Package and data parsing | 88 | 69590 | 503424–1258558 | 25.171–62.928 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
+| Medium | Package and data parsing | 89 | 69715 | 504396–1260990 | 25.220–63.050 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 263 | 82117 | 666290–1665725 | 33.315–83.286 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 264 | 82369 | 667888–1669718 | 33.394–83.486 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -227,6 +227,7 @@ None.
 - <code>packages/libraries/linux/src/ipv6.rs</code>
 - <code>packages/libraries/linux/src/route_change.rs</code>
 - <code>packages/libraries/network-lease/src/circuit.rs</code>
+- <code>packages/libraries/package-format/src/gigafs_boot_source_fixture.rs</code>
 - <code>packages/libraries/runtime/src/net_address.rs</code>
 - <code>packages/libraries/runtime/src/zeroize.rs</code>
 - <code>packages/libraries/ssh/src/p521_git.rs</code>
@@ -347,6 +348,7 @@ None.
 - <code>packages/services/storage/src/directory/gigafs_model.rs</code>
 - <code>packages/services/storage/src/directory/gigafs_nested.rs</code>
 - <code>packages/services/storage/src/directory/gigafs_profile.rs</code>
+- <code>packages/services/storage/src/gigafs_development_binding_fixture.rs</code>
 - <code>packages/services/storage/src/gigafs_image_reader.rs</code>
 - <code>packages/services/storage/src/offline_image.rs</code>
 - <code>packages/services/storage/src/provider_owned_generation.rs</code>
@@ -444,6 +446,7 @@ None.
 - <code>tools/ci/whp-cancellation-borrow-must-fail.rs</code>
 - <code>tools/ci/whp-cancellation-owned-return-hosted.rs</code>
 - <code>tools/ci/whp-cancellation-owned-typecheck.rs</code>
+- <code>tools/ci/whp-owned-guest-typestate-hosted.rs</code>
 - <code>tools/ci/whp-worker-return-hosted.rs</code>
 - <code>tools/review/migration-ref-check.rs</code>
 - <code>tools/security-map/main.rs</code>
