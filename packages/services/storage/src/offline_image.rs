@@ -317,3 +317,156 @@ mod owned_block_tests {
         assert_eq!(output, [0x62; 4096]);
     }
 }
+
+#[cfg(test)]
+mod boot_sized_fixture {
+    extern crate std;
+
+    use super::*;
+    use crate::{
+        AllocationImage, AllocationKind, AllocationRecord, DirectoryEntry, DirectoryImage,
+        DirectoryMetadata, ExtentImage, FileMetadata, ObjectIdAllocatorImage, StorageName,
+        StorageObjectKind, Superblock, VolumeId,
+    };
+
+    const BLOCK: usize = 4096;
+    const KERNEL_LEN: usize = 2_336_389;
+    const RELEASE_LEN: usize = 98_816;
+    const KERNEL_BLOCKS: usize = KERNEL_LEN.div_ceil(BLOCK);
+    const RELEASE_BLOCKS: usize = RELEASE_LEN.div_ceil(BLOCK);
+    const IMAGE_CAP: usize = (11 + KERNEL_BLOCKS + RELEASE_BLOCKS) * BLOCK;
+
+    fn block(bytes: &mut [u8], index: usize) -> &mut [u8] {
+        &mut bytes[index * BLOCK..(index + 1) * BLOCK]
+    }
+
+    fn build() -> std::boxed::Box<[u8]> {
+        let mut image = std::vec![0; IMAGE_CAP];
+        let volume = VolumeId::new([7; 16]).unwrap();
+        let header = VolumeHeader::new(volume, BLOCK as u32, (IMAGE_CAP / BLOCK) as u64, 1, 2).unwrap();
+        let pointer = |n| MetadataPointer::new(n, 1).unwrap();
+        let root = StorageObjectId::new(volume, 1).unwrap();
+        let mut records = std::vec![
+            AllocationRecord::new(root, 2, 3, 1, AllocationKind::ObjectMetadata).unwrap(),
+            AllocationRecord::new(root, 2, 4, 1, AllocationKind::DirectoryEntries).unwrap(),
+            AllocationRecord::new(root, 5, 7, 1, AllocationKind::AllocationMetadata).unwrap(),
+            AllocationRecord::new(root, 5, 8, 1, AllocationKind::ObjectIdAllocatorMetadata).unwrap(),
+        ];
+        header.encode(block(&mut image, 0)[..crate::VOLUME_HEADER_BYTES].as_mut().try_into().unwrap());
+        let sb = Superblock::new(header, 5, 4, root, pointer(3), pointer(7)).unwrap();
+        for slot in [1, 2] {
+            sb.encode(block(&mut image, slot)[..SUPERBLOCK_BYTES].as_mut().try_into().unwrap());
+        }
+        DirectoryMetadata::new(header, root, 2, None, 2, pointer(4)).unwrap()
+            .encode(block(&mut image, 3)[..crate::DIRECTORY_METADATA_BYTES].as_mut().try_into().unwrap());
+
+        let mut entries = std::vec::Vec::new();
+        for (id, name, metadata, extents, start, count, length, fill) in [
+            (7, "KERNEL.mrp", 5, 6, 11, KERNEL_BLOCKS, KERNEL_LEN, b'A'),
+            (8, "SYSTEM.mrs", 9, 10, 11 + KERNEL_BLOCKS, RELEASE_BLOCKS, RELEASE_LEN, b'B'),
+        ] {
+            let file = StorageObjectId::new(volume, id).unwrap();
+            entries.push(DirectoryEntry::new(
+                StorageName::new(name).unwrap(), file, StorageObjectKind::File, 3,
+            ).unwrap());
+            let data = &mut image[start * BLOCK..(start + count) * BLOCK];
+            data[..length].fill(fill);
+            let logical_digest = digest(&data[..length]);
+            let extent = ExtentRecord::data(file, 3, 0, count as u32, start as u64, digest(data)).unwrap();
+            FileMetadata::new(header, file, 3, length as u64, 1, pointer(extents), logical_digest)
+                .unwrap()
+                .encode(block(&mut image, metadata as usize)[..crate::FILE_METADATA_BYTES]
+                    .as_mut().try_into().unwrap());
+            ExtentImage::<1>::build(header, file, 3, length as u64, pointer(extents), &[extent])
+                .unwrap().encode(block(&mut image, extents as usize)).unwrap();
+            for (first, blocks, kind) in [
+                (metadata, 1, AllocationKind::ObjectMetadata),
+                (extents, 1, AllocationKind::FileExtents),
+                (start as u64, count as u32, AllocationKind::FileData),
+            ] {
+                records.push(AllocationRecord::new(file, 3, first, blocks, kind).unwrap());
+            }
+        }
+
+        records.sort_unstable_by_key(|record| record.block());
+        DirectoryImage::<2>::build(header, root, 2, pointer(4), &entries)
+            .unwrap().encode(block(&mut image, 4)).unwrap();
+        AllocationImage::<10>::build(header, 5, pointer(7), &records)
+            .unwrap().encode(block(&mut image, 7)).unwrap();
+        ObjectIdAllocatorImage::build(header, 5, Some(9), pointer(8))
+            .unwrap().encode(block(&mut image, 8)).unwrap();
+        image.into_boxed_slice()
+    }
+
+    fn hex(value: &str) -> [u8; 32] {
+        core::array::from_fn(|i| u8::from_str_radix(&value[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    fn recover(
+        image: &[u8],
+        expected: [u8; 32],
+    ) -> Result<(ImageBytes<'_>, RecoveredReachableState<2, 4>), OfflineImageError> {
+        if image.len() > IMAGE_CAP {
+            return Err(OfflineImageError::ImageTooLarge);
+        }
+        if digest(image) != expected {
+            return Err(OfflineImageError::WrongDigest);
+        }
+        let header = GigaFsImageView::new(image).map_err(OfflineImageError::Image)?.header();
+        let backing = ImageBytes { bytes: image, header };
+        let superblock = |slot| {
+            backing.blocks(slot, 1).map(|bytes| &bytes[..SUPERBLOCK_BYTES])
+                .map_err(|_| OfflineImageError::Image(GigaFsImageReadError::BlockOutOfRange))
+        };
+        let recovered = recover_reachable_from_exact_reader::<_, 16, 2, 2, 4>(
+            header,
+            superblock(header.primary_superblock())?,
+            superblock(header.secondary_superblock())?,
+            backing,
+            &mut [0; BLOCK],
+        ).map_err(OfflineImageError::Recovery)?;
+        Ok((backing, recovered))
+    }
+
+    #[test]
+    fn boot_sized_named_files_recover_from_one_immutable_image() {
+        let image = build();
+        assert_eq!(image.len(), IMAGE_CAP);
+        assert!(matches!(recover(&image, [0; 32]), Err(OfflineImageError::WrongDigest)));
+        let image_digest = "f209f5daab96f14674dba7288cb8f219bed81b232634fa5687263a39d21ecf4c";
+        let (backing, recovered) = recover(&image, hex(image_digest)).unwrap();
+        let header = backing.header;
+        std::println!("image bytes={} SHA3-256 {image_digest}", image.len());
+
+        let root = recovered.selected().superblock();
+        let root_bytes = backing.blocks(root.root_metadata().block(), 1).unwrap();
+        let metadata = DirectoryMetadata::decode(&root_bytes[..crate::DIRECTORY_METADATA_BYTES], header).unwrap();
+        let directory = DirectoryImage::<2>::decode(
+            header, metadata.object(), metadata.generation(), metadata.entries(),
+            backing.blocks(metadata.entries().block(), 1).unwrap(),
+        ).unwrap();
+        assert_eq!(directory.state().len(), 2);
+        for (name, length, hash) in [
+            ("KERNEL.mrp", KERNEL_LEN, "adc77209d182d80cdf280e37676fc7031b234628759bde0ec93b8cf420af0347"),
+            ("SYSTEM.mrs", RELEASE_LEN, "958b17dbc126117ffa180dd04d1934cbb717b07a2e0f745038209aabfe105909"),
+        ] {
+            let name = StorageName::new(name).unwrap();
+            let mut rows = (0..directory.state().len()).filter_map(|i| directory.state().entry(i))
+                .filter(|row| row.name() == name);
+            let row = rows.next().unwrap();
+            assert!(rows.next().is_none());
+            assert_eq!(row.kind(), StorageObjectKind::File);
+            let file = recovered.select_file(row.object()).unwrap().file_state();
+            assert_eq!(file.length(), length as u64);
+            let mut output = std::vec![0; length];
+            for (index, chunk) in output.chunks_mut(crate::MAX_APPLICATION_FILE_READ).enumerate() {
+                let offset = (index * crate::MAX_APPLICATION_FILE_READ) as u64;
+                assert_eq!(file.read_verified_ranges(offset, chunk, |extent, start, destination| {
+                    backing.read_extent(extent, start, destination)
+                }).unwrap(), chunk.len());
+            }
+            assert_eq!(digest(&output), hex(hash));
+            std::println!("{length} bytes SHA3-256 {hash}");
+        }
+    }
+}
