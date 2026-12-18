@@ -1952,6 +1952,51 @@ mod publisher_lifetime {
     }
 
     #[test]
+    #[ignore = "opt-in private split-focus review on a wider strip"]
+    fn widening_review_keeps_the_first_cell_and_the_peer_strip() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&status, &help));
+        for key in status {
+            source.desktop.panes[1].press(key);
+        }
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let mut reader = SubscriberStrip::new(&source.identity, b, 20);
+        let mut peer = SubscriberStrip::new(&source.identity, a, 80);
+        reader.apply(source.connected());
+        peer.apply(source.connected());
+        let publication = source.publish_current();
+        publication.deliver_to(&mut reader).unwrap();
+        publication.deliver_to(&mut peer).unwrap();
+
+        assert!(reader.next_review_page());
+        let before = reader.current_page().unwrap();
+        assert_eq!((before.reviewed, before.focused, before.first_cell), (b, a, 20));
+        assert_eq!(before.page_containing_first_cell, 2);
+        assert!(before.continues);
+        assert_eq!(before.text, "mmands: status, help");
+        assert_eq!(reader.pixels, expected_pixels(&before.text, 20));
+        let peer_page = peer.current_page().unwrap();
+        assert_eq!((peer_page.reviewed, peer_page.focused), (a, a));
+        assert_eq!(peer_page.text, "CLISHELL terminal focused Shell ready");
+        let peer_pixels = peer.pixels.clone();
+        assert_eq!(peer_pixels, expected_pixels(&peer_page.text, 80));
+
+        reader.width = 40;
+        reader.paint_page();
+        let after = reader.current_page().unwrap();
+        assert_eq!((after.reviewed, after.focused, after.first_cell), (b, a, 20));
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.page_containing_first_cell, 1);
+        assert!(!after.continues);
+        assert_eq!(after.text, "mmands: status, help, echo Shell ready");
+        assert_eq!(reader.pixels, expected_pixels(&after.text, 40));
+        assert_eq!(peer.current_page(), Some(peer_page));
+        assert_eq!(peer.pixels, peer_pixels);
+    }
+
+    #[test]
     #[ignore = "opt-in private split-focus review at a narrower width"]
     fn narrower_strip_keeps_older_row_with_focus_in_peer_terminal() {
         let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
