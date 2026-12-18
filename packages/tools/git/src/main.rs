@@ -638,6 +638,7 @@ fn help() {
         "  PATH-QUERY pair: one common and one private directory query, with at least one format",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse --is-inside-work-tree --show-prefix (either order)",
+        "[-C PATH] rev-parse --show-cdup --show-prefix (either order)",
         "[-C PATH] rev-parse [--path-format=absolute|relative] --show-toplevel",
         "[-C PATH] rev-parse --show-toplevel --show-prefix (either order)",
         "-C ABSOLUTE -C SUBDIRECTORY rev-parse --show-toplevel --show-prefix (either order)",
@@ -2711,6 +2712,14 @@ fn rev_parse_directory_pair(tail: &[Text]) -> Option<RevParseDirectoryPair> {
     Some(RevParseDirectoryPair { common_first: common[0], relative })
 }
 
+fn upward_worktree_path(prefix: &str) -> Text {
+    let mut path = Text::new();
+    for _ in prefix.bytes().filter(|&byte| byte == b'/') {
+        path.push_str("../");
+    }
+    path
+}
+
 fn dispatch(cli: &Cli) -> Result<()> {
     let repository = cli.repository.as_deref();
     let tail: &[Text] = &cli.arguments;
@@ -4443,6 +4452,22 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "rev-parse" if matches!(tail, [first, second] if matches!(
             (first.as_str(), second.as_str()),
+            ("--show-cdup", "--show-prefix") | ("--show-prefix", "--show-cdup")
+        )) => {
+            check_worktree_query_environment()?;
+            let prefix = Repository::worktree_prefix_at(repository.unwrap_or("."))
+                .map_err(|error| anyhow!("{}", error))?;
+            let up = upward_worktree_path(prefix.as_str());
+            let (first, second) = if tail[0] == "--show-cdup" {
+                (up.as_str(), prefix.as_str())
+            } else {
+                (prefix.as_str(), up.as_str())
+            };
+            mrml_runtime::write_stdout(format_args!("{first}\n{second}\n"))
+                .map_err(|error| anyhow!("{}", error))
+        }
+        "rev-parse" if matches!(tail, [first, second] if matches!(
+            (first.as_str(), second.as_str()),
             ("--is-inside-work-tree", "--show-prefix") | ("--show-prefix", "--is-inside-work-tree")
         )) => {
             check_worktree_query_environment()?;
@@ -4499,13 +4524,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     .map_err(|error| anyhow!("{}", error))?;
                 match tail[0].as_str() {
                     "--show-prefix" => println!("{}", prefix),
-                    "--show-cdup" => {
-                        let mut up = Text::new();
-                        for _ in prefix.bytes().filter(|&byte| byte == b'/') {
-                            up.push_str("../");
-                        }
-                        println!("{}", up);
-                    }
+                    "--show-cdup" => println!("{}", upward_worktree_path(prefix.as_str())),
                     "--is-inside-work-tree" => println!("true"),
                     _ => println!("false"),
                 }

@@ -751,6 +751,54 @@ mod boot_sized_fixture {
     }
 
     #[test]
+    #[ignore = "read-only replay of the retained boot-sized image"]
+    fn inventory_retained_boot_pair_from_one_owned_snapshot() {
+        use std::io::Read;
+
+        let path = std::path::Path::new("target/gigafs-bounded-extents/fixture.img");
+        assert!(std::fs::symlink_metadata(path).unwrap().is_file());
+        let mut input = std::fs::File::open(path).unwrap();
+        assert!(input.metadata().unwrap().is_file());
+
+        // The file only supplies bytes for acquisition. Recovery and both
+        // reads use the same owned, independently digest-pinned slice.
+        let mut snapshot = std::vec![0; IMAGE_CAP].into_boxed_slice();
+        input.read_exact(&mut snapshot).unwrap();
+        assert_eq!(input.read(&mut [0]).unwrap(), 0);
+        drop(input);
+        let snapshot = snapshot;
+
+        let pin = "f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c";
+        assert!(matches!(recover(&snapshot, [0; 32]), Err(OfflineImageError::WrongDigest)));
+        let (backing, recovered) = recover(&snapshot, hex(pin)).unwrap();
+        let [kernel, release] = recovered.select_boot_files().unwrap();
+        assert!(kernel.same_recovered_root(&release));
+        assert_eq!(kernel.root_generation(), 5);
+
+        let rows = [
+            ("KERNEL.mrp", kernel, 7, PAIRED_KERNEL_LEN,
+             "df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e"),
+            ("SYSTEM.mrs", release, 8, RELEASE_LEN,
+             "dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4"),
+        ];
+        for (name, selected, object, length, expected) in rows {
+            assert_eq!(selected.object().local(), object);
+            let bytes = read_named_with(
+                backing, &recovered, name, length, Some(crate::MAX_FILE_READ_BYTES),
+            ).unwrap();
+            assert_eq!(digest(&bytes), hex(expected));
+        }
+
+        std::println!(
+            "image_bytes={} image_sha3_256={pin} root_generation={} verification=bytes_only",
+            snapshot.len(), kernel.root_generation(),
+        );
+        for (name, _, object, length, hash) in rows {
+            std::println!("name={name} object={object} bytes={length} sha3_256={hash}");
+        }
+    }
+
+    #[test]
     fn owned_selected_file_stages_one_extent_from_its_original_view() {
         let image = build([("KERNEL.mrp", b"retained kernel"), ("SYSTEM.mrs", b"control")]);
         let pin = digest(&image);

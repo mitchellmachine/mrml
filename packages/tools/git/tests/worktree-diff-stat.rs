@@ -3575,6 +3575,7 @@ enum WorktreeLocationScope {
     RootPrefix,
     LinkedRootPrefixAt,
     ChainedRootPrefix,
+    PrefixCdup,
     BareWorktreePair,
     DefaultCommonDir,
     TopLevelFormats,
@@ -3631,6 +3632,40 @@ fn worktree_location_fixture(
     let linked_nested = linked.join("nested space/caf├⌐");
     for path in [&primary_nested, &linked_nested] {
         fs::create_dir_all(path).unwrap();
+    }
+
+    if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::PrefixCdup) {
+        let primary_child = primary.join("nested space/child");
+        let linked_child = linked.join("nested space/child");
+        for child in [&primary_child, &linked_child] {
+            fs::create_dir_all(child).unwrap();
+        }
+        let before = ref_inventory_snapshot(&scope);
+        for (cwd, prefix, up) in [
+            (&primary, "", ""),
+            (&primary_child, "nested space/child/", "../../"),
+            (&linked, "", ""),
+            (&linked_child, "nested space/child/", "../../"),
+        ] {
+            for (first, second, expected) in [
+                ("--show-cdup", "--show-prefix", format!("{up}\n{prefix}\n")),
+                ("--show-prefix", "--show-cdup", format!("{prefix}\n{up}\n")),
+            ] {
+                let args = ["rev-parse", first, second];
+                let oracle = run(stock, cwd, &scope, &args);
+                let actual = run(native, cwd, &scope, &args);
+                assert_eq!(oracle.status.code(), Some(0), "{cwd:?}: {args:?}: {oracle:?}");
+                assert_eq!(actual.status.code(), oracle.status.code(), "{cwd:?}: {args:?}: {actual:?}");
+                assert_eq!(oracle.stdout, expected.as_bytes(), "{cwd:?}: {args:?}");
+                assert_eq!(actual.stdout, oracle.stdout, "{cwd:?}: {args:?}");
+                assert!(oracle.stderr.is_empty() && actual.stderr.is_empty(), "{oracle:?} {actual:?}");
+            }
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 8 prefix/cdup stock comparisons; metadata unchanged");
+        if matches!(test_scope, WorktreeLocationScope::PrefixCdup) {
+            return;
+        }
     }
 
     if matches!(test_scope, WorktreeLocationScope::All | WorktreeLocationScope::ChainedRootPrefix) {
@@ -7079,7 +7114,7 @@ fn main() {
             || mode == "--rev-parse-root-prefix" || mode == "--rev-parse-linked-root-prefix-at"
             || mode == "--rev-parse-bare-worktree-pair"
             || mode == "--rev-parse-default-common-dir" || mode == "--rev-parse-toplevel-formats"
-            || mode == "--rev-parse-chained-root-prefix"
+            || mode == "--rev-parse-chained-root-prefix" || mode == "--rev-parse-prefix-cdup"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
             || mode == "--rev-parse-packed-refs-path" || mode == "--rev-parse-merge-paths" || mode == "--rev-parse-shallow-path"
@@ -7096,6 +7131,8 @@ fn main() {
                 WorktreeLocationScope::TopLevelFormats
             } else if mode == "--rev-parse-chained-root-prefix" {
                 WorktreeLocationScope::ChainedRootPrefix
+            } else if mode == "--rev-parse-prefix-cdup" {
+                WorktreeLocationScope::PrefixCdup
             } else if mode == "--rev-parse-bare-worktree-pair" {
                 WorktreeLocationScope::BareWorktreePair
             } else if mode == "--rev-parse-linked-root-prefix-at" {

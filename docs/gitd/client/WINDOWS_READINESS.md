@@ -599,6 +599,11 @@ values from one checkout lookup. Either order is accepted, and the two
 LF-terminated lines follow the requested order. At the root, the prefix
 line is empty.
 
+Use `mrml-git rev-parse --show-cdup --show-prefix` when a script needs both
+the upward path to the checkout root and the prefix back to the current
+directory. Either order is accepted. The two LF-terminated lines follow the
+requested order and are both empty at the checkout root.
+
 The profile refuses bare stores, private Git metadata directories,
 unsupported registrations and repository environment overrides before
 printing a line. Stock Git's `false` result outside an ordinary worktree
