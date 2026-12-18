@@ -1691,6 +1691,31 @@ fn align_c_struct_size(size: u128, alignment: u128) -> Option<u128> {
     Some(size.checked_add(mask)? & !mask)
 }
 
+#[cfg(test)]
+fn resolve_imported_array_layout_alias<
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+) -> Result<Option<ArrayDescriptor<'source>>, SemanticErrorKind> {
+    let mut name = name;
+    for _ in 0..=module.item_count() {
+        let Some((identifier, false)) =
+            crate::parser::flat_type_name(crate::parser::ungrouped_type(name))
+        else {
+            return Ok(None);
+        };
+        match module.type_item(identifier) {
+            Some((_, Item::TypeAlias(alias))) => name = alias.target.text,
+            Some(_) => return Ok(None),
+            None => return Ok(module.bound_array_alias_for_test(identifier)),
+        }
+    }
+    Err(SemanticErrorKind::CyclicTypeAlias)
+}
+
 fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
@@ -1699,9 +1724,7 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<CStructLayout> {
     #[cfg(test)]
-    if let Some((name, false)) = crate::parser::flat_type_name(name)
-        && let Some(descriptor) = module.bound_array_alias_for_test(name)
-    {
+    if let Some(descriptor) = resolve_imported_array_layout_alias(module, name).ok()? {
         return descriptor.layout_for(target);
     }
     if let Some(payload) = crate::parser::prelude_option_payload(name) {

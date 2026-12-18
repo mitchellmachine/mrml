@@ -153,6 +153,63 @@ fn queried_array_layout(
 }
 
 #[test]
+fn local_alias_preserves_installed_array_layout_and_target() {
+    let descriptors = [windows_array_descriptor()];
+    let windows = descriptors[0].target;
+    let linux = TargetLayout::hosted_x86_64(HostedTargetOs::Linux);
+    let mut module = crate::Module::<2, 0>::empty();
+    module
+        .install_external_array_aliases_for_test(&descriptors, windows)
+        .unwrap();
+    crate::Parser::new("use ::dep::Words as Buffer; type Alias = Buffer;")
+        .with_target_layout(windows)
+        .parse_empty_module_into(&mut module)
+        .unwrap();
+
+    let resolve = |name| {
+        super::resolve_imported_array_layout_alias(&module, name)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(resolve("Alias"), resolve("Buffer"));
+    assert_eq!(resolve("Alias"), descriptors[0]);
+
+    let layout = |name, target| {
+        (
+            super::resolve_module_type_size(&module, name, target, &|_| None),
+            super::resolve_module_type_alignment(&module, name, target, &|_| None),
+        )
+    };
+    let direct = layout("Buffer", windows);
+    assert_eq!(direct, (Some(6), Some(2)));
+    assert_eq!(layout("Alias", windows), direct);
+    assert_eq!(layout("Alias", linux), (None, None));
+    assert_eq!(layout("Missing", windows), (None, None));
+}
+
+#[test]
+fn array_layout_alias_walk_refuses_a_local_cycle() {
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let module = crate::Parser::new("type Left = Right; type Right = Left;")
+        .with_target_layout(target)
+        .parse_module::<2, 0>()
+        .unwrap();
+
+    assert_eq!(
+        super::resolve_imported_array_layout_alias(&module, "Left"),
+        Err(crate::SemanticErrorKind::CyclicTypeAlias),
+    );
+    assert_eq!(
+        super::resolve_module_type_size(&module, "Left", target, &|_| None),
+        None,
+    );
+    assert_eq!(
+        super::resolve_module_type_alignment(&module, "Left", target, &|_| None),
+        None,
+    );
+}
+
+#[test]
 fn installed_array_descriptor_reaches_hosted_layout_queries() {
     let descriptors = [windows_array_descriptor()];
     let windows = descriptors[0].target;
