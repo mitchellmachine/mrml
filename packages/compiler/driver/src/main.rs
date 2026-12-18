@@ -5167,6 +5167,34 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn source_inspection_reports_unsupported_generic_type_alias() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        for (newline, byte_start) in [("\n", 26), ("\r\n", 27)] {
+            let source = std::format!(
+                "// caf\u{e9} \u{1f980}{newline}\
+                 type Wrapper<T> = T;{newline}\
+                 type Count = u32;{newline}"
+            );
+            assert_source_inspection_span(
+                &request,
+                &source,
+                "<",
+                (2, 13),
+                byte_start..byte_start + 1,
+                "generic type alias declarations are not supported",
+            );
+
+            let valid = source.replace("type Wrapper<T> = T;", "type Wrapper = u8;");
+            assert_eq!(parse_inspected_source::<2, 1>(&request, &valid), Ok(2));
+        }
+    }
+
     #[test]
     fn source_inspection_locates_a_missing_type_alias_target_before_the_next_item() {
         let request = SourceInspection {

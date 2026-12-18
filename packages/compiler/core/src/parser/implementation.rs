@@ -4465,6 +4465,7 @@ pub enum ParseErrorKind {
     TooManyFunctionGenericParameters,
     UnsupportedPublicUseTarget,
     UnsupportedScalarTypeAlias,
+    UnsupportedGenericTypeAlias,
     ExpectedTypeAliasEquals,
     ExpectedTypeAliasTarget,
     ExpectedTupleAliasClose,
@@ -8255,6 +8256,14 @@ impl<'source> Parser<'source> {
         let name = self.value_identifier()?;
         if name.text == "_" || is_primitive_type_name(name.text) {
             return Err(self.error(ParseErrorKind::UnsupportedScalarTypeAlias, Some(name)));
+        }
+        if let Some(open) = self.peek()?
+            && open.text == "<"
+        {
+            return Err(self.error(
+                ParseErrorKind::UnsupportedGenericTypeAlias,
+                Some(open),
+            ));
         }
         let Some(equals) = self.take_text("=")? else {
             let token = self.peek()?;

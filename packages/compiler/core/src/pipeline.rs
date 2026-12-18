@@ -365,6 +365,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedTypeAliasEquals) => {
                 "expected `=` after the type alias name"
             }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedGenericTypeAlias) => {
+                "generic type alias declarations are not supported"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedTypeAliasTarget) => {
                 "expected a type after `=` in the type alias"
             }

@@ -1,0 +1,217 @@
+//! Inert finite-wait ordering checks for the Doors NT queue design.
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod tests {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct WaitId {
+        slot: u8,
+        generation: u8,
+    }
+
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    struct Tick(u64);
+
+    const WAIT: WaitId = WaitId {
+        slot: 0,
+        generation: 1,
+    };
+    const DEADLINE: Tick = Tick(10);
+
+    #[derive(Clone, Copy)]
+    enum Action {
+        Ready,
+        Cancel,
+        Expire,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Outcome {
+        Acquired,
+        Cancelled,
+        TimedOut,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Progress {
+        Pending,
+        Committed(Outcome),
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Refusal {
+        StaleWait,
+        AlreadyTerminal(Outcome),
+    }
+
+    struct Registration {
+        id: WaitId,
+        deadline: Tick,
+        terminal: Option<Outcome>,
+    }
+
+    impl Registration {
+        fn pending(id: WaitId, deadline: Tick) -> Self {
+            Self {
+                id,
+                deadline,
+                terminal: None,
+            }
+        }
+
+        // The fixture owner supplies its current observation tick. The ready
+        // bit belongs to the object independently of the wait notification.
+        fn advance(
+            &mut self,
+            id: WaitId,
+            action: Action,
+            observed_at: Tick,
+            ready: &mut bool,
+        ) -> Result<Progress, Refusal> {
+            if id != self.id {
+                return Err(Refusal::StaleWait);
+            }
+            if let Some(terminal) = self.terminal {
+                return Err(Refusal::AlreadyTerminal(terminal));
+            }
+
+            let outcome = if observed_at >= self.deadline {
+                Outcome::TimedOut
+            } else {
+                match action {
+                    Action::Ready if *ready => {
+                        *ready = false;
+                        Outcome::Acquired
+                    }
+                    Action::Cancel => Outcome::Cancelled,
+                    Action::Ready | Action::Expire => return Ok(Progress::Pending),
+                }
+            };
+            self.terminal = Some(outcome);
+            Ok(Progress::Committed(outcome))
+        }
+    }
+
+    #[test]
+    fn acquisition_before_deadline_survives_later_cancellation_and_expiry() {
+        let mut wait = Registration::pending(WAIT, DEADLINE);
+        let mut ready = true;
+        assert_eq!(
+            wait.advance(WAIT, Action::Ready, Tick(9), &mut ready),
+            Ok(Progress::Committed(Outcome::Acquired))
+        );
+        assert!(!ready);
+
+        // A subsequent independent signal is still available for another wait.
+        ready = true;
+        for (action, now) in [
+            (Action::Cancel, Tick(9)),
+            (Action::Expire, DEADLINE),
+            (Action::Ready, Tick(11)),
+        ] {
+            assert_eq!(
+                wait.advance(WAIT, action, now, &mut ready),
+                Err(Refusal::AlreadyTerminal(Outcome::Acquired))
+            );
+            assert!(ready);
+        }
+        assert_eq!(wait.terminal, Some(Outcome::Acquired));
+    }
+
+    #[test]
+    fn cancellation_before_readiness_preserves_the_later_signal() {
+        let mut wait = Registration::pending(WAIT, DEADLINE);
+        let mut ready = false;
+        assert_eq!(
+            wait.advance(WAIT, Action::Cancel, Tick(9), &mut ready),
+            Ok(Progress::Committed(Outcome::Cancelled))
+        );
+        assert!(!ready);
+
+        ready = true;
+        for (action, now) in [(Action::Ready, Tick(9)), (Action::Expire, DEADLINE)] {
+            assert_eq!(
+                wait.advance(WAIT, action, now, &mut ready),
+                Err(Refusal::AlreadyTerminal(Outcome::Cancelled))
+            );
+            assert!(ready);
+        }
+        assert_eq!(wait.terminal, Some(Outcome::Cancelled));
+    }
+
+    #[test]
+    fn deadline_commits_timeout_regardless_of_which_notification_arrives_first() {
+        for (first, second, third) in [
+            (Action::Ready, Action::Cancel, Action::Expire),
+            (Action::Cancel, Action::Expire, Action::Ready),
+            (Action::Expire, Action::Ready, Action::Cancel),
+        ] {
+            let mut wait = Registration::pending(WAIT, DEADLINE);
+            let mut ready = true;
+            assert_eq!(
+                wait.advance(WAIT, first, DEADLINE, &mut ready),
+                Ok(Progress::Committed(Outcome::TimedOut))
+            );
+            for action in [second, third] {
+                assert_eq!(
+                    wait.advance(WAIT, action, Tick(11), &mut ready),
+                    Err(Refusal::AlreadyTerminal(Outcome::TimedOut))
+                );
+                assert!(ready);
+            }
+            assert_eq!(wait.terminal, Some(Outcome::TimedOut));
+        }
+    }
+
+    #[test]
+    fn early_expiry_and_notification_without_readiness_leave_the_wait_pending() {
+        let mut wait = Registration::pending(WAIT, DEADLINE);
+        let mut ready = false;
+        assert_eq!(
+            wait.advance(WAIT, Action::Expire, Tick(8), &mut ready),
+            Ok(Progress::Pending)
+        );
+        assert_eq!(
+            wait.advance(WAIT, Action::Ready, Tick(9), &mut ready),
+            Ok(Progress::Pending)
+        );
+        assert_eq!(wait.terminal, None);
+        ready = true;
+        assert_eq!(
+            wait.advance(WAIT, Action::Ready, Tick(9), &mut ready),
+            Ok(Progress::Committed(Outcome::Acquired))
+        );
+        assert!(!ready);
+    }
+
+    #[test]
+    fn stale_generation_cannot_resolve_a_reused_slot_even_at_its_deadline() {
+        let mut original = Registration::pending(WAIT, DEADLINE);
+        let mut ready = false;
+        assert_eq!(
+            original.advance(WAIT, Action::Cancel, Tick(9), &mut ready),
+            Ok(Progress::Committed(Outcome::Cancelled))
+        );
+
+        let replacement_id = WaitId {
+            generation: 2,
+            ..WAIT
+        };
+        let mut replacement = Registration::pending(replacement_id, Tick(12));
+        ready = true;
+        for action in [Action::Ready, Action::Cancel, Action::Expire] {
+            assert_eq!(
+                replacement.advance(WAIT, action, Tick(12), &mut ready),
+                Err(Refusal::StaleWait)
+            );
+            assert!(ready);
+            assert_eq!(replacement.terminal, None);
+        }
+        assert_eq!(
+            replacement.advance(replacement_id, Action::Ready, Tick(12), &mut ready),
+            Ok(Progress::Committed(Outcome::TimedOut))
+        );
+        assert!(ready);
+        assert_eq!(original.terminal, Some(Outcome::Cancelled));
+    }
+}
