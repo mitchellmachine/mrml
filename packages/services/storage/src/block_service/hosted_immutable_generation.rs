@@ -820,6 +820,15 @@ mod tests {
                 let mut block = [0; BLOCK_BYTES];
                 fresh.read(10, &mut block).unwrap();
                 assert_eq!(&block[..2], &[b'C'; 2]);
+                // Exercise exact positional reads from the original scoped
+                // checked file after a successor has become visible elsewhere.
+                let mut first = [0xa5; 4];
+                file.read_at((BLOCK_BYTES - 2) as u64, &mut first).unwrap();
+                assert_eq!(first, [b'A', b'A', 0, 0]);
+                let mut second = [0xa5; 4];
+                file.read_at((2 * BLOCK_BYTES - 2) as u64, &mut second).unwrap();
+                assert_eq!(second, [0, 0, b'B', b'B']);
+                assert_eq!(file.version().unwrap(), version);
                 let snapshot = file.collect_owned::<{ 2 * BLOCK_BYTES + 5 }>().unwrap();
                 assert_eq!(&snapshot.bytes()[..BLOCK_BYTES], &[b'A'; BLOCK_BYTES]);
                 assert_eq!(&snapshot.bytes()[BLOCK_BYTES..2 * BLOCK_BYTES], &[0; BLOCK_BYTES]);

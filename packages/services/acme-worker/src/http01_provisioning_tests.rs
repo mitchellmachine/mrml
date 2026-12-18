@@ -134,6 +134,37 @@ mod provisioning {
             Ok(())
         }
 
+        pub(super) fn narrow_prepared_receipt(
+            &self,
+            scope: Option<&Admission<'_>>,
+            request: ChallengePublicationRequest,
+            receipt: PublicationReceipt,
+        ) -> Result<PublicationReceipt, ChallengeError> {
+            let scope = scope.ok_or(ChallengeError::WrongPublisher)?;
+            if !Rc::ptr_eq(&self.registry, &scope.publisher.registry)
+                || request.identifier != AcmeIdentifier::Dns(self.host)
+                || request.kind != ChallengeKind::Http01
+            {
+                return Err(ChallengeError::WrongPublisher);
+            }
+            scope.require_current()?;
+            if request.publisher_policy_generation != scope.generation
+                || receipt.publisher_generation != scope.generation
+            {
+                return Err(ChallengeError::StaleGeneration);
+            }
+            let retained = scope.order_for(receipt)?;
+            if retained.request != request
+                || retained.receipt.binding_digest != publication_binding_digest(&request)
+            {
+                return Err(ChallengeError::ReceiptMismatch);
+            }
+            if retained.state != Some(PublicationState::Prepared) {
+                return Err(ChallengeError::InvalidState);
+            }
+            Ok(retained.receipt)
+        }
+
         pub(super) fn reconcile_activation(
             &self,
             recovered: &RecoveredActivation,
@@ -508,5 +539,83 @@ fn recovered_http01_activation_requires_matching_owner_request_and_current_polic
         owner
             .reconcile_activation(&recovered, publisher.observe(), 150)
             .is_none()
+    );
+}
+
+#[test]
+fn preadmitted_fixture_scope_narrows_to_exact_prepared_receipt() {
+    let config = tests::local_http01_config();
+    let host = config.identifiers[0].unwrap();
+    let generation = config.policy_generation;
+    let mut request = tests::local_http01_lifecycle(&config).request;
+    request.publisher_policy_generation = generation;
+    let (owner, publisher) = provisioning::provision(host, generation);
+    let scope = owner.admit(&publisher).unwrap();
+    owner
+        .approve_order(request, JwkThumbprint([9; 32]))
+        .unwrap();
+
+    let mut admitted = owner.admit(&publisher).unwrap();
+    let receipt = admitted.prepare(request).unwrap();
+    assert!(
+        owner
+            .narrow_prepared_receipt(Some(&scope), request, receipt)
+            .unwrap()
+            == receipt
+    );
+    assert_eq!(
+        owner.narrow_prepared_receipt(None, request, receipt).err(),
+        Some(ChallengeError::WrongPublisher)
+    );
+
+    let different_host = ChallengePublicationRequest {
+        identifier: AcmeIdentifier::Dns(DnsIdentifier::parse("other.example", false).unwrap()),
+        ..request
+    };
+    assert_eq!(
+        owner
+            .narrow_prepared_receipt(Some(&scope), different_host, receipt)
+            .err(),
+        Some(ChallengeError::WrongPublisher)
+    );
+
+    let different_order = ChallengePublicationRequest {
+        order_url_digest: [0x5a; 32],
+        ..request
+    };
+    assert_eq!(
+        owner
+            .narrow_prepared_receipt(Some(&scope), different_order, receipt)
+            .err(),
+        Some(ChallengeError::ReceiptMismatch)
+    );
+    let unrelated_receipt = PublicationReceipt {
+        binding_digest: publication_binding_digest(&different_order),
+        ..receipt
+    };
+    assert_eq!(
+        owner
+            .narrow_prepared_receipt(Some(&scope), different_order, unrelated_receipt)
+            .err(),
+        Some(ChallengeError::ReceiptMismatch)
+    );
+    assert_eq!(
+        admitted.authoritative_state(receipt),
+        Ok(PublicationState::Prepared)
+    );
+
+    owner.advance_generation(generation + 1);
+    assert_eq!(
+        owner
+            .narrow_prepared_receipt(Some(&scope), request, receipt)
+            .err(),
+        Some(ChallengeError::StaleGeneration)
+    );
+    let current_scope = owner.admit(&publisher).unwrap();
+    assert_eq!(
+        owner
+            .narrow_prepared_receipt(Some(&current_scope), request, receipt)
+            .err(),
+        Some(ChallengeError::StaleGeneration)
     );
 }

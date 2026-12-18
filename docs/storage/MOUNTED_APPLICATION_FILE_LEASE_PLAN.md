@@ -72,6 +72,95 @@ cannot make this guarantee. Native integration remains disabled by default
 until one actual backend supplies these semantics and the authenticated
 member-to-file installation association exists.
 
+## Shared positional lease seam for Launcher and Gitd
+
+The lease must be issued **before** `SessionVolumeOwner::open` reads block zero
+and the recovery roots. Issuing it inside `SessionFileBorrow` would leave those
+earlier reads outside the retained generation. The following is a proposed
+private owner API, not a current trait implementation or a version-one wire
+message:
+
+```rust
+// BlockService issues this only from its original live BlockSessionHandle,
+// StoragePrincipal and authorized READ descriptor. Its fields and constructor
+// stay private; a provider-session number is not an admission witness.
+struct AdmittedGenerationRead<'service> { /* original session and device */ }
+
+// Private issuer; the sole implementation belongs to BlockService.
+trait AdmittedGenerationIssuer {
+    fn admitted_generation_read(
+        &self,
+        session: BlockSessionHandle,
+        principal: StoragePrincipal,
+    ) -> Result<AdmittedGenerationRead<'_>, BlockServiceError<core::convert::Infallible>>;
+}
+
+// Created inside the one controller/medium owner after it has proved that all
+// enabled writes, reset, replacement and retirement pass through its COW
+// journal. Neither media_generation nor the block catalog constructs it.
+struct ProviderGenerationLease<'owner, 'service> {
+    /* retained original admission and COW slot */
+}
+
+fn begin_immutable_read<'owner, 'service>(
+    owner: &'owner MediumOwner,
+    admitted: AdmittedGenerationRead<'service>,
+) -> Result<ProviderGenerationLease<'owner, 'service>, IssueFailure>;
+
+impl ProviderGenerationLease<'_, '_> {
+    fn read_blocks(&mut self, block: u64, output: &mut [u8])
+        -> Result<(), PinnedReadFailure>;
+    fn end(self) -> Result<ConfirmedRelease, PendingProviderRelease>;
+}
+```
+
+`MediumOwner`, `AdmittedGenerationRead` and the return types name missing
+owner-side states, not constructible APIs today. `end` consumes the exact
+lease. On incomplete release, `PendingProviderRelease` keeps its original
+owner and slot; it is not a retryable numeric handle or a success receipt.
+Every pinned read must recheck the original block READ session and principal;
+retained bytes preserve content, not permission after revocation.
+Acquisition must refuse before recovery unless the controller manager can
+prove the original single command writer and medium epoch. The current
+`AhciCommandBlockBackend::new` accepts a media-generation value, and its
+`execute` path dispatches both `ReadDmaExt` and `WriteDmaExt`; its active port
+and reset checks do not retain historical extents. The hosted inert writer
+model and `OwnedMemoryCowBlocks` prove separate in-process mechanics, not that
+the installed AHCI or USB stack controls every writer. USB's read-only catalog
+flag likewise does not pin media against external change. No native backend
+currently qualifies for `begin_immutable_read`.
+
+The Storage adapter would lend only a **pin-backed block reader** to
+`SessionVolumeOwner::open`; that same lease must supply recovery, selected
+`FileState`, full-extent verification and bounded copying. It must not fall
+back to `BlockServiceBackend::read_blocks` or reacquire the latest generation
+after a write. The normal original file READ grant remains independently
+required by `CheckedOpenedFileSnapshot::read_at`. A provider-supplied generation
+is necessary but does not by itself authenticate the mounted file lookup or
+the signed Deployment member-to-file association.
+
+Both consumers need checked positional reads through that one pin. Launcher
+may collect only the selected file within `MAX_APPLICATION_FILE_READ`. Gitd
+also binds the exact approved base object, kind, length, backing subrange and
+attempt/reservation identity *outside* the pin; those values restrict the
+borrow but cannot issue it. Its logical offset and output length must be
+checked before I/O against the granted subrange, the 65,536-byte Storage
+per-call limit and Gitd's existing phase budget. A short read, overflow,
+revocation, stale generation, digest mismatch or uncertain provider release
+clears the destination and returns no trusted bytes. The provider reports
+actual full-extent verification and copy work to the approved ledger: a short
+requested copy can cause a larger physical verified read.
+
+The first executable acceptance boundary is a private adapter using a real
+owner-issued in-process COW pin: recover and select through that pin, publish
+an overlapping successor write through the *same* owner, then verify the old
+selection and a bounded crossing positional read without switching pins. A
+fresh admission sees the successor. Wrong session/principal, exhausted COW
+retention, reset/withdrawal, missing file association and incomplete release
+must refuse before output while leaving the original cleanup owner intact.
+This hosted acceptance cannot enable native issuance; the versioned provider
+transport and controller-manager ownership proof remain separate reviews.
+
 The handoff is linear: admitted session owner → provider-held lease → borrowed
 recovery and file selection → checked open and member verification → provider
 release. If issuing, recovering, authorizing, or verifying fails, no byte loan

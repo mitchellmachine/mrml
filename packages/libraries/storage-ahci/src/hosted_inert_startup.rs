@@ -1,6 +1,9 @@
 //! Inert hosted model of startup writer custody. This module is never compiled
 //! into the device provider and cannot issue an AHCI port or mounted lease.
 
+extern crate alloc;
+
+use alloc::rc::Rc;
 use core::cell::{Cell, RefCell};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,11 +21,12 @@ enum StartupError {
     Unavailable,
     Withdrawn,
     PriorRetirementPending,
+    ReadPinned,
 }
 
 struct InertCommandWriter {
     writes: u32,
-    medium_byte: u8,
+    medium: Rc<[u8; 1]>,
 }
 
 struct InertControllerBackend {
@@ -38,7 +42,7 @@ impl InertControllerBackend {
         Self {
             writer: InertCommandWriter {
                 writes: 0,
-                medium_byte,
+                medium: Rc::new([medium_byte]),
             },
         }
     }
@@ -57,6 +61,30 @@ struct MediumReceipt<'a> {
     generation: u64,
 }
 
+// The owner issued this read while it still held the original inert writer.
+// Cloning the privately owned immutable backing keeps the old bytes resident
+// across a later owner-controlled replacement. This is hosted model custody,
+// not a pin of any native controller or block provider.
+struct PinnedMediumRead<'a> {
+    owner: &'a HostedStartupOwner,
+    generation: u64,
+    medium: Rc<[u8; 1]>,
+}
+
+impl PinnedMediumRead<'_> {
+    fn read(&self) -> u8 {
+        self.medium[0]
+    }
+}
+
+impl Drop for PinnedMediumRead<'_> {
+    fn drop(&mut self) {
+        if self.owner.pin_generation.get() == Some(self.generation) {
+            self.owner.pin_generation.set(None);
+        }
+    }
+}
+
 struct HostedStartupOwner {
     writer: RefCell<Option<InertCommandWriter>>,
     retained: RefCell<Option<InertCommandWriter>>,
@@ -64,6 +92,7 @@ struct HostedStartupOwner {
     generation: Cell<u64>,
     current_receipt: Cell<bool>,
     retired_receipt: Cell<Option<u64>>,
+    pin_generation: Cell<Option<u64>>,
 }
 
 impl HostedStartupOwner {
@@ -77,6 +106,7 @@ impl HostedStartupOwner {
             generation: Cell::new(1),
             current_receipt: Cell::new(false),
             retired_receipt: Cell::new(None),
+            pin_generation: Cell::new(None),
         }
     }
 
@@ -159,6 +189,9 @@ impl HostedStartupOwner {
         if !core::ptr::eq(receipt.owner, self) {
             return Err((MediumError::WrongOwnerOrGeneration, receipt));
         }
+        if self.pin_generation.get() == Some(receipt.generation) {
+            return Err((MediumError::Unavailable, receipt));
+        }
         if self.retired_receipt.get() == Some(receipt.generation) {
             self.retired_receipt.set(None);
             self.retained.borrow_mut().take();
@@ -199,13 +232,30 @@ impl<'a> IssuedWriter<'a> {
         }
         self.writer
             .as_ref()
-            .map(|writer| writer.medium_byte)
+            .map(|writer| writer.medium[0])
             .ok_or(MediumError::Unavailable)
+    }
+
+    fn pin_medium(&self, receipt: &MediumReceipt<'a>) -> Result<PinnedMediumRead<'a>, MediumError> {
+        self.read_medium(receipt)?;
+        if self.owner.pin_generation.get().is_some() {
+            return Err(MediumError::Unavailable);
+        }
+        let medium = Rc::clone(&self.writer.as_ref().ok_or(MediumError::Unavailable)?.medium);
+        self.owner.pin_generation.set(Some(receipt.generation));
+        Ok(PinnedMediumRead {
+            owner: self.owner,
+            generation: receipt.generation,
+            medium,
+        })
     }
 
     fn write(&mut self) -> Result<(), StartupError> {
         if self.owner.state.get() != State::Issued {
             return Err(StartupError::Withdrawn);
+        }
+        if self.owner.pin_generation.get() == Some(self.owner.generation.get()) {
+            return Err(StartupError::ReadPinned);
         }
         let writer = self.writer.as_mut().ok_or(StartupError::Unavailable)?;
         writer.writes += 1;
@@ -280,9 +330,11 @@ fn old_medium_receipt_cannot_read_or_release_replacement_or_foreign_owner() {
     owner.withdraw().unwrap();
     assert_eq!(issued.read_medium(&old), Err(MediumError::Unavailable));
     issued.release();
-    assert!(owner
-        .replace(InertControllerBackend::with_medium(0x42))
-        .is_ok());
+    assert!(
+        owner
+            .replace(InertControllerBackend::with_medium(0x42))
+            .is_ok()
+    );
     let replacement = owner.acquire().unwrap();
     let current = replacement.issue_medium().unwrap();
     assert_eq!(replacement.read_medium(&current), Ok(0x42));
@@ -320,9 +372,11 @@ fn sequential_withdrawal_preserves_both_receipts(release_new_first: bool) {
     let old = old_writer.issue_medium().unwrap();
     owner.withdraw().unwrap();
     old_writer.release();
-    assert!(owner
-        .replace(InertControllerBackend::with_medium(0x42))
-        .is_ok());
+    assert!(
+        owner
+            .replace(InertControllerBackend::with_medium(0x42))
+            .is_ok()
+    );
     let mut new_writer = owner.acquire().unwrap();
     let new = new_writer.issue_medium().unwrap();
     let other_writer = other.acquire().unwrap();
@@ -352,7 +406,7 @@ fn sequential_withdrawal_preserves_both_receipts(release_new_first: bool) {
     owner.withdraw().unwrap();
     assert_eq!(new_writer.write(), Err(StartupError::Withdrawn));
     new_writer.release();
-    assert_eq!(owner.take_retired().unwrap().medium_byte, 0x42);
+    assert_eq!(owner.take_retired().unwrap().medium[0], 0x42);
     assert_eq!(owner.generation.get(), 2);
     assert_eq!(other_writer.read_medium(&other_receipt), Ok(0x51));
     assert!(other.release_medium(other_receipt).is_ok());
@@ -367,4 +421,99 @@ fn second_withdrawal_waits_when_original_receipt_releases_first() {
 #[test]
 fn second_withdrawal_waits_when_replacement_receipt_releases_first() {
     sequential_withdrawal_preserves_both_receipts(true);
+}
+
+#[test]
+fn pinned_old_medium_survives_successor_but_cannot_authorize_a_new_read() {
+    let owner = HostedStartupOwner::from_backend(InertControllerBackend::with_medium(0x41));
+    let mut old_writer = owner.acquire().unwrap();
+    let old = old_writer.issue_medium().unwrap();
+    let old_pin = old_writer.pin_medium(&old).unwrap();
+    assert_eq!(old_pin.read(), 0x41);
+    assert!(Rc::ptr_eq(
+        &old_pin.medium,
+        &old_writer.writer.as_ref().unwrap().medium
+    ));
+    assert_eq!(old_writer.write(), Err(StartupError::ReadPinned));
+    assert!(
+        owner
+            .replace(InertControllerBackend::with_medium(0x42))
+            .is_err()
+    );
+    assert_eq!(
+        old_writer.issue_medium().err(),
+        Some(MediumError::Unavailable)
+    );
+
+    owner.withdraw().unwrap();
+    assert_eq!(
+        old_writer.pin_medium(&old).err(),
+        Some(MediumError::Unavailable)
+    );
+    old_writer.release();
+    assert!(
+        owner
+            .replace(InertControllerBackend::with_medium(0x42))
+            .is_ok()
+    );
+    let replacement = owner.acquire().unwrap();
+    let current = replacement.issue_medium().unwrap();
+    assert_eq!(old_pin.read(), 0x41);
+    assert!(Rc::ptr_eq(
+        &old_pin.medium,
+        &owner.retained.borrow().as_ref().unwrap().medium
+    ));
+    assert_eq!(replacement.read_medium(&current), Ok(0x42));
+    assert_eq!(
+        replacement.pin_medium(&old).err(),
+        Some(MediumError::WrongOwnerOrGeneration)
+    );
+    assert_eq!(
+        replacement.pin_medium(&current).err(),
+        Some(MediumError::Unavailable)
+    );
+    let old = match owner.release_medium(old) {
+        Err((MediumError::Unavailable, old)) => old,
+        _ => panic!("the original read pin must retain its cleanup owner"),
+    };
+    assert!(owner.retained.borrow().is_some());
+    drop(old_pin);
+    assert!(owner.release_medium(old).is_ok());
+    let current_pin = replacement.pin_medium(&current).unwrap();
+    assert_eq!(current_pin.read(), 0x42);
+    drop(current_pin);
+    assert!(owner.release_medium(current).is_ok());
+    replacement.release();
+}
+
+#[test]
+fn foreign_or_missing_receipt_cannot_pin_an_independent_medium() {
+    let owner = HostedStartupOwner::from_backend(InertControllerBackend::with_medium(0x41));
+    let other = HostedStartupOwner::from_backend(InertControllerBackend::with_medium(0x51));
+    let mut writer = owner.acquire().unwrap();
+    let mut other_writer = other.acquire().unwrap();
+    let original = writer.issue_medium().unwrap();
+    let foreign = other_writer.issue_medium().unwrap();
+    assert_eq!(
+        writer.pin_medium(&foreign).err(),
+        Some(MediumError::WrongOwnerOrGeneration)
+    );
+    assert_eq!(owner.pin_generation.get(), None);
+    assert_eq!(
+        other_writer.pin_medium(&original).err(),
+        Some(MediumError::WrongOwnerOrGeneration)
+    );
+    let original_pin = writer.pin_medium(&original).unwrap();
+    let foreign_pin = other_writer.pin_medium(&foreign).unwrap();
+    assert_eq!(original_pin.read(), 0x41);
+    assert_eq!(foreign_pin.read(), 0x51);
+    drop(foreign_pin);
+    other_writer.write().unwrap();
+    assert_eq!(writer.write(), Err(StartupError::ReadPinned));
+    drop(original_pin);
+    writer.write().unwrap();
+    assert!(owner.release_medium(original).is_ok());
+    assert!(other.release_medium(foreign).is_ok());
+    writer.release();
+    other_writer.release();
 }
