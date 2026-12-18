@@ -318,10 +318,14 @@ fn check_scalar_constant_initializers<
             ) => {
                 let (Some(left), Some(right)) = (initializer.expression(left), initializer.expression(right))
                 else { continue };
-                let (crate::ExprKind::Identifier(name), crate::ExprKind::Integer(literal)) =
-                    (left.kind, right.kind)
-                else { continue };
-                if local.initializer.get(left.span.start..left.span.end) != Some(name)
+                let (name, name_span, literal) = match (left.kind, right.kind) {
+                    (crate::ExprKind::Identifier(name), crate::ExprKind::Integer(literal)) =>
+                        (name, left.span, literal),
+                    (crate::ExprKind::Integer(literal), crate::ExprKind::Identifier(name)) =>
+                        (name, right.span, literal),
+                    _ => continue,
+                };
+                if local.initializer.get(name_span.start..name_span.end) != Some(name)
                     || literal.suffix != Some("u8")
                     || literal.value > u128::from(u8::MAX)
                     || checked_scalar_constant_type(module, function, constants, name) != Some("u8")
