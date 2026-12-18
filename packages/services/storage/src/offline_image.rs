@@ -346,6 +346,10 @@ mod owned_block_tests {
 
 #[cfg(test)]
 mod boot_sized_fixture {
+    mod development_binding {
+        include!("gigafs_development_binding_fixture.rs");
+    }
+
     extern crate std;
 
     use super::*;
