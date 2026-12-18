@@ -248,7 +248,7 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             return Err(error);
         }
     }
-    check_scalar_constant_initializers(module, selected, constants)?;
+    check_scalar_constant_initializers(module, selected, constants, false)?;
     for item in module.items().iter().flatten() {
         let Item::Function(function) = item else { continue };
         if core::ptr::eq(function, selected) {
@@ -258,7 +258,7 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             return Err(error);
         }
     }
-    Ok(())
+    check_scalar_constant_initializers(module, selected, constants, true)
 }
 
 fn check_scalar_constant_initializers<
@@ -269,6 +269,7 @@ fn check_scalar_constant_initializers<
     module: &Module<'_, ITEMS, PARAMETERS>,
     selected: &crate::Function<'_, PARAMETERS>,
     constants: &ConstantTable<'_, CONSTANTS>,
+    compare_constant: bool,
 ) -> Result<(), SemanticError> {
     if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
         return Ok(());
@@ -303,14 +304,34 @@ fn check_scalar_constant_initializers<
             resolve_local_signature_scalar_type(module, annotation, true)
         else { continue };
 
-        let Ok(initializer) = local.parse_initializer::<1>() else { continue };
+        let Ok(initializer) = local.parse_initializer::<3>() else { continue };
         let Some(expression) = initializer.expression(initializer.root()) else { continue };
-        let crate::ExprKind::Identifier(name) = expression.kind else { continue };
-        if local.initializer != name {
-            continue;
-        }
-        let Some(actual) = checked_scalar_constant_type(module, function, constants, name)
-        else { continue };
+        let actual = match (compare_constant, expression.kind) {
+            (false, crate::ExprKind::Identifier(name)) if local.initializer == name => {
+                let Some(actual) = checked_scalar_constant_type(module, function, constants, name)
+                else { continue };
+                actual
+            }
+            (
+                true,
+                crate::ExprKind::Binary { operator: crate::BinaryOperator::Less, left, right },
+            ) => {
+                let (Some(left), Some(right)) = (initializer.expression(left), initializer.expression(right))
+                else { continue };
+                let (crate::ExprKind::Identifier(name), crate::ExprKind::Integer(literal)) =
+                    (left.kind, right.kind)
+                else { continue };
+                if local.initializer.get(left.span.start..left.span.end) != Some(name)
+                    || literal.suffix != Some("u8")
+                    || literal.value > u128::from(u8::MAX)
+                    || checked_scalar_constant_type(module, function, constants, name) != Some("u8")
+                {
+                    continue;
+                }
+                "bool"
+            }
+            _ => continue,
+        };
         if actual != expected {
             let offset = function.body_expression_span.start + local.initializer_span.start;
             return Err(SemanticError {
