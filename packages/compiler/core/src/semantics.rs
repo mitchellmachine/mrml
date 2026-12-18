@@ -239,6 +239,15 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             });
         }
     }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(error) = local_call_arity::discarded_scalar_call_argument_mismatch(module, function) {
+            return Err(error);
+        }
+    }
     Ok(())
 }
 

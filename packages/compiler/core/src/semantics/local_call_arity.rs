@@ -122,14 +122,74 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     caller: &Function<'_, PARAMETERS>,
 ) -> Option<SemanticError> {
     let body = caller.parse_body_expression::<32>().ok()?;
+    call_mismatch(module, caller, caller.body_expression, caller.body_expression_span.start, &body)
+}
+
+pub(super) fn discarded_scalar_call_argument_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    caller: &Function<'_, PARAMETERS>,
+) -> Option<SemanticError> {
+    if !has_scalar_signature(module, caller)
+        || !matches!(
+            resolve_local_signature_scalar_type(module, caller.return_type?, true),
+            LocalScalarTypeResolution::Resolved("u8")
+        )
+    {
+        return None;
+    }
+
+    let body = caller.parse_body::<1>().ok()?;
+    let [Some(crate::BodyStatement::Expression(index))] = body.statements() else { return None };
+    let statement = body.expression_statements().get(*index)?.as_ref()?;
+    if body.tail_diverges || statement.unsafe_context || statement.terminal {
+        return None;
+    }
+    let tail = body.parse_tail::<1>().ok()?;
+    let ExprKind::Integer(literal) = tail.expression(tail.root())?.kind else { return None };
+    if literal.suffix != Some("u8") || literal.value > u128::from(u8::MAX) {
+        return None;
+    }
+
+    let call = statement.parse::<2>().ok()?;
+    let ExprKind::Call { arguments, argument_count: 1, .. } =
+        call.expression(call.root())?.kind
+    else { return None };
+    let operand = call.expression(arguments[0]?)?;
+    if !matches!(operand.kind, ExprKind::Bool(_))
+        && !matches!(
+            operand.kind,
+            ExprKind::Integer(literal)
+                if literal.suffix == Some("u8") && literal.value <= u128::from(u8::MAX)
+        )
+    {
+        return None;
+    }
+
+    call_mismatch(
+        module,
+        caller,
+        statement.expression,
+        caller.body_expression_span.start + statement.span.start,
+        &call,
+    )
+    .filter(|error| error.kind == SemanticErrorKind::DirectLocalCallArgumentTypeMismatch)
+}
+
+fn call_mismatch<const ITEMS: usize, const PARAMETERS: usize, const NODES: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    caller: &Function<'_, PARAMETERS>,
+    source: &str,
+    offset: usize,
+    body: &crate::ExpressionTree<'_, NODES>,
+) -> Option<SemanticError> {
     let expression = body.expression(body.root())?;
     let ExprKind::Call { callee, arguments, argument_count } = expression.kind else { return None };
 
-    let function = resolve_bare_scalar_callee(module, caller, caller.body_expression, callee)?;
+    let function = resolve_bare_scalar_callee(module, caller, source, callee)?;
 
     let original_span = |span: Span| Span {
-        start: caller.body_expression_span.start + span.start,
-        end: caller.body_expression_span.start + span.end,
+        start: offset + span.start,
+        end: offset + span.end,
     };
     let expected = function.parameter_count();
     if expected != argument_count {
@@ -161,7 +221,7 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
         };
         let actual = if let ExprKind::Identifier(name) = binding_operand.kind {
             // The complete bare-call body has no preceding local declaration.
-            if caller.body_expression.get(binding_operand.span.start..binding_operand.span.end) != Some(name)
+            if source.get(binding_operand.span.start..binding_operand.span.end) != Some(name)
                 || crate::parser::flat_type_name(name) != Some((name, false))
                 || module.value_item(name).is_some()
                 || module.binding_conflicts_with_value(name)
@@ -189,10 +249,10 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
                 }
                 _ => continue,
             }
-        } else if super::is_u8_parameter_less_than(module, caller, &body, operand.kind) {
+        } else if super::is_u8_parameter_less_than(module, caller, body, operand.kind) {
             ScalarConstantType::Bool
         } else if matches!(operand.kind, ExprKind::Call { .. }) {
-            let Some(source) = caller.body_expression.get(operand.span.start..operand.span.end)
+            let Some(source) = source.get(operand.span.start..operand.span.end)
             else { continue };
             let Some(name) = zero_argument_scalar_return_type(module, caller, source, operand.kind)
             else { continue };
