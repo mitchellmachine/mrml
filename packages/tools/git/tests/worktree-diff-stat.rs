@@ -3618,6 +3618,32 @@ fn primary_cdup_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
     }
 }
 
+fn primary_inside_prefix_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
+    let cases = [
+        ("--is-inside-work-tree", "--show-prefix", b"true\nnested space/child/\n"),
+        ("--show-prefix", "--is-inside-work-tree", b"nested space/child/\ntrue\n"),
+    ];
+    for format in ["sha1", "sha256"] {
+        let repo = root.join(format);
+        fs::create_dir_all(repo.join("nested space/child")).unwrap();
+        let object_format = format!("--object-format={format}");
+        checked(run(stock, &repo, root, &["init", "-q", "--template=", &object_format]));
+
+        let before = ref_inventory_snapshot(&repo);
+        for (first, second, expected) in cases {
+            let args = ["-C", "./nested space/child/", "rev-parse", first, second];
+            for exe in [stock, native] {
+                let result = run(exe, &repo, root, &args);
+                assert_eq!(result.status.code(), Some(0), "{format}: {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected.as_slice(), "{format}: {args:?}: {result:?}");
+                assert!(result.stderr.is_empty(), "{format}: {args:?}: {result:?}");
+            }
+        }
+        assert_eq!(ref_inventory_snapshot(&repo), before);
+        println!("{format}: 2 nested relative -C inside-work-tree and prefix stock comparisons; metadata unchanged");
+    }
+}
+
 fn primary_unicode_location_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let repo = scope.join("étude checkout");
@@ -7296,6 +7322,15 @@ fn main() {
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         primary_cdup_relative_c_fixture(stock, native, root);
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice()
+        && mode == "--rev-parse-inside-prefix-relative-c"
+    {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        primary_inside_prefix_relative_c_fixture(stock, native, root);
         return;
     }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--rev-parse-primary-unicode-location" {
