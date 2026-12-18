@@ -248,6 +248,70 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             return Err(error);
         }
     }
+    check_scalar_constant_initializers(module, selected, constants)
+}
+
+fn check_scalar_constant_initializers<
+    const ITEMS: usize,
+    const PARAMETERS: usize,
+    const CONSTANTS: usize,
+>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    selected: &crate::Function<'_, PARAMETERS>,
+    constants: &ConstantTable<'_, CONSTANTS>,
+) -> Result<(), SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
+        return Ok(());
+    }
+
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Ok(body) = function.parse_body::<1>() else { continue };
+        let [Some(crate::BodyStatement::Local(index))] = body.statements() else { continue };
+        let Some(local) = body.locals().get(*index).and_then(Option::as_ref) else { continue };
+        if !local.initialized
+            || local.mutable
+            || local.name == "_"
+            || crate::parser::flat_type_name(local.name) != Some((local.name, false))
+            || function.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
+            || module.value_item(local.name).is_some()
+            || module.binding_conflicts_with_value(local.name)
+        {
+            continue;
+        }
+        let Some(annotation) = local.ty else { continue };
+        let LocalScalarTypeResolution::Resolved(expected) =
+            resolve_local_signature_scalar_type(module, annotation, true)
+        else { continue };
+
+        let Ok(initializer) = local.parse_initializer::<1>() else { continue };
+        let Some(expression) = initializer.expression(initializer.root()) else { continue };
+        let crate::ExprKind::Identifier(name) = expression.kind else { continue };
+        if local.initializer != name {
+            continue;
+        }
+        let Some(actual) = checked_scalar_constant_type(module, function, constants, name)
+        else { continue };
+        if actual != expected {
+            let offset = function.body_expression_span.start + local.initializer_span.start;
+            return Err(SemanticError {
+                kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
+                span: crate::Span {
+                    start: offset + expression.span.start,
+                    end: offset + expression.span.end,
+                },
+            });
+        }
+    }
     Ok(())
 }
 
@@ -557,18 +621,12 @@ fn check_scalar_constant_return_types<
         let Some(expression) = body.expression(body.root()) else { continue };
         let crate::ExprKind::Identifier(name) = expression.kind else { continue };
         let span = expression.span;
-        if crate::parser::flat_type_name(name) != Some((name, false))
-            || function.body_expression.get(span.start..span.end) != Some(name)
-            || function.parameters().iter().flatten().any(|parameter| parameter.name == name)
-        {
+        if function.body_expression.get(span.start..span.end) != Some(name) {
             continue;
         }
-        let Some(Item::Const(declaration)) = module.value_item(name) else { continue };
-        let Some(constant) = constants.get(name) else { continue };
-        let LocalScalarTypeResolution::Resolved(declared) =
-            resolve_local_signature_scalar_type(module, declaration.ty, true)
+        let Some(declared) = checked_scalar_constant_type(module, function, constants, name)
         else { continue };
-        if constant.ty == declared && declared != expected {
+        if declared != expected {
             let offset = function.body_expression_span.start;
             return Err(SemanticError {
                 kind: SemanticErrorKind::ScalarConstantReturnTypeMismatch,
@@ -577,6 +635,30 @@ fn check_scalar_constant_return_types<
         }
     }
     Ok(())
+}
+
+fn checked_scalar_constant_type<
+    'source,
+    const ITEMS: usize,
+    const PARAMETERS: usize,
+    const CONSTANTS: usize,
+>(
+    module: &Module<'source, ITEMS, PARAMETERS>,
+    function: &crate::Function<'_, PARAMETERS>,
+    constants: &ConstantTable<'_, CONSTANTS>,
+    name: &str,
+) -> Option<&'source str> {
+    if crate::parser::flat_type_name(name) != Some((name, false))
+        || function.parameters().iter().flatten().any(|parameter| parameter.name == name)
+    {
+        return None;
+    }
+    let Item::Const(declaration) = module.value_item(name)? else { return None };
+    let constant = constants.get(name)?;
+    let LocalScalarTypeResolution::Resolved(declared) =
+        resolve_local_signature_scalar_type(module, declaration.ty, true)
+    else { return None };
+    (constant.ty == declared).then_some(declared)
 }
 
 fn check_flat_conditional_return_types<const ITEMS: usize, const PARAMETERS: usize>(
