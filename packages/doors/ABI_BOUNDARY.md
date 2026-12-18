@@ -42,9 +42,9 @@ path owns its own registration and cancellation.
 Native integration needs these steps in order.
 
 1. Admit typed synchronization objects with bounded storage and distinct
-   wait and modification rights. Resolve every handle under the selected
-   application and object lifetime before taking the exclusive owner
-   borrow. Derive mutex ownership from the runtime's current live task.
+   wait and modification rights. Resolve every handle under the exclusive
+   application owner borrow before observing or changing object state.
+   Derive mutex ownership from the runtime's current live task.
    Add recursive acquisition, final release, and an explicit abandoned
    acquisition result.
 2. Resolve and validate every object in a bounded wait set before changing
@@ -144,17 +144,31 @@ for readiness and commit. Wait-any returns a request position. Wait-all
 leaves every member intact until the entire set is ready.
 [Private Core checks](core/src/nt_sync.rs)
 
-Lending those borrows to a live caller requires an admitted application
-synchronization registry. Its owner must resolve every handle under a
-live wait grant, match each object incarnation, and refuse aliases
-before lending any mutable references. Handle revocation and registry
-replacement must be excluded for the duration of the transaction.
-The guest probe authenticates its current task and the kernel runtime
-checks capability generations and rights. The current probe lacks
-admitted synchronization objects. The new transaction is available
-only to the Core test harness.
-[Guest task owner](../system/bootloader/src/application_task.rs#L8) ·
-[Runtime capability check](../system/kernel/src/task_runtime.rs#L1286)
+The guest-local [ApplicationTask caller check](../system/bootloader/src/application_task.rs#L49)
+binds the scheduler's current task to the active address-space root. That
+probe uses `TaskRuntime<1, 0>` and has no admitted synchronization
+objects. The host-side
+[launch endpoint](../system/kernel/src/application_microvm.rs#L72)
+identifies a launch. The task-local
+[capability lookup](../system/kernel/src/capability.rs#L163) checks a grant's
+slot generation and rights and returns an `ObjectId` value. The
+application's synchronization registry still needs a binding from that
+authorized identifier to its own live object slot and incarnation.
+
+The missing immediate-wait operation belongs to the guest application
+owner. Within one exclusive scope over its runtime grants and object
+registry, it authenticates the caller, validates the complete handle list
+and wait rights, checks each live incarnation, and rejects aliases before
+lending disjoint mutable object borrows through readiness and commit.
+Object mutation, revocation, final retirement and slot reuse must use
+that same owner scope. Slot reuse advances the incarnation without
+wrapping. A refused request leaves object state and registration capacity
+unchanged. Only the result leaves the immediate transaction. Pending
+registrations require their own owner-issued lifetime. The borrowed
+transaction remains private to the Core test harness.
+[Runtime revocation](../system/kernel/src/task_runtime.rs#L1327) ·
+[Task retirement](../system/kernel/src/task_runtime.rs#L1868) ·
+[Inert incarnation refusal](core/fixtures/nt_sync_wait_lifetime.rs#L204)
 
 | Further deterministic case | Required result |
 | --- | --- |

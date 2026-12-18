@@ -10,7 +10,10 @@ mod tests {
     struct GrantId(usize);
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct ObjectId(u8);
+    struct ObjectId {
+        slot: usize,
+        incarnation: u32,
+    }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct WaitId(usize);
@@ -18,8 +21,14 @@ mod tests {
     const PRIMARY: GrantId = GrantId(0);
     const ALIAS: GrantId = GrantId(1);
     const PEER: GrantId = GrantId(2);
-    const SHARED_OBJECT: ObjectId = ObjectId(0);
-    const PEER_OBJECT: ObjectId = ObjectId(1);
+    const SHARED_OBJECT: ObjectId = ObjectId {
+        slot: 0,
+        incarnation: 1,
+    };
+    const PEER_OBJECT: ObjectId = ObjectId {
+        slot: 1,
+        incarnation: 1,
+    };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct WaitReference {
@@ -38,15 +47,17 @@ mod tests {
     enum Refusal {
         InvalidSetSize,
         UnknownGrant,
+        StaleObject,
         DuplicateObject,
         RegistrationCapacity,
     }
 
     #[derive(Debug, Eq, PartialEq)]
     struct FixtureOwner {
-        // The fixture starts with three admitted grant records. It never
-        // inserts grants and never reuses a grant or registration identity.
+        // These three grant records are fixture data. Their recorded objects
+        // are checked against the live slots under the same owner borrow.
         grants: [Option<ObjectId>; 3],
+        objects: [ObjectId; 2],
         waits: [Wait; MAX_REGISTRATIONS],
     }
 
@@ -54,6 +65,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 grants: [Some(SHARED_OBJECT), Some(SHARED_OBJECT), Some(PEER_OBJECT)],
+                objects: [SHARED_OBJECT, PEER_OBJECT],
                 waits: [Wait::Unused; MAX_REGISTRATIONS],
             }
         }
@@ -70,6 +82,9 @@ mod tests {
                     .copied()
                     .flatten()
                     .ok_or(Refusal::UnknownGrant)?;
+                if self.objects.get(object.slot) != Some(&object) {
+                    return Err(Refusal::StaleObject);
+                }
                 if references[..position]
                     .iter()
                     .flatten()
@@ -183,5 +198,28 @@ mod tests {
         assert_eq!(owner.grants, [None, Some(SHARED_OBJECT), Some(PEER_OBJECT)]);
         assert_eq!(owner.retained_reference_count(SHARED_OBJECT), 1);
         assert_eq!(owner.retained_reference_count(PEER_OBJECT), 0);
+    }
+
+    #[test]
+    fn stale_object_incarnation_refuses_the_set_before_registration() {
+        let mut owner = FixtureOwner::new();
+        let replacement = ObjectId {
+            incarnation: 2,
+            ..SHARED_OBJECT
+        };
+        // Keep an old grant record alongside a newer occupant of its slot.
+        owner.objects[replacement.slot] = replacement;
+        let before = (owner.grants, owner.objects, owner.waits);
+
+        assert_eq!(
+            owner.queue_wait(&[PEER, PRIMARY]),
+            Err(Refusal::StaleObject)
+        );
+        assert_eq!((owner.grants, owner.objects, owner.waits), before);
+        assert_eq!(owner.retained_reference_count(replacement), 0);
+
+        assert_eq!(owner.queue_wait(&[PEER]), Ok(WaitId(0)));
+        assert_eq!(owner.retained_reference_count(PEER_OBJECT), 1);
+        assert_eq!(owner.retained_reference_count(replacement), 0);
     }
 }
