@@ -61,5 +61,53 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             type_mismatch.get_or_insert(error);
         }
     }
-    type_mismatch.map_or(Ok(()), Err)
+    if let Some(error) = type_mismatch {
+        return Err(error);
+    }
+    check_unbound_scalar_return_names(module, selected)
+}
+
+fn check_unbound_scalar_return_names<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    selected: &crate::Function<'_, PARAMETERS>,
+) -> Result<(), SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
+        return Ok(());
+    }
+
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Some(ty) = function.return_type else { continue };
+        if !matches!(resolve_local_signature_scalar_type(module, ty, true), LocalScalarTypeResolution::Resolved(_)) {
+            continue;
+        }
+        let Ok(body) = function.parse_body_expression::<1>() else { continue };
+        let Some(expression) = body.expression(body.root()) else { continue };
+        let crate::ExprKind::Identifier(name) = expression.kind else { continue };
+        let span = expression.span;
+        if crate::parser::flat_type_name(name) != Some((name, false))
+            || function.body_expression.get(span.start..span.end) != Some(name)
+            || matches!(name, "None" | "Some" | "Ok" | "Err" | "drop" | "size_of" | "align_of" | "size_of_val" | "align_of_val")
+            || function.parameters().iter().flatten().any(|parameter| parameter.name == name)
+            || module.value_item(name).is_some()
+            || module.binding_conflicts_with_value(name)
+        {
+            continue;
+        }
+        let offset = function.body_expression_span.start;
+        return Err(SemanticError {
+            kind: SemanticErrorKind::UnboundScalarReturnName,
+            span: crate::Span { start: offset + span.start, end: offset + span.end },
+        });
+    }
+    Ok(())
 }
