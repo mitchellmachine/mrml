@@ -1765,6 +1765,49 @@ mod publisher_lifetime {
     }
 
     #[test]
+    #[ignore = "opt-in private split-focus review at a narrower width"]
+    fn narrower_strip_keeps_older_row_with_focus_in_peer_terminal() {
+        let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
+        let status = [0x16, 0x17, 0x04, 0x17, 0x18, 0x16, 0x28];
+        let (_, mut source) = Owner::attach(terminals(&status, &help));
+        for key in status {
+            source.desktop.panes[1].press(key);
+        }
+        let a = (Control::Terminal, source.desktop.panes[0].instance.get());
+        let b = (Control::Terminal, source.desktop.panes[1].instance.get());
+        let mut reviewer = SubscriberStrip::new(&source.identity, b, 20);
+        let mut peer = SubscriberStrip::new(&source.identity, a, 80);
+        reviewer.apply(source.connected());
+        peer.apply(source.connected());
+        let publication = source.publish_current();
+        publication.deliver_to(&mut reviewer).unwrap();
+        publication.deliver_to(&mut peer).unwrap();
+
+        let preview = reviewer.owner.review_preview().unwrap().unwrap();
+        assert_eq!(preview.lines, &[PublicLine::Help, PublicLine::Ready]);
+        assert!(reviewer.next_review_page());
+        let before = reviewer.current_page().unwrap();
+        assert_eq!((before.reviewed, before.focused, before.first_cell), (b, a, 20));
+        assert_eq!(before.text, "mmands: status, help");
+        let peer_page = peer.current_page().unwrap();
+        assert_eq!((peer_page.reviewed, peer_page.focused, peer_page.first_cell), (a, a, 0));
+        assert_eq!(peer_page.text, "CLISHELL terminal focused Shell ready");
+        assert_eq!(peer.pixels, expected_pixels(&peer_page.text, 80));
+        let peer_pixels = peer.pixels.clone();
+
+        // Repaint the same accepted publication with only B's viewer narrowed.
+        reviewer.width = 13;
+        reviewer.paint_page();
+        let after = reviewer.current_page().unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!((after.reviewed, after.focused, after.first_cell), (b, a, 20));
+        assert_eq!(after.text, "mmands: statu");
+        assert_eq!(reviewer.pixels, expected_pixels("mmands: statu", 13));
+        assert_eq!(peer.current_page(), Some(peer_page));
+        assert_eq!(peer.pixels, peer_pixels);
+    }
+
+    #[test]
     #[ignore = "opt-in subscriber-owned cursor with independent review and focus"]
     fn subscriber_owns_review_position_until_explicit_follow_focus() {
         let help = [0x0b, 0x08, 0x0f, 0x13, 0x28];
