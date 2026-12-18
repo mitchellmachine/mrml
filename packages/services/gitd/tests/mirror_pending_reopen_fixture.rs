@@ -57,6 +57,12 @@ fn save_pending_reopen_fixture() -> io::Result<()> {
     let active_selection = active.candidate(&active_records);
     let selected = check(&active_selection, &[active.first.bytes(), active.second.bytes()]).unwrap();
     save(&root.join("selected.statement"), selected.statement.as_bytes())?;
+    let retained = root.join("selected");
+    fs::create_dir(&retained)?;
+    save(&retained.join("refs"), active_selection.refs)?;
+    save(&retained.join("head"), active_selection.head)?;
+    save_pair(&retained, TREE, active.first.bytes())?;
+    save_pair(&retained, HISTORY, active.second.bytes())?;
 
     let pending = Fixture::at_generation(BlobPlacement::CommitPack, true);
     let records = [pending.first.record(), pending.second.record()];
@@ -125,7 +131,28 @@ fn reopen_pending_fixture() -> io::Result<()> {
         }
         _ => {
             assert_eq!(outcome.unwrap_err(), Refusal::MissingPair);
-            println!("fixture_reopened pid={} closure=refused reason=MissingPair selected_generation=2", std::process::id());
+            let retained_root = root.join("selected");
+            let refs = read(&retained_root.join("refs"))?;
+            let head = read(&retained_root.join("head"))?;
+            let retained = Candidate { refs: &refs, head: &head, ..active.candidate(&active_records) };
+            assert_eq!(retained.generation, 2);
+            assert_ne!(retained.refs, candidate.refs);
+
+            let (tree_pack, tree_index) = reopen_pair(&retained_root, TREE)?;
+            let (history_pack, history_index) = reopen_pair(&retained_root, HISTORY)?;
+            let retained_files = [
+                PairBytes { pack: &tree_pack, index: &tree_index },
+                PairBytes { pack: &history_pack, index: &history_index },
+            ];
+            let reopened = check(&retained, &retained_files).unwrap();
+            assert_eq!(reopened.statement.as_bytes(), selected.as_slice());
+            assert_eq!(reopened.reachable, 3);
+            println!(
+                "fixture_reopened pid={} closure=refused reason=MissingPair selected_generation={} selected_reachable={}",
+                std::process::id(),
+                retained.generation,
+                reopened.reachable,
+            );
         }
     }
     assert_eq!(read(&selected_path)?, selected);

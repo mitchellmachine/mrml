@@ -1284,10 +1284,15 @@ The complete reader reports `closure=complete reachable=4 selected_generation=2`
 Pending generation 3 has symbolic HEAD at `refs/heads/main`, which advances
 to `d99283fdce66df32cfa0353eaac0017bfdf10c2e`. The
 `refs/heads/topic` tip stays at `c070aec8734e89201c6fdf394aed4f2c4b3778ee`.
-The incomplete reader reports `closure=refused reason=MissingPair selected_generation=2`.
-Verify that `selected.statement` and the other fixture bytes remain unchanged
-after both reads. The fixture checks ordinary file reopen. Storage reservation,
-immutable owner handles, and durable settlement remain separate prerequisites.
+The incomplete reader reports
+`closure=refused reason=MissingPair selected_generation=2 selected_reachable=3`.
+After refusing generation 3, it reopens generation 2's saved refs, HEAD, and
+both pack/index pairs from the selected fixture. It checks the full retained
+closure and requires its statement to match `selected.statement`.
+Verify that the statement and fixture bytes remain unchanged after both reads.
+The reader checks local synthetic inputs, with no source repository access
+or Storage grant. Storage reservation, immutable owner handles, and durable
+settlement remain separate prerequisites.
 
 ### Storage-owner handoff
 
