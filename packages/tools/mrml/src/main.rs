@@ -1238,12 +1238,43 @@ struct ExperimentalLinkRequest<'a> {
     release: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExperimentalOverflowChecks {
+    Checked,
+    Wrapping,
+}
+
+impl ExperimentalCompileRequest<'_> {
+    fn driver_emit_arguments(&self, emit: &str) -> Vec<String> {
+        let mut arguments = vec![
+            "--emit".to_owned(),
+            emit.to_owned(),
+            "--function".to_owned(),
+            self.function.to_owned(),
+        ];
+        if let Some(policy) = self.overflow_checks {
+            let value = match policy {
+                ExperimentalOverflowChecks::Checked => "overflow-checks=yes",
+                ExperimentalOverflowChecks::Wrapping => "overflow-checks=no",
+            };
+            arguments.extend(["-C".to_owned(), value.to_owned()]);
+        }
+        arguments.extend([
+            self.input.to_owned(),
+            "-o".to_owned(),
+            self.output.to_owned(),
+        ]);
+        arguments
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct ExperimentalCompileRequest<'a> {
     input: &'a str,
     function: &'a str,
     output: &'a str,
     target_os: Option<&'a str>,
+    overflow_checks: Option<ExperimentalOverflowChecks>,
     external_enums: Vec<&'a str>,
     external_records: Vec<&'a str>,
     external_constants: Vec<&'a str>,
@@ -1336,6 +1367,7 @@ fn parse_experimental_compile_request<'a>(
     }
     let mut release = false;
     let mut target_os = None;
+    let mut overflow_checks = None;
     let mut external_enums = Vec::new();
     let mut external_records = Vec::new();
     let mut external_constants = Vec::new();
@@ -1353,6 +1385,22 @@ fn parse_experimental_compile_request<'a>(
                     return Err("target OS must be linux or windows".into());
                 };
                 target_os = Some(os);
+            }
+            "--overflow-checks" => {
+                if !matches!(expected_operation, "compile-elf-object" | "compile-coff-object")
+                    || overflow_checks.is_some()
+                {
+                    return Err("InvalidOption { option: --overflow-checks }".into());
+                }
+                overflow_checks = Some(match remaining.next() {
+                    Some("yes") => ExperimentalOverflowChecks::Checked,
+                    Some("no") => ExperimentalOverflowChecks::Wrapping,
+                    None => return Err("MissingOptionValue { option: --overflow-checks }".into()),
+                    Some(value) if value.starts_with('-') => {
+                        return Err("MissingOptionValue { option: --overflow-checks }".into());
+                    }
+                    Some(_) => return Err("expected --overflow-checks yes or no".into()),
+                });
             }
             "--extern-enum" | "--extern-record" | "--extern-const" => {
                 let declaration = remaining.next()
@@ -1395,6 +1443,7 @@ fn parse_experimental_compile_request<'a>(
         function,
         output,
         target_os,
+        overflow_checks,
         external_enums,
         external_records,
         external_constants,
@@ -1461,15 +1510,7 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
                 "compile-coff-object" => ("coff", "COFF", "none"),
                 _ => unreachable!("operation is matched above"),
             };
-            let mut arguments = vec![
-                "--emit".to_owned(),
-                emit.to_owned(),
-                "--function".to_owned(),
-                request.function.to_owned(),
-                request.input.to_owned(),
-                "-o".to_owned(),
-                request.output.to_owned(),
-            ];
+            let mut arguments = request.driver_emit_arguments(emit);
             for declaration in request.external_enums {
                 arguments.extend(["--extern-enum".to_owned(), declaration.to_owned()]);
             }

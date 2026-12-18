@@ -1553,6 +1553,7 @@ fn experimental_linker_selection_is_explicit_and_fail_closed() {
             function: "start",
             output: "image",
             target_os: Some("linux"),
+            overflow_checks: None,
             external_enums: Vec::new(),
             external_records: Vec::new(),
             external_constants: Vec::new(),
@@ -1605,6 +1606,7 @@ fn experimental_linker_selection_is_explicit_and_fail_closed() {
             function: "start",
             output: "image.exe",
             target_os: None,
+            overflow_checks: None,
             external_enums: Vec::new(),
             external_records: Vec::new(),
             external_constants: Vec::new(),
@@ -1632,6 +1634,7 @@ fn experimental_linker_selection_is_explicit_and_fail_closed() {
                 function: "start",
                 output,
                 target_os: None,
+                overflow_checks: None,
                 external_enums: Vec::new(),
                 external_records: Vec::new(),
                 external_constants: Vec::new(),
@@ -1943,4 +1946,68 @@ fn experimental_object_preflight_resolves_relative_outputs_from_workspace_root()
     assert_eq!(fs::read(&existing).unwrap(), b"retained object");
     fs::remove_file(&existing).unwrap();
     fs::remove_dir(&directory).unwrap();
+}
+
+#[test]
+fn experimental_object_compile_forwards_only_explicit_overflow_policy() {
+    for (operation, emit) in [("compile-coff-object", "coff"), ("compile-elf-object", "elf64")] {
+        let base = [
+            "mrml-rustc-experimental", operation, "source.rs",
+            "--function", "increment", "-o", "output.o", "--release",
+        ]
+        .map(str::to_owned);
+        let default = parse_experimental_compile_request(&base, operation).unwrap();
+        assert_eq!(default.overflow_checks, None);
+        assert_eq!(
+            default.driver_emit_arguments(emit),
+            ["--emit", emit, "--function", "increment", "source.rs", "-o", "output.o"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+
+        for (value, driver_value) in [
+            ("yes", "overflow-checks=yes"),
+            ("no", "overflow-checks=no"),
+        ] {
+            let mut args = base.to_vec();
+            args.extend(["--overflow-checks", value].map(str::to_owned));
+            let request = parse_experimental_compile_request(&args, operation).unwrap();
+            assert!(request.release);
+            assert_eq!(
+                request.driver_emit_arguments(emit),
+                [
+                    "--emit", emit, "--function", "increment", "-C", driver_value,
+                    "source.rs", "-o", "output.o",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+            );
+        }
+
+        for (suffix, expected) in [
+            (&["--overflow-checks"][..], "MissingOptionValue { option: --overflow-checks }"),
+            (&["--overflow-checks", "maybe"][..], "expected --overflow-checks yes or no"),
+            (
+                &["--overflow-checks", "yes", "--overflow-checks", "no"][..],
+                "InvalidOption { option: --overflow-checks }",
+            ),
+        ] {
+            let mut args = base.to_vec();
+            args.extend(suffix.iter().map(|value| (*value).to_owned()));
+            assert_eq!(
+                parse_experimental_compile_request(&args, operation),
+                Err(expected.into()),
+            );
+        }
+
+        for executable_operation in ["compile-pe", "compile-elf"] {
+            let mut args = base.to_vec();
+            args[1] = executable_operation.to_owned();
+            args.extend(["--overflow-checks", "no"].map(str::to_owned));
+            assert_eq!(
+                parse_experimental_compile_request(&args, executable_operation),
+                Err("InvalidOption { option: --overflow-checks }".into()),
+            );
+        }
+    }
 }
