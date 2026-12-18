@@ -23,6 +23,23 @@ pub struct Voice {
     verify: bool,
 }
 impl Voice {
+    // Model the ordinary worker state after a local speech error. No worker is started.
+    #[cfg(test)]
+    pub(super) fn unavailable_for_test() -> Self {
+        Self {
+            state: Arc::new(State {
+                queue: Mutex::new(Queue {
+                    closed: true,
+                    error: Some("fixture voice unavailable".into()),
+                    ..Queue::default()
+                }),
+                ..State::default()
+            }),
+            worker: None,
+            verify: false,
+        }
+    }
+
     pub fn new(verify: bool) -> Result<Self> {
         let state = Arc::new(State::default());
         let shared = Arc::clone(&state);

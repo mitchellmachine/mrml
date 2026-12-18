@@ -940,6 +940,16 @@ fn later_page_routes_to_close_without_activating_it() {
 #[test]
 #[ignore = "child of keyboard_workflow::workspace_tab_return_preserves_terminal_cursor"]
 fn workspace_tab_return_session() {
+    workspace_tab_return_with_voice(None);
+}
+
+#[test]
+#[ignore = "child of keyboard_workflow::unavailable_voice_preserves_workspace_focus_output"]
+fn unavailable_voice_workspace_session() {
+    workspace_tab_return_with_voice(Some(voice::Voice::unavailable_for_test()));
+}
+
+fn workspace_tab_return_with_voice(voice: Option<voice::Voice>) {
     let peer = with_console(|peer| {
         peer.refresh().unwrap();
         for command in [
@@ -953,6 +963,7 @@ fn workspace_tab_return_session() {
         }
         let peer_state = (peer.revision, peer.view, peer.braille.cells().to_vec());
         let route = with_console(|console| {
+            console.voice = voice;
             console.refresh().unwrap();
             for command in [
                 "events labeled",
@@ -1022,7 +1033,17 @@ fn workspace_tab_return_session() {
 #[test]
 #[ignore = "opt-in hosted workspace tab navigation and activation"]
 fn workspace_tab_return_preserves_terminal_cursor() {
-    let text = captured_session("keyboard_workflow::workspace_tab_return_session");
+    check_workspace_tab_transcript("keyboard_workflow::workspace_tab_return_session");
+}
+
+#[test]
+#[ignore = "opt-in keyboard workspace transcript with local voice unavailable"]
+fn unavailable_voice_preserves_workspace_focus_output() {
+    check_workspace_tab_transcript("keyboard_workflow::unavailable_voice_workspace_session");
+}
+
+fn check_workspace_tab_transcript(selector: &str) {
+    let text = captured_session(selector);
     assert_eq!(
         text,
         concat!(
