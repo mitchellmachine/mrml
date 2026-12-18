@@ -1277,6 +1277,34 @@ fn offline_read_parser_enforces_cap_on_a_long_enough_file() {
     println!("fixture={}", path.display());
 }
 
+#[cfg(test)]
+fn read_single_file_fixture_payload(input: impl Read) -> io::Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    input.take((offline_fixture::BLOCK + 1) as u64).read_to_end(&mut payload)?;
+    if payload.is_empty() || payload.len() > offline_fixture::BLOCK {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected one nonempty block or less"));
+    }
+    Ok(payload)
+}
+
+#[test]
+fn single_file_fixture_writer_bounds_payload_before_creation() {
+    let exact = vec![0x35; offline_fixture::BLOCK];
+    let mut oversized = exact.clone();
+    oversized.extend_from_slice(&[0x71, 0x72]);
+    assert_eq!(read_single_file_fixture_payload(Cursor::new(&exact)).unwrap(), exact);
+    let mut input = Cursor::new(oversized);
+    assert_eq!(
+        read_single_file_fixture_payload(&mut input).unwrap_err().kind(),
+        io::ErrorKind::InvalidData,
+    );
+    assert_eq!(input.position(), (offline_fixture::BLOCK + 1) as u64);
+    assert_eq!(
+        read_single_file_fixture_payload(io::empty()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData,
+    );
+}
+
 #[test]
 #[ignore = "explicit disposable image writer: provide target/gigafs-single-file/payload.bin"]
 fn write_single_file_offline_image() {
@@ -1287,9 +1315,7 @@ fn write_single_file_offline_image() {
     assert!(fs::symlink_metadata(&input).unwrap().is_file());
     let file = fs::File::open(input).unwrap();
     assert!(file.metadata().unwrap().is_file());
-    let mut payload = Vec::new();
-    file.take((offline_fixture::BLOCK + 1) as u64).read_to_end(&mut payload).unwrap();
-    assert!(!payload.is_empty() && payload.len() <= offline_fixture::BLOCK);
+    let payload = read_single_file_fixture_payload(file).unwrap();
 
     let image = offline_fixture::single_file_image(&payload);
     let output = directory.join("candidate.img");
