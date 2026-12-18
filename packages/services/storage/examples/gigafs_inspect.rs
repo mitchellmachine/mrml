@@ -77,14 +77,12 @@ fn inspect_with_digest(
     let output = if memory || expected_digest.is_some() {
         let bytes = read_bounded_image(&mut file, extent, expected_digest)?;
         if let Inspection::OfflineBootPair { digest, receipt } = inspection {
-            report_boot_pair(&bytes, digest, receipt)?
+            report_boot_pair(&bytes, digest, receipt).map_err(BootInventoryError::message)?
         } else if let Inspection::OfflineRead { digest, object, offset, length } = inspection {
             let mut scratch = vec![0; bytes.len()];
             let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(&bytes, digest, &mut scratch)
-                .map_err(|error| match error {
-                    mrml_storage::OfflineImageError::WrongDigest => "image SHA3-256 does not match",
-                    _ => "offline image recovery refused",
-                })?;
+                .map_err(boot_pair_open_error)
+                .map_err(BootInventoryError::message)?;
             let mut output = vec![0; length];
             image.read_file(object, offset, &mut output).map_err(|error| match error {
                 mrml_storage::OfflineFileReadError::FileNotFound => "file is absent from the selected image",
@@ -121,7 +119,7 @@ fn read_bounded_image(
         let mut sha3 = Sha3_256::new();
         sha3.update(&bytes);
         if sha3.finalize() != digest {
-            return Err("image SHA3-256 does not match");
+            return Err(BootInventoryError::DigestMismatch.message());
         }
     }
     Ok(bytes)
@@ -146,23 +144,50 @@ fn read_boot_volume_snapshot(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BootInventoryError {
+    #[cfg(target_os = "linux")]
+    CheckedOpenRefused,
+    DigestMismatch,
+    AbsentRootPair,
+    Other(&'static str),
+}
+
+impl BootInventoryError {
+    fn message(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::CheckedOpenRefused => "cannot open regular image in directory",
+            Self::DigestMismatch => "image SHA3-256 does not match",
+            Self::AbsentRootPair => "exact root boot pair is absent",
+            Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<&'static str> for BootInventoryError {
+    fn from(message: &'static str) -> Self {
+        Self::Other(message)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn inspect_boot_volume(
     directory: &Path,
     name: &OsStr,
     pin: [u8; 32],
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, BootInventoryError> {
     let name = name.to_str().ok_or("expected an ordinary image basename")?;
     if !name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
     {
-        return Err("expected an ordinary image basename");
+        return Err("expected an ordinary image basename".into());
     }
 
     let directory = directory.to_str().ok_or("cannot encode image directory")?;
     let root = mrml_runtime::DirectoryCapability::open_root(directory)
         .map_err(|_| "cannot open image directory")?;
-    let file = root.open_regular(name).map_err(|_| "cannot open regular image in directory")?;
+    let file = root.open_regular(name).map_err(|_| BootInventoryError::CheckedOpenRefused)?;
 
     struct CheckedImage(mrml_runtime::File);
     impl GigaFsReadAt for CheckedImage {
@@ -192,11 +217,11 @@ fn inspect_boot_volume(
     format_boot_pair(&image, bytes.len(), pin, true)
 }
 
-fn boot_volume_command(operands: &[std::ffi::OsString]) -> Result<Vec<u8>, &'static str> {
+fn boot_volume_command(operands: &[std::ffi::OsString]) -> Result<Vec<u8>, BootInventoryError> {
     #[cfg(target_os = "linux")]
     {
         let [digest, name] = operands else {
-            return Err("expected SHA3_256 BASENAME; see --help");
+            return Err("expected SHA3_256 BASENAME; see --help".into());
         };
         let pin = digest.to_str().and_then(parse_digest)
             .ok_or("expected SHA3_256 BASENAME; see --help")?;
@@ -206,18 +231,18 @@ fn boot_volume_command(operands: &[std::ffi::OsString]) -> Result<Vec<u8>, &'sta
     #[cfg(not(target_os = "linux"))]
     {
         let _ = operands;
-        Err("offline boot-volume inventory requires a checked directory-relative file opener")
+        Err("offline boot-volume inventory requires a checked directory-relative file opener".into())
     }
 }
 
-fn boot_pair_open_error(error: mrml_storage::OfflineImageError) -> &'static str {
+fn boot_pair_open_error(error: mrml_storage::OfflineImageError) -> BootInventoryError {
     match error {
-        mrml_storage::OfflineImageError::WrongDigest => "image SHA3-256 does not match",
-        _ => "offline image recovery refused",
+        mrml_storage::OfflineImageError::WrongDigest => BootInventoryError::DigestMismatch,
+        _ => BootInventoryError::Other("offline image recovery refused"),
     }
 }
 
-fn report_boot_pair(bytes: &[u8], digest: [u8; 32], receipt: bool) -> Result<Vec<u8>, &'static str> {
+fn report_boot_pair(bytes: &[u8], digest: [u8; 32], receipt: bool) -> Result<Vec<u8>, BootInventoryError> {
     let mut scratch = vec![0; bytes.len()];
     let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(bytes, digest, &mut scratch)
         .map_err(boot_pair_open_error)?;
@@ -229,10 +254,10 @@ fn format_boot_pair<const E: usize, const O: usize>(
     image_bytes: usize,
     digest: [u8; 32],
     receipt: bool,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, BootInventoryError> {
     use std::fmt::Write as _;
 
-    let files = image.select_boot_files().ok_or("exact root boot pair is absent")?;
+    let files = image.select_boot_files().ok_or(BootInventoryError::AbsentRootPair)?;
     let mut report = String::new();
     if receipt {
         write!(report, "image_bytes={} image_sha3_256=", image_bytes)
@@ -251,7 +276,7 @@ fn format_boot_pair<const E: usize, const O: usize>(
         let object = file.object().local();
         let length = file.file_state().length();
         if length > image_bytes as u64 {
-            return Err("boot file exceeds the offline image byte bound");
+            return Err("boot file exceeds the offline image byte bound".into());
         }
         let mut hash = Sha3_256::new();
         let mut offset = 0;
@@ -261,7 +286,7 @@ fn format_boot_pair<const E: usize, const O: usize>(
             let read = image.read_file(object, offset, chunk)
                 .map_err(|_| "offline boot file read refused")?;
             if read != count {
-                return Err("short offline boot file read");
+                return Err("short offline boot file read".into());
             }
             hash.update(chunk);
             offset += count as u64;
@@ -444,7 +469,8 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
 
     if args.next_if(|arg| arg == "--offline-boot-volume").is_some() {
-        return print_result(boot_volume_command(&args.take(3).collect::<Vec<_>>()));
+        let result = boot_volume_command(&args.take(3).collect::<Vec<_>>());
+        return print_result(result.map_err(BootInventoryError::message));
     }
     if args.next_if(|arg| arg == "--offline-boot-pair").is_some() {
         let receipt = args.next_if(|arg| arg == "--receipt").is_some();
@@ -1393,6 +1419,17 @@ fn offline_boot_pair_receipt_matches_pinned_image_and_refuses_incomplete_results
 }
 
 #[test]
+fn boot_inventory_error_messages_are_stable() {
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        BootInventoryError::CheckedOpenRefused.message(),
+        "cannot open regular image in directory",
+    );
+    assert_eq!(BootInventoryError::DigestMismatch.message(), "image SHA3-256 does not match");
+    assert_eq!(BootInventoryError::AbsentRootPair.message(), "exact root boot pair is absent");
+}
+
+#[test]
 fn boot_volume_snapshot_stops_on_short_read() {
     struct Short;
     impl GigaFsReadAt for Short {
@@ -1424,7 +1461,7 @@ fn offline_boot_volume_rejects_a_directory_operand_before_inventory() {
     ];
     assert_eq!(
         boot_volume_command(&operands),
-        Err("cannot open regular image in directory"),
+        Err(BootInventoryError::CheckedOpenRefused),
     );
 }
 
@@ -1448,7 +1485,7 @@ fn offline_boot_volume_reports_only_a_verified_pair() {
     );
     assert_eq!(
         inspect_boot_volume(&directory, OsStr::new("fixture.img"), [0; 32]),
-        Err("image SHA3-256 does not match"),
+        Err(BootInventoryError::DigestMismatch),
     );
     assert_eq!(
         inspect(&path, true, Inspection::OfflineBootPair { digest: pin, receipt: true }),
@@ -1465,6 +1502,6 @@ fn offline_boot_volume_without_scoped_opener_refuses() {
     ];
     assert_eq!(
         boot_volume_command(&operands),
-        Err("offline boot-volume inventory requires a checked directory-relative file opener"),
+        Err(BootInventoryError::Other("offline boot-volume inventory requires a checked directory-relative file opener")),
     );
 }
