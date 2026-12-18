@@ -197,6 +197,33 @@ fn scalar_const_helpers_compile_with_public_frontend_capacities() {
 }
 
 #[test]
+fn closed_byte_const_helper_compiles_after_runtime_ascii_short_circuit() {
+    let source = concat!(
+        "const fn is_unreserved_ascii(byte: u8) -> bool {\n",
+        "    byte.is_ascii_alphanumeric()\n",
+        "}\n",
+        "\n",
+        "#[mrml_abi::export(version = 1)]\n",
+        "pub fn constant_byte_short_circuit(byte: u8) -> bool {\n",
+        "    byte.is_ascii_alphanumeric() || is_unreserved_ascii(b'A')\n",
+        "}\n",
+    );
+    assert_eq!(source.len(), 237);
+    assert_eq!(&source[209..234], "is_unreserved_ascii(b'A')");
+    assert_eq!(&source[229..233], "b'A'");
+
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let object = compile_source_function::<4096, 4096, 8, 4, 8, 64>(
+        source,
+        "constant_byte_short_circuit",
+        ObjectFormat::Coff,
+        target,
+    )
+    .expect("a closed byte argument reaches the same-module Boolean const helper");
+    assert!(!object.is_empty());
+}
+
+#[test]
 fn string_literal_methods_reach_the_object_pipeline() {
     for (source, accepted) in [
         (
