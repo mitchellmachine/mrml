@@ -547,6 +547,38 @@ marked `verification=bytes-only`, and one record each for `KERNEL.mrp` and
 stdout. The report establishes byte integrity for the supplied image. It
 provides no native volume access, signature verification, or boot authority.
 
+#### Create the exact rehearsal image before replay
+
+The hosted inspector consumes images. The existing create-new writer for
+this 2,494,464-byte pair is an ignored Storage test. Use the matching hosted
+Storage test harness and the two exact artifacts retained from the local
+rehearsal. This recipe assumes you already have those inputs. In a
+fresh, operator-controlled local scratch directory with ordinary regular
+files and directories, arrange these inputs relative to the working directory.
+
+| Input | Bytes | SHA3-256 |
+| --- | ---: | --- |
+| `target/gigafs-disposable-kernel-v1/kernel.mrp` | 2,346,054 | `df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e` |
+| `target/gigafs-single-run-v1/SYSTEM.mrs` | 98,816 | `dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4` |
+
+Prepare an empty `target/gigafs-bounded-extents` inside that directory.
+On Windows run the following with the path to the hosted test executable.
+On Debian use the corresponding executable without `.exe`.
+
+~~~text
+storage-tests.exe --ignored --exact offline_image::boot_sized_fixture::create_retained_boot_pair_image_without_extraction
+~~~
+
+The selector checks both input pins before creation, writes and syncs one
+`target/gigafs-bounded-extents/creation-only.img`, checks that a second
+create-new open refuses, and compares the readback to the encoded bytes.
+Windows and Debian qualification produced the same SHA-256
+`76d00e32f3b0a27407aca67ad7415909de4d04284ff2c1d73a155b1f9cda61be`.
+Feed that output to the binary-stdin example above using the independently
+recorded rehearsal SHA3-256. This is a fixed fixture workflow in controlled
+scratch. It supplies no generic hosted writer, native volume access, or boot
+authorization.
+
 ### Reproduce the synthetic offline images
 
 The hosted inspector's test harness generates the images into the worktree's
