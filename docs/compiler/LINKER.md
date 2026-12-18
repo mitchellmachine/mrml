@@ -118,7 +118,12 @@ COFF extensions outside the documented MRML subset.
 The corresponding explicit Linux-family selections are
 `--emit elf-executable` and `--link-elf INPUT... --entry NAME -o OUTPUT`. They use
 ELF64 object emission/decoding and the MRML ELF serializer without silently
-invoking a system linker.
+invoking a system linker. These development-only explicit executable modes add
+a bounded x86-64 Linux process-entry shim after the selected payload. The shim
+calls the selected ordinary function, transfers its `i32` return value to the
+Linux exit-status argument, and invokes the exit system call. Object emission,
+the selected function's ordinary ABI, direct core-linker serialization, Windows
+output, and ordinary `mrml build` selection remain unchanged.
 
 The linker also has an allocation-free Unix archive container decoder bounded
 to 256 object members. It validates the global magic, every fixed header,
@@ -968,6 +973,18 @@ program's exit status. Its receipt binds the source, driver, object, and
 executable hashes. Source inspection is the check-only stage; there is no
 separate public compiler `check` command. The probe neither selects
 `MrmlRustcProduction` nor changes ordinary `mrml build`.
+
+The matching non-root Linux probe is `check_frontend_profile_elf.sh`. It uses
+the same ordinary constant-return source, retains the inspection record, emits
+an ELF64 relocatable object, explicitly links the bounded ELF executable, and
+requires exit status 42 through the explicit process-entry shim. Both profile
+probes may reuse a previously declared driver only when its exact SHA-256 is
+supplied.
+
+| Hosted profile | Check-only stage | Artifact stages | Harmless result |
+| --- | --- | --- | --- |
+| Windows x86-64 | JSON source inspection | COFF then explicit PE link | exit 42 |
+| Linux x86-64 | JSON source inspection | ELF64 object then explicit ELF link | exit 42 |
 
 A durable public-route `.rlib` probe now uses exact pinned Windows gnullvm rustc
 to produce an 18,280-byte no-std archive containing `lib.rmeta`,

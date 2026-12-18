@@ -2160,8 +2160,42 @@ pub fn link_x86_64_elf_selected_executable<
     inputs: &[ElfSelectedObject<'_, '_>],
     entry_symbol: &str,
 ) -> Result<ElfImage<MAX_IMAGE_BYTES>, LinkerError> {
+    link_x86_64_elf_selected_executable_with_mode::<MAX_IMAGE_BYTES, MAX_PAYLOAD_BYTES>(
+        inputs,
+        entry_symbol,
+        false,
+    )
+}
+
+/// Serializes the selected-section link result with a Linux x86-64 process
+/// entry that calls the selected ordinary function and exits with its return
+/// status. The ordinary selected-function ABI and linked payload are unchanged.
+pub fn link_x86_64_elf_selected_process_executable<
+    const MAX_IMAGE_BYTES: usize,
+    const MAX_PAYLOAD_BYTES: usize,
+>(
+    inputs: &[ElfSelectedObject<'_, '_>],
+    entry_symbol: &str,
+) -> Result<ElfImage<MAX_IMAGE_BYTES>, LinkerError> {
+    link_x86_64_elf_selected_executable_with_mode::<MAX_IMAGE_BYTES, MAX_PAYLOAD_BYTES>(
+        inputs,
+        entry_symbol,
+        true,
+    )
+}
+
+fn link_x86_64_elf_selected_executable_with_mode<
+    const MAX_IMAGE_BYTES: usize,
+    const MAX_PAYLOAD_BYTES: usize,
+>(
+    inputs: &[ElfSelectedObject<'_, '_>],
+    entry_symbol: &str,
+    process_entry: bool,
+) -> Result<ElfImage<MAX_IMAGE_BYTES>, LinkerError> {
     const IMAGE_BASE: u64 = 0x40_0000;
     const PAYLOAD_OFFSET: usize = 0x1000;
+    const PAGE: usize = 0x1000;
+    const PROCESS_ENTRY_LENGTH: usize = 14;
     let linked = link_x86_64_elf_selected_sections::<MAX_PAYLOAD_BYTES>(
         inputs,
         entry_symbol,
@@ -2178,16 +2212,31 @@ pub fn link_x86_64_elf_selected_executable<
         + usize::from(has_text)
         + usize::from(has_readonly)
         + usize::from(has_writable)
-        + usize::from(has_tls);
+        + usize::from(has_tls)
+        + usize::from(process_entry);
     let header_bytes = 64usize
         .checked_add(program_count * 56)
         .ok_or(LinkerError::OffsetOverflow)?;
     if header_bytes > PAYLOAD_OFFSET {
         return Err(LinkerError::OutputTooSmall);
     }
-    let length = PAYLOAD_OFFSET
-        .checked_add(linked.length)
+    let process_entry_offset = if process_entry {
+        align(linked.memory_length, PAGE)?
+    } else {
+        0
+    };
+    let process_entry_file_offset = PAYLOAD_OFFSET
+        .checked_add(process_entry_offset)
         .ok_or(LinkerError::OffsetOverflow)?;
+    let length = if process_entry {
+        process_entry_file_offset
+            .checked_add(PROCESS_ENTRY_LENGTH)
+            .ok_or(LinkerError::OffsetOverflow)?
+    } else {
+        PAYLOAD_OFFSET
+            .checked_add(linked.length)
+            .ok_or(LinkerError::OffsetOverflow)?
+    };
     if length > MAX_IMAGE_BYTES {
         return Err(LinkerError::OutputTooSmall);
     }
@@ -2199,10 +2248,19 @@ pub fn link_x86_64_elf_selected_executable<
     patch_u64(
         &mut bytes,
         24,
-        IMAGE_BASE
-            .checked_add(PAYLOAD_OFFSET as u64)
-            .and_then(|value| value.checked_add(linked.entry_offset as u64))
-            .ok_or(LinkerError::OffsetOverflow)?,
+        if process_entry {
+            IMAGE_BASE
+                .checked_add(
+                    u64::try_from(process_entry_file_offset)
+                        .map_err(|_| LinkerError::OffsetOverflow)?,
+                )
+                .ok_or(LinkerError::OffsetOverflow)?
+        } else {
+            IMAGE_BASE
+                .checked_add(PAYLOAD_OFFSET as u64)
+                .and_then(|value| value.checked_add(linked.entry_offset as u64))
+                .ok_or(LinkerError::OffsetOverflow)?
+        },
     )?;
     patch_u64(&mut bytes, 32, 64)?;
     patch_u16(&mut bytes, 52, 64)?;
@@ -2298,7 +2356,42 @@ pub fn link_x86_64_elf_selected_executable<
             linked.layout.tls_alignment,
         )?;
     }
+    if process_entry {
+        let process_program = program
+            .checked_add(56 * usize::from(has_tls))
+            .ok_or(LinkerError::OffsetOverflow)?;
+        write_elf_load_segment(
+            &mut bytes,
+            process_program,
+            5,
+            process_entry_file_offset,
+            usize::try_from(IMAGE_BASE)
+                .map_err(|_| LinkerError::OffsetOverflow)?
+                .checked_add(process_entry_file_offset)
+                .ok_or(LinkerError::OffsetOverflow)?,
+            PROCESS_ENTRY_LENGTH,
+            PROCESS_ENTRY_LENGTH,
+        )?;
+    }
     copy_at(&mut bytes, PAYLOAD_OFFSET, linked.bytes())?;
+    if process_entry {
+        let mut entry = [
+            0xe8, 0, 0, 0, 0, // call selected entry
+            0x89, 0xc7, // mov edi, eax
+            0xb8, 60, 0, 0, 0, // mov eax, SYS_exit
+            0x0f, 0x05, // syscall
+        ];
+        let call_next = process_entry_offset
+            .checked_add(5)
+            .ok_or(LinkerError::OffsetOverflow)?;
+        let displacement = i64::try_from(linked.entry_offset)
+            .map_err(|_| LinkerError::OffsetOverflow)?
+            .checked_sub(i64::try_from(call_next).map_err(|_| LinkerError::OffsetOverflow)?)
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or(LinkerError::RelocationOverflow)?;
+        patch_i32(&mut entry, 1, displacement)?;
+        copy_at(&mut bytes, process_entry_file_offset, &entry)?;
+    }
     Ok(ElfImage { bytes, length })
 }
 
@@ -18652,6 +18745,51 @@ mod tests {
         assert_eq!(
             elf_readonly_offset(&object, 64, 1, 0, None, 0),
             Err(LinkerError::InvalidRelocationOffset)
+        );
+    }
+
+    #[test]
+    fn selected_elf_process_entry_is_opt_in_and_calls_the_selected_function() {
+        let code =
+            MachineCode::<16>::from_bytes_for_test(&[0x48, 0xb8, 42, 0, 0, 0, 0, 0, 0, 0, 0xc3]);
+        let object = emit_elf64_x86_64::<512, 16>("entry", &code).unwrap();
+        let selection = select_x86_64_elf_sections(object.bytes(), &["entry"]).unwrap();
+        let sections = decode_x86_64_elf_selected_sections(object.bytes(), &selection).unwrap();
+        let definitions =
+            decode_x86_64_elf_selected_definitions(object.bytes(), &selection).unwrap();
+        let relocations =
+            decode_x86_64_elf_selected_relocations(object.bytes(), &selection).unwrap();
+        let objects = [ElfSelectedObject {
+            sections: &sections,
+            definitions: &definitions,
+            relocations: &relocations,
+        }];
+
+        let direct = link_x86_64_elf_selected_executable::<8192, 4096>(&objects, "entry").unwrap();
+        assert_eq!(read_u64_elf(direct.bytes(), 24).unwrap(), 0x401000);
+        assert_eq!(read_u16_elf(direct.bytes(), 56).unwrap(), 2);
+        assert_eq!(&direct.bytes()[0x1000..0x100b], code.bytes());
+
+        let process =
+            link_x86_64_elf_selected_process_executable::<16384, 4096>(&objects, "entry").unwrap();
+        let process_entry = read_u64_elf(process.bytes(), 24).unwrap();
+        assert_eq!(process_entry, 0x402000);
+        assert_eq!(read_u16_elf(process.bytes(), 56).unwrap(), 3);
+        assert_eq!(&process.bytes()[0x1000..0x100b], code.bytes());
+        let process_offset = usize::try_from(process_entry - 0x40_0000).unwrap();
+        assert_eq!(process.bytes()[process_offset], 0xe8);
+        let displacement = i32::from_le_bytes(
+            process.bytes()[process_offset + 1..process_offset + 5]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            i64::try_from(process_entry).unwrap() + 5 + i64::from(displacement),
+            0x401000
+        );
+        assert_eq!(
+            &process.bytes()[process_offset + 5..process_offset + 14],
+            &[0x89, 0xc7, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]
         );
     }
 

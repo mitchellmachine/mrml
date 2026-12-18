@@ -34,7 +34,7 @@ use mrml_rustc::{
     decode_x86_64_elf_selected_relocations_from_sections, decode_x86_64_elf_selected_sections,
     decode_x86_64_elf_with_definitions, inventory_x86_64_coff_comdat_sections,
     inventory_x86_64_coff_symbols, inventory_x86_64_elf_symbols,
-    link_x86_64_elf_selected_executable,
+    link_x86_64_elf_selected_process_executable,
     link_x86_64_pe_with_data_unwind_and_readonly_relocations_into_with_linked_scratch,
     select_ordered_static_link_members, select_x86_64_elf_link_sections_detailed,
     x86_64_coff_section_identity_readonly_fragment_count, x86_64_coff_short_import,
@@ -3600,8 +3600,9 @@ fn write_selected_elf_image<const MAX_IMAGE: usize, const MAX_PAYLOAD: usize>(
     entry: &str,
     output: &str,
 ) -> Result<()> {
-    let executable = link_x86_64_elf_selected_executable::<MAX_IMAGE, MAX_PAYLOAD>(inputs, entry)
-        .map_err(mrml_error::message)?;
+    let executable =
+        link_x86_64_elf_selected_process_executable::<MAX_IMAGE, MAX_PAYLOAD>(inputs, entry)
+            .map_err(mrml_error::message)?;
     mrml_runtime::write_file(output, executable.bytes())?;
     println!(
         "linked {} to {} deterministic selected-section ELF64 bytes",
