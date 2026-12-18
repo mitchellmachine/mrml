@@ -133,14 +133,33 @@ pub(super) fn constant_argument_mismatch<
     }
 
     // A complete bare call has no local declaration that could shadow the argument.
-    let body = caller.parse_body_expression::<2>().ok()?;
-    let ExprKind::Call { callee, arguments, argument_count: 1 } = body.expression(body.root())?.kind
+    let body = caller.parse_body_expression::<3>().ok()?;
+    let ExprKind::Call { callee, arguments, argument_count } = body.expression(body.root())?.kind
     else { return None };
     let function = resolve_bare_scalar_callee(module, caller, caller.body_expression, callee)?;
-    if function.parameter_count() != 1 {
+    if function.parameter_count() != argument_count {
         return None;
     }
-    let argument = body.expression(arguments[0]?)?;
+
+    let mut parameters = function.parameters().iter().flatten();
+    let argument_index = match argument_count {
+        1 => 0,
+        2 => {
+            let first = body.expression(arguments[0]?)?;
+            let ExprKind::Integer(literal) = first.kind else { return None };
+            if literal.suffix != Some("u8") || literal.value > u128::from(u8::MAX)
+                || !matches!(
+                    resolve_local_signature_scalar_type(module, parameters.next()?.ty, true),
+                    LocalScalarTypeResolution::Resolved("u8")
+                )
+            {
+                return None;
+            }
+            1
+        }
+        _ => return None,
+    };
+    let argument = body.expression(arguments[argument_index]?)?;
     let ExprKind::Identifier(name) = argument.kind else { return None };
     if caller.body_expression.get(argument.span.start..argument.span.end) != Some(name)
         || super::checked_scalar_constant_type(module, caller, constants, name) != Some("u8")
@@ -148,7 +167,7 @@ pub(super) fn constant_argument_mismatch<
         return None;
     }
 
-    let parameter = function.parameters().iter().flatten().next()?;
+    let parameter = parameters.next()?;
     let LocalScalarTypeResolution::Resolved(expected) =
         resolve_local_signature_scalar_type(module, parameter.ty, true)
     else { return None };
