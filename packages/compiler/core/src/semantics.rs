@@ -80,7 +80,8 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
         }
     }
     check_scalar_constant_return_types(module, selected, constants)?;
-    check_boolean_not_return_types(module, selected)
+    check_boolean_not_return_types(module, selected)?;
+    check_flat_conditional_return_types(module, selected)
 }
 
 fn check_boolean_not_return_types<const ITEMS: usize, const PARAMETERS: usize>(
@@ -239,6 +240,74 @@ fn check_scalar_constant_return_types<
                 span: crate::Span { start: offset + span.start, end: offset + span.end },
             });
         }
+    }
+    Ok(())
+}
+
+fn check_flat_conditional_return_types<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    selected: &crate::Function<'_, PARAMETERS>,
+) -> Result<(), SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
+        return Ok(());
+    }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Some(return_type) = function.return_type else { continue };
+        let LocalScalarTypeResolution::Resolved(expected) =
+            resolve_local_signature_scalar_type(module, return_type, true)
+        else { continue };
+        let Ok(body) = function.parse_body_expression::<4>() else { continue };
+        let Some(expression) = body.expression(body.root()) else { continue };
+        let crate::ExprKind::If { condition, then_branch, else_branch } =
+            expression.kind
+        else { continue };
+        let Some(operand) = body.expression(condition) else { continue };
+        let crate::ExprKind::Identifier(name) = operand.kind else { continue };
+        if crate::parser::flat_type_name(name) != Some((name, false))
+            || module.value_item(name).is_some()
+            || module.binding_conflicts_with_value(name)
+        {
+            continue;
+        }
+        let mut bindings = function.parameters().iter().flatten().filter(|binding| binding.name == name);
+        let Some(binding) = bindings.next() else { continue };
+        if bindings.next().is_some()
+            || !matches!(
+                resolve_local_signature_scalar_type(module, binding.ty, false),
+                LocalScalarTypeResolution::Resolved("bool")
+            )
+        {
+            continue;
+        }
+
+        let Some(then_kind) = body.expression(then_branch).map(|branch| branch.kind) else { continue };
+        let Some(else_kind) = body.expression(else_branch).map(|branch| branch.kind) else { continue };
+        let Some(actual) = infer_scalar_literal_type(then_kind) else { continue };
+        if matches!(actual, ScalarConstantType::Integer(None))
+            || infer_scalar_literal_type(else_kind) != Some(actual)
+            || ScalarConstantType::from_name(expected) == Some(actual)
+        {
+            continue;
+        }
+
+        let offset = function.body_expression_span.start;
+        return Err(SemanticError {
+            kind: SemanticErrorKind::FlatConditionalReturnTypeMismatch,
+            span: crate::Span {
+                start: offset + expression.span.start,
+                end: offset + expression.span.end,
+            },
+        });
     }
     Ok(())
 }
