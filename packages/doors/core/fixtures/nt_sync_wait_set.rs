@@ -172,6 +172,42 @@ mod tests {
     }
 
     #[test]
+    fn wait_any_reports_abandonment_only_for_the_selected_mutex() {
+        let mut mutex = MutexState::Free;
+        assert_eq!(mutex.try_acquire(OWNER), Acquisition::Acquired);
+        assert!(mutex.observe_lifecycle(FixtureLifecycle::CommittedRetirement(OWNER)));
+        let mut objects = [automatic(true), Object::Mutex(mutex)];
+
+        assert_eq!(
+            wait_now(&mut objects, &[0, 1], WaitMode::Any),
+            Ok(WaitResult::AnyAcquired(0))
+        );
+        assert_eq!(
+            snapshot(&objects),
+            [State::Signal(false), State::Mutex(MutexState::Abandoned)]
+        );
+
+        let Object::Event(event) = &mut objects[0] else {
+            unreachable!();
+        };
+        assert!(!event.set());
+        assert_eq!(
+            wait_now(&mut objects, &[1, 0], WaitMode::Any),
+            Ok(WaitResult::AnyAcquiredAbandoned(0))
+        );
+        assert_eq!(
+            snapshot(&objects),
+            [
+                State::Signal(true),
+                State::Mutex(MutexState::Owned {
+                    owner: PEER,
+                    depth: NonZeroU32::MIN,
+                }),
+            ]
+        );
+    }
+
+    #[test]
     fn wait_all_preserves_every_object_until_the_entire_set_can_commit() {
         let mut objects = [
             automatic(true),
