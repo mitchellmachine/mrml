@@ -118,13 +118,13 @@ mod wait_set {
 
     // The owner must resolve every handle under its wait grant and reject
     // duplicate object identities before lending disjoint references.
-    enum ResolvedWaitObject<'a> {
+    pub(super) enum ResolvedWaitObject<'a> {
         Event(&'a mut Event),
         Semaphore(&'a mut Semaphore),
     }
 
     impl ResolvedWaitObject<'_> {
-        fn is_ready(&self) -> bool {
+        pub(super) fn is_ready(&self) -> bool {
             match self {
                 Self::Event(event) => event.is_signaled(),
                 Self::Semaphore(semaphore) => semaphore.count() != 0,
@@ -440,7 +440,10 @@ mod tests {
 // synchronization owner and its capability publication path are still absent.
 #[cfg(test)]
 mod event_publication {
-    use super::{Event, EventResetMode};
+    use core::num::NonZeroU32;
+
+    use super::wait_set::ResolvedWaitObject;
+    use super::{Event, EventResetMode, Semaphore, SemaphoreLimitExceeded};
 
     struct EventSlot {
         incarnation: u32,
@@ -500,6 +503,47 @@ mod event_publication {
             self.publication = PublicationSlot::Published(reference);
             Ok(reference)
         }
+    }
+
+    #[test]
+    fn rejected_semaphore_release_preserves_readiness_and_held_event_reservation() {
+        let mut event_slot = EventSlot {
+            incarnation: 2,
+            event: None,
+        };
+        let mut consumer = InertConsumer {
+            generation: 7,
+            publication: PublicationSlot::Available,
+        };
+        let reservation = event_slot
+            .reserve(Event::new(EventResetMode::Manual, true))
+            .unwrap();
+
+        let maximum = NonZeroU32::new(3).unwrap();
+        let mut semaphore = Semaphore::new(0, maximum).unwrap();
+        assert!(!ResolvedWaitObject::Semaphore(&mut semaphore).is_ready());
+        assert_eq!(semaphore.release(maximum), Ok(0));
+        assert!(ResolvedWaitObject::Semaphore(&mut semaphore).is_ready());
+        assert_eq!(
+            semaphore.release(NonZeroU32::MIN),
+            Err(SemaphoreLimitExceeded)
+        );
+        assert_eq!(semaphore.count(), maximum.get());
+        assert!(ResolvedWaitObject::Semaphore(&mut semaphore).is_ready());
+
+        assert_eq!(consumer.publication, PublicationSlot::Available);
+        assert!(reservation.slot.event.is_none());
+        assert!(reservation.event.is_signaled());
+        let reference = consumer.publish(reservation).unwrap();
+        assert_eq!(
+            reference,
+            EventReference {
+                handle_generation: 7,
+                event_incarnation: 2,
+            }
+        );
+        assert_eq!(consumer.publication, PublicationSlot::Published(reference));
+        assert!(event_slot.event.as_ref().unwrap().is_signaled());
     }
 
     #[test]
