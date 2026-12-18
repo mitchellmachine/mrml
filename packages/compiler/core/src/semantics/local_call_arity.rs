@@ -22,7 +22,79 @@ pub(crate) fn check_direct_local_calls<const ITEMS: usize, const PARAMETERS: usi
             argument_mismatch.get_or_insert(error);
         }
     }
-    argument_mismatch.map_or(Ok(()), Err)
+    if let Some(error) = argument_mismatch {
+        return Err(error);
+    }
+    for item in module.items().iter().flatten() {
+        let Item::Function(caller) = item else { continue };
+        if has_scalar_signature(module, caller) {
+            if let Some(error) = copied_parameter_argument_mismatch(module, caller) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copied_parameter_argument_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    caller: &Function<'_, PARAMETERS>,
+) -> Option<SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, ModuleMember::Import(_))) {
+        return None;
+    }
+    let body = caller.parse_body::<1>().ok()?;
+    let [Some(crate::BodyStatement::Local(index))] = body.statements() else { return None };
+    let local = body.locals().get(*index)?.as_ref()?;
+    if body.tail_diverges || !local.initialized || local.mutable
+        || local.name == "_"
+        || crate::parser::flat_type_name(local.name) != Some((local.name, false))
+        || caller.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
+        || module.value_item(local.name).is_some()
+        || module.binding_conflicts_with_value(local.name)
+        || !matches!(
+            resolve_local_signature_scalar_type(module, local.ty?, true),
+            LocalScalarTypeResolution::Resolved("u8")
+        )
+    {
+        return None;
+    }
+    let initializer = local.parse_initializer::<1>().ok()?;
+    let source = initializer.expression(initializer.root())?;
+    if !super::is_unambiguous_u8_parameter(module, caller, source.kind) {
+        return None;
+    }
+    let tail = body.parse_tail::<2>().ok()?;
+    let expression = tail.expression(tail.root())?;
+    let ExprKind::Call { callee, arguments, argument_count: 1 } = expression.kind
+    else { return None };
+    if callee == local.name {
+        return None;
+    }
+    let callee = resolve_bare_scalar_callee(module, caller, body.tail_expression, callee)?;
+    if callee.parameter_count() != 1 {
+        return None;
+    }
+    let argument = tail.expression(arguments[0]?)?;
+    if !matches!(argument.kind, ExprKind::Identifier(name) if name == local.name)
+        || body.tail_expression.get(argument.span.start..argument.span.end) != Some(local.name)
+    {
+        return None;
+    }
+    let parameter = callee.parameters().iter().flatten().next()?;
+    let LocalScalarTypeResolution::Resolved(expected) =
+        resolve_local_signature_scalar_type(module, parameter.ty, true)
+    else { return None };
+    let expected = ScalarConstantType::from_name(expected)?;
+    let actual = ScalarConstantType::Integer(Some(crate::IntegerType::U8));
+    if actual.common_type(expected).is_some() {
+        return None;
+    }
+    let offset = caller.body_expression_span.start + body.tail_span.start;
+    Some(SemanticError {
+        kind: SemanticErrorKind::DirectLocalCallArgumentTypeMismatch,
+        span: Span { start: offset + argument.span.start, end: offset + argument.span.end },
+    })
 }
 
 fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
