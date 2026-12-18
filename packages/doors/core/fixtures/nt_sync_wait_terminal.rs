@@ -331,4 +331,33 @@ mod tests {
         assert_eq!(semaphore.count(), 0);
         assert_eq!(cancelled.terminal, Some(Outcome::Cancelled));
     }
+
+    #[test]
+    fn manual_event_satisfies_two_pending_waits_before_reset() {
+        let mut event = Event::new(EventResetMode::Manual, false);
+        let peer_id = WaitId { slot: 1, ..WAIT };
+        let mut first = Registration::pending(WAIT, DEADLINE);
+        let mut peer = Registration::pending(peer_id, DEADLINE);
+
+        assert!(!event.set());
+        assert_eq!(
+            first.advance_with_acquire(WAIT, Action::Ready, Tick(7), || event.try_acquire()),
+            Ok(Progress::Committed(Outcome::Acquired))
+        );
+        assert_eq!(
+            peer.advance_with_acquire(peer_id, Action::Ready, Tick(8), || event.try_acquire()),
+            Ok(Progress::Committed(Outcome::Acquired))
+        );
+        assert!(event.reset());
+
+        let late_id = WaitId { slot: 2, ..WAIT };
+        let mut late = Registration::pending(late_id, DEADLINE);
+        assert_eq!(
+            late.advance_with_acquire(late_id, Action::Ready, Tick(9), || event.try_acquire()),
+            Ok(Progress::Pending)
+        );
+        assert_eq!(first.terminal, Some(Outcome::Acquired));
+        assert_eq!(peer.terminal, Some(Outcome::Acquired));
+        assert!(!event.is_signaled());
+    }
 }
