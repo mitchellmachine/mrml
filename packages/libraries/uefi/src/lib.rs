@@ -4419,6 +4419,54 @@ mod tests {
     }
 
     #[test]
+    fn selected_pair_observation_typechecks_inside_one_borrowed_reader() {
+        // This is deliberately never invoked. A UefiRecoveryStorageDevice can
+        // only be supplied by the checked open callback; this checks that
+        // recovery's mutable borrow ends before both provisional file reads
+        // borrow the same original BlockVolume. It asserts no firmware media
+        // stability or signed-member authority.
+        fn compose(
+            device: UefiRecoveryStorageDevice<'_>,
+            selected: UefiRecoveryHeaderCandidate,
+            expected_volume: VolumeId,
+            expected_root_generation: u64,
+            volume_scratch: &mut [u8; UEFI_RECOVERY_BLOCK_BYTES],
+            primary: &mut [u8; UEFI_RECOVERY_BLOCK_BYTES],
+            secondary: &mut [u8; UEFI_RECOVERY_BLOCK_BYTES],
+            metadata_scratch: &mut [u8],
+            observation_scratch: &mut [u8],
+        ) -> Result<[mrml_storage::ProvisionalBootMemberObservation; 2], ()> {
+            let header = selected.header;
+            let mut volume =
+                BlockVolume::new(header, header.primary_superblock(), device, volume_scratch)
+                    .map_err(|_| ())?;
+            volume
+                .read_recovery_superblocks(primary, secondary)
+                .map_err(|_| ())?;
+            let recovered = recover_reachable_state::<_, 16, 2, 4, 8>(
+                header,
+                &primary[..SUPERBLOCK_BYTES],
+                &secondary[..SUPERBLOCK_BYTES],
+                &mut volume,
+                metadata_scratch,
+            )
+            .map_err(|_| ())?;
+            bind_recovered_uefi_installed_identity(
+                selected,
+                &recovered,
+                expected_volume,
+                expected_root_generation,
+            )
+            .map_err(|_| ())?;
+            recovered
+                .observe_boot_pair(&mut volume, observation_scratch)
+                .map_err(|_| ())
+        }
+
+        let _ = compose;
+    }
+
+    #[test]
     fn embedded_policy_text_is_exact_and_nonzero() {
         let mut digest = [b'0'; 128];
         digest[127] = b'f';
