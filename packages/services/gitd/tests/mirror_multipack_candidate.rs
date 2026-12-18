@@ -402,6 +402,141 @@ fn check_declared<'a>(
 mod tests {
     use super::{OFFLINE_LIMITS, Refusal, add_pack_entries};
 
+    const LEFT: u8 = 1;
+    const RIGHT: u8 = 2;
+    const SHA1_INDEX_ROW_BYTES: usize = 28;
+    type Id = [u8; 20];
+
+    #[derive(Clone, Copy)]
+    struct MergeLimits {
+        row_bytes: usize,
+        pack_entries: usize,
+        unique_objects: usize,
+        head_slots: usize,
+    }
+
+    #[derive(Debug, Default, Eq, PartialEq)]
+    struct MergeTotals {
+        row_bytes: usize,
+        pack_entries: usize,
+        unique_objects: usize,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum MergeRefusal {
+        HeadSlots,
+        RowBytes,
+        PackEntries,
+        UniqueObjects,
+        MissingRequired(Id),
+        WrongMembership,
+    }
+
+    // The synthetic producer already supplies strictly sorted IDs across
+    // each input's pages. The caller-owned oracle records exact membership.
+    // The merge keeps two lookahead references and exposes only final totals.
+    fn check_sorted_fixture_merge(
+        left_pages: &[&[Id]],
+        right_pages: &[&[Id]],
+        expected: &[(Id, u8)],
+        limits: MergeLimits,
+    ) -> Result<MergeTotals, MergeRefusal> {
+        if limits.head_slots < 2 {
+            return Err(MergeRefusal::HeadSlots);
+        }
+        let mut left = left_pages.iter().flat_map(|page| page.iter()).peekable();
+        let mut right = right_pages.iter().flat_map(|page| page.iter()).peekable();
+        let mut totals = MergeTotals::default();
+
+        loop {
+            let (id, members) = match (left.peek().copied(), right.peek().copied()) {
+                (Some(left), Some(right)) if left == right => (left, LEFT | RIGHT),
+                (Some(left), Some(right)) if left < right => (left, LEFT),
+                (_, Some(right)) => (right, RIGHT),
+                (Some(left), None) => (left, LEFT),
+                (None, None) => break,
+            };
+            let entries = members.count_ones() as usize;
+            let pack_entries = add_pack_entries(totals.pack_entries, entries, limits.pack_entries)
+                .map_err(|_| MergeRefusal::PackEntries)?;
+            let row_bytes = totals
+                .row_bytes
+                .checked_add(entries * SHA1_INDEX_ROW_BYTES)
+                .filter(|&bytes| bytes <= limits.row_bytes)
+                .ok_or(MergeRefusal::RowBytes)?;
+
+            let Some((required, required_members)) = expected.get(totals.unique_objects) else {
+                return Err(MergeRefusal::WrongMembership);
+            };
+            match id.cmp(required) {
+                core::cmp::Ordering::Greater => return Err(MergeRefusal::MissingRequired(*required)),
+                core::cmp::Ordering::Equal if members == *required_members => {}
+                _ => return Err(MergeRefusal::WrongMembership),
+            }
+            if totals.unique_objects == limits.unique_objects {
+                return Err(MergeRefusal::UniqueObjects);
+            }
+
+            if members & LEFT != 0 {
+                let _ = left.next();
+            }
+            if members & RIGHT != 0 {
+                let _ = right.next();
+            }
+            totals.pack_entries = pack_entries;
+            totals.row_bytes = row_bytes;
+            totals.unique_objects += 1;
+        }
+
+        if let Some((required, _)) = expected.get(totals.unique_objects) {
+            return Err(MergeRefusal::MissingRequired(*required));
+        }
+        Ok(totals)
+    }
+
+    #[test]
+    fn sorted_two_input_merge_preserves_membership_across_pages() {
+        const FIRST: Id = [1; 20];
+        const SHARED: Id = [2; 20];
+        const ABSENT: Id = [3; 20];
+        const LAST: Id = [4; 20];
+        // The right cursor must advance to a new page to see SHARED
+        // while the left cursor is still at the end of its first page.
+        let left: &[&[Id]] = &[&[SHARED], &[LAST]];
+        let right: &[&[Id]] = &[&[FIRST], &[SHARED]];
+        let expected = [(FIRST, RIGHT), (SHARED, LEFT | RIGHT), (LAST, LEFT)];
+        let exact = MergeLimits {
+            row_bytes: 112,
+            pack_entries: 4,
+            unique_objects: 3,
+            head_slots: 2,
+        };
+        let check = |expected: &[(Id, u8)], limits| {
+            check_sorted_fixture_merge(left, right, expected, limits)
+        };
+
+        assert_eq!(
+            check(&expected, exact),
+            Ok(MergeTotals { row_bytes: 112, pack_entries: 4, unique_objects: 3 }),
+        );
+        assert_eq!(
+            check(&[(FIRST, RIGHT), (SHARED, LEFT | RIGHT), (ABSENT, LEFT), (LAST, LEFT)], exact),
+            Err(MergeRefusal::MissingRequired(ABSENT)),
+        );
+        assert_eq!(
+            check(&[(FIRST, RIGHT), (SHARED, LEFT), (LAST, LEFT)], exact),
+            Err(MergeRefusal::WrongMembership),
+        );
+        for (limits, refusal) in [
+            (MergeLimits { row_bytes: 111, ..exact }, MergeRefusal::RowBytes),
+            (MergeLimits { pack_entries: 3, ..exact }, MergeRefusal::PackEntries),
+            (MergeLimits { unique_objects: 2, ..exact }, MergeRefusal::UniqueObjects),
+            (MergeLimits { head_slots: 1, ..exact }, MergeRefusal::HeadSlots),
+        ] {
+            assert_eq!(check(&expected, limits), Err(refusal));
+        }
+    }
+
     #[test]
     fn aggregate_pack_entries_fit_at_65536_and_refuse_at_65537() {
         let limit = OFFLINE_LIMITS.objects;
