@@ -117,6 +117,52 @@ fn copied_parameter_argument_mismatch<const ITEMS: usize, const PARAMETERS: usiz
     })
 }
 
+pub(super) fn constant_argument_mismatch<
+    const ITEMS: usize,
+    const PARAMETERS: usize,
+    const CONSTANTS: usize,
+>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    caller: &Function<'_, PARAMETERS>,
+    constants: &super::ConstantTable<'_, CONSTANTS>,
+) -> Option<SemanticError> {
+    if !has_scalar_signature(module, caller)
+        || module.members().any(|(_, member)| matches!(member, ModuleMember::Import(_)))
+    {
+        return None;
+    }
+
+    // A complete bare call has no local declaration that could shadow the argument.
+    let body = caller.parse_body_expression::<2>().ok()?;
+    let ExprKind::Call { callee, arguments, argument_count: 1 } = body.expression(body.root())?.kind
+    else { return None };
+    let function = resolve_bare_scalar_callee(module, caller, caller.body_expression, callee)?;
+    if function.parameter_count() != 1 {
+        return None;
+    }
+    let argument = body.expression(arguments[0]?)?;
+    let ExprKind::Identifier(name) = argument.kind else { return None };
+    if caller.body_expression.get(argument.span.start..argument.span.end) != Some(name)
+        || super::checked_scalar_constant_type(module, caller, constants, name) != Some("u8")
+    {
+        return None;
+    }
+
+    let parameter = function.parameters().iter().flatten().next()?;
+    let LocalScalarTypeResolution::Resolved(expected) =
+        resolve_local_signature_scalar_type(module, parameter.ty, true)
+    else { return None };
+    let actual = ScalarConstantType::Integer(Some(crate::IntegerType::U8));
+    if actual.common_type(ScalarConstantType::from_name(expected)?).is_some() {
+        return None;
+    }
+    let offset = caller.body_expression_span.start;
+    Some(SemanticError {
+        kind: SemanticErrorKind::DirectLocalCallArgumentTypeMismatch,
+        span: Span { start: offset + argument.span.start, end: offset + argument.span.end },
+    })
+}
+
 fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     caller: &Function<'_, PARAMETERS>,

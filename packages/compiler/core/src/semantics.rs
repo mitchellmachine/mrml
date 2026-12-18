@@ -248,7 +248,17 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             return Err(error);
         }
     }
-    check_scalar_constant_initializers(module, selected, constants)
+    check_scalar_constant_initializers(module, selected, constants)?;
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(error) = local_call_arity::constant_argument_mismatch(module, function, constants) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn check_scalar_constant_initializers<
