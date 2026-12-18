@@ -199,27 +199,39 @@ fn check_mirror_for_cli(
 fn mirror_probe_exit_code(config: &Path, options: &[std::ffi::OsString]) -> i32 {
     let expected = match options {
         [] => None,
-        [option, generation, head, tip] if option == "--expect" => Some((generation, head, tip)),
+        [option, generation, head, tip] if option == "--expect" => {
+            Some((generation.as_os_str(), head.as_os_str(), tip.as_os_str()))
+        }
         _ => {
             println!("mirror-check-v1 result=usage");
             return 64;
         }
     };
-    let Ok(selected) = check_mirror_for_cli(config, |_| {}) else {
-        println!("mirror-check-v1 result=unavailable");
-        return 1;
+    let selected = check_mirror_for_cli(config, |_| {}).ok();
+    let (record, status) = mirror_probe_report(selected.as_ref(), expected);
+    println!("{record}");
+    status
+}
+
+fn mirror_probe_report(
+    selected: Option<&MirrorSelection>,
+    expected: Option<(&OsStr, &OsStr, &OsStr)>,
+) -> (String, i32) {
+    let Some(selected) = selected else {
+        return ("mirror-check-v1 result=unavailable".to_owned(), 1);
     };
     if let Some((generation, head, tip)) = expected
         && !selected.matches(generation, head, tip)
     {
-        println!("mirror-check-v1 result=expectation-mismatch");
-        return 2;
+        return ("mirror-check-v1 result=expectation-mismatch".to_owned(), 2);
     }
-    println!(
-        "mirror-check-v1 result=ready generation={} head={} tip={}",
-        selected.generation, selected.head.as_str(), selected.tip,
-    );
-    0
+    (
+        format!(
+            "mirror-check-v1 result=ready generation={} head={} tip={}",
+            selected.generation, selected.head.as_str(), selected.tip,
+        ),
+        0,
+    )
 }
 
 fn mirror_metadata_exit_code(config: &Path, extra_argument: bool) -> i32 {
@@ -1623,6 +1635,44 @@ mod tests {
 
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn probe_distinguishes_same_tip_head_switch_from_unavailable_selection() {
+        const TIP: &str = "1111111111111111111111111111111111111111";
+        let selected = MirrorSelection {
+            generation: 7,
+            head: mrml_git::FullRefName::parse("refs/heads/main").unwrap(),
+            tip: mrml_git_core::ObjectId::parse_for(mrml_git_core::ObjectFormat::Sha1, TIP)
+                .unwrap()
+                .to_hex(),
+        };
+        let original = Some((
+            OsStr::new("7"),
+            OsStr::new("refs/heads/main"),
+            OsStr::new(TIP),
+        ));
+        let switched = Some((
+            OsStr::new("7"),
+            OsStr::new("refs/heads/standby"),
+            OsStr::new(TIP),
+        ));
+
+        assert_eq!(
+            mirror_probe_report(Some(&selected), switched),
+            ("mirror-check-v1 result=expectation-mismatch".to_owned(), 2),
+        );
+        assert_eq!(
+            mirror_probe_report(None, switched),
+            ("mirror-check-v1 result=unavailable".to_owned(), 1),
+        );
+        assert_eq!(
+            mirror_probe_report(Some(&selected), original),
+            (
+                format!("mirror-check-v1 result=ready generation=7 head=refs/heads/main tip={TIP}"),
+                0,
+            ),
+        );
+    }
 
     #[test]
     fn certd_retry_backoff_is_jittered_bounded_and_hard_failures_are_slower() {
