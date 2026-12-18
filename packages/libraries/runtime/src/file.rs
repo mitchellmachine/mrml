@@ -1952,6 +1952,55 @@ mod retained_windows_child_review {
         }
     }
 
+    // Inert post-open observations only. The platform owner must perform one
+    // read-only open relative to its retained checked directory, then derive
+    // these facts from that same handle before lending or returning it.
+    #[derive(Debug)]
+    struct OpenedFixtureChild<'a> {
+        bytes: &'a [u8],
+        regular: bool,
+        reparse: bool,
+    }
+
+    impl OpenedFixtureChild<'_> {
+        fn require_regular(self) -> Result<Self, FileError> {
+            if self.regular && !self.reparse {
+                Ok(self)
+            } else {
+                Err(FileError::OpenFailed)
+            }
+        }
+    }
+
+    #[test]
+    fn checked_child_keeps_opened_object_only_if_regular_and_not_reparse() {
+        let name = OrdinaryChildName::parse("fixture.img").unwrap();
+        assert_eq!(name.0, "fixture.img");
+        let original = [1, 2, 3];
+        let replacement = [4, 5, 6];
+        let opened = OpenedFixtureChild {
+            bytes: &original,
+            regular: true,
+            reparse: false,
+        };
+
+        // The fixture changes what the name would resolve to. Validation takes
+        // only the opened object, so that later binding is never consulted.
+        let later_binding = (name, &replacement[..]);
+        let checked = opened.require_regular().unwrap();
+        assert!(core::ptr::eq(checked.bytes, &original[..]));
+        assert_ne!(checked.bytes, later_binding.1);
+
+        for (regular, reparse) in [(true, true), (false, false), (false, true)] {
+            let opened = OpenedFixtureChild {
+                bytes: &original,
+                regular,
+                reparse,
+            };
+            assert_eq!(opened.require_regular().unwrap_err(), FileError::OpenFailed);
+        }
+    }
+
     #[test]
     fn checked_child_basename_admission_is_pure() {
         assert_eq!(OrdinaryChildName::parse("fixture.img"), Ok(OrdinaryChildName("fixture.img")));
