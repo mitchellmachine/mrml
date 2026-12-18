@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 8a5c31cfbd38b261c31fd6efb2b340c4f0e43f7b (committed 2026-12-18T16:51:32-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
+Source revision f9005af1e4cda2025c6378707ad1a77d096a5041 (committed 2026-12-18T16:56:58-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 240 | 225275 | 8229086 | 8229090 | 1645818–4114543 | 82.291–205.727 | Uncalibrated |
-| High | 728 | 559428 | 21324633 | 21324787 | 4264927–10662317 | 213.246–533.116 | Uncalibrated |
+| High | 728 | 559468 | 21326373 | 21326527 | 4265275–10663187 | 213.264–533.159 | Uncalibrated |
 | Medium | 222 | 111800 | 3992171 | 3992646 | 798435–1996086 | 39.922–99.804 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 272 | 86894 | 3517202 | 3517787 | 703441–1758601 | 35.172–87.930 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1468 | 984696 | 37104855 | 37106140 | 7420971–18552428 | 371.049–927.621 | Uncalibrated |
+| **Total** | 1468 | 984736 | 37106595 | 37107880 | 7421319–18553298 | 371.066–927.665 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -44,12 +44,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Hypervisor and platform execution | 38 | 39620 | 301894–754734 | 15.095–37.737 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 74 | 96093 | 681362–1703403 | 34.068–85.170 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 96 | 55708 | 407111–1017776 | 20.356–50.889 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
-| High | Compiler and build integrity | 36 | 170751 | 1424446–3561115 | 71.222–178.056 | Uncalibrated | Generated code and build inputs shared by trusted software |
+| High | Compiler and build integrity | 36 | 170756 | 1424473–3561182 | 71.224–178.059 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 83 | 41342 | 294036–735090 | 14.702–36.755 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 201 | 130627 | 990613–2476531 | 49.531–123.827 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 157 | 66199 | 471065–1177663 | 23.553–58.883 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 40129 | 305560–763900 | 15.278–38.195 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
-| High | Storage and devices | 185 | 110380 | 779208–1948019 | 38.960–97.401 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
+| High | Storage and devices | 185 | 110415 | 779529–1948822 | 38.976–97.441 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 16094 | 112399–280997 | 5.620–14.050 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 64 | 25991 | 181640–454099 | 9.082–22.705 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 89 | 69715 | 504396–1260990 | 25.220–63.050 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
