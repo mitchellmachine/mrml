@@ -1550,6 +1550,53 @@ fn hosted_usize_constant_imports_resolve_in_values_and_array_lengths() {
 }
 
 #[test]
+fn grouped_hosted_usize_imports_resolve_before_cross_format_emission() {
+    const SOURCE: &str = concat!(
+        "use limits::{LEFT as BASE, RIGHT as DELTA}; ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+        "{ (BASE + DELTA) as i32 }",
+    );
+    const CONTROL: &str =
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+
+    let target = TargetLayout::X86_64;
+    let constants = [
+        ExternalUsizeConstant::parse(
+            "limits",
+            "pub const LEFT: usize = 19usize;",
+            target,
+        )
+        .unwrap(),
+        ExternalUsizeConstant::parse(
+            "limits",
+            "pub const RIGHT: usize = 23usize;",
+            target,
+        )
+        .unwrap(),
+    ];
+
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let compile = |source, constants| {
+            compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                source,
+                "answer",
+                format,
+                target,
+                CodegenOptions::CHECKED,
+                HostedTypeImports::default(),
+                constants,
+            )
+            .map(|(object, _)| object)
+        };
+
+        assert_eq!(
+            compile(SOURCE, &constants).unwrap().bytes(),
+            compile(CONTROL, &[]).unwrap().bytes(),
+        );
+    }
+}
+
+#[test]
 fn hosted_usize_constant_dependencies_are_bounded_by_supplied_crate() {
     let target = TargetLayout::X86_64;
     let descriptor = |crate_name, source| ExternalUsizeConstant::parse(crate_name, source, target)
@@ -7559,7 +7606,7 @@ mod tests {
             CompileErrorKind::Codegen(CodegenErrorKind::RuntimeExpressionUnsupported)
         );
 
-        let character = "#[unsafe(no_mangle)] pub extern \"C\" fn answer(value: char, choose: bool) -> char { select(value, choose) } fn select(value: char, choose: bool) -> char { if choose { identity(value) } else { identity('🦀') } } fn identity(value: char) -> char { value }";
+        let character = "#[unsafe(no_mangle)] pub extern \"C\" fn answer(value: char, choose: bool) -> char { select(value, choose) } fn select(value: char, choose: bool) -> char { if choose { identity(value) } else { identity('≡ƒªÇ') } } fn identity(value: char) -> char { value }";
         assert!(compile(character, "answer", ObjectFormat::Coff).is_ok());
 
         let wrong_character = "fn identity(value: char) -> char { value } #[unsafe(no_mangle)] pub extern \"C\" fn answer(value: u64) -> char { identity(value) }";
