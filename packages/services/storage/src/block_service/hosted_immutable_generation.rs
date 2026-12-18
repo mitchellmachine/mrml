@@ -260,6 +260,236 @@ mod tests {
         HostedProvider::owned(descriptor, bytes).unwrap()
     }
 
+    /// Two inert files in one recovered root, with independently checked data
+    /// extents. The same admitted COW pin will serve both checked opens.
+    fn two_file_image() -> [u8; 13 * BLOCK_BYTES] {
+        let volume = VolumeId::new([7; 16]).unwrap();
+        let header = VolumeHeader::new(volume, BLOCK_BYTES as u32, 13, 1, 2).unwrap();
+        let root = StorageObjectId::new(volume, 1).unwrap();
+        let alpha = StorageObjectId::new(volume, 7).unwrap();
+        let beta = StorageObjectId::new(volume, 8).unwrap();
+        let pointer = |block| MetadataPointer::new(block, 1).unwrap();
+        let mut image = [0; 13 * BLOCK_BYTES];
+        let mut blocks = image.chunks_exact_mut(BLOCK_BYTES);
+        header.encode(
+            blocks.next().unwrap()[..VOLUME_HEADER_BYTES]
+                .as_mut()
+                .try_into()
+                .unwrap(),
+        );
+        let superblock = Superblock::new(header, 5, 4, root, pointer(3), pointer(7)).unwrap();
+        for block in blocks.by_ref().take(2) {
+            superblock.encode(block[..SUPERBLOCK_BYTES].as_mut().try_into().unwrap());
+        }
+        DirectoryMetadata::new(header, root, 2, None, 2, pointer(4))
+            .unwrap()
+            .encode(
+                blocks.next().unwrap()[..DIRECTORY_METADATA_BYTES]
+                    .as_mut()
+                    .try_into()
+                    .unwrap(),
+            );
+        let entries = [("alpha", alpha), ("beta", beta)].map(|(name, object)| {
+            DirectoryEntry::new(
+                StorageName::new(name).unwrap(),
+                object,
+                StorageObjectKind::File,
+                3,
+            )
+            .unwrap()
+        });
+        DirectoryImage::<2>::build(header, root, 2, pointer(4), &entries)
+            .unwrap()
+            .encode(blocks.next().unwrap())
+            .unwrap();
+        for (object, length, extent_metadata, data_block, byte) in
+            [(alpha, 7, 6, 9, b'A'), (beta, 9, 11, 12, b'B')]
+        {
+            let metadata_block = blocks.next().unwrap();
+            FileMetadata::new(
+                header,
+                object,
+                3,
+                length,
+                1,
+                pointer(extent_metadata),
+                Sha3_256::digest(&[byte; 9][..length as usize]),
+            )
+            .unwrap()
+            .encode(metadata_block[..FILE_METADATA_BYTES].as_mut().try_into().unwrap());
+            let extent_block_bytes = blocks.next().unwrap();
+            let extent = ExtentRecord::data(
+                object,
+                3,
+                0,
+                1,
+                data_block,
+                Sha3_256::digest(&[byte; BLOCK_BYTES]),
+            )
+            .unwrap();
+            ExtentImage::<1>::build(
+                header,
+                object,
+                3,
+                length,
+                pointer(extent_metadata),
+                &[extent],
+            )
+            .unwrap()
+            .encode(extent_block_bytes)
+            .unwrap();
+            if object == alpha {
+                let records = [
+                    (root, 2, 3, AllocationKind::ObjectMetadata),
+                    (root, 2, 4, AllocationKind::DirectoryEntries),
+                    (alpha, 3, 5, AllocationKind::ObjectMetadata),
+                    (alpha, 3, 6, AllocationKind::FileExtents),
+                    (root, 5, 7, AllocationKind::AllocationMetadata),
+                    (root, 5, 8, AllocationKind::ObjectIdAllocatorMetadata),
+                    (alpha, 3, 9, AllocationKind::FileData),
+                    (beta, 3, 10, AllocationKind::ObjectMetadata),
+                    (beta, 3, 11, AllocationKind::FileExtents),
+                    (beta, 3, 12, AllocationKind::FileData),
+                ]
+                .map(|(id, generation, block, kind)| {
+                    AllocationRecord::new(id, generation, block, 1, kind).unwrap()
+                });
+                AllocationImage::<10>::build(header, 5, pointer(7), &records)
+                    .unwrap()
+                    .encode(blocks.next().unwrap())
+                    .unwrap();
+                ObjectIdAllocatorImage::build(header, 5, Some(9), pointer(8))
+                    .unwrap()
+                    .encode(blocks.next().unwrap())
+                    .unwrap();
+            }
+            blocks.next().unwrap().fill(byte);
+        }
+        image
+    }
+
+    #[test]
+    fn one_owned_generation_serves_two_checked_members_and_releases_them() {
+        use crate::{StorageAuthorityTable, StorageRights};
+        use core::cell::RefCell;
+
+        const N: usize = 13 * BLOCK_BYTES;
+        let descriptor =
+            BlockDeviceDescriptor::new(BlockDeviceId::new(43).unwrap(), BLOCK_BYTES as u32, 13)
+                .unwrap();
+        let mut service = BlockService::<1, 2>::new();
+        service.register_device(descriptor).unwrap();
+        let reader = service
+            .grant(descriptor.id(), owner(7), BlockRights::READ)
+            .unwrap();
+        let writer = service
+            .grant(descriptor.id(), owner(8), BlockRights::WRITE)
+            .unwrap();
+        let backing = OwnedMemoryCowBlocks::<N, BLOCK_BYTES, 2, 2>::from_admitted(
+            service,
+            reader,
+            owner(7),
+            two_file_image(),
+        )
+        .ok()
+        .unwrap();
+        let pin = backing.pin().unwrap();
+        let generation = pin.generation();
+        let recovered = pin.recover_image::<32, 16, 16, 16>().unwrap();
+        let mut table = RefCell::new(StorageAuthorityTable::<3>::new());
+        let root = StorageObjectId::new(VolumeId::new([7; 16]).unwrap(), 1).unwrap();
+        let directory = table
+            .get_mut()
+            .insert(
+                root,
+                StorageObjectKind::Directory,
+                StorageRights::LOOKUP.union(StorageRights::OPEN_CHILD),
+                owner(7),
+            )
+            .unwrap();
+        let mut retired = [None; 2];
+        for (index, name, expected) in [(0, "alpha", b'A'), (1, "beta", b'B')] {
+            retired[index] = Some(
+                recovered
+                    .with_checked_root_file::<2, _, _>(
+                        &mut table,
+                        directory,
+                        owner(7),
+                        StorageName::new(name).unwrap(),
+                        |mut file| {
+                            let version = file.version().unwrap();
+                            assert_eq!(version.generation(), 3);
+                            let snapshot = file.collect_owned::<9>().unwrap();
+                            assert_eq!(
+                                snapshot.bytes(),
+                                &[expected; 9][..if index == 0 { 7 } else { 9 }]
+                            );
+                            snapshot.opened()
+                        },
+                    )
+                    .unwrap(),
+            );
+            assert_eq!(pin.generation(), generation);
+        }
+        assert_ne!(retired[0], retired[1]);
+        for child in retired.into_iter().flatten() {
+            assert!(
+                table
+                    .get_mut()
+                    .authorize(
+                        child,
+                        owner(7),
+                        StorageObjectKind::File,
+                        StorageRights::READ
+                    )
+                    .is_err()
+            );
+        }
+
+        // Publishing a different version cannot change either already pinned
+        // member. The successor's changed bytes fail its old file digest.
+        assert_eq!(
+            backing.publish_range(writer, owner(8), (12 * BLOCK_BYTES) as u64, b"C"),
+            Ok(2),
+        );
+        let original: [u8; 9] = recovered
+            .with_checked_root_file::<2, _, _>(
+                &mut table,
+                directory,
+                owner(7),
+                StorageName::new("beta").unwrap(),
+                |mut file| {
+                    file.collect_owned::<9>()
+                        .unwrap()
+                        .bytes()
+                        .try_into()
+                        .unwrap()
+                },
+            )
+            .unwrap();
+        assert_eq!(original, [b'B'; 9]);
+        let successor = backing.pin().unwrap();
+        assert_ne!(successor.generation(), generation);
+        let next = successor.recover_image::<32, 16, 16, 16>().unwrap();
+        assert!(
+            next.with_checked_root_file::<2, _, _>(
+                &mut table,
+                directory,
+                owner(7),
+                StorageName::new("beta").unwrap(),
+                |mut file| file.collect_owned::<9>().map(|_| ()),
+            )
+            .unwrap()
+            .is_err()
+        );
+        drop(next);
+        drop(recovered);
+        assert_eq!(backing.reclaim_inactive(), Ok(false));
+        pin.release();
+        assert_eq!(backing.reclaim_inactive(), Ok(true));
+        successor.release();
+    }
+
     /// Valid hosted filesystem bytes. Digests describe this inert fixture;
     /// they do not authenticate an installed image or signed package member.
     fn recovered_file_image() -> [u8; 11 * BLOCK_BYTES] {
