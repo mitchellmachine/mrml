@@ -537,6 +537,57 @@ mod event_publication {
         assert_eq!(consumer.publication, PublicationSlot::Published(reference));
         assert!(!event_slot.event.as_ref().unwrap().is_signaled());
     }
+
+    #[test]
+    fn event_publication_capacity_preserves_the_published_peer() {
+        let mut peer_slot = EventSlot {
+            incarnation: 3,
+            event: None,
+        };
+        let mut consumer = InertConsumer {
+            generation: 7,
+            publication: PublicationSlot::Available,
+        };
+        let peer = consumer
+            .publish(
+                peer_slot
+                    .reserve(Event::new(EventResetMode::Manual, true))
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let mut event_slot = EventSlot {
+            incarnation: 4,
+            event: None,
+        };
+        let reservation = event_slot
+            .reserve(Event::new(EventResetMode::Automatic, false))
+            .unwrap();
+        assert_eq!(consumer.publish(reservation), Err(PublicationCapacity));
+        assert_eq!(consumer.publication, PublicationSlot::Published(peer));
+        assert_eq!(consumer.generation, peer.handle_generation);
+        assert_eq!(peer_slot.incarnation, peer.event_incarnation);
+        assert!(peer_slot.event.as_ref().unwrap().is_signaled());
+        assert_eq!(event_slot.incarnation, 4);
+        assert!(event_slot.event.is_none());
+
+        let mut available_consumer = InertConsumer {
+            generation: 11,
+            publication: PublicationSlot::Available,
+        };
+        let retry = event_slot
+            .reserve(Event::new(EventResetMode::Automatic, false))
+            .unwrap();
+        let published = available_consumer.publish(retry).unwrap();
+        assert_eq!(published.event_incarnation, 4);
+        assert_eq!(
+            available_consumer.publication,
+            PublicationSlot::Published(published)
+        );
+        assert!(!event_slot.event.as_ref().unwrap().is_signaled());
+        assert_eq!(consumer.publication, PublicationSlot::Published(peer));
+        assert!(peer_slot.event.as_ref().unwrap().is_signaled());
+    }
 }
 
 // Win32 LONG inputs for new unnamed semaphores and already borrowed releases.
