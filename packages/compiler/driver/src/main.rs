@@ -3839,6 +3839,33 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_rejects_duplicate_method_parameter_bindings() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<4, 4>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        let valid = "trait Inspect { \
+            fn check(&self, _: u8, _: u8, left: u8, right: u8); \
+        }";
+        assert_eq!(inspect(valid).unwrap(), 1);
+
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ ";
+        let source = std::format!(
+            "{prefix}trait Inspect {{ fn check(&self, value: u8, r#value: u8); }}"
+        );
+        assert_eq!(
+            inspect(&source).unwrap_err().as_str(),
+            "example.rs:2:52: this parameter name is already bound in the method at bytes 62..69",
+        );
+    }
+
+    #[test]
     fn source_inspection_checks_direct_scalar_parameter_returns() {
         let inspect = |source: &str, enabled: &[&str]| {
             inspect_source_item_count::<4, 2>(

@@ -359,7 +359,7 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitDefaultBody) => {
                 "supported method bodies can return unit, a scalar literal, a named input, or a supported unary or binary expression"
             }
-            CompileErrorKind::Parse(ParseErrorKind::DuplicateDefaultMethodParameter) => {
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateMethodParameterBinding) => {
                 "this parameter name is already bound in the method"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedTypeAliasEquals) => {

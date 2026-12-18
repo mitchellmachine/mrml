@@ -4521,7 +4521,7 @@ pub enum ParseErrorKind {
     GroupedMethodBindingRequiresBody,
     MutableWildcardMethodParameter,
     MethodLocalMustBeReturned,
-    DuplicateDefaultMethodParameter,
+    DuplicateMethodParameterBinding,
     TooManyGenericArguments,
     TooManyLocals,
     TooManyLoopAssignments,
@@ -9316,7 +9316,7 @@ impl<'source> Parser<'source> {
                 if parameter.name != "_"
                     && parameter_names[..parameter_count].contains(&Some(parameter.name))
                 {
-                    duplicate_parameter.get_or_insert(parameter.span);
+                    duplicate_parameter.get_or_insert(name.span);
                 }
                 parameter_names[parameter_count] = Some(parameter.name);
                 parameters[parameter_count] = Some(parameter.ty);
@@ -9340,16 +9340,16 @@ impl<'source> Parser<'source> {
                 None
             };
         let receiver_bound = self.associated_type_receiver_bound()?;
+        if let Some(span) = duplicate_parameter {
+            return Err(ParseError {
+                kind: ParseErrorKind::DuplicateMethodParameterBinding,
+                span,
+            });
+        }
         let body = if self
             .peek()?
             .is_some_and(|token| token.kind == TokenKind::OpenBrace)
         {
-            if let Some(span) = duplicate_parameter {
-                return Err(ParseError {
-                    kind: ParseErrorKind::DuplicateDefaultMethodParameter,
-                    span,
-                });
-            }
             Some(self.method_body(
                 receiver,
                 &parameter_names[..parameter_count],

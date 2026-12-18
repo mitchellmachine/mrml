@@ -487,15 +487,16 @@ done < inspection.jsonl || exit $?
 exit "$status"
 ```
 
-### Check free-function parameter names
+### Check function and method parameter names
 
 Each active free function must use distinct names for its simple parameter
 bindings. For example, `fn pick(value: u8, _: u8, _: u8) {}` passes this
 check, while `fn pick(value: u8, r#value: u8) {}` reports the second name.
-Raw spelling does not create a different name. Configuration-excluded
-parameters and functions do not participate, and separate functions have
-separate parameter scopes. This check does not resolve parameter types or
-extend support to new parameter patterns.
+Active trait declarations and implementation methods use the same rule for
+their non-receiver parameters. Raw spelling does not create a different name.
+Configuration-excluded parameters, functions, and methods do not participate,
+and each function or method has its own parameter scope. This check does not
+resolve parameter types or extend support to new parameter patterns.
 
 ### Write explicit free-function annotations
 
@@ -1450,7 +1451,7 @@ language as a whole.
 
 | Area | MRML status | Current evidence and important gap |
 | --- | --- | --- |
-| Free-function parameter bindings | **PARTIAL** | Active simple named parameters must have distinct normalized names within the function. Repeated `_` wildcards are allowed. Text and JSON inspection highlight the second binding, including a raw prefix if present. This check leaves other parameter patterns, method signatures, and type resolution outside its scope. |
+| Function and method parameter bindings | **PARTIAL** | Active simple named parameters must have distinct normalized names within each free function, trait method or trait implementation method. Repeated `_` wildcards and method receivers are allowed. Text and JSON inspection highlight the second binding, including a raw prefix if present. Other parameter patterns and type resolution remain outside this check. |
 | Function and method type annotations | **PARTIAL** | Active free-function, trait-method and trait-implementation parameter and return annotations reject `_` in type positions with the original underscore span. Wildcard patterns, including those in supported inline constant array-length expressions, named types and omitted return annotations keep their existing behavior. Other signature type inference remains under existing rules. |
 | Rust 2024 semantic changes | **PARTIAL** | The workspace uses edition 2024; the parser accepts required unsafe attributes such as `#[unsafe(no_mangle)]` and a bounded unsafe-function/raw-pointer subset. General edition migration rules, unsafe extern/item rules, temporary lifetime changes, and complete 2024 pattern ergonomics are not implemented. |
 | Versioned MRML ABI | **PARTIAL** | The parser recognizes the exact shared-source `#[mrml_abi::export(version = 1)]` facade on an ordinary public function and records a distinct central `FunctionAbi::MrmlV1` identity with an unmangled export name. Unknown versions, duplicates, malformed fields, private/const/naked uses, and explicit-ABI mixing fail closed. A bounded classifier, x86-64 layout, and central System V/Windows call plan define the initial scalar and borrowed-view subset. Machine-code lowering executes one-word parameters/returns, two-word slice/string parameters and returns, and a bounded `u128`/`i128` subset through that plan, with exact dated-rustc differential evidence across register, stack, and direct `rax`/`rdx` return locations. Wide identity, narrowing, widening, same-width casts, closed literals, typed named constants, and bounded typed `const fn` calls with nested calls, checked arithmetic, bitwise operations, shifts with independently typed distances, lazy conditions and sequences, inline const blocks, same-width casts, and multiple typed parameters are covered alongside unary bitwise inversion, checked and strict negation, signed absolute/strict-absolute/unsigned-absolute values, matching-type bitwise binary expressions, checked matching-type addition/subtraction/multiplication, checked binary shifts plus wrapping/strict/unbounded shift methods, signed/unsigned division/remainder, wrapping addition/subtraction/multiplication/division/remainder/negation/absolute value, saturating addition/subtraction/negation/absolute value, rotations, next-power operations, byte-order conversion, bit reversal and isolation, bit-width and population/leading/trailing counts, power-of-two/multiple/sign predicates through explicit scalar casts, equality/inequality, signed/unsigned ordering, lazy conditional values, block sequences, discarded values, bounded inlined helper calls, and typed locals with whole-value, checked arithmetic, shifts, and bitwise assignment; other wide expressions remain fail-closed. Unsupported types, zero-word parameters, linker, dynamic-loader, cross-language, and physical-hardware evidence remain absent. See `docs/compiler/MRML_ABI_V1.md`. |
