@@ -1169,3 +1169,44 @@ fn workspace_keyboard_close_and_reopen() {
     );
     print!("{text}");
 }
+
+#[test]
+#[ignore = "opt-in hosted virtual cell routing across terminal replacement"]
+fn reopened_terminal_uses_only_its_current_cell_map() {
+    with_console(|console| {
+        console.refresh().unwrap();
+        for command in ["open", "type status", "enter", "pan next"] {
+            console.command(command).unwrap();
+        }
+        assert!(console.view.history().map(|line| line.text()).eq(["Shell ready"]));
+        assert_eq!(console.braille.description(console.view), "Close terminal button");
+        let first = console.view.instance();
+        let previous_press = format!("route 1 {}", console.braille.epoch());
+
+        let close = Control::CloseTerminal.slot();
+        console.command(&format!("activate {close}.{first}")).unwrap();
+        assert_eq!(console.view.focus(), Control::OpenTerminal);
+        console.command("enter").unwrap();
+        assert!(console.view.instance() > first);
+        assert_eq!(console.view.focus(), Control::Terminal);
+        assert_eq!(console.view.history().count(), 0);
+
+        // The same cell now maps to Close on the replacement while input retains focus.
+        console.command("pan next").unwrap();
+        assert_eq!(console.braille.description(console.view), "Close terminal button");
+        let current = format!("route 1 {}", console.braille.epoch());
+        assert_ne!(current, previous_press);
+        let view = console.view;
+        let revision = console.revision;
+        let cells = console.braille.cells().to_vec();
+        console.command(&previous_press).unwrap();
+        assert_eq!(console.revision, revision);
+        assert_eq!(console.view, view);
+        assert_eq!(console.braille.cells(), cells.as_slice());
+
+        console.command(&current).unwrap();
+        assert_eq!(console.view.focus(), Control::CloseTerminal);
+        assert_eq!(console.view.instance(), view.instance());
+        assert_eq!(console.view.history().count(), 0);
+    });
+}
