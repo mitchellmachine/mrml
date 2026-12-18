@@ -420,7 +420,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
 
     fn supplies_external_crate(&self, crate_name: &str) -> bool {
         #[cfg(test)]
-        if self.external_array_alias_keys.iter().any(|&(root, _)| root == crate_name) {
+        if self.external_array_aliases.iter().any(|item| item.key().0 == crate_name) {
             return true;
         }
         self.external_enums().any(|item| item.crate_name == crate_name)
@@ -435,8 +435,8 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         relative_root: Option<Span>,
     ) -> Option<ExternalUse> {
         #[cfg(test)]
-        if let Some(declaration) = self.external_array_alias_keys.iter()
-            .position(|&key| key == (crate_name, name))
+        if let Some(declaration) = self.external_array_aliases.iter()
+            .position(|item| item.key() == (crate_name, name))
         {
             return Some(ExternalUse::ArrayAlias { declaration, relative_root });
         }

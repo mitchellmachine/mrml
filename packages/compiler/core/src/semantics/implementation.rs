@@ -1676,6 +1676,9 @@ mod hosted_array_descriptor_tests {
     include!("hosted_array_descriptor_tests.rs");
 }
 
+#[cfg(test)]
+pub(crate) use hosted_array_descriptor_tests::{ArrayDescriptor, ArrayDescriptors, DescriptorError};
+
 #[derive(Clone, Copy)]
 enum CLayoutState {
     Unchecked,
@@ -1695,6 +1698,12 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     states: &mut [CLayoutState; MAX_ITEMS],
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<CStructLayout> {
+    #[cfg(test)]
+    if let Some((name, false)) = crate::parser::flat_type_name(name)
+        && let Some(descriptor) = module.bound_array_alias_for_test(name)
+    {
+        return descriptor.layout_for(target);
+    }
     if let Some(payload) = crate::parser::prelude_option_payload(name) {
         return x86_64_optional_integer_record_layout(module, payload);
     }

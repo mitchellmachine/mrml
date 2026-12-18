@@ -3646,7 +3646,7 @@ pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> 
     pub(crate) additional_external_enums: &'source [ExternalUnitEnum<'source>],
     pub(crate) external_records: &'source [ExternalRecord<'source>],
     #[cfg(test)]
-    external_array_alias_keys: &'source [(&'source str, &'source str)],
+    external_array_aliases: &'source [crate::semantics::ArrayDescriptor<'source>],
     pub(crate) external_constants: &'source [ExternalUsizeConstant<'source>],
     pub(crate) relative_core_layout_import: Option<Span>,
     pub(crate) relative_core_primitive_import: Option<Span>,
@@ -3665,7 +3665,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             additional_external_enums: &[],
             external_records: &[],
             #[cfg(test)]
-            external_array_alias_keys: &[],
+            external_array_aliases: &[],
             external_constants: &[],
             relative_core_layout_import: None,
             relative_core_primitive_import: None,
@@ -4083,37 +4083,39 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     #[cfg(test)]
-    pub(crate) fn set_external_array_alias_keys_for_test(
+    pub(crate) fn install_external_array_aliases_for_test(
         &mut self,
-        keys: &'source [(&'source str, &'source str)],
-    ) -> Result<(), ParseErrorKind> {
-        for (index, &key) in keys.iter().enumerate() {
-            if keys[..index].contains(&key)
-                || self.external_enums().any(|item| {
-                    key == (item.crate_name, item.declaration.name)
-                })
-                || self.external_records.iter().any(|item| {
-                    key == (item.crate_name, item.declaration.name)
-                })
-            {
-                return Err(ParseErrorKind::DuplicateExternalTypeInput);
-            }
-        }
-        self.external_array_alias_keys = keys;
+        arrays: &'source [crate::semantics::ArrayDescriptor<'source>],
+        target: crate::TargetLayout,
+    ) -> Result<(), crate::semantics::DescriptorError> {
+        let validated = crate::semantics::ArrayDescriptors::validate(
+            arrays,
+            self.external_enums().map(|item| (item.crate_name, item.declaration.name)),
+            self.external_records,
+            target,
+        )?;
+        self.external_array_aliases = validated.as_slice();
         Ok(())
     }
 
     #[cfg(test)]
-    pub(crate) fn bound_array_alias_key_for_test(
+    pub(crate) fn external_array_aliases_for_test(
+        &self,
+    ) -> &'source [crate::semantics::ArrayDescriptor<'source>] {
+        self.external_array_aliases
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_array_alias_for_test(
         &self,
         name: &str,
-    ) -> Option<(&'source str, &'source str)> {
+    ) -> Option<crate::semantics::ArrayDescriptor<'source>> {
         let TypeBinding::ExternalArrayAlias(index) =
             self.imported_target(name, |targets| targets.type_binding)?
         else {
             return None;
         };
-        self.external_array_alias_keys.get(index).copied()
+        self.external_array_aliases.get(index).copied()
     }
 
     fn validate_relative_external_root(&self, external: Option<ExternalUse>) -> Result<(), ParseError> {
@@ -4126,7 +4128,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             }
             #[cfg(test)]
             Some(ExternalUse::ArrayAlias { declaration, relative_root: Some(span) }) => {
-                self.external_array_alias_keys.get(declaration).map(|&(root, _)| (root, span))
+                self.external_array_aliases.get(declaration).map(|item| (item.key().0, span))
             }
             Some(ExternalUse::Constant { declaration, relative_root: Some(span) }) => {
                 self.external_constants.get(usize::from(declaration)).map(|item| (item.crate_name, span))

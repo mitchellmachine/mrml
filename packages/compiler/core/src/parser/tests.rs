@@ -3318,10 +3318,20 @@ mod tests {
 
     #[test]
     fn hosted_array_alias_key_uses_exact_root_and_type_namespace() {
-        let keys = [("other", "Words"), ("dep", "Words")];
+        use crate::semantics::{ArrayDescriptor, DescriptorError};
+
+        let target = crate::TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+        let other = ArrayDescriptor {
+            crate_name: "other",
+            name: "Words",
+            element: crate::IntegerType::U16,
+            length: 3,
+            target,
+        };
+        let arrays = [other, ArrayDescriptor { crate_name: "dep", ..other }];
 
         let mut absolute = Module::<4, 0>::empty();
-        absolute.set_external_array_alias_keys_for_test(&keys).unwrap();
+        absolute.install_external_array_aliases_for_test(&arrays, target).unwrap();
         Parser::new("type dep = u8; const F: usize = 7; use ::dep::Words as F;")
             .parse_empty_module_into(&mut absolute)
             .unwrap();
@@ -3332,7 +3342,7 @@ mod tests {
         assert!(absolute.value_item("F").is_some());
 
         let mut relative = Module::<4, 0>::empty();
-        relative.set_external_array_alias_keys_for_test(&keys).unwrap();
+        relative.install_external_array_aliases_for_test(&arrays, target).unwrap();
         let error = Parser::new("type dep = u8; use dep::Words as F;")
             .parse_empty_module_into(&mut relative)
             .unwrap_err();
@@ -3340,7 +3350,7 @@ mod tests {
         assert_eq!((error.span.start, error.span.end), (19, 22));
 
         let mut wrong_crate = Module::<4, 0>::empty();
-        wrong_crate.set_external_array_alias_keys_for_test(&keys[..1]).unwrap();
+        wrong_crate.install_external_array_aliases_for_test(&arrays[..1], target).unwrap();
         let error = Parser::new("use ::dep::Words as F;")
             .parse_empty_module_into(&mut wrong_crate)
             .unwrap_err();
@@ -3353,11 +3363,19 @@ mod tests {
             )
             .unwrap(),
         );
+        duplicate.install_external_array_aliases_for_test(&arrays[..1], target).unwrap();
         assert_eq!(
-            duplicate.set_external_array_alias_keys_for_test(&keys),
-            Err(ParseErrorKind::DuplicateExternalTypeInput),
+            duplicate.install_external_array_aliases_for_test(&arrays, target),
+            Err(DescriptorError::DuplicateTypeKey),
         );
-        assert!(duplicate.external_array_alias_keys.is_empty());
+        assert_eq!(duplicate.external_array_aliases, &arrays[..1]);
+        let linux = crate::TargetLayout::hosted_x86_64(crate::HostedTargetOs::Linux);
+        assert_eq!(
+            duplicate.install_external_array_aliases_for_test(&arrays[..1], linux),
+            Err(DescriptorError::WrongTarget),
+        );
+        assert_eq!(duplicate.external_array_aliases, &arrays[..1]);
+        assert_eq!(duplicate.item_count(), 0);
     }
 
     #[test]
