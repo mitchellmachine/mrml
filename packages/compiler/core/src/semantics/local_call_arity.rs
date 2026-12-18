@@ -1,37 +1,37 @@
-use super::{resolve_local_signature_scalar_type, LocalScalarTypeResolution};
+use super::{
+    infer_scalar_literal_type, resolve_local_signature_scalar_type, LocalScalarTypeResolution,
+    ScalarConstantType, SemanticError, SemanticErrorKind,
+};
 use crate::parser::ModuleMember;
 use crate::{ExprKind, Function, FunctionAbi, Item, Lexer, Module, Span, TokenKind};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DirectLocalCallArityError {
-    pub(super) span: Span,
-    pub(super) expected: usize,
-    pub(super) actual: usize,
-}
-
 // Run after module-level binding validation and before selecting a body for emission.
-pub(super) fn check_direct_local_call_arity<const ITEMS: usize, const PARAMETERS: usize>(
+pub(crate) fn check_direct_local_calls<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
-) -> Result<(), DirectLocalCallArityError> {
+) -> Result<(), SemanticError> {
+    let mut argument_mismatch = None;
     for item in module.items().iter().flatten() {
         let Item::Function(caller) = item else { continue };
         if !has_scalar_signature(module, caller) {
             continue;
         }
         if let Some(error) = direct_call_mismatch(module, caller) {
-            return Err(error);
+            if matches!(error.kind, SemanticErrorKind::DirectLocalCallArityMismatch { .. }) {
+                return Err(error);
+            }
+            argument_mismatch.get_or_insert(error);
         }
     }
-    Ok(())
+    argument_mismatch.map_or(Ok(()), Err)
 }
 
 fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     caller: &Function<'_, PARAMETERS>,
-) -> Option<DirectLocalCallArityError> {
+) -> Option<SemanticError> {
     let body = caller.parse_body_expression::<32>().ok()?;
     let expression = body.expression(body.root())?;
-    let ExprKind::Call { callee, argument_count, .. } = expression.kind else { return None };
+    let ExprKind::Call { callee, arguments, argument_count } = expression.kind else { return None };
 
     // Require an original bare callee followed by an opening parenthesis.
     let mut tokens = Lexer::new(caller.body_expression);
@@ -56,14 +56,45 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
         return None;
     }
 
+    let original_span = |span: Span| Span {
+        start: caller.body_expression_span.start + span.start,
+        end: caller.body_expression_span.start + span.end,
+    };
     let expected = function.parameter_count();
-    let actual = argument_count;
-    let offset = caller.body_expression_span.start;
-    (expected != actual).then_some(DirectLocalCallArityError {
-        span: Span { start: offset + expression.span.start, end: offset + expression.span.end },
-        expected,
-        actual,
-    })
+    if expected != argument_count {
+        return Some(SemanticError {
+            kind: SemanticErrorKind::DirectLocalCallArityMismatch {
+                expected,
+                actual: argument_count,
+            },
+            span: original_span(expression.span),
+        });
+    }
+
+    for (argument, parameter) in arguments[..argument_count]
+        .iter()
+        .flatten()
+        .zip(function.parameters().iter().flatten())
+    {
+        let Some(operand) = body.expression(*argument) else { continue };
+        let Some(actual) = infer_scalar_literal_type(operand.kind) else { continue };
+        if matches!(actual, ScalarConstantType::Integer(None)) {
+            continue;
+        }
+        let LocalScalarTypeResolution::Resolved(name) =
+            resolve_local_signature_scalar_type(module, parameter.ty, true)
+        else {
+            continue;
+        };
+        let Some(expected) = ScalarConstantType::from_name(name) else { continue };
+        if actual.common_type(expected).is_none() {
+            return Some(SemanticError {
+                kind: SemanticErrorKind::DirectLocalCallArgumentTypeMismatch,
+                span: original_span(operand.span),
+            });
+        }
+    }
+    None
 }
 
 fn has_scalar_signature<const ITEMS: usize, const PARAMETERS: usize>(
@@ -104,15 +135,14 @@ mod tests {
     #[test]
     fn checks_plain_local_call_arity_in_an_unselected_function() {
         let module = Parser::new(VALID).parse_module::<4, 2>().unwrap();
-        assert_eq!(check_direct_local_call_arity(&module), Ok(()));
+        assert_eq!(check_direct_local_calls(&module), Ok(()));
 
         let module = Parser::new(INVALID).parse_module::<4, 2>().unwrap();
         assert_eq!(
-            check_direct_local_call_arity(&module),
-            Err(DirectLocalCallArityError {
+            check_direct_local_calls(&module),
+            Err(SemanticError {
                 span: Span { start: 138, end: 144 },
-                expected: 1,
-                actual: 0,
+                kind: SemanticErrorKind::DirectLocalCallArityMismatch { expected: 1, actual: 0 },
             }),
         );
         assert_eq!(&INVALID[138..144], "step()");
@@ -125,7 +155,7 @@ mod tests {
             "fn helper(step: i32) -> i32 { step() }\n",
         );
         let module = Parser::new(source).parse_module::<4, 2>().unwrap();
-        assert_eq!(check_direct_local_call_arity(&module), Ok(()));
+        assert_eq!(check_direct_local_calls(&module), Ok(()));
     }
 
     #[test]
@@ -139,7 +169,7 @@ mod tests {
         assert!(module.members().any(|(_, member)| {
             matches!(member, ModuleMember::Import(alias) if alias.name == "step")
         }));
-        assert_eq!(check_direct_local_call_arity(&module), Ok(()));
+        assert_eq!(check_direct_local_calls(&module), Ok(()));
     }
 
     #[test]
@@ -150,6 +180,39 @@ mod tests {
             "fn helper() -> i32 { step(1i32) }\n",
         );
         let module = Parser::new(source).parse_module::<4, 2>().unwrap();
-        assert_eq!(check_direct_local_call_arity(&module), Ok(()));
+        assert_eq!(check_direct_local_calls(&module), Ok(()));
+    }
+
+    #[test]
+    fn checks_known_literal_arguments_and_defers_unknown_types() {
+        let source = "fn step(value: i32) -> i32 { value } fn helper() -> i32 { step(true) }";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let error = check_direct_local_calls(&module).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::DirectLocalCallArgumentTypeMismatch);
+        assert_eq!(&source[error.span.start..error.span.end], "true");
+
+        for source in [
+            "fn step(value: i32) -> i32 { value } fn helper() -> i32 { step(1) }",
+            "fn step(value: i32) -> i32 { value } fn helper(value: i32) -> i32 { step(value) }",
+        ] {
+            let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+            assert_eq!(check_direct_local_calls(&module), Ok(()));
+        }
+    }
+
+    #[test]
+    fn arity_refusal_precedes_an_earlier_argument_type_mismatch() {
+        let source = concat!(
+            "fn step(value: i32) -> i32 { value }\n",
+            "fn wrong_type() -> i32 { step(true) }\n",
+            "fn wrong_count() -> i32 { step() }\n",
+        );
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let error = check_direct_local_calls(&module).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SemanticErrorKind::DirectLocalCallArityMismatch { expected: 1, actual: 0 },
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "step()");
     }
 }

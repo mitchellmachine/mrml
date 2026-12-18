@@ -810,6 +810,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::InvalidScalarConstCallTarget) => {
                 "expected a supported const function in scalar constant"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::DirectLocalCallArgumentTypeMismatch) => {
+                "local function call argument type does not match the parameter"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::DirectLocalCallArityMismatch { .. }) => {
                 "incorrect number of arguments for local function call"
             }
@@ -1695,7 +1698,7 @@ fn compile_source_function_with_import_storage<
     }
     validate_function_module_traits(&module, &constants, target)?;
     validate_direct_scalar_returns(&module)?;
-    crate::semantics::check_direct_local_call_arity(&module).map_err(|error| CompileError {
+    crate::semantics::check_direct_local_calls(&module).map_err(|error| CompileError {
         kind: CompileErrorKind::Semantic(error.kind),
         span: Some(error.span),
     })?;

@@ -277,6 +277,7 @@ pub enum SemanticErrorKind {
     InvalidScalarConstCallTarget,
     ScalarConstCallArityMismatch,
     DirectLocalCallArityMismatch { expected: usize, actual: usize },
+    DirectLocalCallArgumentTypeMismatch,
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,
     UnsupportedConstantType,
@@ -2411,6 +2412,20 @@ fn check_scalar_binary_operator(
     })
 }
 
+fn infer_scalar_literal_type(kind: ExprKind<'_>) -> Option<ScalarConstantType> {
+    use crate::IntegerType;
+
+    match kind {
+        ExprKind::Integer(literal) => Some(ScalarConstantType::Integer(
+            literal.suffix.and_then(IntegerType::from_name),
+        )),
+        ExprKind::Bool(_) => Some(ScalarConstantType::Bool),
+        ExprKind::Char(_) => Some(ScalarConstantType::Char),
+        ExprKind::ByteChar(_) => Some(ScalarConstantType::Integer(Some(IntegerType::U8))),
+        _ => None,
+    }
+}
+
 fn check_scalar_constant_types<
     const MAX_NODES: usize,
     const MAX_ITEMS: usize,
@@ -2508,12 +2523,9 @@ fn check_scalar_constant_types<
                 }
                 function.return_type.and_then(|ty| declared_type(ty.text))
             }
-            ExprKind::Integer(literal) => Some(ScalarConstantType::Integer(
-                literal.suffix.and_then(IntegerType::from_name),
-            )),
-            ExprKind::Bool(_) => Some(ScalarConstantType::Bool),
-            ExprKind::Char(_) => Some(ScalarConstantType::Char),
-            ExprKind::ByteChar(_) => Some(ScalarConstantType::Integer(Some(IntegerType::U8))),
+            ExprKind::Integer(_) | ExprKind::Bool(_) | ExprKind::Char(_) | ExprKind::ByteChar(_) => {
+                infer_scalar_literal_type(expression.kind)
+            }
             ExprKind::IntegerAssociatedConstant {
                 integer_type,
                 constant,
