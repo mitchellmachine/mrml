@@ -64,7 +64,20 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
     if let Some(error) = type_mismatch {
         return Err(error);
     }
-    check_unbound_scalar_return_names(module, selected)
+    check_unbound_scalar_return_names(module, selected)?;
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(span) = annotated_local_initializer::scalar_local_tail_mismatch(module, function) {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::ScalarLocalReturnTypeMismatch,
+                span,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn check_unbound_scalar_return_names<const ITEMS: usize, const PARAMETERS: usize>(

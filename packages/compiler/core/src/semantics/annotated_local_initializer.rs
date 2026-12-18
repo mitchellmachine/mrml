@@ -42,6 +42,47 @@ pub(super) fn annotated_local_initializer_mismatch<const ITEMS: usize, const PAR
     None
 }
 
+pub(super) fn scalar_local_tail_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &Function<'_, PARAMETERS>,
+) -> Option<Span> {
+    if function.is_generic()
+        || function.constant
+        || function.unsafe_function
+        || function.naked
+        || function.abi != FunctionAbi::Rust
+        || module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_)))
+    {
+        return None;
+    }
+    let body = function.parse_body::<1>().ok()?;
+    let [Some(crate::BodyStatement::Local(index))] = body.statements() else { return None };
+    let local = body.locals().get(*index)?.as_ref()?;
+    if body.tail_diverges || !local.initialized || module.binding_conflicts_with_value(local.name) {
+        return None;
+    }
+
+    let tail = ExpressionParser::<1>::new(body.tail_expression).parse().ok()?;
+    let crate::ExprKind::Identifier(name) = tail.expression(tail.root())?.kind else { return None };
+    if name != local.name || body.tail_expression != name {
+        return None;
+    }
+    let LocalScalarTypeResolution::Resolved(local_type) =
+        resolve_local_signature_scalar_type(module, local.ty?, true)
+    else { return None };
+    let LocalScalarTypeResolution::Resolved(return_type) =
+        resolve_local_signature_scalar_type(module, function.return_type?, true)
+    else { return None };
+    let initializer = local.parse_initializer::<1>().ok()?;
+    let actual = infer_scalar_literal_type(initializer.expression(initializer.root())?.kind)?;
+    if ScalarConstantType::from_name(local_type) != Some(actual) || local_type == return_type {
+        return None;
+    }
+
+    let offset = function.body_expression_span.start;
+    Some(Span { start: offset + body.tail_span.start, end: offset + body.tail_span.end })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

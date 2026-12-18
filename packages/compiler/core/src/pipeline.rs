@@ -819,6 +819,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownBareSignatureTypeName) => {
                 "unknown type name in function signature"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::ScalarLocalReturnTypeMismatch) => {
+                "returned local type does not match the declared return type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::UnboundScalarReturnName) => {
                 "unbound name in scalar return expression"
             }
