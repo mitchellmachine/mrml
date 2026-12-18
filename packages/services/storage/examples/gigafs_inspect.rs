@@ -212,7 +212,12 @@ fn inspect_boot_volume(
     let mut bytes = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES];
     read_boot_volume_snapshot(&mut input, &mut bytes)?;
     check_extent(&input.0)?;
-    let image = OfflineGigaFsImage::open_boot_volume_snapshot(&bytes, pin, &mut [0; 4096])
+    report_boot_volume_snapshot(&bytes, pin)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn report_boot_volume_snapshot(bytes: &[u8], pin: [u8; 32]) -> Result<Vec<u8>, BootInventoryError> {
+    let image = OfflineGigaFsImage::open_boot_volume_snapshot(bytes, pin, &mut [0; 4096])
         .map_err(boot_pair_open_error)?;
     format_boot_pair(&image, bytes.len(), pin, true)
 }
@@ -1453,6 +1458,36 @@ fn boot_inventory_error_messages_are_stable() {
     );
     assert_eq!(BootInventoryError::DigestMismatch.message(), "image SHA3-256 does not match");
     assert_eq!(BootInventoryError::AbsentRootPair.message(), "exact root boot pair is absent");
+}
+
+#[test]
+#[ignore = "supply the retained positive image followed by the kernel-only image on stdin"]
+fn supplied_boot_volume_snapshots_share_inventory_contract() {
+    let mut input = io::stdin().lock();
+    let mut snapshot = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES];
+    input.read_exact(&mut snapshot).unwrap();
+    let positive_pin = offline_fixture::hex(
+        "f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c",
+    );
+    assert_eq!(
+        report_boot_volume_snapshot(&snapshot, positive_pin).unwrap(),
+        concat!(
+            "image_bytes=2494464 image_sha3_256=f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c\n",
+            "boot-pair root_generation=5 verification=bytes-only\n",
+            "file name=KERNEL.mrp object=7 generation=3 bytes=2346054 sha3-256=df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e\n",
+            "file name=SYSTEM.mrs object=8 generation=3 bytes=98816 sha3-256=dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4\n",
+        ).as_bytes(),
+    );
+
+    input.read_exact(&mut snapshot).unwrap();
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+    let kernel_only_pin = offline_fixture::hex(
+        "51163c19b0b79555a6bf466ad8b09bb4d583ee0ea04e74502cf51843e340cb42",
+    );
+    assert_eq!(
+        report_boot_volume_snapshot(&snapshot, kernel_only_pin),
+        Err(BootInventoryError::AbsentRootPair),
+    );
 }
 
 #[test]
