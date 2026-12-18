@@ -5566,6 +5566,33 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }
     }
 
+    fn match_alternatives_condition(
+        &mut self,
+        scrutinee: ExprId,
+        alternatives: &[Option<MatchPattern<'source>>],
+    ) -> Result<Option<ExprId>, ExpressionError> {
+        let mut condition = None;
+        for alternative in alternatives.iter().flatten().copied() {
+            let alternative = self.match_pattern_condition(scrutinee, alternative)?;
+            condition = Some(if let Some(previous) = condition {
+                self.push(Expr {
+                    kind: ExprKind::Binary {
+                        operator: BinaryOperator::LogicalOr,
+                        left: previous,
+                        right: alternative,
+                    },
+                    span: Span {
+                        start: self.node_span(previous)?.start,
+                        end: self.node_span(alternative)?.end,
+                    },
+                })?
+            } else {
+                alternative
+            });
+        }
+        Ok(condition)
+    }
+
     fn match_patterns_cover_supported_domain(
         &self,
         patterns: &[Option<MatchArmPattern<'source>>; MAX_MATCH_PATTERNS],
@@ -5795,33 +5822,15 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 kind: ExpressionErrorKind::InvalidExpressionTree,
                 span: match_token.span,
             })?;
-            let mut condition = None;
-            for alternative in pattern.alternatives[..pattern.alternative_count]
-                .iter()
-                .flatten()
-                .copied()
-            {
-                let alternative = self.match_pattern_condition(scrutinee, alternative)?;
-                condition = Some(if let Some(previous) = condition {
-                    self.push(Expr {
-                        kind: ExprKind::Binary {
-                            operator: BinaryOperator::LogicalOr,
-                            left: previous,
-                            right: alternative,
-                        },
-                        span: Span {
-                            start: self.node_span(previous)?.start,
-                            end: self.node_span(alternative)?.end,
-                        },
-                    })?
-                } else {
-                    alternative
-                });
-            }
-            let condition = condition.ok_or(ExpressionError {
-                kind: ExpressionErrorKind::InvalidExpressionTree,
-                span: match_token.span,
-            })?;
+            let condition = self
+                .match_alternatives_condition(
+                    scrutinee,
+                    &pattern.alternatives[..pattern.alternative_count],
+                )?
+                .ok_or(ExpressionError {
+                    kind: ExpressionErrorKind::InvalidExpressionTree,
+                    span: match_token.span,
+                })?;
             let condition = if let Some(guard) = pattern.guard {
                 self.push(Expr {
                     kind: ExprKind::Binary {

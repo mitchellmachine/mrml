@@ -977,6 +977,80 @@ mod tests {
     }
 
     #[test]
+    fn lowers_byte_match_alternatives_with_one_scrutinee() {
+        const SOURCE: &str =
+            "match byte { b'-' | b'.' | b'_' | b'~' => true, _ => false }";
+
+        let tree = ExpressionParser::<16>::new(SOURCE).parse().unwrap();
+        let Some(ExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        }) = tree.expression(tree.root()).map(|expression| expression.kind)
+        else {
+            panic!("expected match decision")
+        };
+        assert!(matches!(
+            tree.expression(then_branch).map(|expression| expression.kind),
+            Some(ExprKind::Bool(true))
+        ));
+        assert!(matches!(
+            tree.expression(else_branch).map(|expression| expression.kind),
+            Some(ExprKind::Bool(false))
+        ));
+
+        let mut equalities = [None; 4];
+        let mut cursor = condition;
+        for index in (1..equalities.len()).rev() {
+            let Some(ExprKind::Binary {
+                operator: BinaryOperator::LogicalOr,
+                left,
+                right,
+            }) = tree.expression(cursor).map(|expression| expression.kind)
+            else {
+                panic!("expected logical-or condition")
+            };
+            equalities[index] = Some(right);
+            cursor = left;
+        }
+        equalities[0] = Some(cursor);
+
+        let mut scrutinee = None;
+        let mut literal_spans = [None; 4];
+        for (index, equality) in equalities.into_iter().enumerate() {
+            let Some(ExprKind::Binary {
+                operator: BinaryOperator::Equal,
+                left,
+                right,
+            }) = equality
+                .and_then(|id| tree.expression(id))
+                .map(|expression| expression.kind)
+            else {
+                panic!("expected equality condition")
+            };
+            if let Some(expected) = scrutinee {
+                assert_eq!(left, expected);
+            } else {
+                scrutinee = Some(left);
+            }
+            let literal = tree.expression(right).expect("expected byte literal");
+            assert!(matches!(literal.kind, ExprKind::ByteChar(_)));
+            literal_spans[index] = Some(literal.span);
+        }
+        assert!(matches!(
+            scrutinee.and_then(|id| tree.expression(id).map(|expression| expression.kind)),
+            Some(ExprKind::Identifier("byte"))
+        ));
+        assert_eq!(
+            literal_spans.map(|span| {
+                let span = span.expect("expected literal span");
+                &SOURCE[span.start..span.end]
+            }),
+            ["b'-'", "b'.'", "b'_'", "b'~'"]
+        );
+    }
+
+    #[test]
     fn parses_closed_scalar_inline_const_blocks() {
         assert_eq!(evaluate("const { 40 + 2 }"), Ok(42));
         assert_eq!(evaluate("const { { 42 } }"), Ok(42));
