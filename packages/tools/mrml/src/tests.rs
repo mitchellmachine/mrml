@@ -1451,6 +1451,37 @@ fn rust_target_variants_are_allowlisted_and_extension_exact() {
 }
 
 #[test]
+fn experimental_linker_bounds_raw_input_operands_after_syntax_checks() {
+    for operation in ["link-elf", "link-pe"] {
+        let mut args = vec!["mrml-rustc-experimental".to_owned(), operation.to_owned()];
+        args.extend((0..256).map(|index| format!("fixture-{index}.o")));
+        args.extend(["--entry", "start", "-o", "image"].map(str::to_owned));
+
+        let request = parse_experimental_link_request(&args, operation).unwrap();
+        assert_eq!(request.inputs.len(), 256);
+
+        args.insert(2 + 256, "fixture-256.o".into());
+        assert_eq!(
+            parse_experimental_link_request(&args, operation),
+            Err("link input count must be between 1 and 256".into()),
+        );
+
+        args[2] = "--bad-input".into();
+        assert_eq!(
+            parse_experimental_link_request(&args, operation),
+            Err("CompilerLinkInputInvalid".into()),
+        );
+
+        args[2] = "fixture-0.o".into();
+        args.pop();
+        assert_eq!(
+            parse_experimental_link_request(&args, operation),
+            Err("CompilerLinkSyntaxError".into()),
+        );
+    }
+}
+
+#[test]
 fn experimental_linker_selection_is_explicit_and_fail_closed() {
     let arguments = [
         "mrml-rustc-experimental",

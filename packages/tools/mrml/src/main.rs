@@ -1311,6 +1311,11 @@ fn parse_experimental_link_request<'a>(
     if entry.is_empty() || entry.starts_with('-') || output.is_empty() || output.starts_with('-') {
         return Err("CompilerLinkSyntaxError".into());
     }
+    // Mirror the driver's raw path operand limit before starting its build.
+    const MAX_EXPERIMENTAL_LINK_PATHS: usize = 256;
+    if inputs.len() > MAX_EXPERIMENTAL_LINK_PATHS {
+        return Err("link input count must be between 1 and 256".into());
+    }
     Ok(ExperimentalLinkRequest {
         inputs,
         entry,
