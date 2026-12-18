@@ -77,15 +77,15 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
         .zip(function.parameters().iter().flatten())
     {
         let Some(operand) = body.expression(*argument) else { continue };
-        let (binding_operand, boolean_not) = match operand.kind {
+        let binding_operand = match operand.kind {
             ExprKind::Unary { operator: crate::UnaryOperator::Not, operand: inner } => {
                 let Some(inner) = body.expression(inner) else { continue };
                 if !matches!(inner.kind, ExprKind::Identifier(_)) {
                     continue;
                 }
-                (inner, true)
+                inner
             }
-            _ => (operand, false),
+            _ => operand,
         };
         let actual = if let ExprKind::Identifier(name) = binding_operand.kind {
             // The complete bare-call body has no preceding local declaration.
@@ -107,7 +107,7 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
             }
             match resolve_local_signature_scalar_type(module, binding.ty, false) {
                 LocalScalarTypeResolution::Resolved("bool") => ScalarConstantType::Bool,
-                LocalScalarTypeResolution::Resolved("u8") if !boolean_not => {
+                LocalScalarTypeResolution::Resolved("u8") => {
                     ScalarConstantType::Integer(Some(crate::IntegerType::U8))
                 }
                 _ => continue,
