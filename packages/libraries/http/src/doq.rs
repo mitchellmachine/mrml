@@ -54,6 +54,8 @@ pub struct DoqResolver {
     a_progress: Option<mrml_runtime::Shared<DoqClientProgress>>,
     #[cfg(test)]
     aaaa_progress: Option<mrml_runtime::Shared<DoqClientProgress>>,
+    #[cfg(test)]
+    https_progress: Option<mrml_runtime::Shared<DoqClientProgress>>,
 }
 
 impl DoqResolver {
@@ -93,6 +95,8 @@ impl DoqResolver {
             a_progress: None,
             #[cfg(test)]
             aaaa_progress: None,
+            #[cfg(test)]
+            https_progress: None,
         })
     }
 
@@ -108,6 +112,15 @@ impl DoqResolver {
         progress: mrml_runtime::Shared<DoqClientProgress>,
     ) -> Self {
         self.aaaa_progress = Some(progress);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_https_progress(
+        mut self,
+        progress: mrml_runtime::Shared<DoqClientProgress>,
+    ) -> Self {
+        self.https_progress = Some(progress);
         self
     }
 
@@ -139,12 +152,13 @@ impl DoqResolver {
         budget: Option<(mrml_runtime::IoBudget, &crate::direct_socket::SocketRoute)>,
     ) -> Result<DnsReply, DnsError> {
         #[cfg(test)]
-        let a_progress = self
-            .a_progress
-            .as_deref()
-            .filter(|_| question.record_type() == super::RecordType::A);
+        let send_progress = match question.record_type() {
+            super::RecordType::A => self.a_progress.as_deref(),
+            super::RecordType::Https => self.https_progress.as_deref(),
+            _ => None,
+        };
         #[cfg(test)]
-        let connect_progress = a_progress.or_else(|| {
+        let connect_progress = send_progress.or_else(|| {
             self.aaaa_progress
                 .as_deref()
                 .filter(|_| question.record_type() == super::RecordType::Aaaa)
@@ -179,7 +193,7 @@ impl DoqResolver {
             &mut connection,
             question,
             #[cfg(test)]
-            a_progress,
+            send_progress,
         );
         let code = match &result {
             Ok(_) | Err(DnsError::DnsFailure(_)) => NO_ERROR,
@@ -199,7 +213,7 @@ impl DoqResolver {
 fn exchange(
     connection: &mut QuicConnection,
     question: &DnsQuestion,
-    #[cfg(test)] a_progress: Option<&DoqClientProgress>,
+    #[cfg(test)] send_progress: Option<&DoqClientProgress>,
 ) -> Result<DnsReply, DnsError> {
     let mut question_wire = [0; HEADER_LEN + MAX_NAME + 4];
     let len = question.encode(&mut question_wire);
@@ -211,7 +225,7 @@ fn exchange(
 
     let id = connection.open_bidi_stream().map_err(DnsError::Quic)?;
     #[cfg(test)]
-    if let Some(progress) = a_progress {
+    if let Some(progress) = send_progress {
         progress.sending();
     }
     let send = connection.send_frames_flow_controlled(&[QuicFrame::Stream {
@@ -221,7 +235,7 @@ fn exchange(
         data: framed_query,
     }]);
     #[cfg(test)]
-    if let Some(progress) = a_progress {
+    if let Some(progress) = send_progress {
         progress.send_result(send.is_ok());
     }
     send.map_err(DnsError::Quic)?;

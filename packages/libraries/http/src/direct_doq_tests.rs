@@ -647,9 +647,12 @@ fn exercise_routed_doq_with(
         .unwrap()
         .with_aaaa_progress(aaaa.clone());
     let a = exchange_label.map(|_| Shared::new(DoqClientProgress::default()));
-    let doq = match &a {
-        Some(progress) => doq.with_a_progress(progress.clone()),
-        None => doq,
+    let https = exchange_label.map(|_| Shared::new(DoqClientProgress::default()));
+    let doq = match (&a, &https) {
+        (Some(a), Some(https)) => doq
+            .with_a_progress(a.clone())
+            .with_https_progress(https.clone()),
+        _ => doq,
     };
     let mut route = ExactServiceRoute {
         origin_port,
@@ -674,8 +677,12 @@ fn exercise_routed_doq_with(
     if let Err(error) = &response {
         resolver.stop.store(true, Ordering::Release);
         let failure = resolver.progress.failure_message(error, route.approved, &aaaa);
-        if let (Some(label), Some(progress)) = (exchange_label, &a) {
-            panic!("owned DoQ exchange={label}; A client: {}; {failure}", progress.label());
+        if let (Some(label), Some(a), Some(https)) = (exchange_label, &a, &https) {
+            panic!(
+                "owned DoQ exchange={label}; A client: {}; HTTPS client: {}; {failure}",
+                a.label(),
+                https.label(),
+            );
         }
         panic!("{failure}");
     }
@@ -694,9 +701,13 @@ fn exercise_routed_doq_with(
     assert_eq!(resolver.progress.dns_initials.load(Ordering::Acquire), SESSION_COUNT);
     assert!(resolver.progress.resolver_finished.load(Ordering::Acquire));
     assert_eq!(resolver.progress.h3_stage(), "response sent");
-    if let (Some(label), Some(progress)) = (exchange_label, &a) {
-        std::eprintln!("owned DoQ exchange={label}; A client: {}; complete", progress.label());
-        assert_eq!(progress.label(), "query sent");
+    if let (Some(label), Some(a), Some(https)) = (exchange_label, &a, &https) {
+        std::eprintln!(
+            "owned DoQ exchange={label}; A client: {}; HTTPS client: {}; complete",
+            a.label(),
+            https.label(),
+        );
+        assert_eq!(a.label(), "query sent");
     }
     drop(origin_guard);
 }
