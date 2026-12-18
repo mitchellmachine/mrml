@@ -840,6 +840,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::FlatConditionalReturnTypeMismatch) => {
                 "conditional result type does not match the declared return type"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::PrimitiveAdditionReturnTypeMismatch) => {
+                "primitive addition result does not match the declared return type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::PrimitiveComparisonReturnTypeMismatch) => {
                 "primitive comparison result does not match the declared return type"
             }

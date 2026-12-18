@@ -82,7 +82,20 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
     check_scalar_constant_return_types(module, selected, constants)?;
     check_boolean_not_return_types(module, selected)?;
     check_flat_conditional_return_types(module, selected)?;
-    check_u8_less_than_return_types(module, selected)
+    check_u8_binary_return_types(
+        module,
+        selected,
+        crate::BinaryOperator::Less,
+        "bool",
+        SemanticErrorKind::PrimitiveComparisonReturnTypeMismatch,
+    )?;
+    check_u8_binary_return_types(
+        module,
+        selected,
+        crate::BinaryOperator::Add,
+        "u8",
+        SemanticErrorKind::PrimitiveAdditionReturnTypeMismatch,
+    )
 }
 
 fn check_boolean_not_return_types<const ITEMS: usize, const PARAMETERS: usize>(
@@ -147,9 +160,12 @@ fn check_boolean_not_return_types<const ITEMS: usize, const PARAMETERS: usize>(
     Ok(())
 }
 
-fn check_u8_less_than_return_types<const ITEMS: usize, const PARAMETERS: usize>(
+fn check_u8_binary_return_types<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     selected: &crate::Function<'_, PARAMETERS>,
+    checked_operator: crate::BinaryOperator,
+    actual: &str,
+    mismatch: SemanticErrorKind,
 ) -> Result<(), SemanticError> {
     if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
         return Ok(());
@@ -169,15 +185,18 @@ fn check_u8_less_than_return_types<const ITEMS: usize, const PARAMETERS: usize>(
         let LocalScalarTypeResolution::Resolved(expected) =
             resolve_local_signature_scalar_type(module, return_type, true)
         else { continue };
-        if expected == "bool" {
+        if expected == actual {
             continue;
         }
 
         let Ok(body) = function.parse_body_expression::<3>() else { continue };
         let Some(expression) = body.expression(body.root()) else { continue };
-        let crate::ExprKind::Binary { operator: crate::BinaryOperator::Less, left: operand, right } =
+        let crate::ExprKind::Binary { operator, left: operand, right } =
             expression.kind
         else { continue };
+        if operator != checked_operator {
+            continue;
+        }
         let Some(right) = body.expression(right) else { continue };
         let crate::ExprKind::Integer(literal) = right.kind else { continue };
         if literal.suffix != Some("u8") || literal.value > u128::from(u8::MAX) {
@@ -204,7 +223,7 @@ fn check_u8_less_than_return_types<const ITEMS: usize, const PARAMETERS: usize>(
 
         let offset = function.body_expression_span.start;
         return Err(SemanticError {
-            kind: SemanticErrorKind::PrimitiveComparisonReturnTypeMismatch,
+            kind: mismatch,
             span: crate::Span {
                 start: offset + expression.span.start,
                 end: offset + expression.span.end,
