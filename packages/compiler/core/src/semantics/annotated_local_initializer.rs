@@ -67,7 +67,9 @@ pub(super) fn two_literal_initializers_mismatch<const ITEMS: usize, const PARAME
     }
 
     let mut mismatch = None;
-    for local in [first, second] {
+    let u8_type = ScalarConstantType::Integer(Some(crate::IntegerType::U8));
+    let mut first_is_immutable_u8 = false;
+    for (index, local) in [first, second].into_iter().enumerate() {
         if !local.initialized
             || crate::parser::flat_type_name(local.name) != Some((local.name, false))
             || local.name == "_"
@@ -83,7 +85,17 @@ pub(super) fn two_literal_initializers_mismatch<const ITEMS: usize, const PARAME
         let expected = ScalarConstantType::from_name(name)?;
         let initializer = local.parse_initializer::<1>().ok()?;
         let operand = initializer.expression(initializer.root())?;
-        let actual = infer_scalar_literal_type(operand.kind)?;
+        let actual = match operand.kind {
+            crate::ExprKind::Identifier(name)
+                if index == 1 && first_is_immutable_u8 && !local.mutable && name == first.name =>
+            {
+                u8_type
+            }
+            kind => infer_scalar_literal_type(kind)?,
+        };
+        if index == 0 {
+            first_is_immutable_u8 = !local.mutable && expected == u8_type && actual == u8_type;
+        }
         if matches!(actual, ScalarConstantType::Integer(None)) {
             return None;
         }
