@@ -78,7 +78,8 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     {
         let Some(operand) = body.expression(*argument) else { continue };
         let binding_operand = match operand.kind {
-            ExprKind::Unary { operator: crate::UnaryOperator::Not, operand: inner } => {
+            ExprKind::Unary { operator: crate::UnaryOperator::Not, operand: inner }
+            | ExprKind::Cast { target: crate::CastType::Integer(crate::IntegerType::U8), operand: inner } => {
                 let Some(inner) = body.expression(inner) else { continue };
                 if !matches!(inner.kind, ExprKind::Identifier(_)) {
                     continue;
@@ -105,9 +106,14 @@ fn direct_call_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
             if bindings.next().is_some() {
                 continue;
             }
-            match resolve_local_signature_scalar_type(module, binding.ty, false) {
-                LocalScalarTypeResolution::Resolved("bool") => ScalarConstantType::Bool,
-                LocalScalarTypeResolution::Resolved("u8") => {
+            let binding_type = resolve_local_signature_scalar_type(module, binding.ty, false);
+            match (operand.kind, binding_type) {
+                (ExprKind::Cast { .. }, LocalScalarTypeResolution::Resolved("u16")) => {
+                    ScalarConstantType::Integer(Some(crate::IntegerType::U8))
+                }
+                (ExprKind::Cast { .. }, _) => continue,
+                (_, LocalScalarTypeResolution::Resolved("bool")) => ScalarConstantType::Bool,
+                (_, LocalScalarTypeResolution::Resolved("u8")) => {
                     ScalarConstantType::Integer(Some(crate::IntegerType::U8))
                 }
                 _ => continue,
@@ -236,6 +242,24 @@ mod tests {
             let module = Parser::new(source).parse_module::<4, 2>().unwrap();
             assert_eq!(check_direct_local_calls(&module), Ok(()));
         }
+    }
+
+    #[test]
+    fn checks_explicit_u8_cast_arguments_of_bound_u16_parameters() {
+        let valid = "fn step(input: u8) -> u8 { 1u8 } fn helper(value: u16) -> u8 { step(value as u8) }";
+        let invalid = "fn step(input: bool) -> u8 { 1u8 } fn helper(value: u16) -> u8 { step(value as u8) }";
+        for source in [
+            valid,
+            "fn step(input: bool) -> u8 { 1u8 } fn helper(value: u16) -> u8 { step(missing as u8) }",
+            "fn step(input: bool) -> u8 { 1u8 } fn helper(value: u8) -> u8 { step(value as u8) }",
+        ] {
+            let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+            assert_eq!(check_direct_local_calls(&module), Ok(()));
+        }
+        let module = Parser::new(invalid).parse_module::<4, 2>().unwrap();
+        let error = check_direct_local_calls(&module).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::DirectLocalCallArgumentTypeMismatch);
+        assert_eq!(&invalid[error.span.start..error.span.end], "value as u8");
     }
 
     #[test]
