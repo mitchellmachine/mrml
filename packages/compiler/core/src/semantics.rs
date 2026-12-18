@@ -222,6 +222,48 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             });
         }
     }
+    check_u8_parameter_comparison_return_types(module, selected)
+}
+
+fn check_u8_parameter_comparison_return_types<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    selected: &crate::Function<'_, PARAMETERS>,
+) -> Result<(), SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
+        return Ok(());
+    }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Some(return_type) = function.return_type else { continue };
+        let LocalScalarTypeResolution::Resolved(expected) =
+            resolve_local_signature_scalar_type(module, return_type, true)
+        else { continue };
+        if expected == "bool" {
+            continue;
+        }
+        let Ok(body) = function.parse_body_expression::<3>() else { continue };
+        let Some(expression) = body.expression(body.root()) else { continue };
+        if !is_u8_parameter_less_than(module, function, &body, expression.kind) {
+            continue;
+        }
+        let offset = function.body_expression_span.start;
+        return Err(SemanticError {
+            kind: SemanticErrorKind::PrimitiveComparisonReturnTypeMismatch,
+            span: crate::Span {
+                start: offset + expression.span.start,
+                end: offset + expression.span.end,
+            },
+        });
+    }
     Ok(())
 }
 
