@@ -30,6 +30,14 @@ arch = "x86_64"
 environment = "linux"
 
 [[feature]]
+name = "dev-route-observer"
+
+[[feature_profile]]
+features = ["dev-route-observer"]
+name = "dev_route_observer"
+targets = ["LINUX", "UEFI", "WINDOWS"]
+
+[[feature]]
 name = "uefi-image"
 
 [[feature]]

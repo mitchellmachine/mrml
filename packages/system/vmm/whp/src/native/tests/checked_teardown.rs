@@ -75,19 +75,24 @@ struct Ledger {
     mappings: [Option<Mapping>; 2],
 }
 
+#[derive(Debug)]
 struct StoppedFixture(Ledger);
 
 #[derive(Debug)]
+#[must_use = "incomplete cleanup retains the original stopped owner"]
 struct Halted {
     failure: Failure,
-    pending: Ledger,
+    // Keep the exact stopped owner, not a copied inventory. An incomplete
+    // native result would need a separate reviewed recovery path; this fixture
+    // exposes no retry or successful-release conversion from pending custody.
+    pending: StoppedFixture,
 }
 
 impl StoppedFixture {
     fn release(mut self, operations: &mut impl Operations) -> Result<(), Halted> {
         self.try_release(operations).map_err(|failure| Halted {
             failure,
-            pending: self.0,
+            pending: self,
         })
     }
 
@@ -219,8 +224,8 @@ fn vp_failure_retains_exact_remaining_count_and_raw_hresult() {
     operations.whp_fault = Some((step, Some(code)));
     let incomplete = fixture(true).release(&mut operations).unwrap_err();
     assert_eq!(incomplete.failure, Failure::Hresult(step, code));
-    assert_eq!(incomplete.pending.vp_count, 1);
-    assert!(incomplete.pending.partition_pending);
+    assert_eq!(incomplete.pending.0.vp_count, 1);
+    assert!(incomplete.pending.0.partition_pending);
     assert_eq!(
         operations.calls,
         [Step::Whp(WhpStep::DeleteVp(1)), Step::Whp(step)]
@@ -235,14 +240,14 @@ fn partial_unmap_preserves_only_unconfirmed_and_pending_ranges() {
     let incomplete = fixture(true).release(&mut operations).unwrap_err();
     assert_eq!(incomplete.failure, Failure::Hresult(step, -1));
     assert_eq!(
-        incomplete.pending.mappings[0].as_ref().unwrap().subranges,
+        incomplete.pending.0.mappings[0].as_ref().unwrap().subranges,
         [None, Some(SECOND)]
     );
     assert_eq!(
-        incomplete.pending.mappings[1].as_ref().unwrap().subranges,
+        incomplete.pending.0.mappings[1].as_ref().unwrap().subranges,
         [None, Some(THIRD)]
     );
-    assert!(incomplete.pending.partition_pending);
+    assert!(incomplete.pending.0.partition_pending);
     assert_eq!(operations.calls.len(), 4);
     assert_eq!(operations.calls.last(), Some(&Step::Whp(step)));
 }
@@ -258,8 +263,8 @@ fn unconfirmed_partition_status_keeps_both_allocations() {
         operations.whp_fault = Some((step, status));
         let incomplete = fixture(true).release(&mut operations).unwrap_err();
         assert_eq!(incomplete.failure, failure);
-        assert!(incomplete.pending.partition_pending);
-        assert!(incomplete.pending.mappings.iter().all(Option::is_some));
+        assert!(incomplete.pending.0.partition_pending);
+        assert!(incomplete.pending.0.mappings.iter().all(Option::is_some));
         assert_eq!(operations.calls.len(), 6);
         assert_eq!(operations.calls.last(), Some(&Step::Whp(step)));
     }
@@ -277,10 +282,13 @@ fn backing_error_preserves_last_error_and_only_pending_allocation() {
     ));
     let incomplete = fixture(true).release(&mut operations).unwrap_err();
     assert_eq!(incomplete.failure, Failure::Win32(2, Some(487)));
-    assert!(!incomplete.pending.partition_pending);
-    assert!(incomplete.pending.mappings[0].is_none());
+    assert!(!incomplete.pending.0.partition_pending);
+    assert!(incomplete.pending.0.mappings[0].is_none());
     assert_eq!(
-        incomplete.pending.mappings[1].as_ref().unwrap().allocation,
+        incomplete.pending.0.mappings[1]
+            .as_ref()
+            .unwrap()
+            .allocation,
         2
     );
     assert_eq!(operations.calls.last(), Some(&Step::FreeAllocation(2)));
@@ -291,6 +299,30 @@ fn borrowed_backing_refuses_before_the_first_operation() {
     let mut operations = Recorder::new();
     let incomplete = fixture(false).release(&mut operations).unwrap_err();
     assert_eq!(incomplete.failure, Failure::BorrowedAllocation(2));
-    assert_eq!(incomplete.pending.vp_count, 2);
+    assert_eq!(incomplete.pending.0.vp_count, 2);
     assert!(operations.calls.is_empty());
+}
+
+#[test]
+fn incomplete_release_keeps_its_owner_after_an_independent_success() {
+    let mut original_operations = Recorder::new();
+    original_operations.whp_fault = Some((WhpStep::Unmap(SECOND), Some(-1)));
+    let incomplete = fixture(true).release(&mut original_operations).unwrap_err();
+    assert_eq!(
+        incomplete.failure,
+        Failure::Hresult(WhpStep::Unmap(SECOND), -1)
+    );
+
+    let mut other_operations = Recorder::new();
+    fixture(true).release(&mut other_operations).unwrap();
+    assert_eq!(
+        other_operations.calls.last(),
+        Some(&Step::FreeAllocation(2))
+    );
+    assert_eq!(incomplete.pending.0.vp_count, 0);
+    assert_eq!(
+        incomplete.pending.0.mappings[0].as_ref().unwrap().subranges,
+        [None, Some(SECOND)]
+    );
+    assert!(incomplete.pending.0.partition_pending);
 }

@@ -1139,9 +1139,39 @@ pub unsafe fn read_selected_uefi_recovery_roots(
 /// It owns aligned private transfer storage; caller output is published only
 /// after every requested 4 KiB block completes under the same media snapshot.
 pub struct UefiRecoveryStorageDevice<'a> {
+    #[cfg(all(feature = "dev-route-observer", not(feature = "uefi-image"), not(feature = "package-boot")))]
+    reopened_sata_route: Option<CanonicalUefiSataBlockRoute>,
     protocol: &'a mut BlockIoProtocol,
     media: UefiBlockMediaSnapshot,
     transfer: UefiRecoveryBlock,
+}
+
+#[cfg(all(feature = "dev-route-observer", not(feature = "uefi-image"), not(feature = "package-boot")))]
+impl UefiRecoveryStorageDevice<'_> {
+    /// Borrows the live device when the reopened path matches the route
+    /// independently supplied by the diagnostic owner. The caller must keep
+    /// the digest private until the enclosing scoped operation reports close.
+    pub fn observe_exact_sata_route(
+        &mut self,
+        expected: &CanonicalUefiSataBlockRoute,
+        observe: impl FnOnce(&CanonicalUefiSataBlockRoute, &mut Self)
+            -> Result<[u8; 64], UefiBlockDescriptorError>,
+    ) -> Result<[u8; 64], UefiBlockDescriptorError> {
+        let route = exact_observer_route(self.reopened_sata_route, expected, self.media)?;
+        observe(&route, self)
+    }
+}
+
+#[cfg(all(feature = "dev-route-observer", not(feature = "uefi-image"), not(feature = "package-boot")))]
+fn exact_observer_route(
+    reopened: Option<CanonicalUefiSataBlockRoute>,
+    expected: &CanonicalUefiSataBlockRoute,
+    media: UefiBlockMediaSnapshot,
+) -> Result<CanonicalUefiSataBlockRoute, UefiBlockDescriptorError> {
+    reopened
+        .filter(|route| route == expected && route.media().is_none())
+        .filter(|_| media.read_only() && !media.logical_partition())
+        .ok_or(UefiBlockDescriptorError::SelectedDeviceChanged)
 }
 
 impl Drop for UefiRecoveryStorageDevice<'_> {
@@ -1236,6 +1266,10 @@ pub unsafe fn with_selected_uefi_storage_device<R>(
                 return Err(UefiBlockDescriptorError::VolumeHeaderChanged);
             }
             let device = UefiRecoveryStorageDevice {
+                #[cfg(all(feature = "dev-route-observer", not(feature = "uefi-image"), not(feature = "package-boot")))]
+                reopened_sata_route: parse_canonical_uefi_sata_block_route(
+                    &device_path_scratch[..path_length],
+                ).ok(),
                 protocol,
                 media,
                 transfer,
@@ -3057,6 +3091,43 @@ mod tests {
         path[69] = 2;
         path[70..74].copy_from_slice(&[0x7f, 0xff, 4, 0]);
         path
+    }
+
+    #[cfg(all(feature = "dev-route-observer", not(feature = "uefi-image"), not(feature = "package-boot")))]
+    #[test]
+    fn exact_observer_scope_requires_the_admitted_whole_disk_route() {
+        let base = canonical_sata_device_path();
+        let mut path = [0; 32];
+        path[..28].copy_from_slice(&base[..28]);
+        path[28..].copy_from_slice(&[0x7f, 0xff, 4, 0]);
+        let expected = parse_canonical_uefi_sata_block_route(&path).unwrap();
+        path[17] = 6;
+        let other = parse_canonical_uefi_sata_block_route(&path).unwrap();
+        let media = UefiBlockMediaSnapshot {
+            media_id: 7,
+            block_size: 512,
+            block_count: 4872,
+            io_align: 1,
+            removable: false,
+            logical_partition: false,
+            read_only: true,
+        };
+        assert_eq!(exact_observer_route(Some(expected), &expected, media), Ok(expected));
+        for reopened in [None, Some(other)] {
+            assert_eq!(
+                exact_observer_route(reopened, &expected, media),
+                Err(UefiBlockDescriptorError::SelectedDeviceChanged),
+            );
+        }
+        for media in [
+            UefiBlockMediaSnapshot { read_only: false, ..media },
+            UefiBlockMediaSnapshot { logical_partition: true, ..media },
+        ] {
+            assert_eq!(
+                exact_observer_route(Some(expected), &expected, media),
+                Err(UefiBlockDescriptorError::SelectedDeviceChanged),
+            );
+        }
     }
 
     fn utf16_ascii(value: &str) -> [u16; MAX_BOOT_LOAD_OPTION_UNITS] {
