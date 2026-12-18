@@ -1662,6 +1662,11 @@ pub(crate) struct CStructLayout {
     alignment: u128,
 }
 
+#[cfg(test)]
+mod hosted_array_descriptor_tests {
+    include!("hosted_array_descriptor_tests.rs");
+}
+
 #[derive(Clone, Copy)]
 enum CLayoutState {
     Unchecked,
