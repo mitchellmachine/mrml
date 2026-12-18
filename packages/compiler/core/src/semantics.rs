@@ -131,7 +131,7 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
         if core::ptr::eq(function, selected) {
             continue;
         }
-        if let Some(span) = annotated_local_initializer::scalar_local_tail_mismatch(module, function) {
+        if let Some(span) = annotated_local_initializer::scalar_local_tail_mismatch(module, function, false) {
             return Err(SemanticError {
                 kind: SemanticErrorKind::ScalarLocalReturnTypeMismatch,
                 span,
@@ -175,6 +175,18 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
         if let Some(span) = annotated_local_initializer::boolean_local_not_tail_mismatch(module, function) {
             return Err(SemanticError {
                 kind: SemanticErrorKind::BooleanNotReturnTypeMismatch,
+                span,
+            });
+        }
+    }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(span) = annotated_local_initializer::scalar_local_tail_mismatch(module, function, true) {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::ScalarLocalReturnTypeMismatch,
                 span,
             });
         }

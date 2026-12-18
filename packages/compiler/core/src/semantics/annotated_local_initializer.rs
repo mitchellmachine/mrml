@@ -205,6 +205,7 @@ pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PAR
 pub(super) fn scalar_local_tail_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
+    parameter_copy: bool,
 ) -> Option<Span> {
     if function.is_generic()
         || function.constant
@@ -234,7 +235,20 @@ pub(super) fn scalar_local_tail_mismatch<const ITEMS: usize, const PARAMETERS: u
         resolve_local_signature_scalar_type(module, function.return_type?, true)
     else { return None };
     let initializer = local.parse_initializer::<1>().ok()?;
-    let actual = infer_scalar_literal_type(initializer.expression(initializer.root())?.kind)?;
+    let operand = initializer.expression(initializer.root())?.kind;
+    let actual = if parameter_copy {
+        if local.mutable || local.name == "_"
+            || crate::parser::flat_type_name(local.name) != Some((local.name, false))
+            || function.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
+            || module.value_item(local.name).is_some()
+            || !super::is_unambiguous_u8_parameter(module, function, operand)
+        {
+            return None;
+        }
+        ScalarConstantType::Integer(Some(crate::IntegerType::U8))
+    } else {
+        infer_scalar_literal_type(operand)?
+    };
     if ScalarConstantType::from_name(local_type) != Some(actual) || local_type == return_type {
         return None;
     }
