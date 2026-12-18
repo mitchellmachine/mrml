@@ -1414,6 +1414,22 @@ fn boot_volume_snapshot_stops_on_short_read() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn offline_boot_volume_rejects_a_directory_operand_before_inventory() {
+    // The repository test runner starts at the workspace root. Use an
+    // existing ordinary directory so this case needs no image or device.
+    assert!(Path::new("packages").is_dir());
+    let operands = [
+        std::ffi::OsString::from("0".repeat(64)),
+        std::ffi::OsString::from("packages"),
+    ];
+    assert_eq!(
+        boot_volume_command(&operands),
+        Err("cannot open regular image in directory"),
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires the retained regular boot-volume image"]
 fn offline_boot_volume_reports_only_a_verified_pair() {
     let directory = env::current_dir().unwrap().join("target/gigafs-bounded-extents");
