@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 7ec0b52f1f2718b5d384933025a75165d6a1acef (committed 2026-12-18T12:19:09-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
+Source revision ed48b8af0431763be5af9f9b31e397355eeb7c39 (committed 2026-12-18T12:23:30-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 240 | 225227 | 8227076 | 8227080 | 1645416–4113538 | 82.271–205.677 | Uncalibrated |
-| High | 728 | 557322 | 21242915 | 21243069 | 4248583–10621458 | 212.429–531.073 | Uncalibrated |
+| High | 728 | 557382 | 21245779 | 21245933 | 4249156–10622890 | 212.458–531.144 | Uncalibrated |
 | Medium | 222 | 111800 | 3992171 | 3992646 | 798435–1996086 | 39.922–99.804 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 272 | 85778 | 3467935 | 3468510 | 693587–1733968 | 34.679–86.698 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1468 | 981426 | 36971860 | 36973135 | 7394372–18485930 | 369.719–924.297 | Uncalibrated |
+| **Total** | 1468 | 981486 | 36974724 | 36975999 | 7394945–18487362 | 369.747–924.368 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -44,7 +44,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Hypervisor and platform execution | 38 | 39620 | 301894–754734 | 15.095–37.737 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 74 | 96093 | 681362–1703403 | 34.068–85.170 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 96 | 55708 | 407111–1017776 | 20.356–50.889 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
-| High | Compiler and build integrity | 36 | 169220 | 1412697–3531743 | 70.635–176.587 | Uncalibrated | Generated code and build inputs shared by trusted software |
+| High | Compiler and build integrity | 36 | 169280 | 1413270–3533175 | 70.663–176.659 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 83 | 41342 | 294036–735090 | 14.702–36.755 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 201 | 130584 | 990188–2475470 | 49.509–123.773 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 157 | 66001 | 469693–1174232 | 23.485–58.712 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
