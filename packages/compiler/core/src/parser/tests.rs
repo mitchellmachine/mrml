@@ -2745,6 +2745,41 @@ mod tests {
     }
 
     #[test]
+    fn reports_bounded_function_body_shapes_without_reparsing() {
+        fn shape<const MAX_LOCALS: usize>(
+            body: &FunctionBody<'_, MAX_LOCALS>,
+        ) -> (usize, usize, Span) {
+            (
+                body.local_count(),
+                body.while_loop_count(),
+                body.tail_span,
+            )
+        }
+
+        let literal = Parser::new("fn answer() -> i32 { 42 }")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let Some(Item::Function(function)) = literal.items()[0] else {
+            panic!("expected function")
+        };
+        let body = function.parse_body::<1>().unwrap();
+        assert_eq!(shape(&body), (0, 0, Span { start: 0, end: 2 }));
+        assert_eq!(body.tail_expression, "42");
+
+        let reduced_loop = Parser::new(
+            "fn count(limit: u64) -> u64 { let mut i: u64 = 0; while i < limit { i += 1; } i }",
+        )
+        .parse_module::<1, 1>()
+        .unwrap();
+        let Some(Item::Function(function)) = reduced_loop.items()[0] else {
+            panic!("expected function")
+        };
+        let body = function.parse_body::<1>().unwrap();
+        assert_eq!(shape(&body), (1, 1, Span { start: 48, end: 49 }));
+        assert_eq!(body.tail_expression, "i");
+    }
+
+    #[test]
     fn parses_empty_while_and_diverging_loop_bodies() {
         let empty_while = Parser::new("fn probe(enter: bool) -> u64 { while enter {} 42 }")
             .parse_module::<2, 2>()
