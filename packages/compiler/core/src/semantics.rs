@@ -28,6 +28,20 @@ pub(crate) fn check_unselected_annotated_local_initializers<
             });
         }
     }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(span) =
+            annotated_local_initializer::two_literal_initializers_mismatch(module, function)
+        {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
+                span,
+            });
+        }
+    }
     // Finish the existing literal checks before considering binary initializers.
     for item in module.items().iter().flatten() {
         let Item::Function(function) = item else { continue };

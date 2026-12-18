@@ -42,6 +42,62 @@ pub(super) fn annotated_local_initializer_mismatch<const ITEMS: usize, const PAR
     None
 }
 
+pub(super) fn two_literal_initializers_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &Function<'_, PARAMETERS>,
+) -> Option<Span> {
+    if function.is_generic()
+        || function.constant
+        || function.unsafe_function
+        || function.naked
+        || function.abi != FunctionAbi::Rust
+        || module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_)))
+    {
+        return None;
+    }
+
+    let body = function.parse_body::<2>().ok()?;
+    let [Some(crate::BodyStatement::Local(first)), Some(crate::BodyStatement::Local(second))] =
+        body.statements()
+    else { return None };
+    let first = body.locals().get(*first)?.as_ref()?;
+    let second = body.locals().get(*second)?.as_ref()?;
+    if body.tail_diverges || first.name == second.name {
+        return None;
+    }
+
+    let mut mismatch = None;
+    for local in [first, second] {
+        if !local.initialized
+            || crate::parser::flat_type_name(local.name) != Some((local.name, false))
+            || local.name == "_"
+            || function.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
+            || module.value_item(local.name).is_some()
+            || module.binding_conflicts_with_value(local.name)
+        {
+            return None;
+        }
+        let LocalScalarTypeResolution::Resolved(name) =
+            resolve_local_signature_scalar_type(module, local.ty?, true)
+        else { return None };
+        let expected = ScalarConstantType::from_name(name)?;
+        let initializer = local.parse_initializer::<1>().ok()?;
+        let operand = initializer.expression(initializer.root())?;
+        let actual = infer_scalar_literal_type(operand.kind)?;
+        if matches!(actual, ScalarConstantType::Integer(None)) {
+            return None;
+        }
+        if actual.common_type(expected).is_none() {
+            let offset = function.body_expression_span.start + local.initializer_span.start;
+            mismatch.get_or_insert(Span {
+                start: offset + operand.span.start,
+                end: offset + operand.span.end,
+            });
+        }
+    }
+    mismatch
+}
+
 pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
