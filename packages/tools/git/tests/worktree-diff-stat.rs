@@ -3313,6 +3313,25 @@ fn ref_names_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     println!("{format}: 5 names-only stock comparisons; 1 empty-output refusal; metadata unchanged");
 }
 
+fn primary_relative_toplevel_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
+    let repo = root.join("sha1");
+    fs::create_dir_all(repo.join("nested space/child")).unwrap();
+    checked(run(stock, &repo, root, &["init", "-q", "--template=", "--object-format=sha1"]));
+
+    let before = ref_inventory_snapshot(&repo);
+    let args = [
+        "-C", "./nested space/child/", "rev-parse", "--path-format=relative", "--show-toplevel",
+    ];
+    for exe in [stock, native] {
+        let result = run(exe, &repo, root, &args);
+        assert_eq!(result.status.code(), Some(0), "{args:?}: {result:?}");
+        assert_eq!(result.stdout, b"../../\n", "{args:?}: {result:?}");
+        assert!(result.stderr.is_empty(), "{args:?}: {result:?}");
+    }
+    assert_eq!(ref_inventory_snapshot(&repo), before);
+    println!("sha1: nested relative -C relative top-level stock comparison; metadata unchanged");
+}
+
 fn primary_common_dir_relative_c_fixture(stock: &Path, native: &Path, root: &Path) {
     for format in ["sha1", "sha256"] {
         let repo = root.join(format);
@@ -7363,6 +7382,15 @@ fn main() {
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         primary_common_dir_relative_c_fixture(stock, native, root);
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice()
+        && mode == "--rev-parse-toplevel-format-relative-c"
+    {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        primary_relative_toplevel_relative_c_fixture(stock, native, root);
         return;
     }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--git-common-dir" {
