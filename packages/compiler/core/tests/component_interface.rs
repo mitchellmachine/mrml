@@ -257,13 +257,59 @@ fn internal_usize_percent_encoding_loop_reaches_fixed_width_facade() {
 }
 
 #[test]
+fn explicit_percent_encoding_whitelist_reaches_fixed_width_facade() {
+    let source = concat!(
+        "fn encoded_len_with_explicit_match(input: &str) -> usize {\n",
+        "    let bytes = input.as_bytes();\n",
+        "    let mut index = 0usize;\n",
+        "    let mut length = 0usize;\n",
+        "    while index < bytes.len() {\n",
+        "        let byte = bytes[index];\n",
+        "        length += if byte.is_ascii_alphanumeric()\n",
+        "            || match byte {\n",
+        "                b'-' | b'.' | b'_' | b'~' => true,\n",
+        "                _ => false,\n",
+        "            }\n",
+        "        {\n",
+        "            1usize\n",
+        "        } else {\n",
+        "            3usize\n",
+        "        };\n",
+        "        index += 1usize;\n",
+        "    }\n",
+        "    length\n",
+        "}\n",
+        "\n",
+        "#[mrml_abi::export(version = 1)]\n",
+        "pub fn encoded_len_explicit_match_facade(input: &str) -> u64 {\n",
+        "    encoded_len_with_explicit_match(input) as u64\n",
+        "}\n",
+    );
+    assert_eq!(source.len(), 655);
+    assert_eq!(&source[190..214], "let byte = bytes[index];");
+    assert_eq!(&source[236..264], "byte.is_ascii_alphanumeric()");
+    assert_eq!(&source[280..385], "match byte {\n                b'-' | b'.' | b'_' | b'~' => true,\n                _ => false,\n            }");
+    assert_eq!(&source[309..334], "b'-' | b'.' | b'_' | b'~'");
+    assert_eq!(&source[607..652], "encoded_len_with_explicit_match(input) as u64");
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let object = compile_source_function::<8192, 4096, 8, 8, 8, 128>(
+        source,
+        "encoded_len_explicit_match_facade",
+        ObjectFormat::Coff,
+        target,
+    )
+    .expect("explicit alternatives in the byte loop reach a fixed-width facade");
+    assert!(!object.is_empty());
+}
+
+#[test]
 fn string_literal_methods_reach_the_object_pipeline() {
     for (source, accepted) in [
         (
             r##"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
                 let raw_len: usize = r#"a\nb"#.len();
                 if raw_len == 4
-                    && "├⌐\u{1F642}".as_bytes().len() == 6
+                    && "Γö£ΓîÉ\u{1F642}".as_bytes().len() == 6
                     && b"A\xFF\0".len() == 3
                     && br"".is_empty()
                     && !b"\0".is_empty()
@@ -279,7 +325,7 @@ fn string_literal_methods_reach_the_object_pipeline() {
         ),
         (
             r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
-                if b"├⌐".is_empty() { 42 } else { 0 }
+                if b"Γö£ΓîÉ".is_empty() { 42 } else { 0 }
             }"#,
             false,
         ),
