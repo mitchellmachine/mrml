@@ -311,3 +311,11 @@ kind = "external-command"
 line = 136
 path = "packages/tools/mrml/src/agent_cli.rs"
 reason = "Launch the sibling first-party chat helper with inherited terminal handles and structured arguments."
+
+[[build_input]]
+fingerprint = "fnv1a64:43b84e3fd0d3a8b6"
+id = "external-command.native-warning-policy.argv-fixture"
+kind = "external-command"
+line = 1852
+path = "packages/tools/mrml/src/tests.rs"
+reason = "Construct the inert native rustc argv fixture without spawning a compiler."

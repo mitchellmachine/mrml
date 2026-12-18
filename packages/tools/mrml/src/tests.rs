@@ -139,6 +139,7 @@ fn cold_declared_test_compiles_and_links_restricted_provider() {
         feature_profile: "default",
         compile_env: &BTreeMap::new(),
         sanitizer: None,
+        deny_warnings: false,
     };
     let root = &ws.components[1];
     let out = native_output_dir(&ws, host, default_rust_target(host).unwrap(), false).unwrap();
@@ -217,6 +218,7 @@ fn restricted_provider_profile_requires_direct_root_test_even_on_cache_hit() {
         gpu_arch: None,
         compile_env: &BTreeMap::new(),
         sanitizer: None,
+        deny_warnings: false,
     };
     let ws = workspace(vec![provider.clone()]);
     let key = format!("{}#WINDOWS#x86_64-pc-windows-msvc#sample#none", provider.id);
@@ -1828,4 +1830,50 @@ fn certificate_backup_create_receipt_is_secret_free_and_machine_stable() {
     assert!(rendered.contains("operation=create|status=PASS"));
     assert!(rendered.contains("file_hex=6261636b75702066696c652e6d726362"));
     assert!(!rendered.contains("backup file"));
+}
+
+#[test]
+fn native_warning_policy_preserves_program_and_provider_arguments() {
+    for deny_warnings in [false, true] {
+        let root = RustCompileMode {
+            target: "UEFI",
+            compile_target: "x86_64-unknown-uefi",
+            release: true,
+            test: false,
+            gpu_arch: None,
+            compile_env: &BTreeMap::new(),
+            sanitizer: None,
+            deny_warnings,
+        };
+        let provider = root.for_provider();
+        for mode in [root, provider, provider.for_provider()] {
+            let base = ["--target", "x86_64-unknown-uefi", "--sysroot", "oracle",
+                "--crate-type", "lib"];
+            let mut command = std::process::Command::new("pinned-oracle-rustc");
+            command.args(base);
+            apply_warning_policy(&mut command, mode.deny_warnings);
+            let mut expected = base.to_vec();
+            if deny_warnings {
+                expected.extend(["-D", "warnings"]);
+            }
+            assert_eq!(command.get_program(), "pinned-oracle-rustc");
+            assert!(command.get_args().eq(expected.into_iter().map(std::ffi::OsStr::new)));
+        }
+    }
+}
+
+#[test]
+fn native_warning_policy_cli_parsing() {
+    let ws = workspace(Vec::new());
+    let args = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>();
+    let default = build_or_test(&ws, &args(&["build", "missing", "--target", "uefi-x86_64"]));
+    let opt_in = build_or_test(
+        &ws, &args(&["build", "missing", "--target", "uefi-x86_64", "--deny-warnings"]),
+    );
+    assert_eq!(default, Err("NoMatchingComponents { target: UEFI }".into()));
+    assert_eq!(opt_in, default);
+    assert_eq!(
+        build_or_test(&ws, &args(&["test", "missing", "--deny-warnings"])),
+        Err("--deny-warnings requires a native build".into()),
+    );
 }

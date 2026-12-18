@@ -242,6 +242,7 @@ struct RustCompileMode<'a> {
     gpu_arch: Option<&'a str>,
     compile_env: &'a BTreeMap<String, String>,
     sanitizer: Option<&'a str>,
+    deny_warnings: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -253,6 +254,7 @@ struct RustActionRequest<'a> {
     feature_profile: &'a str,
     compile_env: &'a BTreeMap<String, String>,
     sanitizer: Option<&'a str>,
+    deny_warnings: bool,
 }
 
 #[derive(Debug)]
@@ -2318,6 +2320,10 @@ fn split_declaration(value: &str) -> Vec<String> {
 
 fn build_or_test(workspace: &Workspace, args: &[String]) -> Result<(), String> {
     let operation = args[0].as_str();
+    let deny_warnings = args.iter().any(|arg| arg == "--deny-warnings");
+    if deny_warnings && operation != "build" {
+        return Err("--deny-warnings requires a native build".into());
+    }
     let mode = output_mode(args);
     let target = requested_target(args)?;
     let host = host_family()?;
@@ -2463,6 +2469,7 @@ fn build_or_test(workspace: &Workspace, args: &[String]) -> Result<(), String> {
                 feature_profile,
                 compile_env: &compile_env,
                 sanitizer,
+                deny_warnings,
             },
         );
         match result {
@@ -2517,6 +2524,7 @@ fn run_rust_action(
         feature_profile,
         compile_env,
         sanitizer,
+        deny_warnings,
     } = request;
     let compile_target = rust_compile_target(
         component
@@ -2561,6 +2569,7 @@ fn run_rust_action(
             gpu_arch,
             compile_env,
             sanitizer,
+            deny_warnings,
         },
         feature_profile,
         None,
@@ -2584,6 +2593,7 @@ fn run_rust_action(
                 gpu_arch,
                 compile_env,
                 sanitizer,
+                deny_warnings,
             },
             feature_profile,
         )?;
@@ -2610,6 +2620,7 @@ fn run_rust_action(
             gpu_arch,
             compile_env,
             sanitizer,
+            deny_warnings,
         };
         let mut test_built = BTreeMap::new();
         // Inline tests emit a test executable, not the library that separate
@@ -2666,6 +2677,7 @@ fn run_rust_action(
                     gpu_arch,
                     compile_env,
                     sanitizer,
+                    deny_warnings,
                 },
                 "default",
             )?;
@@ -2708,6 +2720,7 @@ fn compile_declared_ptx(
     compile_target: &str,
     release: bool,
     gpu_arch: &str,
+    deny_warnings: bool,
 ) -> Result<(), String> {
     if !valid_gpu_architecture(gpu_arch) {
         return Err(format!("InvalidGpuArchitecture {{ value: {gpu_arch} }}"));
@@ -2721,7 +2734,8 @@ fn compile_declared_ptx(
             .map_err(|error| format!("ArtifactCleanupError {{ detail: {error} }}"))?;
     }
     let rustc = pinned_tool("rustc")?;
-    let status = Command::new(rustc)
+    let mut command = Command::new(rustc);
+    command
         .current_dir(&workspace.root)
         .arg(&ptx.source)
         .args(["--crate-name", "mrml_cuda_ptx"])
@@ -2734,7 +2748,9 @@ fn compile_declared_ptx(
         .args(["-C", "unsafe-allow-abi-mismatch=target-cpu"])
         .args(["--emit", "asm"])
         .arg("-o")
-        .arg(&output)
+        .arg(&output);
+    apply_warning_policy(&mut command, deny_warnings);
+    let status = command
         .status()
         .map_err(|error| {
             format!(
@@ -2749,6 +2765,18 @@ fn compile_declared_ptx(
         ));
     }
     Ok(())
+}
+
+fn apply_warning_policy(command: &mut Command, deny_warnings: bool) {
+    if deny_warnings {
+        command.args(["-D", "warnings"]);
+    }
+}
+
+impl RustCompileMode<'_> {
+    fn for_provider(self) -> Self {
+        Self { test: false, ..self }
+    }
 }
 
 fn apply_generated_compile_env(command: &mut Command, action: &RustAction, output_dir: &Path) {
@@ -2788,6 +2816,7 @@ fn compile_rust_component(
         gpu_arch,
         compile_env,
         sanitizer,
+        deny_warnings,
     } = *mode;
     let action = component.rust_action.as_ref().ok_or_else(|| {
         format!(
@@ -2820,6 +2849,7 @@ fn compile_rust_component(
             compile_target,
             release,
             gpu_arch.unwrap_or(&ptx.default_gpu_arch),
+            deny_warnings,
         )?;
     }
     let mut externs = Vec::new();
@@ -2882,10 +2912,7 @@ fn compile_rust_component(
         let provider = compile_rust_component(
             workspace,
             dependency,
-            &RustCompileMode {
-                test: false,
-                ..*mode
-            },
+            &mode.for_provider(),
             profile,
             (root_test && (external.test_only || external.test_provider_profile.is_some()))
                 .then_some(component.id.as_str()),
@@ -2966,6 +2993,7 @@ fn compile_rust_component(
             "strip=symbols",
         ]);
     }
+    apply_warning_policy(&mut command, deny_warnings);
     let status = command.status().map_err(|error| {
         format!(
             "ToolchainUnavailable {{ target: {target}, required_component: rustc, detail: {error} }}"
@@ -3275,6 +3303,7 @@ fn compile_declared_binary(
         gpu_arch: _,
         compile_env,
         sanitizer,
+        deny_warnings,
     } = *mode;
     let output_dir = native_output_dir(workspace, target, compile_target, release)?;
     ensure_artifact_directory(&output_dir)?;
@@ -3368,6 +3397,7 @@ fn compile_declared_binary(
             "strip=symbols",
         ]);
     }
+    apply_warning_policy(&mut command, deny_warnings);
     let status = command
         .status()
         .map_err(|error| format!("BinaryCompileUnavailable {{ detail: {error} }}"))?;

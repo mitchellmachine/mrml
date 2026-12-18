@@ -38,6 +38,7 @@ pub(super) fn run(workspace: &Workspace, args: &[String]) -> Result<(), String> 
         gpu_arch: None,
         compile_env: &BTreeMap::new(),
         sanitizer: None,
+        deny_warnings: false,
     };
     let output_dir = native_output_dir(workspace, target, compile_target, mode.release)?
         .join(fixture);

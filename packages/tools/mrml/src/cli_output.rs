@@ -92,6 +92,7 @@ pub(super) fn print_help() {
     println!("  --target <family>     native|windows|linux|uefi-x86_64|cuda-nvidia");
     println!("  --gpu-arch <name>     required metadata for CUDA target");
     println!("  --release             use release profile");
+    println!("  --deny-warnings       treat warnings as errors in native builds");
     println!("  --feature-profile P   select a declared Rust feature profile");
     println!("  --compile-env N=V     set an allowlisted manifest compile input");
     println!("  --sanitizer address   instrument Linux native tests with AddressSanitizer");
