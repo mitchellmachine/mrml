@@ -166,3 +166,180 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod phase_receipt_tests {
+    const FIXTURE: &str = "localhost HTTP test fixture phase=";
+    const SELECTOR_PREFIX: &str =
+        "test ipv6_tests::direct_doq::owned_doq_retirement_leaves_an_independent_loopback_peer_available ... ";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Outcome {
+        Complete,
+        Deadline,
+        OtherFailure,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Cleanup {
+        Started,
+        Complete,
+        Failed,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Exchange {
+        query_sent: Option<bool>,
+        reply_acknowledged: Option<bool>,
+        response_sent: Option<bool>,
+        outcome: Outcome,
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Receipt {
+        first: Option<Exchange>,
+        second: Option<Exchange>,
+        child_passed: Option<bool>,
+        cleanup: Option<Cleanup>,
+    }
+
+    fn field<'a>(record: &'a str, prefix: &str) -> Option<&'a str> {
+        record.split("; ").find_map(|field| field.strip_prefix(prefix))
+    }
+
+    // The caller supplies the combined output of one exact local harness invocation.
+    // The child result, exchange snapshots, and wrapper cleanup are independent.
+    fn parse_receipt(log: &str) -> Option<Receipt> {
+        let mut receipt = Receipt::default();
+        let mut child_started = false;
+        for line in log.lines() {
+            if let Some(phase) = line.strip_prefix(FIXTURE) {
+                match phase {
+                    "create-fixture-directory" if child_started => return None,
+                    "harness-child" if child_started => return None,
+                    "harness-child" => child_started = true,
+                    "child-passed" if child_started => receipt.child_passed = Some(true),
+                    "child-failed" if child_started => receipt.child_passed = Some(false),
+                    "cleanup" if child_started => receipt.cleanup = Some(Cleanup::Started),
+                    "cleanup-complete" if child_started => receipt.cleanup = Some(Cleanup::Complete),
+                    _ => {}
+                }
+                continue;
+            }
+            if !child_started {
+                continue;
+            }
+            if line.starts_with("could not remove disposable HTTP fixture: ") {
+                receipt.cleanup = Some(Cleanup::Failed);
+                continue;
+            }
+            let line = line.strip_prefix(SELECTOR_PREFIX).unwrap_or(line);
+            let Some((label, record)) = line
+                .strip_prefix("owned DoQ exchange=")
+                .and_then(|line| line.split_once("; "))
+            else {
+                continue;
+            };
+            let slot = match label {
+                "first" => &mut receipt.first,
+                "second" => &mut receipt.second,
+                _ => continue,
+            };
+            let outcome = match field(record, "routed DoQ fixture: ") {
+                Some("Deadline") => Outcome::Deadline,
+                Some(_) => Outcome::OtherFailure,
+                None if record.ends_with("; complete") => Outcome::Complete,
+                None => continue,
+            };
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(Exchange {
+                query_sent: match field(record, "HTTPS client: ") {
+                    Some("query sent") => Some(true),
+                    Some("query send failed") => Some(false),
+                    _ => None,
+                },
+                reply_acknowledged: match field(record, "HTTPS: ") {
+                    Some("reply acknowledged") => Some(true),
+                    Some("query not received" | "query checked" | "reply sent") => Some(false),
+                    _ => None,
+                },
+                response_sent: match field(record, "H3: ") {
+                    Some("response sent") => Some(true),
+                    Some(
+                        "accept not entered" | "accept entered" | "connection accepted" | "request checked",
+                    ) => Some(false),
+                    _ => None,
+                },
+                outcome,
+            });
+        }
+        child_started.then_some(receipt)
+    }
+
+    #[test]
+    fn receipt_separates_query_send_reply_ack_deadline_and_cleanup() {
+        let receipt = parse_receipt(concat!(
+            "localhost HTTP test fixture phase=harness-child\n",
+            "test ipv6_tests::direct_doq::owned_doq_retirement_leaves_an_independent_loopback_peer_available ... owned DoQ exchange=first; starting\n",
+            "owned DoQ exchange=first; A client: query sent; HTTPS client: query sent; complete\n",
+            "owned DoQ exchange=second; starting\n",
+            "owned DoQ exchange=second; A client: query sent; HTTPS client: query sent; ",
+            "routed DoQ fixture: Deadline; resolver ready; AAAA client: connected; ",
+            "registered DNS Initials: 3; authenticated DNS sessions 3/3; ",
+            "A: reply acknowledged; AAAA: reply acknowledged; HTTPS: reply acknowledged; ",
+            "H3: request checked; route approvals: 1; resolver finished: true\n",
+            "localhost HTTP test fixture phase=child-failed\n",
+            "localhost HTTP test fixture phase=cleanup\n",
+            "localhost HTTP test fixture phase=cleanup-complete\n",
+        )).unwrap();
+        assert_eq!(receipt.first, Some(Exchange {
+            query_sent: Some(true), reply_acknowledged: None, response_sent: None,
+            outcome: Outcome::Complete,
+        }));
+        assert_eq!(receipt.second, Some(Exchange {
+            query_sent: Some(true), reply_acknowledged: Some(true), response_sent: Some(false),
+            outcome: Outcome::Deadline,
+        }));
+        assert_eq!(receipt.child_passed, Some(false));
+        assert_eq!(receipt.cleanup, Some(Cleanup::Complete));
+    }
+
+    #[test]
+    fn receipt_distinguishes_missing_evidence_from_explicit_failures() {
+        let incomplete = parse_receipt(concat!(
+            "localhost HTTP test fixture phase=harness-child\n",
+            "owned DoQ exchange=first; starting\n",
+        )).unwrap();
+        assert_eq!(incomplete, Receipt::default());
+
+        let failed = parse_receipt(concat!(
+            "localhost HTTP test fixture phase=harness-child\n",
+            "owned DoQ exchange=first; A client: query sent; HTTPS client: query send failed; ",
+            "routed DoQ fixture: Deadline; HTTPS: query not received; H3: accept entered\n",
+            "localhost HTTP test fixture phase=child-failed\n",
+            "localhost HTTP test fixture phase=cleanup\n",
+            "could not remove disposable HTTP fixture: synthetic error\n",
+        )).unwrap();
+        assert_eq!(failed.first, Some(Exchange {
+            query_sent: Some(false), reply_acknowledged: Some(false), response_sent: Some(false),
+            outcome: Outcome::Deadline,
+        }));
+        assert_eq!(failed.second, None);
+        assert_eq!(failed.child_passed, Some(false));
+        assert_eq!(failed.cleanup, Some(Cleanup::Failed));
+    }
+
+    #[test]
+    fn receipt_refuses_to_merge_local_attempts() {
+        assert_eq!(parse_receipt("owned DoQ exchange=second; HTTPS client: query sent; complete"), None);
+        assert_eq!(parse_receipt(concat!(
+            "localhost HTTP test fixture phase=harness-child\n",
+            "owned DoQ exchange=first; HTTPS client: query sent; complete\n",
+            "localhost HTTP test fixture phase=cleanup-complete\n",
+            "localhost HTTP test fixture phase=create-fixture-directory\n",
+            "localhost HTTP test fixture phase=harness-child\n",
+        )), None);
+    }
+}
