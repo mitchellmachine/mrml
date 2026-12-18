@@ -1877,3 +1877,39 @@ fn native_warning_policy_cli_parsing() {
         Err("--deny-warnings requires a native build".into()),
     );
 }
+
+#[test]
+fn experimental_object_preflight_resolves_relative_outputs_from_workspace_root() {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "mrml-object-preflight-{}-{suffix}",
+        std::process::id(),
+    ));
+    fs::create_dir(&directory).unwrap();
+    let existing = directory.join("existing.obj");
+    fs::write(&existing, b"retained object").unwrap();
+
+    assert!(experimental_object_output_exists(
+        &directory,
+        Path::new("existing.obj"),
+    ));
+    assert!(!experimental_object_output_exists(
+        &directory,
+        Path::new("missing.obj"),
+    ));
+
+    #[cfg(windows)]
+    for output in [r"C:existing.obj", r"\existing.obj"] {
+        assert!(!experimental_object_output_exists(
+            &directory,
+            Path::new(output),
+        ));
+    }
+
+    assert_eq!(fs::read(&existing).unwrap(), b"retained object");
+    fs::remove_file(&existing).unwrap();
+    fs::remove_dir(&directory).unwrap();
+}

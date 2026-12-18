@@ -1397,6 +1397,19 @@ fn parse_experimental_compile_request<'a>(
     })
 }
 
+fn experimental_object_output_exists(workspace_root: &Path, output: &Path) -> bool {
+    if output.is_absolute() {
+        return output.exists();
+    }
+    if output.has_root()
+        || matches!(output.components().next(), Some(PathComponent::Prefix(_)))
+    {
+        return false;
+    }
+    workspace_root.join(output).exists()
+}
+
+
 fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String> {
     let operation = args.get(1).map(String::as_str);
     let (release, driver_arguments, failure, format, linker, target_os) = match operation {
@@ -1431,6 +1444,11 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
             | "compile-coff-object"),
         ) => {
             let request = parse_experimental_compile_request(args, operation)?;
+            if matches!(operation, "compile-elf-object" | "compile-coff-object")
+                && experimental_object_output_exists(&workspace.root, Path::new(request.output))
+            {
+                return Err("CompilerCompileFailed: refusing to overwrite compiler output".into());
+            }
             let (emit, format, linker) = match operation {
                 "compile-elf" => ("elf-executable", "ELF64", "mrml-rustc"),
                 "compile-pe" => ("pe", "PE32+", "mrml-rustc"),
