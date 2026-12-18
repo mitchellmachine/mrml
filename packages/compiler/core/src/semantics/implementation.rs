@@ -276,6 +276,7 @@ pub enum SemanticErrorKind {
     ConstBindingTypeMismatch,
     InvalidScalarConstCallTarget,
     ScalarConstCallArityMismatch,
+    DirectLocalCallArityMismatch { expected: usize, actual: usize },
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,
     UnsupportedConstantType,

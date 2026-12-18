@@ -810,6 +810,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::InvalidScalarConstCallTarget) => {
                 "expected a supported const function in scalar constant"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::DirectLocalCallArityMismatch { .. }) => {
+                "incorrect number of arguments for local function call"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstCallArityMismatch) => {
                 "incorrect number of arguments for scalar const call"
             }
@@ -1692,6 +1695,10 @@ fn compile_source_function_with_import_storage<
     }
     validate_function_module_traits(&module, &constants, target)?;
     validate_direct_scalar_returns(&module)?;
+    crate::semantics::check_direct_local_call_arity(&module).map_err(|error| CompileError {
+        kind: CompileErrorKind::Semantic(error.kind),
+        span: Some(error.span),
+    })?;
     let abi = match format {
         ObjectFormat::Elf64 => X86_64Abi::SystemV,
         ObjectFormat::Coff => X86_64Abi::Windows,

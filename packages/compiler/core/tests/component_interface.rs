@@ -571,3 +571,44 @@ fn object_compilation_checks_direct_returns_in_unselected_functions() {
         assert_eq!((span.start, span.end), (start, start + "value".len()));
     }
 }
+
+#[test]
+fn object_compilation_checks_direct_call_arity_in_unselected_functions() {
+    let valid = concat!(
+        "#[mrml_abi::export(version = 1)] pub fn answer(value: u64) -> u64 { value }\n",
+        "fn step(value: i32) -> i32 { value }\n",
+        "pub fn helper() -> i32 { step(1i32) }\n",
+    );
+    let invalid = concat!(
+        "#[mrml_abi::export(version = 1)] pub fn answer(value: u64) -> u64 { value }\n",
+        "fn step(value: i32) -> i32 { value }\n",
+        "pub fn helper() -> i32 { step() }\n",
+    );
+    let shadowing = concat!(
+        "#[mrml_abi::export(version = 1)] pub fn answer(value: u64) -> u64 { value }\n",
+        "fn step(value: i32) -> i32 { value }\n",
+        "fn zero() -> i32 { 0 }\n",
+        "pub fn helper() -> i32 { let step = zero; step() }\n",
+    );
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let compile = |source| {
+        compile_source_function::<4096, 4096, 8, 4, 8, 32>(
+            source, "answer", ObjectFormat::Coff, target,
+        )
+    };
+    let object = compile(valid).unwrap();
+    assert!(!object.is_empty());
+    assert_eq!(object.bytes(), compile(shadowing).unwrap().bytes());
+
+    let error = compile(invalid).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Semantic(SemanticErrorKind::DirectLocalCallArityMismatch {
+            expected: 1,
+            actual: 0,
+        }),
+    );
+    let span = error.span.unwrap();
+    assert_eq!((span.start, span.end), (138, 144));
+    assert_eq!(&invalid[span.start..span.end], "step()");
+}
