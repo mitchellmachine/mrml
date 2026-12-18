@@ -2291,6 +2291,55 @@ fn compile_source_function_with_import_storage<
 }
 
 #[cfg(test)]
+mod hosted_array_alias_layout_reference {
+    use crate::{
+        CodegenOptions, CompileErrorKind, HostedTargetOs, HostedTypeImports,
+        ObjectFormat, ParseErrorKind, TargetLayout,
+        compile_hosted_source_function_with_imports,
+    };
+
+    #[test]
+    fn hosted_local_array_alias_size_and_alignment_match_literal() {
+        const LOCAL: &str = concat!(
+            "type Buffer = [u16; 3]; ",
+            "const SIZE: usize = core::mem::size_of::<Buffer>(); ",
+            "const ALIGN: usize = core::mem::align_of::<Buffer>(); ",
+            "const VALUE: i32 = (SIZE * 10 + ALIGN) as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        const LITERAL: &str =
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 62 }";
+        const UNSUPPLIED: &str = concat!(
+            "use types::Words as Buffer; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 62 }",
+        );
+
+        let target = TargetLayout::hosted_x86_64(HostedTargetOs::Linux);
+        let compile = |source: &'static str| {
+            compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                source,
+                "answer",
+                ObjectFormat::Elf64,
+                target,
+                CodegenOptions::CHECKED,
+                HostedTypeImports::default(),
+                &[],
+            )
+        };
+
+        let (object, symbol) = compile(LOCAL).unwrap();
+        let (literal, literal_symbol) = compile(LITERAL).unwrap();
+        assert_eq!(symbol, "answer");
+        assert_eq!(literal_symbol, symbol);
+        assert_eq!(object.bytes(), literal.bytes());
+        assert_eq!(
+            compile(UNSUPPLIED).unwrap_err().kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath),
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
