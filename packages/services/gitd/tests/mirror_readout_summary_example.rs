@@ -218,6 +218,34 @@ mod tests {
     }
 
     #[test]
+    fn rejects_other_rollback_repository_with_identical_selection_evidence() {
+        for (format, refs) in CAPTURE_REFS {
+            let expected = generation_capture(format, refs, "7");
+            let other = expected.replacen("repository=owner/fixture", "repository=owner/other", 1);
+            assert_eq!(
+                verify_capture_binding(&format!("{expected}\n{expected}\n")).unwrap(),
+                (
+                    format!(
+                        "capture_binding=match repository_check=match format_check=match \
+                         generation_check=match refs_check=match head_check=match {CAPTURE_SCOPE}"
+                    ),
+                    0,
+                ),
+            );
+            assert_eq!(
+                verify_capture_binding(&format!("{expected}\n{other}\n")).unwrap(),
+                (
+                    format!(
+                        "capture_binding=mismatch repository_check=mismatch format_check=match \
+                         generation_check=match refs_check=match head_check=match {CAPTURE_SCOPE}"
+                    ),
+                    1,
+                ),
+            );
+        }
+    }
+
+    #[test]
     fn rejects_stale_capture_generation_with_identical_refs_and_head() {
         for (format, refs) in CAPTURE_REFS {
             let current = generation_capture(format, refs, "7");
