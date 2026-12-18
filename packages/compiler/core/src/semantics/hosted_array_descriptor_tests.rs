@@ -226,6 +226,85 @@ fn refused_array_descriptor_install_preserves_the_previous_slice() {
     assert_eq!(module.item_count(), 0);
 }
 
+const IMPORTED_ARRAY_CONSTANTS: &str = concat!(
+    "use ::dep::Words as Buffer;\n",
+    "const SIZE: usize = core::mem::size_of::<Buffer>();\n",
+    "const ALIGN: usize = core::mem::align_of::<Buffer>();\n",
+);
+
+const LOCAL_ARRAY_CONSTANTS: &str = concat!(
+    "type Buffer = [u16; 3];\n",
+    "const SIZE: usize = core::mem::size_of::<Buffer>();\n",
+    "const ALIGN: usize = core::mem::align_of::<Buffer>();\n",
+);
+
+fn assert_array_constants(module: &crate::Module<'_, 3, 0>, target: TargetLayout) {
+    let constants = super::analyze_constants::<2, 16, 3, 0>(module, target).unwrap();
+    assert_eq!(
+        (
+            crate::ConstantResolver::resolve(&constants, "SIZE"),
+            crate::ConstantResolver::resolve(&constants, "ALIGN"),
+        ),
+        (Some(6), Some(2)),
+    );
+}
+
+#[test]
+fn analyzes_constants_for_an_installed_array_descriptor() {
+    let descriptors = [windows_array_descriptor()];
+    let target = descriptors[0].target;
+    let mut module = crate::Module::<3, 0>::empty();
+    module
+        .install_external_array_aliases_for_test(&descriptors, target)
+        .unwrap();
+    crate::Parser::new(IMPORTED_ARRAY_CONSTANTS)
+        .with_target_layout(target)
+        .parse_empty_module_into(&mut module)
+        .unwrap();
+
+    assert_array_constants(&module, target);
+}
+
+#[test]
+fn analyzes_constants_for_the_equivalent_local_array_alias() {
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let module = crate::Parser::new(LOCAL_ARRAY_CONSTANTS)
+        .with_target_layout(target)
+        .parse_module::<3, 0>()
+        .unwrap();
+
+    assert_array_constants(&module, target);
+}
+
+#[test]
+fn unsupplied_array_descriptor_refuses_constant_source_before_analysis() {
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let mut module = crate::Module::<3, 0>::empty();
+    let error = crate::Parser::new(IMPORTED_ARRAY_CONSTANTS)
+        .with_target_layout(target)
+        .parse_empty_module_into(&mut module)
+        .unwrap_err();
+
+    assert_eq!(error.kind, crate::ParseErrorKind::UnsupportedUsePath);
+    assert_eq!(
+        &IMPORTED_ARRAY_CONSTANTS[error.span.start..error.span.end],
+        "dep",
+    );
+}
+
+#[test]
+fn wrong_target_array_descriptor_refuses_install_before_constant_analysis() {
+    let descriptors = [windows_array_descriptor()];
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Linux);
+    let mut module = crate::Module::<0, 0>::empty();
+
+    assert_eq!(
+        module.install_external_array_aliases_for_test(&descriptors, target),
+        Err(DescriptorError::WrongTarget),
+    );
+    assert_eq!(module.item_count(), 0);
+}
+
 #[test]
 fn local_nested_array_layout_keeps_element_alignment_when_empty() {
     let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
