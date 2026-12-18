@@ -1835,6 +1835,60 @@ fn status_primary_rename_and_spaced_edit_fixture(stock: &Path, native: &Path, ro
     println!("{format}: primary rename and spaced tracked edit NUL check; snapshot unchanged");
 }
 
+fn status_primary_split_deletions_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let repo = root.join(format);
+    let config = repo.join("xdg");
+    fs::create_dir_all(config.join("git")).unwrap();
+    let isolated = |exe: &Path, args: &[&str]| {
+        let mut invocation = command(exe, &repo, root, args);
+        invocation
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", &config)
+            .stdin(std::process::Stdio::null());
+        invocation
+    };
+    let git = |args: &[&str]| {
+        let result = isolated(stock, args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .output().unwrap();
+        String::from_utf8(checked(result)).unwrap().trim_end().to_owned()
+    };
+    git(&["init", "-q", "-b", "main", "--template=", &format!("--object-format={format}")]);
+    git(&["config", "--local", "core.autocrlf", "false"]);
+    fs::write(repo.join("a-worktree.txt"), b"worktree deletion\n").unwrap();
+    fs::write(repo.join("z-staged.txt"), b"staged deletion\n").unwrap();
+    git(&["add", "--", "a-worktree.txt", "z-staged.txt"]);
+    let tree = git(&["write-tree"]);
+    let tip = git(&["-c", "commit.gpgSign=false", "commit-tree", &tree, "-m", "Status deletions fixture"]);
+    git(&["update-ref", "refs/heads/main", &tip]);
+
+    let worktree_id = git(&["rev-parse", "HEAD:a-worktree.txt"]);
+    let staged_id = git(&["rev-parse", "HEAD:z-staged.txt"]);
+    fs::remove_file(repo.join("a-worktree.txt")).unwrap();
+    git(&["rm", "-q", "--", "z-staged.txt"]);
+
+    let before = ref_inventory_snapshot(&repo);
+    let zero = "0".repeat(staged_id.len());
+    let expected = format!(
+        "1 .D N... 100644 100644 000000 {worktree_id} {worktree_id} a-worktree.txt\0\
+         1 D. N... 100644 000000 000000 {staged_id} {zero} z-staged.txt\0"
+    );
+    let args = ["status", "--porcelain=v2", "-z", "-uno"];
+    for exe in [stock, native] {
+        let result = isolated(exe, &args).output().unwrap();
+        assert_eq!(result.status.code(), Some(0), "{format}: {exe:?}: {result:?}");
+        assert!(result.stderr.is_empty(), "{format}: {exe:?}: {result:?}");
+        assert_eq!(result.stdout, expected.as_bytes(), "{format}: {exe:?}");
+        assert_eq!(ref_inventory_snapshot(&repo), before, "{format}: {exe:?}");
+    }
+    println!("{format}: primary worktree and staged deletion NUL comparison; snapshot unchanged");
+}
+
 fn status_filemode_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let repo = scope.join("repo");
@@ -7396,6 +7450,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             status_primary_rename_and_spaced_edit_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-primary-split-deletions" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_primary_split_deletions_fixture(stock, native, root, format);
         }
         return;
     }
