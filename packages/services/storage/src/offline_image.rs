@@ -846,8 +846,7 @@ mod boot_sized_fixture {
         assert_eq!(row.object().local(), 7);
     }
 
-    fn create_pinned_boot_pair_fixture(
-        output: &std::path::Path,
+    fn encode_pinned_boot_pair_fixture(
         kernel: &[u8],
         release: &[u8],
         pins: [[u8; 32]; 2],
@@ -868,8 +867,41 @@ mod boot_sized_fixture {
         assert_eq!((header.primary_superblock(), header.secondary_superblock()), (1, 2));
         assert_eq!(digest(&image), hex("f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c"));
 
+        Ok(image)
+    }
+
+    fn create_pinned_boot_pair_fixture(
+        output: &std::path::Path,
+        kernel: &[u8],
+        release: &[u8],
+        pins: [[u8; 32]; 2],
+    ) -> std::io::Result<std::boxed::Box<[u8]>> {
+        let image = encode_pinned_boot_pair_fixture(kernel, release, pins)?;
         create_fixture_file(output, &image)?;
         Ok(image)
+    }
+
+    #[test]
+    #[ignore = "reads only the retained rehearsal inputs and reference image"]
+    fn pinned_boot_pair_encoder_matches_retained_image_and_refuses_wrong_pins() {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let [kernel, release] = read_boot_pair_fixture_inputs(&root);
+        let pins = [
+            hex("df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e"),
+            hex("dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4"),
+        ];
+        let retained = read_fixture_file(
+            &root.join("target/gigafs-bounded-extents/creation-only.img"), IMAGE_CAP,
+        );
+        let image = encode_pinned_boot_pair_fixture(&kernel, &release, pins).unwrap();
+        assert_eq!(image.as_ref(), retained.as_slice());
+
+        for index in 0..pins.len() {
+            let mut incorrect = pins;
+            incorrect[index][0] ^= 1;
+            let error = encode_pinned_boot_pair_fixture(&kernel, &release, incorrect).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
