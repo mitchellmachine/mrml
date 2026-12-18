@@ -819,6 +819,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownBareSignatureTypeName) => {
                 "unknown type name in function signature"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch) => {
+                "local initializer type does not match its declared type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstCallArityMismatch) => {
                 "incorrect number of arguments for scalar const call"
             }
@@ -1709,6 +1712,12 @@ fn compile_source_function_with_import_storage<
         kind: CompileErrorKind::Semantic(error.kind),
         span: Some(error.span),
     })?;
+    crate::semantics::check_unselected_annotated_local_initializers(&module, function).map_err(
+        |error| CompileError {
+            kind: CompileErrorKind::Semantic(error.kind),
+            span: Some(error.span),
+        },
+    )?;
     let abi = match format {
         ObjectFormat::Elf64 => X86_64Abi::SystemV,
         ObjectFormat::Coff => X86_64Abi::Windows,

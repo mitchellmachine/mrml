@@ -278,6 +278,7 @@ pub enum SemanticErrorKind {
     ScalarConstCallArityMismatch,
     DirectLocalCallArityMismatch { expected: usize, actual: usize },
     UnknownBareSignatureTypeName,
+    AnnotatedLocalInitializerTypeMismatch,
     DirectLocalCallArgumentTypeMismatch,
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,

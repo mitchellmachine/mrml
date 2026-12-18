@@ -1,0 +1,80 @@
+use super::{
+    infer_scalar_literal_type, resolve_local_signature_scalar_type, LocalScalarTypeResolution,
+    ScalarConstantType,
+};
+use crate::{ExpressionParser, Function, FunctionAbi, Module, Span};
+
+/// Finds a proven scalar initializer mismatch in an ordinary free function.
+/// Bodies outside the typed local parser's bounds remain with their existing diagnostic owner.
+pub(super) fn annotated_local_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &Function<'_, PARAMETERS>,
+) -> Option<Span> {
+    if function.is_generic()
+        || function.constant
+        || function.unsafe_function
+        || function.naked
+        || function.abi != FunctionAbi::Rust
+    {
+        return None;
+    }
+
+    let body = function.parse_body::<1>().ok()?;
+    for local in body.locals().iter().flatten().filter(|local| local.initialized) {
+        let Some(annotation) = local.ty else { continue };
+        let LocalScalarTypeResolution::Resolved(name) =
+            resolve_local_signature_scalar_type(module, annotation, true)
+        else {
+            continue;
+        };
+        let Some(expected) = ScalarConstantType::from_name(name) else { continue };
+
+        let Ok(initializer) = ExpressionParser::<1>::new(local.initializer).parse() else {
+            continue;
+        };
+        let Some(operand) = initializer.expression(initializer.root()) else { continue };
+        let Some(actual) = infer_scalar_literal_type(operand.kind) else { continue };
+        if !matches!(actual, ScalarConstantType::Integer(None)) && actual.common_type(expected).is_none() {
+            let start = function.body_expression_span.start + local.initializer_span.start;
+            return Some(Span { start: start + operand.span.start, end: start + operand.span.end });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Item, Parser};
+
+    fn mismatch(source: &str) -> Option<Span> {
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let Some(Item::Function(function)) = module.value_item("helper") else {
+            panic!("expected helper function");
+        };
+        annotated_local_initializer_mismatch(&module, function)
+    }
+
+    #[test]
+    fn checks_the_annotated_literal_at_its_original_span() {
+        assert_eq!(mismatch("fn helper() -> bool { let v: bool = true; v }"), None);
+        let source = concat!(
+            "#[mrml_abi::export(version = 1)] pub fn answer(value: u64) -> u64 { value }\n",
+            "pub fn helper() -> bool { let v: bool = 1u8; v }\n",
+        );
+        assert_eq!(mismatch(source), Some(Span { start: 116, end: 119 }));
+        assert_eq!(&source[116..119], "1u8");
+    }
+
+    #[test]
+    fn defers_nonliterals_and_unsupported_body_shapes() {
+        for source in [
+            "fn helper(input: bool) -> bool { let v: bool = input; v }",
+            "fn helper() -> bool { let v = 1u8; true }",
+            "fn helper() -> bool { let (a, b): (bool, bool) = (true, false); a }",
+            "fn helper() -> bool { let v: bool = 1u8; let w: bool = true; w }",
+        ] {
+            assert_eq!(mismatch(source), None);
+        }
+    }
+}
