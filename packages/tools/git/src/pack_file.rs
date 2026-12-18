@@ -856,6 +856,30 @@ fn apply_delta_bounded(
     output
         .try_reserve_exact(usize::try_from(result_size).map_err(|_| PackError::TooLarge)?)
         .map_err(|_| PackError::TooLarge)?;
+    let instructions = walk_delta_operations(delta, cursor, work_remaining, |op, work| {
+        let bytes = match op {
+            DeltaOperation::Copy(range) => base.get(range).ok_or(PackError::Delta)?,
+            DeltaOperation::Insert(bytes) => bytes,
+        };
+        append_delta_output(&mut output, bytes, result_size, work)
+    })?;
+    if output.len() as u64 != result_size {
+        return Err(PackError::Delta);
+    }
+    Ok((output, instructions))
+}
+
+enum DeltaOperation<'a> {
+    Copy(core::ops::Range<usize>),
+    Insert(&'a [u8]),
+}
+
+fn walk_delta_operations<'a>(
+    delta: &'a [u8],
+    mut cursor: usize,
+    work_remaining: &mut u64,
+    mut emit: impl FnMut(DeltaOperation<'a>, &mut u64) -> Result<(), PackError>,
+) -> Result<u64, PackError> {
     let mut instructions = 0u64;
     while cursor < delta.len() {
         instructions = instructions.checked_add(1).ok_or(PackError::TooLarge)?;
@@ -886,22 +910,18 @@ fn apply_delta_bounded(
                 size = 65_536;
             }
             let end = offset.checked_add(size).ok_or(PackError::Delta)?;
-            let slice = base.get(offset..end).ok_or(PackError::Delta)?;
-            append_delta_output(&mut output, slice, result_size, work_remaining)?;
+            emit(DeltaOperation::Copy(offset..end), work_remaining)?;
         } else if opcode != 0 {
             let size = usize::from(opcode);
             let end = cursor.checked_add(size).ok_or(PackError::Delta)?;
             let slice = delta.get(cursor..end).ok_or(PackError::Truncated)?;
-            append_delta_output(&mut output, slice, result_size, work_remaining)?;
+            emit(DeltaOperation::Insert(slice), work_remaining)?;
             cursor = end;
         } else {
             return Err(PackError::Delta);
         }
     }
-    if output.len() as u64 != result_size {
-        return Err(PackError::Delta);
-    }
-    Ok((output, instructions))
+    Ok(instructions)
 }
 
 fn append_delta_output(
@@ -1004,6 +1024,89 @@ mod tests {
         assert_eq!(verify(&mut file, exact, 98_303, &mut charged), Err(PackError::TooLarge));
         assert_eq!(charged, 0);
         mrml_runtime::mrml_println!("direct ID {expected}; consumed entry 301 bytes; decoded 98304; CRC 6ef04b37; charged work {exact}; both one-short limits refused");
+    }
+
+    #[cfg(feature = "direct_id_fixture")]
+    #[test]
+    fn selected_ref_fixture_hashes_metered_snapshot_chunks() {
+        use mrml_git_core::GitObjectHasher;
+        let dir = mrml_runtime::environment_variable("MRML_SELECTED_REF_FIXTURE_DIR").unwrap();
+        let base = mrml_runtime::read_file_bounded(&join_path(&dir, "base.commit"), 947).unwrap();
+        let format = ObjectFormat::Sha1;
+        let base_id = ObjectId::parse_for(format, "27ade3510ec24a3b5826b57ded62c8cd88fc58d4").unwrap();
+        let expected = ObjectId::parse_for(format, "5ddbb913602f48c1d64bbc48316e1647b287f03f").unwrap();
+        assert_eq!(hash_object(format, ObjectKind::Commit, &base), base_id);
+
+        // Only the retained 400-byte entry is admitted to this fixture.
+        let mut file = File::open_regular(&join_path(&dir, "selected.entry")).unwrap();
+        let mut cursor = FileCursor {
+            file: &mut file, position: 0, data_end: 400, work_remaining: 400, crc: None,
+            buffer: [0; PACK_FILE_READ_BUFFER_BYTES], buffer_at: 0, buffer_len: 0,
+        };
+        cursor.start_crc();
+        assert_eq!(cursor.read_protocol_byte(), Ok(0xff));
+        assert_eq!(cursor.read_protocol_byte(), Ok(0x19));
+        let mut named_base = [0; 20];
+        for byte in &mut named_base {
+            *byte = cursor.read_protocol_byte().unwrap();
+        }
+        assert_eq!(&named_base[..], base_id.as_bytes());
+        let program = inflate_zlib_reader(&mut cursor, 415).unwrap();
+        assert_eq!(program.len(), 415);
+        assert_eq!(cursor.position, 400);
+        assert_eq!(cursor.work_remaining, 0);
+        assert_eq!(cursor.finish_crc(), Ok(0xd7b6_db22));
+
+        // Immutable in-memory fixture snapshot only. The live file owner
+        // contract is deliberately outside this proof.
+        let run = |mut read_allowance: u64| -> Result<(ObjectId, u64, u64), PackError> {
+            let mut at = 0;
+            assert_eq!(delta_varint(&program, &mut at)?, base.len() as u64);
+            let result_len = delta_varint(&program, &mut at)?;
+            assert_eq!(result_len, 934);
+            let mut hash = GitObjectHasher::new(format);
+            hash.update(b"commit 934\0");
+            let mut work = 4096;
+            let mut emitted = 0u64;
+            let mut read = 0u64;
+            let mut scratch = [0; 64];
+            walk_delta_operations(&program, at, &mut work, |op, work| {
+                let (bytes, copy) = match op {
+                    DeltaOperation::Copy(range) => (base.get(range).ok_or(PackError::Delta)?, true),
+                    DeltaOperation::Insert(bytes) => (bytes, false),
+                };
+                let next = emitted.checked_add(bytes.len() as u64).ok_or(PackError::TooLarge)?;
+                if next > result_len {
+                    return Err(PackError::TooLarge);
+                }
+                charge_work(work, bytes.len() as u64)?;
+                if copy {
+                    for part in bytes.chunks(scratch.len()) {
+                        let len = part.len() as u64;
+                        charge_work(&mut read_allowance, len)?;
+                        charge_work(work, len)?;
+                        scratch[..part.len()].copy_from_slice(part);
+                        hash.update(&scratch[..part.len()]);
+                        read += len;
+                    }
+                } else {
+                    hash.update(bytes);
+                }
+                emitted = next;
+                Ok(())
+            })?;
+            if emitted != result_len {
+                return Err(PackError::Delta);
+            }
+            Ok((hash.finalize(), read, 4096 - work))
+        };
+
+        let (id, exact, work) = run(947).unwrap();
+        assert_eq!(id, expected);
+        assert!(exact > 0);
+        assert_eq!(run(exact), Ok((expected, exact, work)));
+        assert_eq!(run(exact - 1), Err(PackError::TooLarge));
+        mrml_runtime::mrml_println!("selected REF {id}; copied {exact} bytes; delta work {work}; one-short refused");
     }
 
     fn stored(source: &[u8]) -> Vector<u8> {
