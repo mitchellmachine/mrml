@@ -164,10 +164,11 @@ pub(super) fn constant_argument_mismatch<
     if caller.body_expression.get(argument.span.start..argument.span.end) != Some(name) {
         return None;
     }
-    let integer_type = match super::checked_scalar_constant_type(module, caller, constants, name)? {
-        "u8" => crate::IntegerType::U8,
-        "u16" if argument_count == 1 => crate::IntegerType::U16,
-        "i16" if argument_count == 1 => crate::IntegerType::I16,
+    let actual = match super::checked_scalar_constant_type(module, caller, constants, name)? {
+        "u8" => ScalarConstantType::Integer(Some(crate::IntegerType::U8)),
+        "u16" if argument_count == 1 => ScalarConstantType::Integer(Some(crate::IntegerType::U16)),
+        "i16" if argument_count == 1 => ScalarConstantType::Integer(Some(crate::IntegerType::I16)),
+        "bool" if argument_count == 1 => ScalarConstantType::Bool,
         _ => return None,
     };
 
@@ -175,7 +176,6 @@ pub(super) fn constant_argument_mismatch<
     let LocalScalarTypeResolution::Resolved(expected) =
         resolve_local_signature_scalar_type(module, parameter.ty, true)
     else { return None };
-    let actual = ScalarConstantType::Integer(Some(integer_type));
     if actual.common_type(ScalarConstantType::from_name(expected)?).is_some() {
         return None;
     }
