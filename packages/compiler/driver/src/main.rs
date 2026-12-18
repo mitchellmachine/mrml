@@ -3759,6 +3759,86 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_rejects_nested_function_type_placeholders() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<4, 2>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        let valid = "type Output = u8; \
+            fn explicit(value: (Output, u8), array: [u8; 2]) {}";
+        assert_eq!(inspect(valid).unwrap(), 2);
+        let const_wildcard = "fn explicit(value: [u8; const { let _ = 1; 2 }]) {}";
+        assert_eq!(inspect(const_wildcard).unwrap(), 1);
+
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ ";
+        for (signature, expected) in [
+            (
+                "fn parameter(value: Option<_>) {}",
+                "example.rs:2:36: write an explicit type instead of `_` in a function signature at bytes 46..47",
+            ),
+            (
+                "fn tuple(value: (u8, _)) {}",
+                "example.rs:2:30: write an explicit type instead of `_` in a function signature at bytes 40..41",
+            ),
+            (
+                "fn array(value: [_; 2]) {}",
+                "example.rs:2:26: write an explicit type instead of `_` in a function signature at bytes 36..37",
+            ),
+            (
+                "fn result() -> Option<_> { 1 }",
+                "example.rs:2:31: write an explicit type instead of `_` in a function signature at bytes 41..42",
+            ),
+        ] {
+            let source = std::format!("{prefix}{signature}");
+            assert_eq!(inspect(&source).unwrap_err().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn source_inspection_rejects_method_type_placeholders() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<4, 4>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        let valid = "trait Inspect { \
+            fn check(&self, value: Option<u8>, bytes: [u8; const { let _ = 1; 2 }]) -> u8; \
+        }";
+        assert_eq!(inspect(valid).unwrap(), 1);
+
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ ";
+        for (declaration, expected) in [
+            (
+                "trait Inspect { fn check(&self, value: Option<_>); }",
+                "example.rs:2:55: write an explicit type instead of `_` in a function signature at bytes 65..66",
+            ),
+            (
+                "trait Inspect { fn check(&self) -> Option<_>; }",
+                "example.rs:2:51: write an explicit type instead of `_` in a function signature at bytes 61..62",
+            ),
+            (
+                "trait Inspect { fn check(&self, value: u8); } struct Host; \
+                    impl Inspect for Host { fn check(&self, value: Option<_>) {} }",
+                "example.rs:2:122: write an explicit type instead of `_` in a function signature at bytes 132..133",
+            ),
+        ] {
+            let source = std::format!("{prefix}{declaration}");
+            assert_eq!(inspect(&source).unwrap_err().as_str(), expected);
+        }
+    }
+
+    #[test]
     fn source_inspection_checks_direct_scalar_parameter_returns() {
         let inspect = |source: &str, enabled: &[&str]| {
             inspect_source_item_count::<4, 2>(

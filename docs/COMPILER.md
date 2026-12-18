@@ -500,12 +500,15 @@ extend support to new parameter patterns.
 ### Write explicit free-function annotations
 
 Use an explicit type in each parameter or return annotation of an active
-free function. Source inspection rejects a whole `_` annotation, including
-parenthesized forms such as `fn read() -> (( _ )) { 1 }`, and points to the
-underscore. A wildcard pattern such as `fn discard(_: u8) {}` is valid.
-Configuration-excluded functions and parameters are outside this check.
-The check covers the whole annotation and leaves nested type components,
-method signatures and function bodies to their existing rules.
+free function. Source inspection rejects `_` anywhere in an annotation,
+including nested forms such as `Option<_>`, `(u8, _)`, `[_; 2]`, and grouped
+whole annotations such as `fn read() -> (( _ )) { 1 }`. The diagnostic points
+to the placeholder. The same check applies to active trait declarations and
+trait implementation methods. A wildcard pattern such as
+`fn discard(_: u8) {}` remains valid, including inside a supported inline
+constant expression used by an array length. Configuration-excluded functions,
+methods, and parameters are outside this check. Function and method bodies
+remain subject to their existing rules.
 
 If one active signature has both errors, the duplicate binding is reported
 first. Excluding that parameter with a configuration attribute skips both
@@ -1448,7 +1451,7 @@ language as a whole.
 | Area | MRML status | Current evidence and important gap |
 | --- | --- | --- |
 | Free-function parameter bindings | **PARTIAL** | Active simple named parameters must have distinct normalized names within the function. Repeated `_` wildcards are allowed. Text and JSON inspection highlight the second binding, including a raw prefix if present. This check leaves other parameter patterns, method signatures, and type resolution outside its scope. |
-| Free-function type annotations | **PARTIAL** | Active free-function parameters and return annotations reject a whole `_` placeholder, including simple grouping, with the original underscore span. Wildcard patterns, named types and omitted return annotations keep their existing behavior. This check leaves placeholders nested in type constructors and method signatures to existing rules. |
+| Function and method type annotations | **PARTIAL** | Active free-function, trait-method and trait-implementation parameter and return annotations reject `_` in type positions with the original underscore span. Wildcard patterns, including those in supported inline constant array-length expressions, named types and omitted return annotations keep their existing behavior. Other signature type inference remains under existing rules. |
 | Rust 2024 semantic changes | **PARTIAL** | The workspace uses edition 2024; the parser accepts required unsafe attributes such as `#[unsafe(no_mangle)]` and a bounded unsafe-function/raw-pointer subset. General edition migration rules, unsafe extern/item rules, temporary lifetime changes, and complete 2024 pattern ergonomics are not implemented. |
 | Versioned MRML ABI | **PARTIAL** | The parser recognizes the exact shared-source `#[mrml_abi::export(version = 1)]` facade on an ordinary public function and records a distinct central `FunctionAbi::MrmlV1` identity with an unmangled export name. Unknown versions, duplicates, malformed fields, private/const/naked uses, and explicit-ABI mixing fail closed. A bounded classifier, x86-64 layout, and central System V/Windows call plan define the initial scalar and borrowed-view subset. Machine-code lowering executes one-word parameters/returns, two-word slice/string parameters and returns, and a bounded `u128`/`i128` subset through that plan, with exact dated-rustc differential evidence across register, stack, and direct `rax`/`rdx` return locations. Wide identity, narrowing, widening, same-width casts, closed literals, typed named constants, and bounded typed `const fn` calls with nested calls, checked arithmetic, bitwise operations, shifts with independently typed distances, lazy conditions and sequences, inline const blocks, same-width casts, and multiple typed parameters are covered alongside unary bitwise inversion, checked and strict negation, signed absolute/strict-absolute/unsigned-absolute values, matching-type bitwise binary expressions, checked matching-type addition/subtraction/multiplication, checked binary shifts plus wrapping/strict/unbounded shift methods, signed/unsigned division/remainder, wrapping addition/subtraction/multiplication/division/remainder/negation/absolute value, saturating addition/subtraction/negation/absolute value, rotations, next-power operations, byte-order conversion, bit reversal and isolation, bit-width and population/leading/trailing counts, power-of-two/multiple/sign predicates through explicit scalar casts, equality/inequality, signed/unsigned ordering, lazy conditional values, block sequences, discarded values, bounded inlined helper calls, and typed locals with whole-value, checked arithmetic, shifts, and bitwise assignment; other wide expressions remain fail-closed. Unsupported types, zero-word parameters, linker, dynamic-loader, cross-language, and physical-hardware evidence remain absent. See `docs/compiler/MRML_ABI_V1.md`. |
 | Let chains | **PARTIALLY IMPLEMENTED** | Supported `if let` and `while let` conditions accept scalar literals and parenthesized scalar literals. These patterns compose with Boolean clauses through short-circuit conjunction. Pattern bindings and destructuring remain unsupported. |

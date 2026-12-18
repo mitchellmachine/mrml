@@ -61,6 +61,41 @@ impl<'source> TraitProjectionTypeRef<'source> {
 }
 
 impl<'source> TypeRef<'source> {
+    fn type_placeholder_span(self) -> Result<Option<Span>, LexError> {
+        let mut lexer = Lexer::new(self.text);
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut array_length_depth = None;
+        while let Some(token) = lexer.next_token()? {
+            if token.kind == TokenKind::Identifier
+                && token.text == "_"
+                && brace_depth == 0
+                && array_length_depth.is_none()
+            {
+                return Ok(Some(Span {
+                    start: self.span.start + token.span.start,
+                    end: self.span.start + token.span.end,
+                }));
+            }
+            match token.kind {
+                TokenKind::OpenBrace => brace_depth += 1,
+                TokenKind::CloseBrace => brace_depth = brace_depth.saturating_sub(1),
+                TokenKind::OpenBracket if brace_depth == 0 => bracket_depth += 1,
+                TokenKind::Semicolon if brace_depth == 0 && bracket_depth != 0 => {
+                    array_length_depth.get_or_insert(bracket_depth);
+                }
+                TokenKind::CloseBracket if brace_depth == 0 && bracket_depth != 0 => {
+                    if array_length_depth == Some(bracket_depth) {
+                        array_length_depth = None;
+                    }
+                    bracket_depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn referent_or_self(self) -> Self {
         let text =
             reference_type_parts(self.text).map_or(self.text, |(reference, _)| reference.pointee);
@@ -3983,20 +4018,57 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         }
     }
 
+    fn validate_signature_type_placeholders(
+        annotations: impl Iterator<Item = TypeRef<'source>>,
+    ) -> Result<(), ParseError> {
+        for annotation in annotations {
+            let placeholder = annotation.type_placeholder_span().map_err(|error| {
+                let error = LexError {
+                    kind: error.kind,
+                    span: Span {
+                        start: annotation.span.start + error.span.start,
+                        end: annotation.span.start + error.span.end,
+                    },
+                };
+                ParseError {
+                    kind: ParseErrorKind::Lexical(error),
+                    span: error.span,
+                }
+            })?;
+            if let Some(span) = placeholder {
+                return Err(ParseError {
+                    kind: ParseErrorKind::FunctionSignatureTypePlaceholder,
+                    span,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn validate_function_signature_annotations(&self) -> Result<(), ParseError> {
         for item in self.items().iter().flatten() {
-            let Item::Function(function) = item else {
-                continue;
-            };
-            let parameter_types = function.parameters().iter().flatten().map(|parameter| parameter.ty);
-            for annotation in parameter_types.chain(function.return_type) {
-                let annotation = annotation.ungrouped();
-                if annotation.text == "_" {
-                    return Err(ParseError {
-                        kind: ParseErrorKind::FunctionSignatureTypePlaceholder,
-                        span: annotation.span,
-                    });
+            match item {
+                Item::Function(function) => {
+                    let parameter_types = function
+                        .parameters()
+                        .iter()
+                        .flatten()
+                        .map(|parameter| parameter.ty);
+                    Self::validate_signature_type_placeholders(
+                        parameter_types.chain(function.return_type),
+                    )?;
                 }
+                Item::Trait(declaration) => {
+                    for method in declaration.methods().iter().flatten() {
+                        Self::validate_signature_type_placeholders(method.non_receiver_types())?;
+                    }
+                }
+                Item::TraitImplementation(implementation) => {
+                    for method in implementation.methods().iter().flatten() {
+                        Self::validate_signature_type_placeholders(method.non_receiver_types())?;
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
