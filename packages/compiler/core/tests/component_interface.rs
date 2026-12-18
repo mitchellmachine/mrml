@@ -224,13 +224,46 @@ fn closed_byte_const_helper_compiles_after_runtime_ascii_short_circuit() {
 }
 
 #[test]
+fn internal_usize_percent_encoding_loop_reaches_fixed_width_facade() {
+    let source = concat!(
+        "fn encoded_len_without_matches(input: &str) -> usize {\n",
+        "    let bytes = input.as_bytes();\n",
+        "    let mut index = 0usize;\n",
+        "    let mut length = 0usize;\n",
+        "    while index < bytes.len() {\n",
+        "        length += if bytes[index].is_ascii_alphanumeric() { 1usize } else { 3usize };\n",
+        "        index += 1usize;\n",
+        "    }\n",
+        "    length\n",
+        "}\n",
+        "\n",
+        "#[mrml_abi::export(version = 1)]\n",
+        "pub fn encoded_len_facade(input: &str) -> u64 {\n",
+        "    encoded_len_without_matches(input) as u64\n",
+        "}\n",
+    );
+    assert_eq!(source.len(), 438);
+    assert_eq!(&source[186..263], "length += if bytes[index].is_ascii_alphanumeric() { 1usize } else { 3usize };");
+    assert_eq!(&source[394..435], "encoded_len_without_matches(input) as u64");
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let object = compile_source_function::<4096, 4096, 8, 4, 8, 64>(
+        source,
+        "encoded_len_facade",
+        ObjectFormat::Coff,
+        target,
+    )
+    .expect("an internal usize loop reaches a fixed-width facade");
+    assert!(!object.is_empty());
+}
+
+#[test]
 fn string_literal_methods_reach_the_object_pipeline() {
     for (source, accepted) in [
         (
             r##"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
                 let raw_len: usize = r#"a\nb"#.len();
                 if raw_len == 4
-                    && "é\u{1F642}".as_bytes().len() == 6
+                    && "├⌐\u{1F642}".as_bytes().len() == 6
                     && b"A\xFF\0".len() == 3
                     && br"".is_empty()
                     && !b"\0".is_empty()
@@ -246,7 +279,7 @@ fn string_literal_methods_reach_the_object_pipeline() {
         ),
         (
             r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
-                if b"é".is_empty() { 42 } else { 0 }
+                if b"├⌐".is_empty() { 42 } else { 0 }
             }"#,
             false,
         ),
