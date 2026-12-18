@@ -3,7 +3,9 @@
 
 #[cfg(test)]
 mod tests {
-    use mrml_windows_compat::nt_sync::{Event, EventResetMode};
+    use core::num::NonZeroU32;
+
+    use mrml_windows_compat::nt_sync::{Event, EventResetMode, Semaphore};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct WaitId {
@@ -258,5 +260,45 @@ mod tests {
         );
         assert!(!event.is_signaled());
         assert_eq!(original.terminal, Some(Outcome::TimedOut));
+    }
+
+    #[test]
+    fn one_semaphore_permit_completes_only_one_pending_registration() {
+        let other_id = WaitId { slot: 1, ..WAIT };
+        let mut first = Registration::pending(WAIT, DEADLINE);
+        let mut other = Registration::pending(other_id, DEADLINE);
+        let mut semaphore = Semaphore::new(0, NonZeroU32::MIN).unwrap();
+
+        // The fixture chooses the service order, as a serialized owner would.
+        let notify = |wait: &mut Registration, id, now, semaphore: &mut Semaphore| {
+            wait.advance_with_acquire(id, Action::Ready, now, || semaphore.try_acquire())
+        };
+        assert_eq!(semaphore.release(NonZeroU32::MIN), Ok(0));
+        assert_eq!(
+            notify(&mut first, WAIT, Tick(8), &mut semaphore),
+            Ok(Progress::Committed(Outcome::Acquired))
+        );
+        assert_eq!(
+            notify(&mut other, other_id, Tick(8), &mut semaphore),
+            Ok(Progress::Pending)
+        );
+        assert_eq!(semaphore.count(), 0);
+        assert_eq!(other.terminal, None);
+
+        assert_eq!(semaphore.release(NonZeroU32::MIN), Ok(0));
+        assert_eq!(
+            notify(&mut first, WAIT, Tick(9), &mut semaphore),
+            Err(Refusal::AlreadyTerminal(Outcome::Acquired))
+        );
+        assert_eq!(semaphore.count(), 1);
+        assert_eq!(
+            notify(&mut other, other_id, Tick(9), &mut semaphore),
+            Ok(Progress::Committed(Outcome::Acquired))
+        );
+        assert_eq!(
+            notify(&mut other, other_id, Tick(9), &mut semaphore),
+            Err(Refusal::AlreadyTerminal(Outcome::Acquired))
+        );
+        assert_eq!(semaphore.count(), 0);
     }
 }
