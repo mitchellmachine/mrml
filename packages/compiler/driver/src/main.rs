@@ -3902,6 +3902,37 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_checks_direct_scalar_returns_with_unrelated_imports() {
+        let inspect = |source: &str| {
+            inspect_source_item_count::<4, 2>(
+                SourceInspection {
+                    input: "library.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        let declarations = "struct Marker; use self::Marker as Imported; ";
+        assert_eq!(
+            inspect(&std::format!(
+                "{declarations}fn read(value: u8) -> u8 {{ value }}"
+            ))
+            .unwrap(),
+            3,
+        );
+
+        let prefix = "// caf\u{e9}\r\n/* \u{03bb} */ ";
+        let source = std::format!(
+            "{prefix}{declarations}fn read(value: u8) -> bool {{ value }}"
+        );
+        assert_eq!(
+            inspect(&source).unwrap_err().as_str(),
+            "library.rs:2:83: returned parameter type does not match the declared return type at bytes 93..98",
+        );
+    }
+
+    #[test]
     fn source_inspection_rejects_cyclic_method_signature_aliases() {
         let inspect = |source: &str| {
             inspect_source_item_count::<4, 4>(

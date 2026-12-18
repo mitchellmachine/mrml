@@ -325,8 +325,11 @@ Parentheses around the entire returned parameter or literal preserve the
 same check, even with nested parentheses. The diagnostic highlights the
 inner name or literal.
 
-These checks apply in modules without imports. Other expressions,
-qualified names and compound types retain their existing checks.
+Unrelated supported single-module imports do not disable this check when the
+parameter and return annotations resolve entirely within the module. A
+signature whose scalar type depends on unavailable imported metadata retains
+its existing handling. Other expressions, qualified names and compound types
+retain their existing checks.
 
 Signature checks finish before direct return comparison. If a signature
 names a cyclic local alias, source inspection reports the alias at the

@@ -1055,11 +1055,6 @@ pub(crate) fn check_direct_scalar_returns<
 >(
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
 ) -> Result<(), SemanticError> {
-    // A source inspection does not have the imported type metadata of a full build.
-    if module.members().any(|(_, member)| matches!(member, ModuleMember::Import(_))) {
-        return Ok(());
-    }
-
     for item in module.items().iter().flatten() {
         let Item::Function(function) = item else { continue };
         let Some(return_type) = function.return_type else { continue };
@@ -1133,6 +1128,9 @@ fn local_signature_scalar_type<'source, const MAX_ITEMS: usize, const MAX_PARAME
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     mut source: &'source str,
 ) -> Option<&'source str> {
+    // Source inspection has no external type metadata. Resolution therefore
+    // returns `None` for an unavailable imported type, while unrelated imports
+    // must not suppress checks for signatures that resolve entirely in-module.
     for _ in 0..=module.item_count() {
         let (name, false) = crate::parser::flat_type_name(crate::parser::ungrouped_type(source))? else {
             return None;
