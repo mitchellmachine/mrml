@@ -77,7 +77,7 @@ pub(crate) fn check_unselected_annotated_local_initializers<
             if core::ptr::eq(function, selected) {
                 continue;
             }
-            if let Some(span) = annotated_local_initializer::boolean_initializer_mismatch(
+            if let Some(span) = annotated_local_initializer::parameter_initializer_mismatch(
                 module, function, direct_parameter,
             ) {
                 return Err(SemanticError {

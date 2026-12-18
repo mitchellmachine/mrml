@@ -303,7 +303,7 @@ pub(super) fn boolean_local_not_tail_mismatch<const ITEMS: usize, const PARAMETE
     Some(Span { start: offset + expression.span.start, end: offset + expression.span.end })
 }
 
-pub(super) fn boolean_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+pub(super) fn parameter_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
     direct_parameter: bool,
@@ -326,17 +326,22 @@ pub(super) fn boolean_initializer_mismatch<const ITEMS: usize, const PARAMETERS:
     let LocalScalarTypeResolution::Resolved(expected) =
         resolve_local_signature_scalar_type(module, local.ty?, true)
     else { return None };
-    if expected == "bool" {
-        return None;
-    }
     let initializer = local.parse_initializer::<2>().ok()?;
     let expression = initializer.expression(initializer.root())?;
-    let proven_boolean = if direct_parameter {
+    let actual = if direct_parameter
+        && super::is_unambiguous_u8_parameter(module, function, expression.kind)
+    {
+        "u8"
+    } else if if direct_parameter {
         super::is_unambiguous_bool_parameter(module, function, expression.kind)
     } else {
         super::is_boolean_parameter_negation(module, function, &initializer, expression.kind)
+    } {
+        "bool"
+    } else {
+        return None;
     };
-    if !proven_boolean {
+    if expected == actual {
         return None;
     }
     let offset = function.body_expression_span.start + local.initializer_span.start;
