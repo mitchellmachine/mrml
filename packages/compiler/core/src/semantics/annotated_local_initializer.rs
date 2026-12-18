@@ -72,7 +72,9 @@ pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PAR
     else { return None };
     let actual = match operator {
         crate::BinaryOperator::Less => ScalarConstantType::Bool,
-        crate::BinaryOperator::Add => ScalarConstantType::Integer(Some(crate::IntegerType::U8)),
+        crate::BinaryOperator::Add | crate::BinaryOperator::Subtract => {
+            ScalarConstantType::Integer(Some(crate::IntegerType::U8))
+        }
         _ => return None,
     };
     if expected == actual {
