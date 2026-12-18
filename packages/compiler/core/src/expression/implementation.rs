@@ -2163,6 +2163,13 @@ pub trait ConstantResolver {
         false
     }
 
+    /// Reports a direct, nongeneric local const function with an integer result.
+    ///
+    /// This describes diagnostic context, not runtime lowering eligibility.
+    fn resolves_direct_const_integer_call(&self, _: &str, _: usize) -> bool {
+        false
+    }
+
     fn runtime_const_argument(
         &self,
         _: &str,

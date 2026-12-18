@@ -191,6 +191,24 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         })
     }
 
+    fn resolves_direct_const_integer_call(&self, name: &str, argument_count: usize) -> bool {
+        if crate::parser::flat_type_name(name) != Some((name, false))
+            || self.module.value_name(name) != Some(name)
+            || self.resolve_call_type(name, argument_count).is_none()
+        {
+            return false;
+        }
+        self.module.items().iter().flatten().any(|item| {
+            matches!(item, Item::Function(function)
+                if function.name == name
+                    && function.constant
+                    && !function.is_generic()
+                    && !function.unsafe_function
+                    && function.abi == crate::FunctionAbi::Rust
+                    && function.parameter_count() == argument_count)
+        })
+    }
+
     fn runtime_const_argument(
         &self,
         callee: &str,
@@ -1192,6 +1210,9 @@ impl CompileError {
             CompileErrorKind::Codegen(CodegenErrorKind::Expression(
                 crate::ExpressionErrorKind::UnsupportedClosedRecordBranch,
             )) => "each branch must be an in-range integer literal of the return type",
+            CompileErrorKind::Codegen(CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported) => {
+                "this compiler profile requires constant arguments for calls to const functions"
+            }
             CompileErrorKind::Codegen(_) => "machine-code generation failed",
             CompileErrorKind::Object(_) => "object emission failed",
         }

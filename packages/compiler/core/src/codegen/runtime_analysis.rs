@@ -19161,13 +19161,44 @@ fn runtime_non_binary_expression_type<
         ExprKind::Call {
             callee,
             argument_count,
-            ..
+            arguments,
         } => {
             if let Some(target) =
                 resolver.resolve_runtime_call::<MAX_PARAMETERS>(callee, argument_count)
             {
                 resolver.runtime_const_argument(callee, argument_count)?;
                 Ok(runtime_type_from_scalar(target.return_type))
+            } else if id == tree.root()
+                && !function.unsafe_function
+                && argument_count == 1
+                && function
+                    .body_expression
+                    .get(expression.span.start..expression.span.end)
+                    .is_some_and(|body| body == function.body_expression.trim())
+                && resolver.resolves_direct_const_integer_call(callee, argument_count)
+                && arguments[0]
+                    .and_then(|argument| tree.expression(argument))
+                    .and_then(|argument| match argument.kind {
+                        ExprKind::Identifier(name) => Some(name),
+                        _ => None,
+                    })
+                    .filter(|name| !locals.iter().flatten().any(|local| local.name == *name))
+                    .and_then(|name| {
+                        function
+                            .parameters()
+                            .iter()
+                            .flatten()
+                            .find(|parameter| parameter.name == name)
+                    })
+                    .is_some_and(|parameter| {
+                        resolver
+                            .resolve_call_parameter_type(callee, argument_count, 0)
+                            .is_some_and(|expected| {
+                                crate::IntegerType::from_name(parameter.ty.text) == Some(expected)
+                            })
+                    })
+            {
+                Err(CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported)
             } else if resolver.call_resolves_bool(callee, argument_count) {
                 Ok(RuntimeExpressionType::Bool)
             } else {

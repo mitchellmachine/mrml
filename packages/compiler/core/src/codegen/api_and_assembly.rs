@@ -145,6 +145,7 @@ pub enum CodegenErrorKind {
     InvalidRangeBounds,
     RangeEndpointOutOfRange,
     RuntimeExpressionUnsupported,
+    ConstFunctionRuntimeParameterUnsupported,
     RuntimeCharacterCastRequired,
     MissingReturnType,
     UnsupportedReturnType,
