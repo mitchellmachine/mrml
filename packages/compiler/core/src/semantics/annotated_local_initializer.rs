@@ -303,6 +303,40 @@ pub(super) fn boolean_local_not_tail_mismatch<const ITEMS: usize, const PARAMETE
     Some(Span { start: offset + expression.span.start, end: offset + expression.span.end })
 }
 
+pub(super) fn boolean_not_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &Function<'_, PARAMETERS>,
+) -> Option<Span> {
+    if function.is_generic()
+        || function.constant
+        || function.unsafe_function
+        || function.naked
+        || function.abi != FunctionAbi::Rust
+        || module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_)))
+    {
+        return None;
+    }
+    let body = function.parse_body::<1>().ok()?;
+    let [Some(crate::BodyStatement::Local(index))] = body.statements() else { return None };
+    let local = body.locals().get(*index)?.as_ref()?;
+    if local.mutable || !local.initialized {
+        return None;
+    }
+    let LocalScalarTypeResolution::Resolved(expected) =
+        resolve_local_signature_scalar_type(module, local.ty?, true)
+    else { return None };
+    if expected == "bool" {
+        return None;
+    }
+    let initializer = local.parse_initializer::<2>().ok()?;
+    let expression = initializer.expression(initializer.root())?;
+    if !super::is_boolean_parameter_negation(module, function, &initializer, expression.kind) {
+        return None;
+    }
+    let offset = function.body_expression_span.start + local.initializer_span.start;
+    Some(Span { start: offset + expression.span.start, end: offset + expression.span.end })
+}
+
 pub(super) fn scalar_call_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,

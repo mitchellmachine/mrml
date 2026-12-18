@@ -71,6 +71,18 @@ pub(crate) fn check_unselected_annotated_local_initializers<
             });
         }
     }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(span) = annotated_local_initializer::boolean_not_initializer_mismatch(module, function) {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
+                span,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -194,25 +206,7 @@ fn check_boolean_not_return_types<const ITEMS: usize, const PARAMETERS: usize>(
 
         let Ok(body) = function.parse_body_expression::<2>() else { continue };
         let Some(expression) = body.expression(body.root()) else { continue };
-        let crate::ExprKind::Unary { operator: crate::UnaryOperator::Not, operand } =
-            expression.kind
-        else { continue };
-        let Some(operand) = body.expression(operand) else { continue };
-        let crate::ExprKind::Identifier(name) = operand.kind else { continue };
-        if crate::parser::flat_type_name(name) != Some((name, false))
-            || module.value_item(name).is_some()
-            || module.binding_conflicts_with_value(name)
-        {
-            continue;
-        }
-        let mut bindings = function.parameters().iter().flatten().filter(|binding| binding.name == name);
-        let Some(binding) = bindings.next() else { continue };
-        if bindings.next().is_some()
-            || !matches!(
-                resolve_local_signature_scalar_type(module, binding.ty, false),
-                LocalScalarTypeResolution::Resolved("bool")
-            )
-        {
+        if !is_boolean_parameter_negation(module, function, &body, expression.kind) {
             continue;
         }
 
@@ -226,6 +220,31 @@ fn check_boolean_not_return_types<const ITEMS: usize, const PARAMETERS: usize>(
         });
     }
     Ok(())
+}
+
+fn is_boolean_parameter_negation<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &crate::Function<'_, PARAMETERS>,
+    body: &crate::ExpressionTree<'_, 2>,
+    expression: crate::ExprKind<'_>,
+) -> bool {
+    let crate::ExprKind::Unary { operator: crate::UnaryOperator::Not, operand } = expression
+    else { return false };
+    let Some(operand) = body.expression(operand) else { return false };
+    let crate::ExprKind::Identifier(name) = operand.kind else { return false };
+    if crate::parser::flat_type_name(name) != Some((name, false))
+        || module.value_item(name).is_some()
+        || module.binding_conflicts_with_value(name)
+    {
+        return false;
+    }
+    let mut bindings = function.parameters().iter().flatten().filter(|binding| binding.name == name);
+    let Some(binding) = bindings.next() else { return false };
+    bindings.next().is_none()
+        && matches!(
+            resolve_local_signature_scalar_type(module, binding.ty, false),
+            LocalScalarTypeResolution::Resolved("bool")
+        )
 }
 
 fn check_u8_binary_return_types<const ITEMS: usize, const PARAMETERS: usize>(
