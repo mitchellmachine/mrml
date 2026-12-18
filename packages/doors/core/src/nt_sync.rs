@@ -436,6 +436,109 @@ mod tests {
     }
 }
 
+// This fixture models publication with local values. The guest application
+// synchronization owner and its capability publication path are still absent.
+#[cfg(test)]
+mod event_publication {
+    use super::{Event, EventResetMode};
+
+    struct EventSlot {
+        incarnation: u32,
+        event: Option<Event>,
+    }
+
+    struct Reservation<'a> {
+        slot: &'a mut EventSlot,
+        event: Event,
+    }
+
+    impl EventSlot {
+        fn reserve(&mut self, event: Event) -> Option<Reservation<'_>> {
+            if self.event.is_some() {
+                return None;
+            }
+            // The exclusive borrow reserves the slot. The provisional event
+            // stays in the reservation until publication commits.
+            Some(Reservation { slot: self, event })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct EventReference {
+        handle_generation: u32,
+        event_incarnation: u32,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum PublicationSlot {
+        Unavailable,
+        Available,
+        Published(EventReference),
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct PublicationCapacity;
+
+    struct InertConsumer {
+        generation: u32,
+        publication: PublicationSlot,
+    }
+
+    impl InertConsumer {
+        fn publish(
+            &mut self,
+            reservation: Reservation<'_>,
+        ) -> Result<EventReference, PublicationCapacity> {
+            if self.publication != PublicationSlot::Available {
+                return Err(PublicationCapacity);
+            }
+            let reference = EventReference {
+                handle_generation: self.generation,
+                event_incarnation: reservation.slot.incarnation,
+            };
+            reservation.slot.event = Some(reservation.event);
+            self.publication = PublicationSlot::Published(reference);
+            Ok(reference)
+        }
+    }
+
+    #[test]
+    fn refused_event_publication_keeps_the_slot_reusable() {
+        let mut event_slot = EventSlot {
+            incarnation: 2,
+            event: None,
+        };
+        let mut consumer = InertConsumer {
+            generation: 7,
+            publication: PublicationSlot::Unavailable,
+        };
+
+        let reservation = event_slot
+            .reserve(Event::new(EventResetMode::Manual, true))
+            .unwrap();
+        assert_eq!(consumer.publish(reservation), Err(PublicationCapacity));
+        assert_eq!(consumer.publication, PublicationSlot::Unavailable);
+        assert_eq!(consumer.generation, 7);
+        assert_eq!(event_slot.incarnation, 2);
+        assert!(event_slot.event.is_none());
+
+        consumer.publication = PublicationSlot::Available;
+        let retry = event_slot
+            .reserve(Event::new(EventResetMode::Automatic, false))
+            .unwrap();
+        let reference = consumer.publish(retry).unwrap();
+        assert_eq!(
+            reference,
+            EventReference {
+                handle_generation: 7,
+                event_incarnation: 2
+            }
+        );
+        assert_eq!(consumer.publication, PublicationSlot::Published(reference));
+        assert!(!event_slot.event.as_ref().unwrap().is_signaled());
+    }
+}
+
 // Win32 LONG inputs for new unnamed semaphores and already borrowed releases.
 #[cfg(test)]
 mod win32_semaphore {
