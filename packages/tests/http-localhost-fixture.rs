@@ -191,6 +191,7 @@ mod phase_receipt_tests {
     struct Exchange {
         query_sent: Option<bool>,
         reply_acknowledged: Option<bool>,
+        h3_accepted: Option<bool>,
         response_sent: Option<bool>,
         outcome: Outcome,
     }
@@ -270,6 +271,12 @@ mod phase_receipt_tests {
             if slot.is_some() {
                 return None;
             }
+            let (h3_accepted, response_sent) = match field(record, "H3: ") {
+                Some("accept not entered" | "accept entered") => (Some(false), Some(false)),
+                Some("connection accepted" | "request checked") => (Some(true), Some(false)),
+                Some("response sent") => (Some(true), Some(true)),
+                _ => (None, None),
+            };
             *slot = Some(Exchange {
                 query_sent: match field(record, "HTTPS client: ") {
                     Some("query sent") => Some(true),
@@ -281,13 +288,8 @@ mod phase_receipt_tests {
                     Some("query not received" | "query checked" | "reply sent") => Some(false),
                     _ => None,
                 },
-                response_sent: match field(record, "H3: ") {
-                    Some("response sent") => Some(true),
-                    Some(
-                        "accept not entered" | "accept entered" | "connection accepted" | "request checked",
-                    ) => Some(false),
-                    _ => None,
-                },
+                h3_accepted,
+                response_sent,
                 outcome,
             });
         }
@@ -442,6 +444,35 @@ mod phase_receipt_tests {
     }
 
     #[test]
+    fn retained_hosted_step_keeps_deadline_after_dns_ack_before_h3_accept() {
+        let receipt = read_hosted_step(concat!(
+            "localhost HTTP test fixture phase=suite-child\n",
+            "result|operation=test|component=org.mrml.library.http|target=WINDOWS|compiler=upstream-rustc|builder=native-rustc|status=START\n",
+            "owned DoQ exchange=first; starting\n",
+            "owned DoQ exchange=first; A client: query sent; HTTPS client: query sent; ",
+            "routed DoQ fixture: Deadline; resolver ready; AAAA client: connected; ",
+            "registered DNS Initials: 3; authenticated DNS sessions 3/3; ",
+            "A: reply acknowledged; AAAA: reply acknowledged; HTTPS: reply acknowledged; ",
+            "H3: accept entered; route approvals: 1; resolver finished: true\n",
+            "result|operation=test|component=org.mrml.library.http|target=WINDOWS|compiler=upstream-rustc|builder=native-rustc|status=FAIL\n",
+            "localhost HTTP test fixture phase=child-failed\n",
+            "localhost HTTP test fixture phase=cleanup\n",
+            "localhost HTTP test fixture phase=cleanup-complete\n",
+        )).unwrap();
+        assert_eq!(receipt.http_passed, Some(false));
+        assert_eq!(receipt.fixture.child_passed, Some(false));
+        assert_eq!(receipt.fixture.cleanup, Some(Cleanup::Complete));
+        assert_eq!(receipt.fixture.first, Some(Exchange {
+            query_sent: Some(true),
+            reply_acknowledged: Some(true),
+            h3_accepted: Some(false),
+            response_sent: Some(false),
+            outcome: Outcome::Deadline,
+        }));
+        assert_eq!(receipt.fixture.second, None);
+    }
+
+    #[test]
     fn receipt_separates_query_send_reply_ack_deadline_and_cleanup() {
         let receipt = parse_receipt(concat!(
             "localhost HTTP test fixture phase=harness-child\n",
@@ -458,11 +489,11 @@ mod phase_receipt_tests {
             "localhost HTTP test fixture phase=cleanup-complete\n",
         )).unwrap();
         assert_eq!(receipt.first, Some(Exchange {
-            query_sent: Some(true), reply_acknowledged: None, response_sent: None,
+            query_sent: Some(true), reply_acknowledged: None, h3_accepted: None, response_sent: None,
             outcome: Outcome::Complete,
         }));
         assert_eq!(receipt.second, Some(Exchange {
-            query_sent: Some(true), reply_acknowledged: Some(true), response_sent: Some(false),
+            query_sent: Some(true), reply_acknowledged: Some(true), h3_accepted: Some(true), response_sent: Some(false),
             outcome: Outcome::Deadline,
         }));
         assert_eq!(receipt.child_passed, Some(false));
@@ -486,7 +517,7 @@ mod phase_receipt_tests {
             "could not remove disposable HTTP fixture: synthetic error\n",
         )).unwrap();
         assert_eq!(failed.first, Some(Exchange {
-            query_sent: Some(false), reply_acknowledged: Some(false), response_sent: Some(false),
+            query_sent: Some(false), reply_acknowledged: Some(false), h3_accepted: Some(false), response_sent: Some(false),
             outcome: Outcome::Deadline,
         }));
         assert_eq!(failed.second, None);
