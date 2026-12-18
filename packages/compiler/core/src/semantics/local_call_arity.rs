@@ -66,29 +66,47 @@ fn copied_parameter_argument_mismatch<const ITEMS: usize, const PARAMETERS: usiz
     if !super::is_unambiguous_u8_parameter(module, caller, source.kind) {
         return None;
     }
-    let tail = body.parse_tail::<2>().ok()?;
+    let tail = body.parse_tail::<3>().ok()?;
     let expression = tail.expression(tail.root())?;
-    let ExprKind::Call { callee, arguments, argument_count: 1 } = expression.kind
+    let ExprKind::Call { callee, arguments, argument_count } = expression.kind
     else { return None };
     if callee == local.name {
         return None;
     }
     let callee = resolve_bare_scalar_callee(module, caller, body.tail_expression, callee)?;
-    if callee.parameter_count() != 1 {
+    if callee.parameter_count() != argument_count {
         return None;
     }
-    let argument = tail.expression(arguments[0]?)?;
+    let actual = ScalarConstantType::Integer(Some(crate::IntegerType::U8));
+    let mut parameters = callee.parameters().iter().flatten();
+    let (argument_index, parameter) = match argument_count {
+        1 => (0, parameters.next()?),
+        2 if local.ty.is_some() => {
+            let first = tail.expression(arguments[0]?)?;
+            let ExprKind::Integer(literal) = first.kind else { return None };
+            if literal.suffix != Some("u8") || literal.value > u128::from(u8::MAX)
+                || !matches!(
+                    resolve_local_signature_scalar_type(module, parameters.next()?.ty, true),
+                    LocalScalarTypeResolution::Resolved("u8")
+                )
+            {
+                return None;
+            }
+            (1, parameters.next()?)
+        }
+        _ => return None,
+    };
+    let argument = tail.expression(arguments[argument_index]?)?;
     if !matches!(argument.kind, ExprKind::Identifier(name) if name == local.name)
         || body.tail_expression.get(argument.span.start..argument.span.end) != Some(local.name)
     {
         return None;
     }
-    let parameter = callee.parameters().iter().flatten().next()?;
+
     let LocalScalarTypeResolution::Resolved(expected) =
         resolve_local_signature_scalar_type(module, parameter.ty, true)
     else { return None };
     let expected = ScalarConstantType::from_name(expected)?;
-    let actual = ScalarConstantType::Integer(Some(crate::IntegerType::U8));
     if actual.common_type(expected).is_some() {
         return None;
     }
