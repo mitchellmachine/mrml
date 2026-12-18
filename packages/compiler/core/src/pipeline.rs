@@ -860,6 +860,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::FlatConditionalReturnTypeMismatch) => {
                 "conditional result type does not match the declared return type"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::InvalidCharacterCastOperand) => {
+                "cannot cast this operand type to char"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::PrimitiveAdditionReturnTypeMismatch) => {
                 "primitive addition result does not match the declared return type"
             }

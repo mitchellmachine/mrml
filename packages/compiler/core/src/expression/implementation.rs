@@ -235,6 +235,10 @@ pub enum ScalarType {
     },
 }
 
+pub(crate) const fn allows_typed_char_cast(source: ScalarType) -> bool {
+    matches!(source, ScalarType::Char | ScalarType::Integer(IntegerType::U8))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeCallParameter<'source> {
     pub name: &'source str,

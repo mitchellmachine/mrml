@@ -284,6 +284,80 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             return Err(error);
         }
     }
+    check_explicit_character_cast_operands(module, selected)
+}
+
+fn check_explicit_character_cast_operands<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    selected: &crate::Function<'_, PARAMETERS>,
+) -> Result<(), SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
+        return Ok(());
+    }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Some(return_type) = function.return_type else { continue };
+        if !matches!(
+            resolve_local_signature_scalar_type(module, return_type, true),
+            LocalScalarTypeResolution::Resolved("char")
+        )
+        {
+            continue;
+        }
+        let Ok(body) = function.parse_body::<1>() else { continue };
+        let [Some(crate::BodyStatement::Return(index))] = body.statements() else { continue };
+        if !body.tail_diverges || !body.tail_expression.is_empty() {
+            continue;
+        }
+        let Some(returned) = body.returns().get(*index).and_then(Option::as_ref) else { continue };
+        let Ok(tree) = returned.parse_value::<2>() else { continue };
+        let Some(cast) = tree.expression(tree.root()) else { continue };
+        let crate::ExprKind::Cast { operand, target: crate::CastType::Char } = cast.kind else { continue };
+        let Some(operand) = tree.expression(operand) else { continue };
+        let crate::ExprKind::Identifier(name) = operand.kind else { continue };
+        if returned.value.get(operand.span.start..operand.span.end) != Some(name)
+            || crate::parser::flat_type_name(name) != Some((name, false))
+            || module.value_item(name).is_some()
+            || module.binding_conflicts_with_value(name)
+        {
+            continue;
+        }
+        let mut bindings = function.parameters().iter().flatten().filter(|binding| binding.name == name);
+        let Some(binding) = bindings.next() else { continue };
+        if bindings.next().is_some() {
+            continue;
+        }
+        let source = match resolve_local_signature_scalar_type(module, binding.ty, true) {
+            LocalScalarTypeResolution::Resolved("bool") => crate::ScalarType::Bool,
+            LocalScalarTypeResolution::Resolved("char") => crate::ScalarType::Char,
+            LocalScalarTypeResolution::Resolved("u8") => crate::ScalarType::Integer(crate::IntegerType::U8),
+            _ => continue,
+        };
+        if !crate::expression::allows_typed_char_cast(source) {
+            let Some(offset) = function.body_expression_span.start.checked_add(returned.value_span.start) else {
+                continue;
+            };
+            let (Some(start), Some(end)) = (
+                offset.checked_add(cast.span.start),
+                offset.checked_add(cast.span.end),
+            ) else {
+                continue;
+            };
+            return Err(SemanticError {
+                kind: SemanticErrorKind::InvalidCharacterCastOperand,
+                span: crate::Span { start, end },
+            });
+        }
+    }
     Ok(())
 }
 
