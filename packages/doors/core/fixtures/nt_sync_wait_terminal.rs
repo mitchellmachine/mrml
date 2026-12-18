@@ -301,4 +301,34 @@ mod tests {
         );
         assert_eq!(semaphore.count(), 0);
     }
+
+    #[test]
+    fn cancelled_registration_preserves_shared_semaphore_permit_for_peer() {
+        let peer_id = WaitId { slot: 1, ..WAIT };
+        let mut cancelled = Registration::pending(WAIT, DEADLINE);
+        let mut peer = Registration::pending(peer_id, DEADLINE);
+        let mut semaphore = Semaphore::new(0, NonZeroU32::MIN).unwrap();
+
+        assert_eq!(
+            cancelled.advance_with_acquire(WAIT, Action::Cancel, Tick(8), || {
+                semaphore.try_acquire()
+            }),
+            Ok(Progress::Committed(Outcome::Cancelled))
+        );
+        assert_eq!(peer.terminal, None);
+        assert_eq!(semaphore.release(NonZeroU32::MIN), Ok(0));
+
+        assert_eq!(
+            cancelled
+                .advance_with_acquire(WAIT, Action::Ready, Tick(9), || { semaphore.try_acquire() }),
+            Err(Refusal::AlreadyTerminal(Outcome::Cancelled))
+        );
+        assert_eq!(semaphore.count(), 1);
+        assert_eq!(
+            peer.advance_with_acquire(peer_id, Action::Ready, Tick(9), || semaphore.try_acquire()),
+            Ok(Progress::Committed(Outcome::Acquired))
+        );
+        assert_eq!(semaphore.count(), 0);
+        assert_eq!(cancelled.terminal, Some(Outcome::Cancelled));
+    }
 }
