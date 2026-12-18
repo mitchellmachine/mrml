@@ -303,9 +303,10 @@ pub(super) fn boolean_local_not_tail_mismatch<const ITEMS: usize, const PARAMETE
     Some(Span { start: offset + expression.span.start, end: offset + expression.span.end })
 }
 
-pub(super) fn boolean_not_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+pub(super) fn boolean_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
+    direct_parameter: bool,
 ) -> Option<Span> {
     if function.is_generic()
         || function.constant
@@ -330,7 +331,12 @@ pub(super) fn boolean_not_initializer_mismatch<const ITEMS: usize, const PARAMET
     }
     let initializer = local.parse_initializer::<2>().ok()?;
     let expression = initializer.expression(initializer.root())?;
-    if !super::is_boolean_parameter_negation(module, function, &initializer, expression.kind) {
+    let proven_boolean = if direct_parameter {
+        super::is_unambiguous_bool_parameter(module, function, expression.kind)
+    } else {
+        super::is_boolean_parameter_negation(module, function, &initializer, expression.kind)
+    };
+    if !proven_boolean {
         return None;
     }
     let offset = function.body_expression_span.start + local.initializer_span.start;

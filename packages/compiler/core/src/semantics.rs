@@ -71,16 +71,20 @@ pub(crate) fn check_unselected_annotated_local_initializers<
             });
         }
     }
-    for item in module.items().iter().flatten() {
-        let Item::Function(function) = item else { continue };
-        if core::ptr::eq(function, selected) {
-            continue;
-        }
-        if let Some(span) = annotated_local_initializer::boolean_not_initializer_mismatch(module, function) {
-            return Err(SemanticError {
-                kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
-                span,
-            });
+    for direct_parameter in [false, true] {
+        for item in module.items().iter().flatten() {
+            let Item::Function(function) = item else { continue };
+            if core::ptr::eq(function, selected) {
+                continue;
+            }
+            if let Some(span) = annotated_local_initializer::boolean_initializer_mismatch(
+                module, function, direct_parameter,
+            ) {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch,
+                    span,
+                });
+            }
         }
     }
     Ok(())
@@ -231,7 +235,15 @@ fn is_boolean_parameter_negation<const ITEMS: usize, const PARAMETERS: usize>(
     let crate::ExprKind::Unary { operator: crate::UnaryOperator::Not, operand } = expression
     else { return false };
     let Some(operand) = body.expression(operand) else { return false };
-    let crate::ExprKind::Identifier(name) = operand.kind else { return false };
+    is_unambiguous_bool_parameter(module, function, operand.kind)
+}
+
+fn is_unambiguous_bool_parameter<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &crate::Function<'_, PARAMETERS>,
+    operand: crate::ExprKind<'_>,
+) -> bool {
+    let crate::ExprKind::Identifier(name) = operand else { return false };
     if crate::parser::flat_type_name(name) != Some((name, false))
         || module.value_item(name).is_some()
         || module.binding_conflicts_with_value(name)
