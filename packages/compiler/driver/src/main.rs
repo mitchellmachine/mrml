@@ -3974,6 +3974,33 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_resolves_chained_local_alias_and_import_signature_types() {
+        let request = SourceInspection {
+            input: "library.rs",
+            target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+            features: SourceFeatures::new(&[]).unwrap(),
+        };
+        let mismatch = "returned parameter type does not match the declared return type";
+        for (newline, local_start) in [("\n", 114), ("\r\n", 115)] {
+            let prefix = std::format!("// caf\u{e9} \u{1f980}{newline}/* \u{03bb} */ ");
+            let local = std::format!(
+                "{prefix}type Input = Word; use self::Byte as Word; type Byte = u8; \
+                 fn read(value: Input) -> bool {{ value }}"
+            );
+            assert_source_inspection_span(
+                &request,
+                &local,
+                "value",
+                (2, 100),
+                local_start..local_start + 5,
+                mismatch,
+            );
+            let valid = local.replace("-> bool", "-> Input");
+            assert_eq!(parse_inspected_source::<4, 1>(&request, &valid), Ok(4));
+        }
+    }
+
+    #[test]
     fn source_inspection_rejects_cyclic_method_signature_aliases() {
         let inspect = |source: &str| {
             inspect_source_item_count::<4, 4>(
