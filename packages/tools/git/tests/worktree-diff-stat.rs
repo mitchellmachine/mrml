@@ -6882,8 +6882,50 @@ fn ordered_directory_pair_fixture(
     println!("{format}: 24 ordered Git-directory stock comparisons; 8 empty-output refusals; metadata unchanged");
 }
 
+fn unborn_repository_formats_fixture(stock: &Path, native: &Path, root: &Path) {
+    for format in ["sha1", "sha256"] {
+        let repo = root.join(format);
+        let nested = repo.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let object_format = format!("--object-format={format}");
+        checked(run(stock, &repo, root, &[
+            "init", "-q", "--template=", "--ref-format=files", "-b", "main", &object_format,
+        ]));
+        assert_eq!(fs::read(repo.join(".git/HEAD")).unwrap(), b"ref: refs/heads/main\n");
+        assert!(!repo.join(".git/refs/heads/main").exists());
+        assert!(!repo.join(".git/index").exists());
+
+        let before = ref_inventory_snapshot(&repo);
+        let object_line = format!("{format}\n");
+        for cwd in [&repo, &nested] {
+            for (flag, expected) in [
+                ("--show-ref-format", b"files\n".as_slice()),
+                ("--show-object-format", object_line.as_bytes()),
+            ] {
+                let args = ["rev-parse", flag];
+                let oracle = run(stock, cwd, root, &args);
+                let actual = run(native, cwd, root, &args);
+                assert_eq!(oracle.status.code(), Some(0), "{cwd:?}: {args:?}: {oracle:?}");
+                assert_eq!(actual.status.code(), oracle.status.code(), "{cwd:?}: {args:?}: {actual:?}");
+                assert_eq!(oracle.stdout, expected, "{cwd:?}: {args:?}");
+                assert_eq!(actual.stdout, oracle.stdout, "{cwd:?}: {args:?}");
+                assert!(oracle.stderr.is_empty() && actual.stderr.is_empty(), "{oracle:?} {actual:?}");
+            }
+        }
+        assert_eq!(ref_inventory_snapshot(&repo), before);
+        println!("{format}: 4 unborn repository-format stock comparisons; metadata unchanged");
+    }
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--rev-parse-unborn-formats" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        unborn_repository_formats_fixture(stock, native, root);
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--ls-tree-utf8-text" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

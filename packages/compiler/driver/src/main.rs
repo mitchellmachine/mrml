@@ -4988,6 +4988,86 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_omits_disabled_module_declarations() {
+        let inspect = |source| {
+            inspect_source_item_count::<1, 0>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+        for source in [
+            "#[cfg(any())] mod hidden { fn omitted() {} } fn visible() {}",
+            "#[cfg(any())] mod hidden; fn visible() {}",
+        ] {
+            assert_eq!(inspect(source).unwrap(), 1);
+        }
+
+        let malformed = "#[cfg(any())] mod hidden { fn omitted() {}";
+        assert!(
+            inspect(malformed)
+                .unwrap_err()
+                .as_str()
+                .contains("missing closing delimiter")
+        );
+    }
+
+    #[test]
+    fn source_inspection_omits_disabled_dependency_declarations() {
+        let inspect = |source| {
+            inspect_source_item_count::<1, 0>(
+                SourceInspection {
+                    input: "example.rs",
+                    target: TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+                    features: SourceFeatures::new(&[]).unwrap(),
+                },
+                source,
+            )
+        };
+
+        let valid = "#[cfg(any())] extern crate hidden as hidden_crate; \
+            #[cfg(any())] use hidden::{deep::{Thing as Alias}, *}; \
+            fn visible() {}";
+        assert_eq!(inspect(valid).unwrap(), 1);
+
+        let active_extern = "extern crate hidden; fn visible() {}";
+        assert!(
+            inspect(active_extern)
+                .unwrap_err()
+                .as_str()
+                .contains("external crate loading requires the pinned Rust compiler")
+        );
+
+        let active_use = "use hidden; fn visible() {}";
+        assert!(
+            inspect(active_use)
+                .unwrap_err()
+                .as_str()
+                .contains("expected a local alias")
+        );
+
+        let missing_semicolon = "#[cfg(any())] extern crate hidden";
+        assert!(
+            inspect(missing_semicolon)
+                .unwrap_err()
+                .as_str()
+                .contains("expected `;`")
+        );
+
+        let missing_separator =
+            "#[cfg(any())] use hidden::{Thing as Alias Other};";
+        assert!(
+            inspect(missing_separator)
+                .unwrap_err()
+                .as_str()
+                .contains("expected `,` or `}` after an import alias")
+        );
+    }
+
+    #[test]
     fn source_inspection_rejects_local_signature_alias_cycles() {
         let inspect = |source: &str, enabled: &[&str]| {
             inspect_source_item_count::<3, 2>(
