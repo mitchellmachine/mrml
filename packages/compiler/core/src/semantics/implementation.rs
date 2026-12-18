@@ -286,6 +286,7 @@ pub enum SemanticErrorKind {
     ScalarConstantReturnTypeMismatch,
     BooleanNotReturnTypeMismatch,
     FlatConditionalReturnTypeMismatch,
+    PrimitiveComparisonReturnTypeMismatch,
     DirectLocalCallArgumentTypeMismatch,
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,
