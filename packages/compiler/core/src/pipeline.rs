@@ -1648,6 +1648,65 @@ fn hosted_same_named_usize_constants_preserve_supplied_crate_identity() {
 }
 
 #[test]
+fn hosted_cross_module_usize_alias_drives_layout_and_value_resolution() {
+    const SOURCE: &str = concat!(
+        "use {first::VALUE as BASE, second::VALUE as DELTA}; ",
+        "type Buffer = [u8; BASE]; ",
+        "const SIZE: usize = core::mem::size_of::<Buffer>(); ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+        "{ (SIZE + BASE + DELTA) as i32 }",
+    );
+    const CONTROL: &str =
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 61 }";
+
+    let target = TargetLayout::X86_64;
+    let first = ExternalUsizeConstant::parse(
+        "first",
+        "pub const VALUE: usize = 19usize;",
+        target,
+    )
+    .unwrap();
+    let second = ExternalUsizeConstant::parse(
+        "second",
+        "pub const VALUE: usize = 23usize;",
+        target,
+    )
+    .unwrap();
+
+    let orders = [[first, second], [second, first]];
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let expected =
+            compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                CONTROL,
+                "answer",
+                format,
+                target,
+                CodegenOptions::CHECKED,
+                HostedTypeImports::default(),
+                &[],
+            )
+            .unwrap()
+            .0;
+
+        for constants in &orders {
+            let actual =
+                compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+                    SOURCE,
+                    "answer",
+                    format,
+                    target,
+                    CodegenOptions::CHECKED,
+                    HostedTypeImports::default(),
+                    constants,
+                )
+                .unwrap()
+                .0;
+            assert_eq!(actual.bytes(), expected.bytes());
+        }
+    }
+}
+
+#[test]
 fn hosted_usize_constant_dependencies_are_bounded_by_supplied_crate() {
     let target = TargetLayout::X86_64;
     let descriptor = |crate_name, source| ExternalUsizeConstant::parse(crate_name, source, target)
@@ -7657,7 +7716,7 @@ mod tests {
             CompileErrorKind::Codegen(CodegenErrorKind::RuntimeExpressionUnsupported)
         );
 
-        let character = "#[unsafe(no_mangle)] pub extern \"C\" fn answer(value: char, choose: bool) -> char { select(value, choose) } fn select(value: char, choose: bool) -> char { if choose { identity(value) } else { identity('Γëí╞Æ┬¬├ç') } } fn identity(value: char) -> char { value }";
+        let character = "#[unsafe(no_mangle)] pub extern \"C\" fn answer(value: char, choose: bool) -> char { select(value, choose) } fn select(value: char, choose: bool) -> char { if choose { identity(value) } else { identity('╬ô├½├¡Γò₧├åΓö¼┬¼Γö£├º') } } fn identity(value: char) -> char { value }";
         assert!(compile(character, "answer", ObjectFormat::Coff).is_ok());
 
         let wrong_character = "fn identity(value: char) -> char { value } #[unsafe(no_mangle)] pub extern \"C\" fn answer(value: u64) -> char { identity(value) }";
