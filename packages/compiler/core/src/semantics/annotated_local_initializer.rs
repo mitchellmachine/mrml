@@ -46,68 +46,101 @@ pub(super) fn two_literal_initializers_mismatch<const ITEMS: usize, const PARAME
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
 ) -> Option<Span> {
-    if function.is_generic()
-        || function.constant
-        || function.unsafe_function
-        || function.naked
-        || function.abi != FunctionAbi::Rust
-        || module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_)))
-    {
-        return None;
-    }
+    two_local_mismatches(module, function).0
+}
 
-    let body = function.parse_body::<2>().ok()?;
-    let [Some(crate::BodyStatement::Local(first)), Some(crate::BodyStatement::Local(second))] =
-        body.statements()
-    else { return None };
-    let first = body.locals().get(*first)?.as_ref()?;
-    let second = body.locals().get(*second)?.as_ref()?;
-    if body.tail_diverges || first.name == second.name {
-        return None;
-    }
+pub(super) fn copied_local_tail_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &Function<'_, PARAMETERS>,
+) -> Option<Span> {
+    two_local_mismatches(module, function).1
+}
 
-    let mut mismatch = None;
-    let u8_type = ScalarConstantType::Integer(Some(crate::IntegerType::U8));
-    let mut first_is_immutable_u8 = false;
-    for (index, local) in [first, second].into_iter().enumerate() {
-        if !local.initialized
-            || crate::parser::flat_type_name(local.name) != Some((local.name, false))
-            || local.name == "_"
-            || function.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
-            || module.value_item(local.name).is_some()
-            || module.binding_conflicts_with_value(local.name)
+fn two_local_mismatches<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    function: &Function<'_, PARAMETERS>,
+) -> (Option<Span>, Option<Span>) {
+    let check = || {
+        if function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != FunctionAbi::Rust
+            || module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_)))
         {
             return None;
         }
-        let LocalScalarTypeResolution::Resolved(name) =
-            resolve_local_signature_scalar_type(module, local.ty?, true)
+
+        let body = function.parse_body::<2>().ok()?;
+        let [Some(crate::BodyStatement::Local(first)), Some(crate::BodyStatement::Local(second))] =
+            body.statements()
         else { return None };
-        let expected = ScalarConstantType::from_name(name)?;
-        let initializer = local.parse_initializer::<1>().ok()?;
-        let operand = initializer.expression(initializer.root())?;
-        let actual = match operand.kind {
-            crate::ExprKind::Identifier(name)
-                if index == 1 && first_is_immutable_u8 && !local.mutable && name == first.name =>
-            {
-                u8_type
-            }
-            kind => infer_scalar_literal_type(kind)?,
-        };
-        if index == 0 {
-            first_is_immutable_u8 = !local.mutable && expected == u8_type && actual == u8_type;
-        }
-        if matches!(actual, ScalarConstantType::Integer(None)) {
+        let first = body.locals().get(*first)?.as_ref()?;
+        let second = body.locals().get(*second)?.as_ref()?;
+        if body.tail_diverges || first.name == second.name {
             return None;
         }
-        if actual.common_type(expected).is_none() {
-            let offset = function.body_expression_span.start + local.initializer_span.start;
-            mismatch.get_or_insert(Span {
-                start: offset + operand.span.start,
-                end: offset + operand.span.end,
-            });
+
+        let mut mismatch = None;
+        let u8_type = ScalarConstantType::Integer(Some(crate::IntegerType::U8));
+        let mut first_is_immutable_u8 = false;
+        let mut copied_u8 = false;
+        for (index, local) in [first, second].into_iter().enumerate() {
+            if !local.initialized
+                || crate::parser::flat_type_name(local.name) != Some((local.name, false))
+                || local.name == "_"
+                || function.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
+                || module.value_item(local.name).is_some()
+                || module.binding_conflicts_with_value(local.name)
+            {
+                return None;
+            }
+            let LocalScalarTypeResolution::Resolved(name) =
+                resolve_local_signature_scalar_type(module, local.ty?, true)
+            else { return None };
+            let expected = ScalarConstantType::from_name(name)?;
+            let initializer = local.parse_initializer::<1>().ok()?;
+            let operand = initializer.expression(initializer.root())?;
+            let actual = match operand.kind {
+                crate::ExprKind::Identifier(name)
+                    if index == 1 && first_is_immutable_u8 && !local.mutable && name == first.name =>
+                {
+                    copied_u8 = expected == u8_type;
+                    u8_type
+                }
+                kind => infer_scalar_literal_type(kind)?,
+            };
+            if index == 0 {
+                first_is_immutable_u8 = !local.mutable && expected == u8_type && actual == u8_type;
+            }
+            if matches!(actual, ScalarConstantType::Integer(None)) {
+                return None;
+            }
+            if actual.common_type(expected).is_none() {
+                let offset = function.body_expression_span.start + local.initializer_span.start;
+                mismatch.get_or_insert(Span {
+                    start: offset + operand.span.start,
+                    end: offset + operand.span.end,
+                });
+            }
         }
-    }
-    mismatch
+        let tail_mismatch = (|| {
+            if mismatch.is_some() || !copied_u8 || body.tail_expression != second.name {
+                return None;
+            }
+            let LocalScalarTypeResolution::Resolved(return_type) =
+                resolve_local_signature_scalar_type(module, function.return_type?, true)
+            else { return None };
+            let expected = ScalarConstantType::from_name(return_type)?;
+            if expected == u8_type {
+                return None;
+            }
+            let offset = function.body_expression_span.start;
+            Some(Span { start: offset + body.tail_span.start, end: offset + body.tail_span.end })
+        })();
+        Some((mismatch, tail_mismatch))
+    };
+    check().unwrap_or((None, None))
 }
 
 pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
