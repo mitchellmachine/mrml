@@ -819,6 +819,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownBareSignatureTypeName) => {
                 "unknown type name in function signature"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::ImmutableLocalReassignment) => {
+                "cannot assign to an initialized immutable local"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch) => {
                 "local initializer type does not match its declared type"
             }
@@ -1824,6 +1827,12 @@ fn compile_source_function_with_import_storage<
             kind: CompileErrorKind::Codegen(error.kind),
             span: Some(error.span),
         })?;
+        // Keep selected-body and reachable-body diagnostics ahead of the isolated check.
+        crate::semantics::check_immutable_reassignment_outside_parameter_return(&module, function)
+            .map_err(|error| CompileError {
+                kind: CompileErrorKind::Semantic(error.kind),
+                span: Some(error.span),
+            })?;
         let mut relocations = [X86_64ReadonlyRelocation {
             offset: 0,
             data_offset: 0,
