@@ -659,6 +659,8 @@ fn exact_owner_checkpoint_binds_roster_and_retained_head() {
 
 #[test]
 fn retained_reader_keeps_its_history_after_owner_checkpoint_advances() {
+    use crate::online_update_policy::{OfflineStatementIdentity, OfflineStatementInput};
+    use crate::tests::offline_metadata_diagnostic::ReportBytes;
     use core::num::NonZeroU64;
     use mrml_crypto::{ed25519_public, ed25519_sign};
 
@@ -742,14 +744,14 @@ fn retained_reader_keeps_its_history_after_owner_checkpoint_advances() {
                 NonZeroU64::new(head.index),
             )
             .unwrap();
-            (recovered, settings)
+            (recovered, settings, checkpoint, bytes)
         };
 
     let first_head = Head {
         index: 19,
         digest: Sha3_512::digest(b"retained fixture history"),
     };
-    let (first, first_settings) = commit_checkpoint(&mut config, &first_roster, first_head);
+    let (first, first_settings, ..) = commit_checkpoint(&mut config, &first_roster, first_head);
     let owner = RecoveryOwner::new(&first, control, reads[0]);
     let (first_incarnation, snapshot) = owner.current().unwrap();
     let receipt = snapshot
@@ -774,6 +776,25 @@ fn retained_reader_keeps_its_history_after_owner_checkpoint_advances() {
     )
     .unwrap();
 
+    let integrity = snapshot
+        .config
+        .observe_offline_statement(
+            &caps,
+            control,
+            first_settings.signers.read,
+            OfflineStatementInput::Checked {
+                evidence: &earlier.checked,
+                expected: OfflineStatementIdentity {
+                    statement_digest: Sha3_512::digest(&statement),
+                    release_digest: Sha3_512::digest(release),
+                    config_revision: signer_revision,
+                },
+            },
+        )
+        .unwrap();
+    let saved = ReportBytes::from_observation(integrity);
+    let saved_bytes = *saved.as_bytes();
+
     let suffix = [*earlier.checked.statement_digest()];
     let second_head =
         witnessed_history_fixture::append(&earlier.policy.scope, first_head, &suffix).unwrap();
@@ -784,7 +805,19 @@ fn retained_reader_keeps_its_history_after_owner_checkpoint_advances() {
         Ok(second_head)
     );
 
-    let (second, second_settings) = commit_checkpoint(&mut config, &second_roster, second_head);
+    let (second, second_settings, checkpoint, checkpoint_bytes) =
+        commit_checkpoint(&mut config, &second_roster, second_head);
+    // The same valid successor is unavailable without the separate floor.
+    assert!(matches!(
+        RecoveredFixture::read(
+            &caps,
+            control,
+            &checkpoint_bytes[..checkpoint.length],
+            Some(checkpoint),
+            None,
+        ),
+        Err(Refusal::Unavailable)
+    ));
     owner.reload(&second).unwrap();
     let (incarnation, snapshot) = owner.current().unwrap();
     assert!(incarnation > first_incarnation);
@@ -814,6 +847,17 @@ fn retained_reader_keeps_its_history_after_owner_checkpoint_advances() {
     let current = snapshot.checkpoint_identity();
     assert!(current.generation > historical.generation);
     assert_ne!(current.digest, historical.digest);
+    assert_eq!(fresh.checked.setting_revision(), signer_revision);
+    assert_ne!(current.generation, signer_revision);
+    assert_eq!(saved.as_bytes(), &saved_bytes);
+    assert_eq!(
+        saved.read(Some(earlier.checked.validity_interval())),
+        Ok((
+            "Integrity: verified",
+            "Freshness: statement interval not evaluated",
+            Some(signer_revision),
+        ))
+    );
     assert_eq!(earlier.retained.head, first_head);
     assert_eq!(earlier.policy.witness_keys, first_roster.0);
     assert_eq!(fresh.retained.head, second_head);
