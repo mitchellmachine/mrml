@@ -45,6 +45,7 @@ folder	+	packages/system/kernel/src/pe
 folder	+	packages/system/kernel/src/microvm_projection/tests
 folder	+	packages/system/vmm/kvm/src/native/tests
 folder	+	packages/system/vmm/whp/src/native/tests
+folder	+	packages/system/vmm/whp/fixtures
 folder	+	packages/libraries/gigafs-namespace-order/src
 folder	+	packages/services/storage/examples
 folder	+	packages/services/storage/src/directory
@@ -205,6 +206,7 @@ path	packages/tests	Test fixtures
 path	packages/system/kernel/src/microvm_projection/tests	Test fixtures
 path	packages/system/vmm/kvm/src/native/tests	Test fixtures
 path	packages/system/vmm/whp/src/native/tests	Test fixtures
+path	packages/system/vmm/whp/fixtures	Test fixtures
 path	packages/doors/core/fixtures	Test fixtures
 path	packages/doors/linux/fixtures	Test fixtures
 path	packages/doors/pe/fixtures	Test fixtures
