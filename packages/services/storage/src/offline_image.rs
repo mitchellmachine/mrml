@@ -886,6 +886,84 @@ mod boot_sized_fixture {
         }
     }
 
+    // The positional source is used only to populate caller-owned storage.
+    // Recovery and file reads never return to the source after pin verification.
+    fn boot_pair_inventory_from_reader(
+        source: &mut impl crate::GigaFsReadAt,
+        snapshot: &mut [u8],
+        pin: [u8; 32],
+    ) -> Option<(u64, [(u64, usize, [u8; 32]); 2])> {
+        if snapshot.len() != IMAGE_CAP {
+            return None;
+        }
+        for (index, chunk) in snapshot.chunks_mut(BLOCK).enumerate() {
+            if source.read_at((index * BLOCK) as u64, chunk).ok()? != chunk.len() {
+                return None;
+            }
+        }
+
+        let (backing, recovered) = recover(snapshot, pin).ok()?;
+        let [kernel, release] = recovered.select_boot_files()?;
+        let row = |name: &str, selected: crate::ReachableFileSelection<'_, 4>| {
+            let length = usize::try_from(selected.file_state().length()).ok()?;
+            if length > IMAGE_CAP {
+                return None;
+            }
+            let bytes = read_named_with(
+                backing, &recovered, name, length, Some(crate::MAX_FILE_READ_BYTES),
+            )?;
+            Some((selected.object().local(), length, digest(&bytes)))
+        };
+        Some((kernel.root_generation(), [row("KERNEL.mrp", kernel)?, row("SYSTEM.mrs", release)?]))
+    }
+
+    #[test]
+    #[ignore = "requires the retained public boot-sized image"]
+    fn retained_boot_pair_positional_inventory() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        struct RegularImage(std::fs::File);
+        impl crate::GigaFsReadAt for RegularImage {
+            type Error = std::io::Error;
+
+            fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Self::Error> {
+                self.0.seek(SeekFrom::Start(offset))?;
+                self.0.read_exact(output)?;
+                Ok(output.len())
+            }
+        }
+
+        let path = std::path::Path::new("target/gigafs-bounded-extents/fixture.img");
+        assert!(std::fs::symlink_metadata(path).unwrap().is_file());
+        let file = std::fs::File::open(path).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.len(), IMAGE_CAP as u64);
+        let mut snapshot = std::vec![0; IMAGE_CAP].into_boxed_slice();
+        struct ShortRead;
+        impl crate::GigaFsReadAt for ShortRead {
+            type Error = ();
+
+            fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Self::Error> {
+                assert_eq!(offset, 0);
+                assert_eq!(output.len(), BLOCK);
+                Ok(BLOCK - 1)
+            }
+        }
+        assert!(boot_pair_inventory_from_reader(&mut ShortRead, &mut snapshot, [0; 32]).is_none());
+        assert_eq!(
+            boot_pair_inventory_from_reader(
+                &mut RegularImage(file),
+                &mut snapshot,
+                hex("f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c"),
+            ),
+            Some((5, [
+                (7, 2_346_054, hex("df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e")),
+                (8, 98_816, hex("dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4")),
+            ])),
+        );
+    }
+
     #[test]
     fn owned_selected_file_stages_one_extent_from_its_original_view() {
         let image = build([("KERNEL.mrp", b"retained kernel"), ("SYSTEM.mrs", b"control")]);
