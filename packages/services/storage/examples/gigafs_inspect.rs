@@ -1533,12 +1533,7 @@ fn supplied_boot_volume_snapshots_share_inventory_contract() {
     );
     assert_eq!(
         report_boot_volume_snapshot(&snapshot, positive_pin).unwrap(),
-        concat!(
-            "image_bytes=2494464 image_sha3_256=f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c\n",
-            "boot-pair root_generation=5 verification=bytes-only\n",
-            "file name=KERNEL.mrp object=7 generation=3 bytes=2346054 sha3-256=df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e\n",
-            "file name=SYSTEM.mrs object=8 generation=3 bytes=98816 sha3-256=dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4\n",
-        ).as_bytes(),
+        RETAINED_BOOT_VOLUME_INVENTORY,
     );
 
     input.read_exact(&mut snapshot).unwrap();
@@ -1551,6 +1546,49 @@ fn supplied_boot_volume_snapshots_share_inventory_contract() {
         Err(BootInventoryError::AbsentRootPair),
     );
 }
+
+#[cfg(test)]
+const RETAINED_BOOT_VOLUME_INVENTORY: &[u8] = concat!(
+    "image_bytes=2494464 image_sha3_256=f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c\n",
+    "boot-pair root_generation=5 verification=bytes-only\n",
+    "file name=KERNEL.mrp object=7 generation=3 bytes=2346054 sha3-256=df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e\n",
+    "file name=SYSTEM.mrs object=8 generation=3 bytes=98816 sha3-256=dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4\n",
+).as_bytes();
+
+#[test]
+#[ignore = "feed exactly one retained positive rehearsal image on binary stdin"]
+fn boot_volume_stream_accepts_fragmented_rehearsal_image() {
+    // Use --force-run-in-process for the Windows panic-abort harness.
+    // A fragment smaller than a filesystem block makes reads cross block boundaries.
+    struct Fragmented<R> {
+        input: R,
+        bytes: usize,
+        eof_reads: usize,
+    }
+
+    impl<R: Read> Read for Fragmented<R> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let limit = output.len().min(4093);
+            let count = self.input.read(&mut output[..limit])?;
+            self.bytes += count;
+            if count == 0 && limit != 0 {
+                assert_eq!(output.len(), 1);
+                self.eof_reads += 1;
+            }
+            Ok(count)
+        }
+    }
+
+    let mut stream = Fragmented { input: io::stdin().lock(), bytes: 0, eof_reads: 0 };
+    let pin = offline_fixture::hex(
+        "f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c",
+    );
+    let inventory = inspect_boot_volume_stream(&mut stream, pin).unwrap();
+    assert_eq!(inventory, RETAINED_BOOT_VOLUME_INVENTORY);
+    assert_eq!(stream.bytes, BOOT_VOLUME_SNAPSHOT_BYTES);
+    assert_eq!(stream.eof_reads, 1);
+}
+
 
 #[test]
 fn proposed_boot_volume_stream_requires_exact_frame_before_recovery() {
@@ -1621,12 +1659,7 @@ fn offline_boot_volume_reports_only_a_verified_pair() {
     );
     assert_eq!(
         inspect_boot_volume(&directory, OsStr::new("fixture.img"), pin).unwrap().as_slice(),
-        concat!(
-            "image_bytes=2494464 image_sha3_256=f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c\n",
-            "boot-pair root_generation=5 verification=bytes-only\n",
-            "file name=KERNEL.mrp object=7 generation=3 bytes=2346054 sha3-256=df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e\n",
-            "file name=SYSTEM.mrs object=8 generation=3 bytes=98816 sha3-256=dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4\n",
-        ).as_bytes(),
+        RETAINED_BOOT_VOLUME_INVENTORY,
     );
     assert_eq!(
         inspect_boot_volume(&directory, OsStr::new("fixture.img"), [0; 32]),
