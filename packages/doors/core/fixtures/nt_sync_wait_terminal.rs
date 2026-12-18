@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod tests {
+    use mrml_windows_compat::nt_sync::{Event, EventResetMode};
+
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct WaitId {
         slot: u8,
@@ -59,14 +61,24 @@ mod tests {
             }
         }
 
-        // The fixture owner supplies its current observation tick. The ready
-        // bit belongs to the object independently of the wait notification.
         fn advance(
             &mut self,
             id: WaitId,
             action: Action,
             observed_at: Tick,
             ready: &mut bool,
+        ) -> Result<Progress, Refusal> {
+            self.advance_with_acquire(id, action, observed_at, || core::mem::take(ready))
+        }
+
+        // The fixture owner supplies its current observation tick. Object
+        // acquisition runs only for the current pending wait before expiry.
+        fn advance_with_acquire(
+            &mut self,
+            id: WaitId,
+            action: Action,
+            observed_at: Tick,
+            try_acquire: impl FnOnce() -> bool,
         ) -> Result<Progress, Refusal> {
             if id != self.id {
                 return Err(Refusal::StaleWait);
@@ -79,10 +91,7 @@ mod tests {
                 Outcome::TimedOut
             } else {
                 match action {
-                    Action::Ready if *ready => {
-                        *ready = false;
-                        Outcome::Acquired
-                    }
+                    Action::Ready if try_acquire() => Outcome::Acquired,
                     Action::Cancel => Outcome::Cancelled,
                     Action::Ready | Action::Expire => return Ok(Progress::Pending),
                 }
@@ -213,5 +222,41 @@ mod tests {
         );
         assert!(ready);
         assert_eq!(original.terminal, Some(Outcome::Cancelled));
+    }
+
+    #[test]
+    fn timed_out_registration_leaves_event_usable_by_next_wait() {
+        let mut event = Event::new(EventResetMode::Automatic, false);
+        let mut original = Registration::pending(WAIT, DEADLINE);
+        assert_eq!(
+            original.advance_with_acquire(WAIT, Action::Ready, Tick(9), || event.try_acquire()),
+            Ok(Progress::Pending)
+        );
+        assert_eq!(
+            original.advance_with_acquire(WAIT, Action::Expire, DEADLINE, || event.try_acquire()),
+            Ok(Progress::Committed(Outcome::TimedOut))
+        );
+        assert!(!event.set());
+
+        let next_id = WaitId {
+            generation: 2,
+            ..WAIT
+        };
+        let mut next = Registration::pending(next_id, Tick(12));
+        assert_eq!(
+            original.advance_with_acquire(WAIT, Action::Ready, Tick(11), || event.try_acquire()),
+            Err(Refusal::AlreadyTerminal(Outcome::TimedOut))
+        );
+        assert_eq!(
+            next.advance_with_acquire(WAIT, Action::Ready, Tick(11), || event.try_acquire()),
+            Err(Refusal::StaleWait)
+        );
+        assert!(event.is_signaled());
+        assert_eq!(
+            next.advance_with_acquire(next_id, Action::Ready, Tick(11), || event.try_acquire()),
+            Ok(Progress::Committed(Outcome::Acquired))
+        );
+        assert!(!event.is_signaled());
+        assert_eq!(original.terminal, Some(Outcome::TimedOut));
     }
 }
