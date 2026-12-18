@@ -70,12 +70,15 @@ pub(super) struct NormalizedFinalMap<'a, 'b> {
 }
 
 impl<'a, 'b> NormalizedFinalMap<'a, 'b> {
+    #[cfg(any(feature = "retained-envelope-boot", test))]
     pub(super) fn raw(&self) -> &[u8] {
         self.raw
     }
+    #[cfg(any(feature = "retained-envelope-boot", test))]
     pub(super) fn descriptor_size(&self) -> usize {
         self.descriptor_size
     }
+    #[cfg(any(feature = "retained-envelope-boot", test))]
     pub(super) fn regions(&self) -> &[NormalizedRegion] {
         &self.output[..self.count]
     }
