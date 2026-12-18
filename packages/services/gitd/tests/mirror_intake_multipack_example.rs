@@ -7,7 +7,7 @@ mod mirror_snapshot_signer_fixture;
 
 use mirror_multipack_candidate::{
     AdmittedExport, Candidate, ExpectedSelection, ExportView, PairBytes, PairRecord, SnapshotProof,
-    admit, candidate_statement, hex,
+    admit, candidate_statement, hex, report_declared_bounds,
 };
 use mrml_crypto::Sha256;
 use mrml_git_core::{
@@ -279,8 +279,26 @@ fn write_stock_fixture(root: &Path) -> io::Result<()> {
     write_export(&root.join("candidate.git"), candidate.export())
 }
 
+fn declared_bounds(args: &[std::ffi::OsString]) -> Option<(String, u8)> {
+    let [pack_bytes, entries] = args else {
+        return None;
+    };
+    let positive = |value: &std::ffi::OsStr| value.to_str()?.parse::<usize>().ok().filter(|&n| n > 0);
+    Some(report_declared_bounds(positive(pack_bytes)?, positive(entries)?))
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [option, operands @ ..] = args.as_slice()
+        && option == "--preflight-bounds"
+    {
+        let Some((record, status)) = declared_bounds(operands) else {
+            eprintln!("usage: mirror-intake-multipack-example --preflight-bounds LARGEST_PACK_BYTES GENERATION_PACK_ENTRIES");
+            return ExitCode::from(64);
+        };
+        println!("{record}");
+        return ExitCode::from(status);
+    }
     if let [option, root] = args.as_slice() {
         if option == "--write-stock-fixture" {
             return match write_stock_fixture(Path::new(root)) {
@@ -293,7 +311,7 @@ fn main() -> ExitCode {
         }
     }
     if !args.is_empty() {
-        eprintln!("usage: mirror-intake-multipack-example [--write-stock-fixture NEW_DIRECTORY]");
+        eprintln!("usage: mirror-intake-multipack-example [--write-stock-fixture NEW_DIRECTORY | --preflight-bounds LARGEST_PACK_BYTES GENERATION_PACK_ENTRIES]");
         return ExitCode::FAILURE;
     }
 
@@ -808,6 +826,30 @@ mod tests {
             .unwrap_err(),
             Refusal::Closure(mrml_git::RepositoryError::ReferenceMissing),
         );
+    }
+
+    #[test]
+    fn declared_preflight_distinguishes_pack_bytes_from_generation_entries() {
+        for (bytes, entries, result, pack, generation, status) in [
+            ("16777216", "65536", "within-reported-limits", "within-limit", "within-limit", 0),
+            ("16777217", "65536", "over-limit", "over-limit", "within-limit", 2),
+            ("16777216", "65537", "over-limit", "within-limit", "over-limit", 2),
+            ("16777217", "450763", "over-limit", "over-limit", "over-limit", 2),
+        ] {
+            let operands = [bytes.into(), entries.into()];
+            assert_eq!(
+                super::declared_bounds(&operands),
+                Some((
+                    format!(
+                        "offline-multipack-preflight-v1 result={result} input=declared \
+                         backing=unverified admission=not-assessed \
+                         largest_pack_bytes={bytes} per_pack_byte_limit=16777216 pack_result={pack} \
+                         generation_pack_entries={entries} generation_entry_limit=65536 generation_result={generation}",
+                    ),
+                    status,
+                )),
+            );
+        }
     }
 
     #[test]

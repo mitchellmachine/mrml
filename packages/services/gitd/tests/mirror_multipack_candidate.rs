@@ -237,6 +237,33 @@ fn add_pack_entries(total: usize, entries: usize, limit: usize) -> Result<usize,
         .ok_or(Refusal::AggregateObjects)
 }
 
+fn exceeds_file_limit(bytes: usize) -> bool {
+    bytes > FILE_LIMIT
+}
+
+pub(super) fn report_declared_bounds(pack_bytes: usize, generation_entries: usize) -> (String, u8) {
+    let pack_over = exceeds_file_limit(pack_bytes);
+    let generation_over = add_pack_entries(0, generation_entries, OFFLINE_LIMITS.objects).is_err();
+    let (result, status) = if pack_over || generation_over {
+        ("over-limit", 2)
+    } else {
+        ("within-reported-limits", 0)
+    };
+    let bound_result = |over| if over { "over-limit" } else { "within-limit" };
+    (
+        format!(
+            "offline-multipack-preflight-v1 result={result} input=declared \
+             backing=unverified admission=not-assessed \
+             largest_pack_bytes={pack_bytes} per_pack_byte_limit={FILE_LIMIT} pack_result={} \
+             generation_pack_entries={generation_entries} generation_entry_limit={} generation_result={}",
+            bound_result(pack_over),
+            OFFLINE_LIMITS.objects,
+            bound_result(generation_over),
+        ),
+        status,
+    )
+}
+
 fn check_declared<'a>(
     candidate: &Candidate<'_>,
     files: &[PairBytes<'a>],
@@ -263,7 +290,7 @@ fn check_declared<'a>(
             bytes.index.len(),
         ]
         .into_iter()
-        .any(|size| size > FILE_LIMIT)
+        .any(exceeds_file_limit)
         {
             return Err(Refusal::FileLimit);
         }

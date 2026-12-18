@@ -1190,8 +1190,27 @@ and HEAD bytes by digest. The validator checks Git pack data with a shared
 expansion budget, rebuilds each canonical v2 index, and requires exact
 index bytes. The private fixture limits each file to 16 MiB, the combined
 encoded bytes to 64 MiB, the expansion charge to 16 MiB, and the list to
-32 pairs and 65,536 objects. Missing, extra, duplicate, and over-budget
+32 pairs and 65,536 physical pack entries across the whole generation.
+Missing, extra, duplicate, and over-budget
 pairs produce no statement.
+
+For a declaration-only comparison, use the private example's bounds mode
+with the largest declared pack size and the sum of all declared pack entries:
+
+    mirror-intake-multipack-example --preflight-bounds 16777216 65537
+
+Here `pack_result=within-limit` and `generation_result=over-limit`. Each
+physical pack entry counts toward the generation limit, including copies of
+the same object in different packs. Splitting a pack can change the largest
+member size. All entries still count toward the same generation.
+
+The retained rustc-cet main-only receipt counted 450,763 entries and stopped
+after reading 16,777,217 bytes from one pack stream. Those declarations
+exceed both limits. The byte count is a lower bound for that stream.
+The mode does not read any pack or check index size, combined encoded bytes,
+expansion, or closure. Exit 0 reports that both declared bounds fit, exit 2
+reports that either is exceeded, and exit 64 reports invalid operands.
+Every result retains `backing=unverified` and `admission=not-assessed`.
 
 The same canonical ref and HEAD parser used by the single-pack reader
 supplies every declared ref root to Git's strict typed graph walker.
