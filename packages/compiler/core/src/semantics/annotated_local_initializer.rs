@@ -202,10 +202,17 @@ pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PAR
     Some(Span { start: offset + span.start, end: offset + span.end })
 }
 
-pub(super) fn scalar_local_tail_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScalarLocalReturn {
+    LiteralTail,
+    ParameterCopyTail,
+    ExplicitLiteral,
+}
+
+pub(super) fn scalar_local_return_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
-    parameter_copy: bool,
+    form: ScalarLocalReturn,
 ) -> Option<Span> {
     if function.is_generic()
         || function.constant
@@ -217,15 +224,37 @@ pub(super) fn scalar_local_tail_mismatch<const ITEMS: usize, const PARAMETERS: u
         return None;
     }
     let body = function.parse_body::<1>().ok()?;
-    let [Some(crate::BodyStatement::Local(index))] = body.statements() else { return None };
-    let local = body.locals().get(*index)?.as_ref()?;
-    if body.tail_diverges || !local.initialized || module.binding_conflicts_with_value(local.name) {
+    let (index, value, value_span) = match (form, body.statements()) {
+        (
+            ScalarLocalReturn::ExplicitLiteral,
+            [Some(crate::BodyStatement::Local(local)), Some(crate::BodyStatement::Return(ret))],
+        ) if body.tail_diverges && body.tail_expression.is_empty() => {
+            let returned = body.returns().get(*ret)?.as_ref()?;
+            (*local, returned.value, returned.value_span)
+        }
+        (
+            ScalarLocalReturn::LiteralTail | ScalarLocalReturn::ParameterCopyTail,
+            [Some(crate::BodyStatement::Local(local))],
+        ) if !body.tail_diverges => (*local, body.tail_expression, body.tail_span),
+        _ => return None,
+    };
+    let local = body.locals().get(index)?.as_ref()?;
+    if !local.initialized || module.binding_conflicts_with_value(local.name) {
+        return None;
+    }
+    if form == ScalarLocalReturn::ExplicitLiteral
+        && (local.mutable
+            || local.name == "_"
+            || crate::parser::flat_type_name(local.name) != Some((local.name, false))
+            || function.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
+            || module.value_item(local.name).is_some())
+    {
         return None;
     }
 
-    let tail = ExpressionParser::<1>::new(body.tail_expression).parse().ok()?;
-    let crate::ExprKind::Identifier(name) = tail.expression(tail.root())?.kind else { return None };
-    if name != local.name || body.tail_expression != name {
+    let expression = ExpressionParser::<1>::new(value).parse().ok()?;
+    let crate::ExprKind::Identifier(name) = expression.expression(expression.root())?.kind else { return None };
+    if name != local.name || value != name {
         return None;
     }
     let LocalScalarTypeResolution::Resolved(local_type) =
@@ -236,7 +265,7 @@ pub(super) fn scalar_local_tail_mismatch<const ITEMS: usize, const PARAMETERS: u
     else { return None };
     let initializer = local.parse_initializer::<1>().ok()?;
     let operand = initializer.expression(initializer.root())?.kind;
-    let actual = if parameter_copy {
+    let actual = if form == ScalarLocalReturn::ParameterCopyTail {
         if local.mutable || local.name == "_"
             || crate::parser::flat_type_name(local.name) != Some((local.name, false))
             || function.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
@@ -254,7 +283,7 @@ pub(super) fn scalar_local_tail_mismatch<const ITEMS: usize, const PARAMETERS: u
     }
 
     let offset = function.body_expression_span.start;
-    Some(Span { start: offset + body.tail_span.start, end: offset + body.tail_span.end })
+    Some(Span { start: offset + value_span.start, end: offset + value_span.end })
 }
 
 pub(super) fn boolean_local_not_tail_mismatch<const ITEMS: usize, const PARAMETERS: usize>(

@@ -131,7 +131,7 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
         if core::ptr::eq(function, selected) {
             continue;
         }
-        if let Some(span) = annotated_local_initializer::scalar_local_tail_mismatch(module, function, false) {
+        if let Some(span) = annotated_local_initializer::scalar_local_return_mismatch(module, function, annotated_local_initializer::ScalarLocalReturn::LiteralTail) {
             return Err(SemanticError {
                 kind: SemanticErrorKind::ScalarLocalReturnTypeMismatch,
                 span,
@@ -184,7 +184,7 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
         if core::ptr::eq(function, selected) {
             continue;
         }
-        if let Some(span) = annotated_local_initializer::scalar_local_tail_mismatch(module, function, true) {
+        if let Some(span) = annotated_local_initializer::scalar_local_return_mismatch(module, function, annotated_local_initializer::ScalarLocalReturn::ParameterCopyTail) {
             return Err(SemanticError {
                 kind: SemanticErrorKind::ScalarLocalReturnTypeMismatch,
                 span,
@@ -222,7 +222,24 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             });
         }
     }
-    check_u8_parameter_comparison_return_types(module, selected)
+    check_u8_parameter_comparison_return_types(module, selected)?;
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(span) = annotated_local_initializer::scalar_local_return_mismatch(
+            module,
+            function,
+            annotated_local_initializer::ScalarLocalReturn::ExplicitLiteral,
+        ) {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::ScalarLocalReturnTypeMismatch,
+                span,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn check_u8_parameter_comparison_return_types<const ITEMS: usize, const PARAMETERS: usize>(
