@@ -71,8 +71,13 @@ pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PAR
     let crate::ExprKind::Binary { operator, .. } = initializer.expression(initializer.root())?.kind
     else { return None };
     let actual = match operator {
-        crate::BinaryOperator::Less => ScalarConstantType::Bool,
-        crate::BinaryOperator::Add | crate::BinaryOperator::Subtract => {
+        crate::BinaryOperator::Less
+        | crate::BinaryOperator::LessEqual
+        | crate::BinaryOperator::Greater
+        | crate::BinaryOperator::GreaterEqual
+        | crate::BinaryOperator::Equal
+        | crate::BinaryOperator::NotEqual => ScalarConstantType::Bool,
+        crate::BinaryOperator::Add | crate::BinaryOperator::Subtract | crate::BinaryOperator::Multiply => {
             ScalarConstantType::Integer(Some(crate::IntegerType::U8))
         }
         _ => return None,
