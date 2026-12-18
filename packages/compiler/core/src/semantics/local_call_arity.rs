@@ -141,21 +141,26 @@ pub(super) fn constant_argument_mismatch<
         return None;
     }
 
-    let mut parameters = function.parameters().iter().flatten();
+    let parameters = function.parameters().iter().flatten();
     let argument_index = match argument_count {
         1 => 0,
         2 => {
             let first = body.expression(arguments[0]?)?;
-            let ExprKind::Integer(literal) = first.kind else { return None };
+            let second = body.expression(arguments[1]?)?;
+            let (literal, literal_index, constant_index) = match (first.kind, second.kind) {
+                (ExprKind::Integer(literal), ExprKind::Identifier(_)) => (literal, 0, 1),
+                (ExprKind::Identifier(_), ExprKind::Integer(literal)) => (literal, 1, 0),
+                _ => return None,
+            };
             if literal.suffix != Some("u8") || literal.value > u128::from(u8::MAX)
                 || !matches!(
-                    resolve_local_signature_scalar_type(module, parameters.next()?.ty, true),
+                    resolve_local_signature_scalar_type(module, parameters.clone().nth(literal_index)?.ty, true),
                     LocalScalarTypeResolution::Resolved("u8")
                 )
             {
                 return None;
             }
-            1
+            constant_index
         }
         _ => return None,
     };
@@ -172,7 +177,7 @@ pub(super) fn constant_argument_mismatch<
         _ => return None,
     };
 
-    let parameter = parameters.next()?;
+    let parameter = parameters.clone().nth(argument_index)?;
     let LocalScalarTypeResolution::Resolved(expected) =
         resolve_local_signature_scalar_type(module, parameter.ty, true)
     else { return None };
