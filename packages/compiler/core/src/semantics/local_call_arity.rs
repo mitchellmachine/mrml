@@ -167,6 +167,7 @@ pub(super) fn constant_argument_mismatch<
     let integer_type = match super::checked_scalar_constant_type(module, caller, constants, name)? {
         "u8" => crate::IntegerType::U8,
         "u16" if argument_count == 1 => crate::IntegerType::U16,
+        "i16" if argument_count == 1 => crate::IntegerType::I16,
         _ => return None,
     };
 
