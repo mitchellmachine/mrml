@@ -283,6 +283,7 @@ pub enum SemanticErrorKind {
     MutableLocalAssignmentTypeMismatch,
     UnboundScalarReturnName,
     ScalarLocalReturnTypeMismatch,
+    ScalarConstantReturnTypeMismatch,
     DirectLocalCallArgumentTypeMismatch,
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,

@@ -819,6 +819,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownBareSignatureTypeName) => {
                 "unknown type name in function signature"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstantReturnTypeMismatch) => {
+                "returned constant type does not match the declared return type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::ScalarLocalReturnTypeMismatch) => {
                 "returned local type does not match the declared return type"
             }
@@ -1837,7 +1840,7 @@ fn compile_source_function_with_import_storage<
             span: Some(error.span),
         })?;
         // Keep selected-body and reachable-body diagnostics ahead of the isolated check.
-        crate::semantics::check_scalar_reassignments_outside_parameter_return(&module, function)
+        crate::semantics::check_scalar_reassignments_outside_parameter_return(&module, function, &constants)
             .map_err(|error| CompileError {
                 kind: CompileErrorKind::Semantic(error.kind),
                 span: Some(error.span),

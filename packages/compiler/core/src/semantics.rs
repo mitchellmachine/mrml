@@ -34,9 +34,11 @@ pub(crate) fn check_unselected_annotated_local_initializers<
 pub(crate) fn check_scalar_reassignments_outside_parameter_return<
     const MAX_ITEMS: usize,
     const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
 >(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     selected: &crate::Function<'_, MAX_PARAMETERS>,
+    constants: &ConstantTable<'_, MAX_CONSTANTS>,
 ) -> Result<(), SemanticError> {
     // A complete body that just reads a parameter cannot reach another body.
     let Ok(body) = selected.parse_body_expression::<1>() else { return Ok(()) };
@@ -77,7 +79,7 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             });
         }
     }
-    Ok(())
+    check_scalar_constant_return_types(module, selected, constants)
 }
 
 fn check_unbound_scalar_return_names<const ITEMS: usize, const PARAMETERS: usize>(
@@ -121,6 +123,59 @@ fn check_unbound_scalar_return_names<const ITEMS: usize, const PARAMETERS: usize
             kind: SemanticErrorKind::UnboundScalarReturnName,
             span: crate::Span { start: offset + span.start, end: offset + span.end },
         });
+    }
+    Ok(())
+}
+
+fn check_scalar_constant_return_types<
+    const ITEMS: usize,
+    const PARAMETERS: usize,
+    const CONSTANTS: usize,
+>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    selected: &crate::Function<'_, PARAMETERS>,
+    constants: &ConstantTable<'_, CONSTANTS>,
+) -> Result<(), SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
+        return Ok(());
+    }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Some(return_type) = function.return_type else { continue };
+        let LocalScalarTypeResolution::Resolved(expected) =
+            resolve_local_signature_scalar_type(module, return_type, true)
+        else { continue };
+        let Ok(body) = function.parse_body_expression::<1>() else { continue };
+        let Some(expression) = body.expression(body.root()) else { continue };
+        let crate::ExprKind::Identifier(name) = expression.kind else { continue };
+        let span = expression.span;
+        if crate::parser::flat_type_name(name) != Some((name, false))
+            || function.body_expression.get(span.start..span.end) != Some(name)
+            || function.parameters().iter().flatten().any(|parameter| parameter.name == name)
+        {
+            continue;
+        }
+        let Some(Item::Const(declaration)) = module.value_item(name) else { continue };
+        let Some(constant) = constants.get(name) else { continue };
+        let LocalScalarTypeResolution::Resolved(declared) =
+            resolve_local_signature_scalar_type(module, declaration.ty, true)
+        else { continue };
+        if constant.ty == declared && declared != expected {
+            let offset = function.body_expression_span.start;
+            return Err(SemanticError {
+                kind: SemanticErrorKind::ScalarConstantReturnTypeMismatch,
+                span: crate::Span { start: offset + span.start, end: offset + span.end },
+            });
+        }
     }
     Ok(())
 }
