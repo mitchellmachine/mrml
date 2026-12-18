@@ -1783,6 +1783,58 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     println!("{format}: 24 status byte comparisons and 13 empty-output refusals passed with unchanged metadata");
 }
 
+fn status_primary_rename_and_spaced_edit_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let repo = root.join(format);
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let result = command(stock, &repo, root, args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-12-07T12:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-12-07T12:00:00Z")
+            .stdin(std::process::Stdio::null())
+            .output().unwrap();
+        String::from_utf8(checked(result)).unwrap().trim_end().to_owned()
+    };
+    git(&["init", "-q", "-b", "main", "--template=", &format!("--object-format={format}")]);
+    git(&["config", "--local", "core.autocrlf", "false"]);
+    fs::write(repo.join("old name.txt"), b"rename contents\n").unwrap();
+    fs::write(repo.join("z edit.txt"), b"base\n").unwrap();
+    git(&["add", "--", "old name.txt", "z edit.txt"]);
+    let tree = git(&["write-tree"]);
+    let tip = git(&["-c", "commit.gpgSign=false", "commit-tree", &tree, "-m", "Status spacing fixture"]);
+    git(&["update-ref", "refs/heads/main", &tip]);
+
+    let renamed = git(&["rev-parse", "HEAD:old name.txt"]);
+    let edited = git(&["rev-parse", "HEAD:z edit.txt"]);
+    git(&["mv", "--", "old name.txt", "a renamed.txt"]);
+    fs::write(repo.join("z edit.txt"), b"unstaged change\n").unwrap();
+
+    fs::create_dir_all(repo.join("xdg/git")).unwrap();
+    let before = ref_inventory_snapshot(&repo);
+    let expected = format!(
+        "2 R. N... 100644 100644 100644 {renamed} {renamed} R100 a renamed.txt\0old name.txt\0\
+         1 .M N... 100644 100644 100644 {edited} {edited} z edit.txt\0"
+    );
+    let args = ["status", "--porcelain=v2", "-z", "-uno", "--find-renames=100%"];
+    // SHA-1 stock output for these unchanged rows is covered by the retained
+    // reference. Run stock status only for the outstanding SHA-256 case.
+    let stock_comparison = (format == "sha256").then_some(stock);
+    for exe in stock_comparison.into_iter().chain([native]) {
+        let result = command(exe, &repo, root, &args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", repo.join("xdg"))
+            .output().unwrap();
+        assert_eq!(result.status.code(), Some(0), "{format}: {exe:?}: {result:?}");
+        assert!(result.stderr.is_empty(), "{format}: {exe:?}: {result:?}");
+        assert_eq!(result.stdout, expected.as_bytes(), "{format}: {exe:?}");
+        assert_eq!(ref_inventory_snapshot(&repo), before, "{format}: {exe:?}");
+    }
+    println!("{format}: primary rename and spaced tracked edit NUL check; snapshot unchanged");
+}
+
 fn status_filemode_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let scope = root.join(format);
     let repo = scope.join("repo");
@@ -7338,6 +7390,15 @@ fn main() {
         return;
     }
 
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-primary-rename-spaced-edit" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_primary_rename_and_spaced_edit_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--status-linked-exact-rename" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
