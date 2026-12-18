@@ -12,7 +12,7 @@ use mrml_storage::{DIRECTORY_METADATA_BYTES, GigaFsImageReader, GigaFsReadAt, Gi
 const MAX_IMAGE_BYTES: u64 = MAX_OFFLINE_IMAGE_BYTES as u64;
 const ROOT_ENTRY_LIMIT: usize = 8;
 const PAGE_SIZE: usize = 4;
-const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-root SHA3_256 SLOT IMAGE\n       gigafs_inspect --offline-boot-pair SHA3_256 IMAGE\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-root: report the selected root prefix of a digest-pinned image. SLOT is primary or secondary.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\n--offline-boot-pair: report checked bytes for KERNEL.mrp and SYSTEM.mrs in one recovered image; no signature or trust check.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
+const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-root SHA3_256 SLOT IMAGE\n       gigafs_inspect --offline-boot-pair [--receipt] SHA3_256 IMAGE\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\nInspect a synthetic regular file up to 1 MiB.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-root: report the selected root prefix of a digest-pinned image. SLOT is primary or secondary.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\n--offline-boot-pair: report checked bytes for KERNEL.mrp and SYSTEM.mrs in one recovered image; --receipt includes image length and verified digest. No signature or trust check.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
 
 #[derive(Clone, Copy)]
 enum Inspection {
@@ -20,7 +20,7 @@ enum Inspection {
     Root(bool),
     Entries(bool),
     EntriesPage(EntryPage),
-    OfflineBootPair { digest: [u8; 32] },
+    OfflineBootPair { digest: [u8; 32], receipt: bool },
     OfflineRead { digest: [u8; 32], object: u64, offset: u64, length: usize },
 }
 
@@ -74,8 +74,8 @@ fn inspect_with_digest(
     }
     let output = if memory || expected_digest.is_some() {
         let bytes = read_bounded_image(&mut file, extent, expected_digest)?;
-        if let Inspection::OfflineBootPair { digest } = inspection {
-            report_boot_pair(&bytes, digest)?
+        if let Inspection::OfflineBootPair { digest, receipt } = inspection {
+            report_boot_pair(&bytes, digest, receipt)?
         } else if let Inspection::OfflineRead { digest, object, offset, length } = inspection {
             let mut scratch = vec![0; bytes.len()];
             let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(&bytes, digest, &mut scratch)
@@ -125,7 +125,7 @@ fn read_bounded_image(
     Ok(bytes)
 }
 
-fn report_boot_pair(bytes: &[u8], digest: [u8; 32]) -> Result<Vec<u8>, &'static str> {
+fn report_boot_pair(bytes: &[u8], digest: [u8; 32], receipt: bool) -> Result<Vec<u8>, &'static str> {
     use std::fmt::Write as _;
 
     let mut scratch = vec![0; bytes.len()];
@@ -135,10 +135,19 @@ fn report_boot_pair(bytes: &[u8], digest: [u8; 32]) -> Result<Vec<u8>, &'static 
             _ => "offline image recovery refused",
         })?;
     let files = image.select_boot_files().ok_or("exact root boot pair is absent")?;
-    let mut report = format!(
+    let mut report = String::new();
+    if receipt {
+        write!(report, "image_bytes={} image_sha3_256=", bytes.len())
+            .expect("writing to String cannot fail");
+        for byte in digest {
+            write!(report, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        report.push('\n');
+    }
+    write!(report,
         "boot-pair root_generation={} verification=bytes-only\n",
         files[0].root_generation(),
-    );
+    ).expect("writing to String cannot fail");
     let mut buffer = [0; 4096];
     for (name, file) in ["KERNEL.mrp", "SYSTEM.mrs"].into_iter().zip(files) {
         let object = file.object().local();
@@ -336,11 +345,12 @@ fn offline_root(args: &[std::ffi::OsString]) -> Result<Vec<u8>, &'static str> {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     if args.next_if(|arg| arg == "--offline-boot-pair").is_some() {
+        let receipt = args.next_if(|arg| arg == "--receipt").is_some();
         let operands: Vec<_> = args.take(3).collect();
         let result = match operands.as_slice() {
             [digest, path] => digest.to_str().and_then(parse_digest)
                 .ok_or("expected SHA3_256 IMAGE; see --help")
-                .and_then(|digest| inspect(Path::new(path), true, Inspection::OfflineBootPair { digest })),
+                .and_then(|digest| inspect(Path::new(path), true, Inspection::OfflineBootPair { digest, receipt })),
             _ => Err("expected SHA3_256 IMAGE; see --help"),
         };
         return print_result(result);
@@ -1241,4 +1251,41 @@ fn selected_pinned_name_reads_exact_recovered_file() {
     }
     assert_ne!(ids[0], ids[1]);
     println!("image bytes={} sha3-256={pin:02x?}; selected={ids:?}; payloads=chosen!,sibling", bytes.len());
+}
+
+#[test]
+#[ignore = "requires the retained synthetic pair.img and missing-release.img fixtures"]
+fn offline_boot_pair_receipt_matches_pinned_image_and_refuses_incomplete_results() {
+    let directory = Path::new("target/gigafs-boot-pair-fixtures");
+    let pair = directory.join("pair.img");
+    let digest = offline_fixture::hex(
+        "208ca460558defcf602cd9ab7fe5bfc4549bdf267cb15ccf828e781dfa62faa4",
+    );
+    let legacy = concat!(
+        "boot-pair root_generation=5 verification=bytes-only\n",
+        "file name=KERNEL.mrp object=7 generation=3 bytes=15 sha3-256=",
+        "97baa70f3bf6605a62361acad7441e5f3256f6529cedf7f894a49ab595cef3dd\n",
+        "file name=SYSTEM.mrs object=8 generation=3 bytes=16 sha3-256=",
+        "2b4a4d2e80735ef5dc874da1af26fdbe1e6d12880058acf13f30c9d615e359cc\n",
+    );
+    let receipt = concat!(
+        "image_bytes=53248 image_sha3_256=",
+        "208ca460558defcf602cd9ab7fe5bfc4549bdf267cb15ccf828e781dfa62faa4\n",
+    );
+    let run = |path: &Path, digest, receipt| {
+        inspect(path, true, Inspection::OfflineBootPair { digest, receipt })
+    };
+    assert_eq!(run(&pair, digest, false).unwrap().as_slice(), legacy.as_bytes());
+    assert_eq!(
+        run(&pair, digest, true).unwrap().as_slice(),
+        [receipt, legacy].concat().as_bytes(),
+    );
+    assert_eq!(run(&pair, [0; 32], true), Err("image SHA3-256 does not match"));
+    let missing_digest = offline_fixture::hex(
+        "310d71be4e885d0356196e8fc20a4c1cb49a0bdba4c8ed24fd273302fd907bca",
+    );
+    assert_eq!(
+        run(&directory.join("missing-release.img"), missing_digest, true),
+        Err("exact root boot pair is absent"),
+    );
 }

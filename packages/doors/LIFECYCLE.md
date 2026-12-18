@@ -175,3 +175,79 @@ again would add no evidence about native resource release.
 [Hosted receipt replay](core/fixtures/replay_x64_calls.rs#L465) ·
 [Collector tests](result/src/tests.rs#L239) ·
 [Private retirement reference](../system/kernel/src/microvm_projection/tests/retirement_reference.rs#L146)
+
+## Native NT recursive mutex ownership
+
+This design is anchored to signed main `52b6aa50a776d5745122e139177bf99d2ebd740a`.
+A recursive mutex needs the identity of the calling thread and an
+authoritative observation of its retirement.
+
+| Existing owner | Evidence available today |
+| --- | --- |
+| Guest-local `ApplicationTask` | In the signed application probe, `caller` selects the scheduler's current task, matches its retained task and the active page-table root, and rechecks the mappings. The user-call frame supplies registers. The probe accepts only exit and owns one task with zero capability slots. [Application caller](../system/bootloader/src/application_task.rs#L49) · [Probe dispatch](../system/bootloader/src/main.rs#L1368) |
+| Gigakernel `TaskRuntime` | A scheduler `TaskId` contains a slot and generation. `TaskId::from_token` reconstructs identity data. Inside the runtime, `current()` selects the live task and the retained domain supplies the capability context. The runtime already binds voluntary, fault, violation, and frozen termination to its own identity and the exact retiring task. Retirement removes the domain before successor dispatch. [Task identity](../system/kernel/src/scheduler.rs#L9) · [Current task and domain](../system/kernel/src/task_runtime.rs#L1161) · [Retirement dispatch](../system/kernel/src/task_runtime.rs#L1613) · [Frozen retirement](../system/kernel/src/task_runtime.rs#L1816) |
+| Application placement owners | `NativeApplicationBackend` owns a dedicated native-process runtime and matches the active endpoint and current task before revocation. Its address-space eraser may retry after the task has already retired. The host `ApplicationMicrovmEndpoint` identifies a launch. It carries no guest thread or scheduler identity. [Native revocation](../system/kernel/src/application_lifecycle.rs#L178) · [Host launch endpoint](../system/kernel/src/application_microvm.rs#L72) |
+
+The future call path must first validate the active caller and resolve
+the synchronization handle with the requested operation's rights in
+that caller's admitted application. Only that owner may supply an
+opaque thread key to an exclusively borrowed mutex. The key identifies
+the runtime and exact live task generation within the application
+scope. Keep its construction private to that owner and retain its
+identity only as mutex state. No numeric thread ID, console token,
+user-call field, guest retirement report, or host launch endpoint
+substitutes for the checked caller. The current runtime capability
+lookup can check a task-local handle and its object and rights. Doors
+still needs the synchronization-object registry and the trusted
+application dispatch and retirement integration that use it.
+[Capability check](../system/kernel/src/task_runtime.rs#L1286)
+
+### State contract
+
+A fresh mutex is free. Acquisition sets its owner and depth to one.
+Only the same exact owner can recurse. Store the held depth as a
+nonzero `u32` and refuse recursion beyond `u32::MAX` without changing
+state. A different owner observes would-block. Release requires the
+exact owner, returns the previous depth and decrements one level.
+Releasing the final level makes it free. A free mutex or a mutex
+belonging to another owner refuses release.
+
+After the runtime commits retirement of an owner, the synchronization
+owner drops all that owner's recursion and marks each still-live
+mutex it owned as abandoned. A later successful acquisition clears
+the marker, takes ownership at depth one, and returns an explicit
+abandoned-acquisition outcome that still conveys ownership. Ordinary
+release does not cause abandonment. A failed teardown preparation,
+a retry of physical erasure, and a frozen live task do not authorize
+the transition. A replayed or stale retirement cannot affect a
+different owner. [Linux ntsync behavior](https://docs.kernel.org/userspace-api/ntsync.html)
+
+A native implementation must withdraw the retiring task's pending
+waits and commit abandonment with domain retirement before exposing a
+successor or reusing the slot. Every actual task-death path needs
+that integration. `detach_domain` can transfer a still-live task
+through a migration ticket, and `attach_domain` assigns it a fresh
+local identity. The first native slice must keep tasks with owned
+mutexes or pending synchronization waits out of migration until the
+owner can transfer their synchronization state explicitly.
+[Task migration](../system/kernel/src/task_runtime.rs#L1165) ·
+[Scheduler generation change](../system/kernel/src/scheduler.rs#L726)
+
+### Inert fixture matrix
+
+Use fixture-private owner keys and a fixture-owned retirement action.
+The cases below exercise state only. They confer no native authority.
+
+| Case | Required observation |
+| --- | --- |
+| Free acquire, then recurse | A owns at depth one, then two. B sees would-block and cannot release. |
+| Recursive and final release | A gets previous depths two and one. B remains blocked until the final release and then acquires normally. |
+| Maximum depth | Seed private fixture state at `u32::MAX - 1`. One recursion succeeds. The next refuses with the same owner and depth. A subsequent release succeeds. |
+| Owner retires at depth two | Only exact committed retirement clears both levels. B acquires at depth one with the abandoned outcome, releases, and C acquires normally. |
+| Stale, sibling, or replayed retirement | Vary runtime or generation, including a reused slot and duplicate retirement after B acquires. Each leaves the live owner, depth, and abandonment marker unchanged. |
+| Failed retirement or live detach | Neither marks abandonment. A free mutex also stays free after an unrelated retirement. |
+
+The Doors Core fixture keeps the owner key and retirement action
+private to the test module. A native caller and native retirement
+tests require the admission and lifecycle owners above.
+[Recursive mutex fixture](core/fixtures/nt_sync_mutex.rs)
