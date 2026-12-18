@@ -42,7 +42,7 @@ pub(super) fn annotated_local_initializer_mismatch<const ITEMS: usize, const PAR
     None
 }
 
-pub(super) fn comparison_local_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+pub(super) fn u8_binary_local_initializer_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     function: &Function<'_, PARAMETERS>,
 ) -> Option<Span> {
@@ -67,17 +67,19 @@ pub(super) fn comparison_local_initializer_mismatch<const ITEMS: usize, const PA
         resolve_local_signature_scalar_type(module, local.ty?, true)
     else { return None };
     let expected = ScalarConstantType::from_name(name)?;
-    if expected == ScalarConstantType::Bool {
+    let initializer = local.parse_initializer::<3>().ok()?;
+    let crate::ExprKind::Binary { operator, .. } = initializer.expression(initializer.root())?.kind
+    else { return None };
+    let actual = match operator {
+        crate::BinaryOperator::Less => ScalarConstantType::Bool,
+        crate::BinaryOperator::Add => ScalarConstantType::Integer(Some(crate::IntegerType::U8)),
+        _ => return None,
+    };
+    if expected == actual {
         return None;
     }
 
-    let initializer = local.parse_initializer::<3>().ok()?;
-    let span = super::u8_parameter_literal_binary_span(
-        module,
-        function,
-        &initializer,
-        crate::BinaryOperator::Less,
-    )?;
+    let span = super::u8_parameter_literal_binary_span(module, function, &initializer, operator)?;
     let offset = function.body_expression_span.start + local.initializer_span.start;
     Some(Span { start: offset + span.start, end: offset + span.end })
 }
