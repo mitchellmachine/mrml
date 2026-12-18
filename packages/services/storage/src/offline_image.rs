@@ -546,6 +546,42 @@ mod boot_sized_fixture {
     }
 
     #[test]
+    fn full_size_inert_boot_pair_round_trips_without_local_inputs() {
+        let kernel = [0x4b; BLOCK + 1];
+        let release = b"inert release fixture";
+        let bytes = build_with_geometry(
+            &[("KERNEL.mrp", &kernel), ("SYSTEM.mrs", release)],
+            609,
+            1,
+        );
+        assert_eq!(bytes.len(), BOOT_VOLUME_SNAPSHOT_BYTES);
+        let image = OfflineGigaFsImage::open_boot_volume_snapshot(
+            &bytes, digest(&bytes), &mut [0; BLOCK],
+        ).unwrap();
+        let [kernel_file, release_file] = image.select_boot_files().unwrap();
+        assert!(kernel_file.same_recovered_root(&release_file));
+        for (file, object, expected) in [
+            (kernel_file, 7, kernel.as_slice()),
+            (release_file, 8, release.as_slice()),
+        ] {
+            assert_eq!(file.object().local(), object);
+            assert_eq!(file.file_state().length(), expected.len() as u64);
+            let mut readback = std::vec![0; expected.len()];
+            assert_eq!(image.read_file(object, 0, &mut readback).unwrap(), expected.len());
+            assert_eq!(readback, expected);
+            assert_eq!(
+                image.read_file(object, expected.len() as u64, &mut []).unwrap(),
+                0,
+            );
+            assert_eq!(
+                image.read_file(object, expected.len() as u64, &mut [0]),
+                Err(OfflineFileReadError::Read(FileReadError::OutOfRange)),
+            );
+        }
+    }
+
+
+    #[test]
     fn boot_sized_named_files_recover_from_one_immutable_image() {
         let image = build([
             ("KERNEL.mrp", &std::vec![b'A'; KERNEL_LEN]),
