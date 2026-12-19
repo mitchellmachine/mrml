@@ -119,3 +119,52 @@ impl Drop for Voice {
         }
     }
 }
+
+#[test]
+#[ignore = "opt-in hosted pending focus announcement and emulated cells"]
+fn queued_focus_matches_cells_while_a_peer_reviews_history() {
+    use super::{Announcement, Control, braille::preview_cells, keyboard_workflow::with_console};
+
+    with_console(|peer| {
+        peer.refresh().unwrap();
+        for command in ["workspace 2", "open", "type status", "enter", "next", "review latest"] {
+            peer.command(command).unwrap();
+        }
+        let reviewed = peer.view;
+        let offset = peer.braille.first_visible_cell();
+        let epoch = peer.braille.epoch();
+        assert!(reviewed.selected(Control::Workspace(2)));
+        assert_eq!(reviewed.focus(), Control::CloseTerminal);
+        assert!(offset > 0);
+        assert_eq!(peer.braille.description(reviewed), "Shell ready");
+        assert_eq!(peer.braille.cells(), &preview_cells("Shell ready")[..40]);
+
+        with_console(|active| {
+            active.refresh().unwrap();
+            active.command("open").unwrap();
+            assert!(active.view.selected(Control::Workspace(1)));
+            assert_eq!(active.view.focus(), Control::Terminal);
+
+            // Use the ordinary queue and say() path, with no worker to drain or play it.
+            let state = Arc::new(State::default());
+            active.voice = Some(Voice { state: Arc::clone(&state), worker: None, verify: false });
+            let events = active.action([3, 0x2b, 0, 0]).unwrap(); // Tab, as in "next".
+            assert_eq!(events, [Announcement::Focus(Control::CloseTerminal, false)]);
+            assert_eq!(active.view.focus(), Control::CloseTerminal);
+            let pending: Vec<_> = state.queue.lock().unwrap().lines.drain(..).collect();
+            assert_eq!(pending, [(true, "Close terminal button".to_owned())]);
+            let page = format!("{} focused", pending[0].1);
+            assert_eq!(active.braille.description(active.view), page);
+            assert_eq!(active.braille.cells(), &preview_cells(&page)[..40]);
+
+            assert!(active.refresh_to(Vec::new()).unwrap().is_empty());
+            assert!(state.queue.lock().unwrap().lines.is_empty());
+        });
+
+        assert!(peer.refresh_to(Vec::new()).unwrap().is_empty());
+        assert_eq!(peer.view, reviewed);
+        assert_eq!(peer.braille.epoch(), epoch);
+        assert_eq!(peer.braille.first_visible_cell(), offset);
+        assert_eq!(peer.braille.cells(), &preview_cells("Shell ready")[..40]);
+    });
+}
