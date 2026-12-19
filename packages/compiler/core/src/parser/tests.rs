@@ -4,6 +4,78 @@ mod tests {
 
     type TestModule<'source> = Module<'source, 4, 4>;
 
+    fn observe_public_declaration(
+        source: &str,
+        name: &str,
+        namespace: DeclarationNamespace,
+    ) -> Result<Option<PublicDeclarationObservation>, ParseError> {
+        let mut module = Module::<3, 0>::empty();
+        Parser::new(source).parse_module_observing_public_declaration(&mut module, name, namespace)
+    }
+
+    #[test]
+    fn public_declaration_proof_keeps_namespace_ordinal_and_byte_span() {
+        use DeclarationNamespace::{Type, Value};
+
+        // This stand-in keeps the real enum's items and omits its unsupported derives.
+        let source = "// caf\u{e9}\r\npub const LIMIT: usize = 7;\npub enum StatementError { Format, Channel, Release, Validity, Artifacts }";
+        for (item, namespace, name) in [(0, Value, "LIMIT"), (1, Type, "StatementError")] {
+            let start = source.find(name).unwrap();
+            assert_eq!(
+                observe_public_declaration(source, name, namespace),
+                Ok(Some(PublicDeclarationObservation {
+                    item,
+                    namespace,
+                    name_span: Span { start, end: start + name.len() },
+                })),
+            );
+        }
+        assert_eq!(observe_public_declaration(source, "LIMIT", Type), Ok(None));
+        assert_eq!(observe_public_declaration(source, "StatementError", Value), Ok(None));
+    }
+
+    #[test]
+    fn public_declaration_proof_refuses_restricted_missing_and_ambiguous_names() {
+        use DeclarationNamespace::{Type, Value};
+
+        for source in [
+            "enum StatementError { Format }",
+            "pub(crate) enum StatementError { Format }",
+            "pub(self) enum StatementError { Format }",
+            "pub enum Other { Format }",
+            "pub enum StatementError { Format } enum StatementError { Channel }",
+            "pub enum StatementError { Format } pub type StatementError = u8;",
+        ] {
+            assert_eq!(observe_public_declaration(source, "StatementError", Type), Ok(None), "{source}");
+        }
+        for source in [
+            "const LIMIT: usize = 7;",
+            "pub(crate) const LIMIT: usize = 7;",
+            "pub const LIMIT: usize = 7; fn LIMIT() {}",
+        ] {
+            assert_eq!(observe_public_declaration(source, "LIMIT", Value), Ok(None), "{source}");
+        }
+        let imported = "pub enum Original { Format } pub use crate::Original as StatementError;";
+        assert_eq!(observe_public_declaration(imported, "StatementError", Type), Ok(None));
+    }
+
+    #[test]
+    fn public_declaration_proof_waits_for_the_entire_child_parse() {
+        use DeclarationNamespace::Type;
+
+        let source = "pub enum StatementError { Format } mod unsupported;";
+        let error = observe_public_declaration(source, "StatementError", Type).unwrap_err();
+        let start = source.find("mod").unwrap();
+        assert_eq!(error.kind, ParseErrorKind::ExpectedItem);
+        assert_eq!(error.span, Span { start, end: start + 3 });
+
+        let bad_import = "pub enum StatementError { Format } pub use crate::Missing as Exported;";
+        let error = observe_public_declaration(bad_import, "StatementError", Type).unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::UnsupportedPublicUseTarget);
+        let start = bad_import.find("Missing").unwrap();
+        assert_eq!(error.span, Span { start, end: start + "Missing".len() });
+    }
+
     #[test]
     fn module_declaration_head_captures_out_of_line_names_and_spans() {
         let source = "// caf\u{e9}\r\nmod component_resolution; mod system_generation;";

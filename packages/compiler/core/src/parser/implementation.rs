@@ -4983,6 +4983,21 @@ impl ParsedVisibility {
 // The item ordinal and name span belong to the Module just parsed.
 type ParsedFunctionScope = (usize, Span, ParsedVisibility);
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeclarationNamespace {
+    Type,
+    Value,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PublicDeclarationObservation {
+    item: usize,
+    namespace: DeclarationNamespace,
+    name_span: Span,
+}
+
 pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
@@ -11340,6 +11355,61 @@ impl<'source> Parser<'source> {
             end = head.span.end;
         }
         whitespace(end..self.source.len()).then_some(heads)
+    }
+
+    #[cfg(test)]
+    fn parse_module_observing_public_declaration<
+        const MAX_ITEMS: usize,
+        const MAX_PARAMETERS: usize,
+    >(
+        self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        name: &str,
+        namespace: DeclarationNamespace,
+    ) -> Result<Option<PublicDeclarationObservation>, ParseError> {
+        // Only expose a declaration after ordinary parsing and import resolution succeed.
+        // The stored public flag comes from the parser's unqualified visibility.
+        self.parse_empty_module_into(module)?;
+        let mut result = None;
+        for (index, member) in module.members() {
+            let item = match member {
+                ModuleMember::Import(alias) if alias.binds_name() && alias.name == name => {
+                    return Ok(None);
+                }
+                ModuleMember::Import(_) => continue,
+                ModuleMember::Item(item) => item,
+            };
+            let (declared, name_span) = match (namespace, item) {
+                (DeclarationNamespace::Type, Item::Enum(decl)) => (decl.name, decl.name_span),
+                (DeclarationNamespace::Type, Item::Struct(decl)) => (decl.name, decl.name_span),
+                (DeclarationNamespace::Type, Item::TypeAlias(decl)) => (decl.name, decl.name_span),
+                (DeclarationNamespace::Type, Item::Trait(decl)) => (decl.name, decl.name_span),
+                (DeclarationNamespace::Value, Item::Const(decl) | Item::Static(decl)) => {
+                    (decl.name, decl.name_span)
+                }
+                (DeclarationNamespace::Value, Item::Function(decl)) => (decl.name, decl.name_span),
+                (DeclarationNamespace::Value, Item::ForeignCFunction(decl)) => {
+                    (decl.name, decl.name_span)
+                }
+                (DeclarationNamespace::Value, Item::Struct(decl)) if decl.has_value_constructor => {
+                    (decl.name, decl.name_span)
+                }
+                _ => continue,
+            };
+            if declared != name {
+                continue;
+            }
+            let public = match (namespace, item) {
+                (DeclarationNamespace::Type, Item::Enum(_)) => item.public_type_name(),
+                (DeclarationNamespace::Value, Item::Const(_)) => item.public_value_name(),
+                _ => None,
+            };
+            if public != Some(name) || result.is_some() {
+                return Ok(None);
+            }
+            result = Some(PublicDeclarationObservation { item: index, namespace, name_span });
+        }
+        Ok(result)
     }
 
     pub(crate) fn parse_module_observing_crate_function<
