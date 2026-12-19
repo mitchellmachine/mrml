@@ -7550,6 +7550,49 @@ mod tests {
     }
 
     #[test]
+    fn compares_staged_metadata_at_one_exact_path() {
+        let path = "docs/guide.md";
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let tree = TreeEntry {
+                mode: 0o100644,
+                name: "guide.md".into(),
+                id: ObjectId::blob_with_format(format, b"original"),
+            };
+            // Represent the already-selected tree entry at its full repository path.
+            let base = IndexEntry {
+                path: path.into(),
+                id: tree.id,
+                mode: tree.mode,
+                size: 8,
+                stage: 0,
+            };
+            let mut index = Index::empty_with_format(format);
+            let mut staged = base.clone();
+            index.upsert(staged.clone());
+            assert!(same_entry(Some(&base), index.entry(path)));
+
+            staged.id = ObjectId::blob_with_format(format, b"changed");
+            index.upsert(staged.clone());
+            assert!(!same_entry(Some(&base), index.entry(path)));
+
+            staged.id = tree.id;
+            staged.mode = 0o100755;
+            index.upsert(staged);
+            assert!(!same_entry(Some(&base), index.entry(path)));
+
+            assert!(index.remove(path));
+            let mut neighbor = base.clone();
+            neighbor.path = "docs/guide.md.bak".into();
+            index.upsert(neighbor);
+            assert!(index.entry(path).is_none());
+            assert!(!same_entry(Some(&base), index.entry(path)));
+            assert!(!same_entry(index.entry(path), Some(&base)));
+            assert!(same_entry(index.entry(path), None));
+        }
+    }
+
+
+    #[test]
     fn selected_blob_loader_keeps_allowance_across_tree_hops() {
         fn tree_with_entry(prefix: &[u8], id: ObjectId) -> Object {
             let mut contents: Vector<u8> = prefix.iter().copied().collect();
