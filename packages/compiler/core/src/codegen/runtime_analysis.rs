@@ -754,6 +754,28 @@ struct RuntimeExpressionProgramPointFact {
     kind: RuntimeExpressionProgramPointKind,
 }
 
+fn push_runtime_expression_program_point(
+    points: &mut [Option<RuntimeExpressionProgramPointFact>],
+    point_count: &mut usize,
+    location: RuntimeOwnershipEventLocation,
+    kind: RuntimeExpressionProgramPointKind,
+) -> Result<RuntimeExpressionProgramPointId, CodegenErrorKind> {
+    if *point_count >= MAX_RUNTIME_EXPRESSION_PROGRAM_POINT_FACTS {
+        return Err(CodegenErrorKind::TooManyRuntimeOwnershipEventFacts);
+    }
+    let slot = points
+        .get_mut(*point_count)
+        .ok_or(CodegenErrorKind::TooManyRuntimeOwnershipEventFacts)?;
+    let id = RuntimeExpressionProgramPointId(*point_count);
+    *slot = Some(RuntimeExpressionProgramPointFact {
+        id,
+        location,
+        kind,
+    });
+    *point_count += 1;
+    Ok(id)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RuntimeExpressionControlFlowEdgeFact {
     from: RuntimeExpressionProgramPointId,
@@ -1218,6 +1240,76 @@ struct RuntimeBodyFacts<'source> {
     control_flow_complete: bool,
 }
 
+fn push_runtime_expression_edge(
+    edges: &mut [Option<RuntimeExpressionControlFlowEdgeFact>],
+    edge_count: &mut usize,
+    edge: RuntimeExpressionControlFlowEdgeFact,
+) -> Result<(), CodegenErrorKind> {
+    let slot = edges
+        .get_mut(*edge_count)
+        .ok_or(CodegenErrorKind::TooManyRuntimeControlFlowEdgeFacts)?;
+    *slot = Some(edge);
+    *edge_count += 1;
+    Ok(())
+}
+
+fn build_runtime_expression_edges(
+    conditionals: &[Option<RuntimeConditionalExpressionFact>],
+    conditional_count: usize,
+    edges: &mut [Option<RuntimeExpressionControlFlowEdgeFact>],
+    edge_count: &mut usize,
+) -> Result<(), CodegenErrorKind> {
+    if *edge_count != 0 {
+        return Err(CodegenErrorKind::InvalidRuntimeControlFlowFacts);
+    }
+    let required_edges = conditional_count
+        .checked_mul(5)
+        .ok_or(CodegenErrorKind::TooManyRuntimeControlFlowEdgeFacts)?;
+    if required_edges > edges.len()
+        || required_edges > MAX_RUNTIME_EXPRESSION_CONTROL_FLOW_EDGE_FACTS
+    {
+        return Err(CodegenErrorKind::TooManyRuntimeControlFlowEdgeFacts);
+    }
+    for index in 0..conditional_count {
+        let conditional = conditionals
+            .get(index)
+            .copied()
+            .flatten()
+            .ok_or(CodegenErrorKind::InvalidRuntimeControlFlowFacts)?;
+        let then_exit = conditional
+            .then_exit
+            .ok_or(CodegenErrorKind::InvalidRuntimeControlFlowFacts)?;
+        let else_exit = conditional
+            .else_exit
+            .ok_or(CodegenErrorKind::InvalidRuntimeControlFlowFacts)?;
+        for edge in [
+            RuntimeExpressionControlFlowEdgeFact {
+                from: conditional.entry,
+                to: conditional.condition,
+            },
+            RuntimeExpressionControlFlowEdgeFact {
+                from: conditional.condition,
+                to: conditional.then_branch,
+            },
+            RuntimeExpressionControlFlowEdgeFact {
+                from: conditional.condition,
+                to: conditional.else_branch,
+            },
+            RuntimeExpressionControlFlowEdgeFact {
+                from: then_exit,
+                to: conditional.join,
+            },
+            RuntimeExpressionControlFlowEdgeFact {
+                from: else_exit,
+                to: conditional.join,
+            },
+        ] {
+            push_runtime_expression_edge(edges, edge_count, edge)?;
+        }
+    }
+    Ok(())
+}
+
 impl<'source> RuntimeBodyFacts<'source> {
     const EMPTY: Self = Self {
         locals: [None; MAX_RUNTIME_LOCAL_FACTS],
@@ -1338,18 +1430,12 @@ impl<'source> RuntimeBodyFacts<'source> {
         &mut self,
         kind: RuntimeExpressionProgramPointKind,
     ) -> Result<RuntimeExpressionProgramPointId, CodegenErrorKind> {
-        let slot = self
-            .expression_program_points
-            .get_mut(self.expression_program_point_count)
-            .ok_or(CodegenErrorKind::TooManyRuntimeOwnershipEventFacts)?;
-        let id = RuntimeExpressionProgramPointId(self.expression_program_point_count);
-        *slot = Some(RuntimeExpressionProgramPointFact {
-            id,
-            location: self.current_ownership_event_location,
+        push_runtime_expression_program_point(
+            &mut self.expression_program_points,
+            &mut self.expression_program_point_count,
+            self.current_ownership_event_location,
             kind,
-        });
-        self.expression_program_point_count += 1;
-        Ok(id)
+        )
     }
 
     fn ensure_expression_program_point(
@@ -1403,65 +1489,25 @@ impl<'source> RuntimeBodyFacts<'source> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn push_expression_control_flow_edge(
         &mut self,
         edge: RuntimeExpressionControlFlowEdgeFact,
     ) -> Result<(), CodegenErrorKind> {
-        let slot = self
-            .expression_control_flow_edges
-            .get_mut(self.expression_control_flow_edge_count)
-            .ok_or(CodegenErrorKind::TooManyRuntimeControlFlowEdgeFacts)?;
-        *slot = Some(edge);
-        self.expression_control_flow_edge_count += 1;
-        Ok(())
+        push_runtime_expression_edge(
+            &mut self.expression_control_flow_edges,
+            &mut self.expression_control_flow_edge_count,
+            edge,
+        )
     }
 
     fn build_expression_control_flow(&mut self) -> Result<(), CodegenErrorKind> {
-        if self.expression_control_flow_edge_count != 0 {
-            return Err(CodegenErrorKind::InvalidRuntimeControlFlowFacts);
-        }
-        let required_edges = self
-            .conditional_expression_count
-            .checked_mul(5)
-            .ok_or(CodegenErrorKind::TooManyRuntimeControlFlowEdgeFacts)?;
-        if required_edges > self.expression_control_flow_edges.len() {
-            return Err(CodegenErrorKind::TooManyRuntimeControlFlowEdgeFacts);
-        }
-        for index in 0..self.conditional_expression_count {
-            let conditional = self.conditional_expressions[index]
-                .ok_or(CodegenErrorKind::InvalidRuntimeControlFlowFacts)?;
-            let then_exit = conditional
-                .then_exit
-                .ok_or(CodegenErrorKind::InvalidRuntimeControlFlowFacts)?;
-            let else_exit = conditional
-                .else_exit
-                .ok_or(CodegenErrorKind::InvalidRuntimeControlFlowFacts)?;
-            for edge in [
-                RuntimeExpressionControlFlowEdgeFact {
-                    from: conditional.entry,
-                    to: conditional.condition,
-                },
-                RuntimeExpressionControlFlowEdgeFact {
-                    from: conditional.condition,
-                    to: conditional.then_branch,
-                },
-                RuntimeExpressionControlFlowEdgeFact {
-                    from: conditional.condition,
-                    to: conditional.else_branch,
-                },
-                RuntimeExpressionControlFlowEdgeFact {
-                    from: then_exit,
-                    to: conditional.join,
-                },
-                RuntimeExpressionControlFlowEdgeFact {
-                    from: else_exit,
-                    to: conditional.join,
-                },
-            ] {
-                self.push_expression_control_flow_edge(edge)?;
-            }
-        }
-        Ok(())
+        build_runtime_expression_edges(
+            &self.conditional_expressions,
+            self.conditional_expression_count,
+            &mut self.expression_control_flow_edges,
+            &mut self.expression_control_flow_edge_count,
+        )
     }
 
     fn record_ownership_statement_shapes<const MAX_PARAMETERS: usize>(
@@ -10082,6 +10128,23 @@ fn validate_runtime_body_for_emission<'source, const MAX_PARAMETERS: usize>(
     Ok(ValidatedRuntimeBody)
 }
 
+fn runtime_expression_successor(
+    edge_prefix: &[Option<RuntimeExpressionControlFlowEdgeFact>],
+    current: RuntimeExpressionProgramPointId,
+    fallback_span: Span,
+) -> Result<Option<RuntimeExpressionProgramPointId>, CodegenError> {
+    let mut next = None;
+    for edge in edge_prefix.iter().flatten().filter(|edge| edge.from == current) {
+        if next.replace(edge.to).is_some() {
+            return Err(CodegenError {
+                kind: CodegenErrorKind::InvalidRuntimeControlFlowFacts,
+                span: fallback_span,
+            });
+        }
+    }
+    Ok(next)
+}
+
 fn runtime_expression_initializedness_is_supported(facts: &RuntimeBodyFacts<'_>) -> bool {
     if facts.conditional_expression_count == 0 {
         return true;
@@ -10425,20 +10488,11 @@ fn validate_runtime_initializedness(
                     current = conditional.join;
                     continue;
                 }
-                let mut next = None;
-                for edge in facts.expression_control_flow_edges
-                    [..facts.expression_control_flow_edge_count]
-                    .iter()
-                    .flatten()
-                    .filter(|edge| edge.from == current)
-                {
-                    if next.replace(edge.to).is_some() {
-                        return Err(CodegenError {
-                            kind: CodegenErrorKind::InvalidRuntimeControlFlowFacts,
-                            span: fallback_span,
-                        });
-                    }
-                }
+                let next = runtime_expression_successor(
+                    &facts.expression_control_flow_edges[..facts.expression_control_flow_edge_count],
+                    current,
+                    fallback_span,
+                )?;
                 let Some(successor) = next else {
                     return Ok((state, false));
                 };

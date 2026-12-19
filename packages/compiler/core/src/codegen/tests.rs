@@ -7436,6 +7436,39 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_expression_successor_preserves_prefix_and_duplicate_error() {
+        let current = RuntimeExpressionProgramPointId(1);
+        let expected = RuntimeExpressionProgramPointId(2);
+        let outgoing = RuntimeExpressionControlFlowEdgeFact {
+            from: current,
+            to: expected,
+        };
+        let edges = [
+            None,
+            Some(RuntimeExpressionControlFlowEdgeFact {
+                from: RuntimeExpressionProgramPointId(0),
+                to: current,
+            }),
+            Some(outgoing),
+            None,
+            Some(outgoing),
+        ];
+        let span = Span { start: 12, end: 17 };
+        assert_eq!(runtime_expression_successor(&edges[..2], current, span), Ok(None));
+        assert_eq!(
+            runtime_expression_successor(&edges[..4], current, span),
+            Ok(Some(expected))
+        );
+        assert_eq!(
+            runtime_expression_successor(&edges, current, span),
+            Err(CodegenError {
+                kind: CodegenErrorKind::InvalidRuntimeControlFlowFacts,
+                span,
+            })
+        );
+    }
+
+    #[test]
     fn runtime_single_block_initializedness_accepts_exact_write_reinitialization() {
         let source = "fn value(input: &mut u16) -> &mut u16 { let mut slot: &mut u16 = input; let moved: &mut u16 = slot; slot = &mut *moved; slot }";
         let module = Parser::new(source).parse_module::<1, 4>().unwrap();
@@ -7573,6 +7606,49 @@ mod tests {
                     effect.path == tuple_path && effect.kind == RuntimePlaceEffectKind::Write
                 })
         );
+    }
+
+    #[test]
+    fn borrowed_expression_program_points_preserve_order_and_full_slice() {
+        let conditional = RuntimeConditionalExpressionId(0);
+        let root = RuntimeExpressionProgramPointFact {
+            id: RuntimeExpressionProgramPointId(0),
+            location: RuntimeOwnershipEventLocation::Tail,
+            kind: RuntimeExpressionProgramPointKind::Root,
+        };
+        let condition = RuntimeExpressionProgramPointFact {
+            id: RuntimeExpressionProgramPointId(1),
+            location: RuntimeOwnershipEventLocation::TopLevelStatement(0),
+            kind: RuntimeExpressionProgramPointKind::Condition(conditional),
+        };
+        let mut points = [None; 2];
+        let mut point_count = 0;
+        for point in [root, condition] {
+            assert_eq!(
+                push_runtime_expression_program_point(
+                    &mut points,
+                    &mut point_count,
+                    point.location,
+                    point.kind,
+                ),
+                Ok(point.id)
+            );
+        }
+        let expected = [Some(root), Some(condition)];
+        assert_eq!(points, expected);
+        assert_eq!(point_count, 2);
+
+        assert_eq!(
+            push_runtime_expression_program_point(
+                &mut points,
+                &mut point_count,
+                RuntimeOwnershipEventLocation::Tail,
+                RuntimeExpressionProgramPointKind::Join(conditional),
+            ),
+            Err(CodegenErrorKind::TooManyRuntimeOwnershipEventFacts)
+        );
+        assert_eq!(points, expected);
+        assert_eq!(point_count, 2);
     }
 
     #[test]
@@ -8044,6 +8120,85 @@ mod tests {
             &mut facts,
         );
         result.unwrap();
+    }
+
+    #[test]
+    fn borrowed_expression_edges_preserve_first_refusal_and_written_prefix() {
+        let point = RuntimeExpressionProgramPointId;
+        let conditional = RuntimeConditionalExpressionFact {
+            id: RuntimeConditionalExpressionId(0),
+            location: RuntimeOwnershipEventLocation::Tail,
+            span: Span { start: 0, end: 1 },
+            parent: None,
+            parent_path: RuntimeOwnershipExpressionPath::ROOT,
+            entry: point(0),
+            condition: point(1),
+            then_branch: point(2),
+            else_branch: point(3),
+            join: point(4),
+            then_exit: Some(point(5)),
+            else_exit: Some(point(3)),
+        };
+        let missing_exit = RuntimeConditionalExpressionFact {
+            else_exit: None,
+            ..conditional
+        };
+        let sentinel = Some(RuntimeExpressionControlFlowEdgeFact {
+            from: point(9),
+            to: point(10),
+        });
+        let expected = [(0, 1), (1, 2), (1, 3), (5, 4), (3, 4)].map(|(from, to)| {
+            Some(RuntimeExpressionControlFlowEdgeFact {
+                from: point(from),
+                to: point(to),
+            })
+        });
+        let mut edges = [sentinel; 11];
+        let mut edge_count = 1;
+        assert_eq!(
+            build_runtime_expression_edges(&[None], 1, &mut edges[..4], &mut edge_count),
+            Err(CodegenErrorKind::InvalidRuntimeControlFlowFacts)
+        );
+        assert_eq!(edge_count, 1);
+        assert_eq!(edges, [sentinel; 11]);
+
+        edge_count = 0;
+        assert_eq!(
+            build_runtime_expression_edges(&[None], 1, &mut edges[..4], &mut edge_count),
+            Err(CodegenErrorKind::TooManyRuntimeControlFlowEdgeFacts)
+        );
+        assert_eq!(edge_count, 0);
+        assert_eq!(edges, [sentinel; 11]);
+
+        assert_eq!(
+            build_runtime_expression_edges(&[Some(missing_exit)], 1, &mut edges, &mut edge_count),
+            Err(CodegenErrorKind::InvalidRuntimeControlFlowFacts)
+        );
+        assert_eq!(edge_count, 0);
+        assert_eq!(edges, [sentinel; 11]);
+
+        assert_eq!(
+            build_runtime_expression_edges(
+                &[Some(conditional), Some(missing_exit)],
+                2,
+                &mut edges,
+                &mut edge_count,
+            ),
+            Err(CodegenErrorKind::InvalidRuntimeControlFlowFacts)
+        );
+        assert_eq!(edge_count, 5);
+        assert_eq!(&edges[..5], &expected);
+        assert_eq!(&edges[5..], &[sentinel; 6]);
+
+        edges.fill(sentinel);
+        edge_count = 0;
+        assert_eq!(
+            build_runtime_expression_edges(&[Some(conditional)], 1, &mut edges, &mut edge_count),
+            Ok(())
+        );
+        assert_eq!(edge_count, 5);
+        assert_eq!(&edges[..5], &expected);
+        assert_eq!(&edges[5..], &[sentinel; 6]);
     }
 
     #[test]
