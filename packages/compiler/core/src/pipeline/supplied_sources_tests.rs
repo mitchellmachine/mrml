@@ -443,3 +443,81 @@ fn route(value: &str) -> bool { crate::readings::sample(value) }";
         Some(Error::InvalidEdges),
     );
 }
+
+const THREE_DECLARED_SIBLINGS: [&str; 4] = [
+    "mod reserve;\nmod gateway;\nmod readings;\n",
+    "pub(crate) fn sample(value: &str) -> bool { true }",
+    "fn route(value: &str) -> bool { crate::readings::sample(value) }",
+    "fn marker(value: &str) -> bool { false }\npub(crate) fn sample(value: &str) -> bool { value.is_empty() }",
+];
+
+#[test]
+fn complete_three_declarations_keep_exact_names_and_spans() {
+    let root = THREE_DECLARED_SIBLINGS[0];
+    let [reserve, gateway, readings] = super::Parser::new(root)
+        .observe_complete_bare_modules::<3>()
+        .unwrap();
+    assert_eq!([reserve.name, gateway.name, readings.name], ["reserve", "gateway", "readings"]);
+    assert_eq!(reserve.name_span, crate::Span { start: 4, end: 11 });
+    assert_eq!(gateway.name_span, crate::Span { start: 17, end: 24 });
+    assert_eq!(readings.name_span, crate::Span { start: 30, end: 38 });
+    assert_eq!(readings.span, crate::Span { start: 26, end: 39 });
+    assert!(super::Parser::new(root).observe_complete_bare_module_pair().is_none());
+
+    for unsupported in [
+        "mod reserve; mod gateway;",
+        "mod reserve; mod gateway; mod reserve;",
+        "mod reserve; mod gateway; pub mod readings;",
+        "mod reserve; mod gateway; mod readings {}",
+        "mod reserve; mod gateway; mod readings; mod extra;",
+        "mod reserve; mod gateway; mod readings; pub use readings::sample;",
+        "mod reserve; mod gateway; mod readings; /// trailing",
+        "mod reserve; mod gateway; mod /* hidden */ readings;",
+    ] {
+        assert!(super::Parser::new(unsupported).observe_complete_bare_modules::<3>().is_none());
+    }
+}
+
+#[test]
+fn three_declared_siblings_select_the_exact_qualified_provider() {
+    use super::HostedPackageCheckError as Error;
+    use super::supplied_source_check::check_three_declared_siblings;
+
+    let features = SourceFeatures::new(&[]).unwrap();
+    let os = crate::HostedTargetOs::Windows;
+    let reserve = SourceAssociation { declaring: 0, name: "reserve", child: 1 };
+    let gateway = SourceAssociation { declaring: 0, name: "gateway", child: 2 };
+    let readings = SourceAssociation { declaring: 0, name: "readings", child: 3 };
+    let edges = [readings, reserve, gateway];
+    let [root, spare, caller, provider] = THREE_DECLARED_SIBLINGS;
+    assert_eq!(check_three_declared_siblings(
+        THREE_DECLARED_SIBLINGS, &edges, os, features, "gateway::route",
+    ), Ok((3, 1)));
+    let alternate = "fn route(value: &str) -> bool { crate::reserve::sample(value) }";
+    assert_eq!(check_three_declared_siblings(
+        [root, spare, alternate, provider], &[gateway, readings, reserve], os, features, "gateway::route",
+    ), Ok((1, 0)));
+
+    let unmatched = SourceAssociation { name: "unmatched", ..readings };
+    let shared = SourceAssociation { child: reserve.child, ..readings };
+    for invalid_edges in [&[reserve, gateway][..], &[reserve, gateway, unmatched], &[reserve, gateway, shared]] {
+        assert_eq!(check_three_declared_siblings(
+            THREE_DECLARED_SIBLINGS, invalid_edges, os, features, "gateway::route",
+        ), Err(Error::InvalidEdges));
+    }
+
+    let unsupported = Error::Call(crate::CodegenErrorKind::RuntimeExpressionUnsupported);
+    let unknown_qualifier = "fn route(value: &str) -> bool { crate::unmatched::sample(value) }";
+    assert_eq!(check_three_declared_siblings(
+        [root, spare, unknown_qualifier, provider], &edges, os, features, "gateway::route",
+    ), Err(unsupported));
+    let missing_function = "pub(crate) fn other(value: &str) -> bool { false }";
+    assert_eq!(check_three_declared_siblings(
+        [root, spare, caller, missing_function], &edges, os, features, "gateway::route",
+    ), Err(unsupported));
+
+    let over_budget = " ".repeat(super::HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES);
+    assert_eq!(check_three_declared_siblings(
+        [root, spare, caller, &over_budget], &edges, os, features, "gateway::route",
+    ), Err(Error::SourceByteLimit));
+}

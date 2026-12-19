@@ -11292,11 +11292,27 @@ impl<'source> Parser<'source> {
     }
 
     pub(crate) fn observe_complete_bare_module_pair(
-        mut self,
+        self,
     ) -> Option<[InspectedModuleDeclaration<'source>; 2]> {
+        self.observe_complete_bare_modules()
+    }
+
+    pub(crate) fn observe_complete_bare_modules<const COUNT: usize>(
+        mut self,
+    ) -> Option<[InspectedModuleDeclaration<'source>; COUNT]> {
+        if !matches!(COUNT, 2 | 3) {
+            return None;
+        }
         let first = self.observe_bare_module_head()?;
-        let second = self.observe_bare_module_head()?;
-        if first.name == second.name || self.peek().ok()?.is_some() {
+        let mut heads = [first; COUNT];
+        for index in 1..COUNT {
+            let head = self.observe_bare_module_head()?;
+            if heads[..index].iter().any(|earlier| earlier.name == head.name) {
+                return None;
+            }
+            heads[index] = head;
+        }
+        if self.peek().ok()?.is_some() {
             return None;
         }
 
@@ -11308,7 +11324,7 @@ impl<'source> Parser<'source> {
             })
         };
         let mut end = 0;
-        for head in [first, second] {
+        for head in heads {
             let keyword_end = head.span.start.checked_add("mod".len())?;
             let semicolon = head.span.end.checked_sub(1)?;
             if ![
@@ -11323,7 +11339,7 @@ impl<'source> Parser<'source> {
             }
             end = head.span.end;
         }
-        whitespace(end..self.source.len()).then_some([first, second])
+        whitespace(end..self.source.len()).then_some(heads)
     }
 
     pub(crate) fn parse_module_observing_crate_function<

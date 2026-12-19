@@ -170,6 +170,25 @@ pub(super) fn resolve_source_function<'source>(
     })
 }
 
+fn split_crate_child_call(callee: &str) -> Option<(&str, &str)> {
+    let (child, function) = callee.strip_prefix("crate::")?.split_once("::")?;
+    (!function.contains("::")).then_some((child, function))
+}
+
+fn resolve_sibling_function<'source>(
+    supplied: &SuppliedSourceSet<'source>,
+    caller: usize,
+    module: &str,
+    function: &str,
+    argument_count: usize,
+) -> Option<ResolvedSourceFunction<'source>> {
+    let (owner, session) = supplied.child_session(0, module).ok()?;
+    if owner == caller {
+        return None;
+    }
+    resolve_source_function(owner, session, function, argument_count, true)
+}
+
 pub(super) fn resolve_declared_sibling<'source>(
     supplied: &SuppliedSourceSet<'source>,
     caller: usize,
@@ -178,19 +197,12 @@ pub(super) fn resolve_declared_sibling<'source>(
     caller_module: &str,
     provider_module: &str,
 ) -> Option<ResolvedSourceFunction<'source>> {
-    let (child_name, function_name) = callee.strip_prefix("crate::")?.split_once("::")?;
-    if function_name.contains("::") {
-        return None;
-    }
+    let (child, function) = split_crate_child_call(callee)?;
     let (caller_unit, _) = supplied.child_session(0, caller_module).ok()?;
-    if caller_unit != caller || provider_module != child_name {
+    if caller_unit != caller || provider_module != child {
         return None;
     }
-    let (owner, session) = supplied.child_session(0, provider_module).ok()?;
-    if owner == caller {
-        return None;
-    }
-    resolve_source_function(owner, session, function_name, argument_count, true)
+    resolve_sibling_function(supplied, caller, child, function, argument_count)
 }
 
 #[inline(never)]
@@ -361,22 +373,9 @@ impl<'source> HostedPackageCheck<'source> {
         let supplied = SuppliedSourceSet::new::<3, 2, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
             &units, &self.associations, self.target, self.features,
         )
-        .map_err(|error| match error {
-            SourceSetError::SourceByteLimit => HostedPackageCheckError::SourceByteLimit,
-            _ => HostedPackageCheckError::InvalidEdges,
-        })?;
+        .map_err(source_set_check_error)?;
         if let Some(caller) = self.caller {
-            let [first, second] = super::Parser::new(units[0])
-                .observe_complete_bare_module_pair()
-                .ok_or(HostedPackageCheckError::UnsupportedRoot)?;
-            if ![first.name, second.name].into_iter()
-                .all(|name| self.associations.iter().any(|edge| edge.name == name))
-            {
-                return Err(HostedPackageCheckError::InvalidEdges);
-            }
-            let provider_module = if caller.module == first.name { second.name } else { first.name };
-            return check_declared_sibling_call(&supplied, caller, provider_module, None)
-                .map_err(HostedPackageCheckError::Call);
+            return check_explicit_closed_root::<2>(&supplied, caller);
         }
 
         let [component, generation] =
@@ -384,6 +383,63 @@ impl<'source> HostedPackageCheck<'source> {
         check_declared_package_format_call(&supplied, component.name, generation.name)
             .map_err(HostedPackageCheckError::Call)
     }
+}
+
+fn source_set_check_error(error: SourceSetError) -> HostedPackageCheckError {
+    match error {
+        SourceSetError::SourceByteLimit => HostedPackageCheckError::SourceByteLimit,
+        _ => HostedPackageCheckError::InvalidEdges,
+    }
+}
+
+fn check_explicit_closed_root<const CHILDREN: usize>(
+    supplied: &SuppliedSourceSet<'_>,
+    caller: CallerSelection<'_>,
+) -> Result<(usize, usize), HostedPackageCheckError> {
+    let root = supplied.units.first().ok_or(HostedPackageCheckError::UnsupportedRoot)?;
+    let declarations = super::Parser::new(root)
+        .observe_complete_bare_modules::<CHILDREN>()
+        .ok_or(HostedPackageCheckError::UnsupportedRoot)?;
+    if supplied.units.len().checked_sub(1) != Some(CHILDREN)
+        || supplied.associations.len() != CHILDREN
+        || supplied.associations.iter().enumerate().any(|(index, edge)| {
+            edge.declaring != 0
+                || supplied.associations[..index].iter().any(|prior| prior.child == edge.child)
+        })
+        || !declarations.iter().all(|decl| {
+            supplied.associations.iter().any(|edge| edge.name == decl.name)
+        })
+    {
+        return Err(HostedPackageCheckError::InvalidEdges);
+    }
+    if !declarations.iter().any(|decl| decl.name == caller.module) {
+        return Err(HostedPackageCheckError::InvalidCaller);
+    }
+
+    check_source_call_with(supplied, caller.module, caller.function, |caller_unit, callee, count| {
+        let (provider, function) = split_crate_child_call(callee)?;
+        if !declarations.iter().any(|decl| decl.name == provider) {
+            return None;
+        }
+        resolve_sibling_function(supplied, caller_unit, provider, function, count)
+    })
+    .map_err(HostedPackageCheckError::Call)
+}
+
+#[cfg(test)]
+pub(super) fn check_three_declared_siblings(
+    units: [&str; 4],
+    associations: &[SourceAssociation<'_>],
+    os: crate::HostedTargetOs,
+    features: SourceFeatures<'_>,
+    selector: &str,
+) -> Result<(usize, usize), HostedPackageCheckError> {
+    let caller = CallerSelection::parse(selector).ok_or(HostedPackageCheckError::InvalidCaller)?;
+    let supplied = SuppliedSourceSet::new::<4, 3, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+        &units, associations, TargetLayout::hosted_x86_64(os), features,
+    )
+    .map_err(source_set_check_error)?;
+    check_explicit_closed_root::<3>(&supplied, caller)
 }
 
 pub(super) fn closed_package_format_root(
