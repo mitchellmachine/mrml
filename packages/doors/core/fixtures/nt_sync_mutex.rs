@@ -17,6 +17,10 @@ pub(crate) mod tests {
         slot: 0,
         generation: 1,
     };
+    pub(crate) const OWNER_REPLACEMENT: FixtureTask = FixtureTask {
+        generation: 2,
+        ..OWNER
+    };
     pub(crate) const PEER: FixtureTask = FixtureTask { slot: 1, ..OWNER };
     const NEXT: FixtureTask = FixtureTask { slot: 2, ..OWNER };
 
@@ -159,10 +163,7 @@ pub(crate) mod tests {
     #[test]
     fn stale_sibling_and_replayed_retirements_cannot_abandon_new_owner() {
         let mut mutex = MutexState::Free;
-        let reused_slot = FixtureTask {
-            generation: 2,
-            ..OWNER
-        };
+        let reused_slot = OWNER_REPLACEMENT;
         let other_runtime = FixtureTask {
             runtime: 2,
             ..OWNER
