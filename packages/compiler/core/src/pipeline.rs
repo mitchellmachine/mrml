@@ -1373,6 +1373,14 @@ pub fn inspect_source_module<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
     inspect_source_module_inner::<MAX_ITEMS, MAX_PARAMETERS>(source, target, features, None)
 }
 
+/// Observes up to two leading bare private out-of-line module declarations in one supplied source.
+/// Stops at any other syntax. The prefix is independent of ordinary parse acceptance.
+pub fn inspect_leading_module_declarations(
+    source: &str,
+) -> [Option<InspectedModuleDeclaration<'_>>; 2] {
+    Parser::new(source).observe_leading_module_declarations()
+}
+
 /// Preserves the inspection result and observes the first refused bare private
 /// out-of-line module declaration, when the parser reaches a complete head.
 pub fn inspect_source_module_with_declaration<

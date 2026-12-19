@@ -44,6 +44,33 @@ mod tests {
     }
 
     #[test]
+    fn leading_module_observation_stops_at_the_first_unsupported_head() {
+        for source in [
+            "mod first; pub use root::leaf; mod later;",
+            "mod first; pub(crate) mod hidden; mod later;",
+            "mod first; #[cfg(false)] mod hidden; mod later;",
+            "mod first; mod inline {} mod later;",
+            "mod first; mod ; mod later;",
+            "mod first; mod missing mod later;",
+        ] {
+            let [first, second] = Parser::new(source).observe_leading_module_declarations();
+            let first = first.unwrap();
+            assert_eq!(first.name, "first");
+            assert_eq!(first.name_span, Span { start: 4, end: 9 });
+            assert_eq!(first.span, Span { start: 0, end: 10 });
+            assert_eq!(second, None, "{source}");
+        }
+        let [first, second] =
+            Parser::new("mod first; // café\r\nmod r#type; mod later;")
+                .observe_leading_module_declarations();
+        assert_eq!(first.unwrap().name, "first");
+        let second = second.unwrap();
+        assert_eq!(second.name, "type");
+        assert_eq!(second.name_span, Span { start: 25, end: 31 });
+        assert_eq!(second.span, Span { start: 21, end: 32 });
+    }
+
+    #[test]
     fn active_module_declarations_still_refuse_in_the_flat_parser() {
         for (source, start) in [
             ("mod component_resolution; mod system_generation;", 0),

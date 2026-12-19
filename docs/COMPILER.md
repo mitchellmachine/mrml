@@ -442,6 +442,17 @@ leaves the edge unverified, including declarations after the first refusal.
 still produces its ordinary parse error, and later input files are
 inspected. The command performs inspection only.
 
+Pass `--leading-declarations` immediately after `--inspect-source-set-json`
+to add a `leading_declarations` field to each record. It lists up to two
+contiguous bare private `mod NAME;` heads from the start of that supplied
+source, with the same name and declaration byte spans. Lexical trivia follows
+the ordinary parser. Any other syntax ends the prefix. An unreadable source
+reports null for this field. The prefix can be empty or incomplete.
+
+The prefix belongs to the record's input ordinal and leaves `declaration`,
+`declaration_verified` and the ordinary refusal as before. It observes
+declarations only. Supplied child ordinals remain caller input.
+
 ### Read a mixed batch result
 
 Save this as `review tuple.rs`.

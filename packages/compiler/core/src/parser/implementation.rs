@@ -11271,13 +11271,31 @@ impl<'source> Parser<'source> {
         Ok((name, declaration))
     }
 
+    fn observe_bare_module_head(&mut self) -> Option<InspectedModuleDeclaration<'source>> {
+        let keyword = self.take_text("mod").ok()??;
+        let (name, span) = self.module_declaration_head(keyword).ok()?;
+        Some(InspectedModuleDeclaration { name: name.text, name_span: name.span, span: span? })
+    }
+
     #[cfg(test)]
     pub(crate) fn observe_bare_module_head_for_test(
         &mut self,
     ) -> Option<InspectedModuleDeclaration<'source>> {
-        let keyword = self.take_text("mod").ok()??;
-        let (name, span) = self.module_declaration_head(keyword).ok()?;
-        Some(InspectedModuleDeclaration { name: name.text, name_span: name.span, span: span? })
+        self.observe_bare_module_head()
+    }
+
+    pub(crate) fn observe_leading_module_declarations(
+        mut self,
+    ) -> [Option<InspectedModuleDeclaration<'source>>; 2] {
+        self.lexer.skip_source_header();
+        let mut declarations = [None; 2];
+        for entry in &mut declarations {
+            let Some(head) = self.observe_bare_module_head() else {
+                break;
+            };
+            *entry = Some(head);
+        }
+        declarations
     }
 
     #[cfg(test)]

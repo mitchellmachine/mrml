@@ -305,7 +305,7 @@ fn application_main() -> Result<()> {
             let arguments = mrml_runtime::command_arguments_preserving_empty();
             return inspect_source_set_json(
                 &arguments[2..],
-                |request| inspect_source_json_file_with(request, true),
+                |request, prefix| inspect_source_json_file_with(request, true, prefix),
                 write_source_inspection_json,
             );
         }
@@ -692,16 +692,21 @@ struct SourceInspectionDeclaration {
     span: mrml_rustc::Span,
 }
 
-type SourceInspectionRecord = (mrml_json::Value, Option<SourceInspectionDeclaration>);
+struct SourceInspectionRecord {
+    inspection: mrml_json::Value,
+    declaration: Option<SourceInspectionDeclaration>,
+    leading_declarations: Option<mrml_json::Value>,
+}
 
 fn inspect_source_json_file(request: &SourceInspection<'_>) -> (mrml_json::Value, Result<()>) {
-    let ((record, _), outcome) = inspect_source_json_file_with(request, false);
-    (record, outcome)
+    let (record, outcome) = inspect_source_json_file_with(request, false, false);
+    (record.inspection, outcome)
 }
 
 fn inspect_source_json_file_with(
     request: &SourceInspection<'_>,
     observe_declaration: bool,
+    observe_leading_declarations: bool,
 ) -> (SourceInspectionRecord, Result<()>) {
     let source = match mrml_runtime::read_file_text_with_limit(request.input, MAX_SOURCE_BYTES) {
         Ok(source) => source,
@@ -709,18 +714,28 @@ fn inspect_source_json_file_with(
             let message = source_inspection_read_message(error);
             let record = source_inspection_error_json(request.input, message.as_str(), None);
             return (
-                (record, None),
+                SourceInspectionRecord {
+                    inspection: record,
+                    declaration: None,
+                    leading_declarations: observe_leading_declarations.then_some(mrml_json::Value::Null),
+                },
                 Err(source_inspection_read_error(request.input, message.as_str())),
             );
         }
     };
-    inspect_source_json_text::<MAX_ITEMS, MAX_PARAMETERS>(request, &source, observe_declaration)
+    inspect_source_json_text::<MAX_ITEMS, MAX_PARAMETERS>(
+        request,
+        &source,
+        observe_declaration,
+        observe_leading_declarations,
+    )
 }
 
 fn inspect_source_json_text<const ITEMS: usize, const PARAMETERS: usize>(
     request: &SourceInspection<'_>,
     source: &str,
     observe_declaration: bool,
+    observe_leading_declarations: bool,
 ) -> (SourceInspectionRecord, Result<()>) {
     let (result, declaration) = if observe_declaration {
         mrml_rustc::pipeline::inspect_source_module_with_declaration::<ITEMS, PARAMETERS>(
@@ -729,14 +744,42 @@ fn inspect_source_json_text<const ITEMS: usize, const PARAMETERS: usize>(
     } else {
         (parse_inspected_source::<ITEMS, PARAMETERS>(request, source), None)
     };
-    let record = source_inspection_json(request.input, source, &result);
+    let inspection = source_inspection_json(request.input, source, &result);
     let outcome = result.map(|_| ()).map_err(|_| anyhow!("source inspection failed"));
     let declaration = declaration.map(|declaration| SourceInspectionDeclaration {
         name: declaration.name.into(),
         name_span: declaration.name_span,
         span: declaration.span,
     });
-    ((record, declaration), outcome)
+    let leading_declarations = observe_leading_declarations.then(|| {
+        let prefix = mrml_rustc::pipeline::inspect_leading_module_declarations(source);
+        mrml_json::Value::Array(
+            prefix
+                .into_iter()
+                .flatten()
+                .map(|head| source_inspection_declaration_json(head.name, head.name_span, head.span))
+                .collect(),
+        )
+    });
+    (SourceInspectionRecord { inspection, declaration, leading_declarations }, outcome)
+}
+
+fn source_inspection_declaration_json(
+    name: &str,
+    name_span: mrml_rustc::Span,
+    span: mrml_rustc::Span,
+) -> mrml_json::Value {
+    let span_json = |span: mrml_rustc::Span| {
+        mrml_json::object([
+            ("byte_end", span.end.into()),
+            ("byte_start", span.start.into()),
+        ])
+    };
+    mrml_json::object([
+        ("name", name.into()),
+        ("name_span", span_json(name_span)),
+        ("span", span_json(span)),
+    ])
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -821,9 +864,14 @@ fn parse_source_inspection_edge(argument: &str) -> Option<SourceInspectionEdge<'
 
 fn inspect_source_set_json(
     mut arguments: &[Text],
-    inspect_file: impl FnMut(&SourceInspection<'_>) -> (SourceInspectionRecord, Result<()>),
+    mut inspect_file: impl FnMut(&SourceInspection<'_>, bool) -> (SourceInspectionRecord, Result<()>),
     mut write_record: impl FnMut(&mrml_json::Value) -> Result<()>,
 ) -> Result<()> {
+    let observe_leading_declarations =
+        arguments.first().is_some_and(|flag| flag == "--leading-declarations");
+    if observe_leading_declarations {
+        arguments = &arguments[1..];
+    }
     let mut edges = Vector::<SourceInspectionEdge<'_>>::new();
     while arguments.first().is_some_and(|flag| flag == "--edge") {
         let [_, argument, remaining @ ..] = arguments else {
@@ -864,7 +912,11 @@ fn inspect_source_set_json(
         }
     }
 
-    inspect_source_batch(request, inspect_file, |unit, (inspection, declaration)| {
+    let inspect_file = |request: &SourceInspection<'_>| {
+        inspect_file(request, observe_leading_declarations)
+    };
+    inspect_source_batch(request, inspect_file, |unit, record| {
+        let SourceInspectionRecord { inspection, declaration, leading_declarations } = record;
         let mut supplied_children = Vector::new();
         for edge in edges.iter().filter(|edge| edge.parent == unit) {
             let declaration_verified = declaration
@@ -878,25 +930,20 @@ fn inspect_source_set_json(
                 ]))
                 .map_err(|_| anyhow!("could not allocate source inspection record"))?;
         }
-        let declaration = declaration.map(|declaration| {
-            let span_json = |span: mrml_rustc::Span| {
-                mrml_json::object([
-                    ("byte_end", span.end.into()),
-                    ("byte_start", span.start.into()),
-                ])
-            };
-            mrml_json::object([
-                ("name", declaration.name.into()),
-                ("name_span", span_json(declaration.name_span)),
-                ("span", span_json(declaration.span)),
-            ])
+        let declaration = declaration.map(|head| {
+            source_inspection_declaration_json(head.name.as_str(), head.name_span, head.span)
         });
-        write_record(&mrml_json::object([
+        let mut output = mrml_json::object([
             ("declaration", declaration.into()),
             ("inspection", inspection),
             ("supplied_children", mrml_json::Value::Array(supplied_children)),
             ("unit", unit.into()),
-        ]))
+        ]);
+        if let (Some(prefix), mrml_json::Value::Object(fields)) = (leading_declarations, &mut output) {
+            fields.try_insert("leading_declarations".into(), prefix)
+                .map_err(|_| anyhow!("could not allocate source inspection record"))?;
+        }
+        write_record(&output)
     })
 }
 
@@ -4308,14 +4355,15 @@ mod tests {
         let mut records = std::vec::Vec::new();
         let result = inspect_source_set_json(
             &arguments,
-            |request| {
+            |request, prefix| {
+                assert!(!prefix);
                 paths.push(Text::from(request.input));
                 let source = if request.input == "root.rs" {
                     "mod first; mod second;"
                 } else {
                     "fn leaf() {}"
                 };
-                inspect_source_json_text::<1, 0>(request, source, true)
+                inspect_source_json_text::<1, 0>(request, source, true, prefix)
             },
             |record| {
                 records.push(mrml_json::stringify(record));
@@ -4363,7 +4411,7 @@ mod tests {
                 .collect::<std::vec::Vec<_>>();
             let error = inspect_source_set_json(
                 &arguments,
-                |_| panic!("invalid metadata must refuse before reading a source"),
+                |_, _| panic!("invalid metadata must refuse before reading a source"),
                 |_| panic!("invalid metadata must refuse before writing a record"),
             )
             .unwrap_err();
