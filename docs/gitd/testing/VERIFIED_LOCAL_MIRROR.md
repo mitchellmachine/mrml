@@ -1259,6 +1259,74 @@ with the previous tip and file URL, then with the candidate tip and file
 URL. This exercises stock static pack discovery without a listener.
 Compare the client's pack/index bytes with the admitted source pairs.
 
+#### Bind the bounds check to the saved source selection
+
+Use a frozen receipt for the repository, storage object format, full ref
+and commit ID. Compare the symbolic HEAD and every ref row required by
+the approved selection. A resolved HEAD ID does not identify the branch
+it names. The repository's project identity comes from the approved
+source record.
+
+Use the saved readouts when they describe that exact scope. If a fresh
+local identity reading is needed, use the approved checkout or bare
+repository. Set `STOCK_GIT` to an absolute path to the approved stock
+Git executable with `--no-lazy-fetch` support, `REPOSITORY` to the
+absolute repository directory, and `EXPECTED_GIT_DIR` to the Git
+directory recorded for that repository. Run as the non-root user
+already allowed to read it:
+
+    (
+        set -eu
+        read_local_git() {
+            env -i PATH=/usr/bin:/bin LC_ALL=C \
+                GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+                GIT_ALLOW_PROTOCOL= GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 \
+                "$STOCK_GIT" --no-replace-objects --no-lazy-fetch -C "$REPOSITORY" "$@"
+        }
+        test "$(read_local_git rev-parse --absolute-git-dir)" = "$EXPECTED_GIT_DIR"
+        read_local_git rev-parse --show-object-format=storage
+        read_local_git symbolic-ref --quiet HEAD
+        read_local_git rev-parse --verify --end-of-options 'refs/heads/main^{commit}'
+        read_local_git for-each-ref --sort=refname --format='%(refname) %(objectname)'
+    )
+
+Compare these readouts with the receipt and stop if a command fails or
+a required value is missing or differs. An unavailable symbolic HEAD
+blocks a HEAD-bound match. It does not erase cap refusal evidence for a
+separately pinned main-only measurement. These queries do not fetch,
+stage, publish, open a listener or create a journal.
+
+| Saved scope | Exact full pack length | Capped byte lower bound | Physical entries | Expected bounds result |
+| --- | ---: | ---: | ---: | --- |
+| mrml.ca SHA-1 generation-1 rehearsal, symbolic HEAD at `refs/heads/main`, tip `5ddbb913602f48c1d64bbc48316e1647b287f03f`, main only | 1,900,291 | — | 492 | Exit 0, both reported limits fit. |
+| rustc-cet SHA-1 `refs/heads/main` at `3dff72113a18132b9b38267c77cea4ea04893675`, main only | Unknown | 16,777,217 | 450,763 from the pack header | Exit 2, both limits exceeded for the measured stream and selection. |
+
+Use an exact byte count only for a complete pack. The rustc-cet stream
+stopped at the lower bound. That observation can establish a byte-limit
+refusal, and it supplies no full length or fit result for another
+encoding. The official tags and `refs/heads/upstream-vendored` were
+outside that measurement. Use no pack data for this receipt comparison.
+
+After matching the selection, pass the saved byte and entry values to the
+existing developer bounds mode, with `BOUNDS_EXAMPLE` set to the absolute
+path to the approved private example binary:
+
+    "$BOUNDS_EXAMPLE" --preflight-bounds 1900291 492
+    "$BOUNDS_EXAMPLE" --preflight-bounds 16777217 450763
+
+The second exit is expected to be 2. Keep the lower-bound label from the
+receipt beside its output. The command treats the values as declared and
+reports `backing=unverified` and `admission=not-assessed`.
+
+The archived mrml.ca rehearsal verified the exact generation-1 selection
+with the released loose-object path and a development snapshot signer.
+That export retained 492 loose objects and no pack. The private
+multi-pack path still refused those inputs at its 16 MiB shared
+expansion ceiling. The measured decoded object bodies alone total
+17,718,197 bytes before delta instruction work. A fit on the two
+reported limits supplies no new closure verification, immutable Storage
+custody, production signer approval, or deployed TLS evidence.
+
 #### Reopen a saved pending fixture
 
 Build `packages/services/gitd/tests/mirror_intake_multipack_example.rs` as a
