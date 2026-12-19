@@ -320,19 +320,31 @@ fn resolve_package_format_sibling<'source>(
     if root_source != PACKAGE_FORMAT_UNITS[0] {
         return None;
     }
+    let [Some(component), Some(generation)] = super::inspect_leading_module_declarations(root_source) else {
+        return None;
+    };
+    resolve_declared_package_format_sibling(
+        supplied, caller, callee, argument_count, component.name, generation.name,
+    )
+}
+
+fn resolve_declared_package_format_sibling<'source>(
+    supplied: &SuppliedSourceSet<'source>,
+    caller: usize,
+    callee: &str,
+    argument_count: usize,
+    component: &str,
+    generation: &str,
+) -> Option<FixtureFunction<'source>> {
     let (child_name, function_name) = callee.strip_prefix("crate::")?.split_once("::")?;
     if function_name.contains("::") {
         return None;
     }
-
-    let [Some(component), Some(generation)] = super::inspect_leading_module_declarations(root_source) else {
-        return None;
-    };
-    let (caller_unit, _) = supplied.child_session(0, component.name).ok()?;
-    if caller_unit != caller || generation.name != child_name {
+    let (caller_unit, _) = supplied.child_session(0, component).ok()?;
+    if caller_unit != caller || generation != child_name {
         return None;
     }
-    let (owner, session) = supplied.child_session(0, generation.name).ok()?;
+    let (owner, session) = supplied.child_session(0, generation).ok()?;
     if owner == caller {
         return None;
     }
@@ -410,6 +422,15 @@ fn check_fixture_caller<const NODES: usize>(
 fn check_package_format_sibling_call(
     supplied: &SuppliedSourceSet<'_>,
 ) -> Result<(usize, usize), crate::CodegenErrorKind> {
+    check_package_format_call_with(supplied, |caller, callee, count| {
+        resolve_package_format_sibling(supplied, caller, callee, count)
+    })
+}
+
+fn check_package_format_call_with<'source>(
+    supplied: &SuppliedSourceSet<'source>,
+    resolve_sibling: impl FnOnce(usize, &str, usize) -> Option<FixtureFunction<'source>>,
+) -> Result<(usize, usize), crate::CodegenErrorKind> {
     let unsupported = crate::CodegenErrorKind::RuntimeExpressionUnsupported;
     let (caller, session) = supplied.child_session(0, "component_resolution").map_err(|_| unsupported)?;
     let local = resolve_fixture_function(caller, session, "package_identifier", 1, false)
@@ -421,8 +442,7 @@ fn check_package_format_sibling_call(
     else {
         return Err(unsupported);
     };
-    let sibling = resolve_package_format_sibling(supplied, caller, callee, argument_count)
-        .ok_or(unsupported)?;
+    let sibling = resolve_sibling(caller, callee, argument_count).ok_or(unsupported)?;
     let bound = crate::codegen::qualified_call_check::BoundQualifiedCall {
         owner: (sibling.unit, sibling.item),
         callee,
@@ -476,4 +496,70 @@ fn supplied_package_format_qualified_call_uses_the_runtime_type_checker() {
         check_package_format_sibling_call(&bad_supplied),
         Err(crate::CodegenErrorKind::RuntimeTypeMismatch),
     );
+}
+
+fn check_closed_package_format_sibling_call(
+    supplied: &SuppliedSourceSet<'_>,
+) -> Result<(usize, usize), crate::CodegenErrorKind> {
+    let unsupported = crate::CodegenErrorKind::RuntimeExpressionUnsupported;
+    let [root, _, _] = supplied.units else {
+        return Err(unsupported);
+    };
+    let [component, generation] = super::Parser::new(root)
+        .observe_complete_bare_module_pair_for_test()
+        .ok_or(unsupported)?;
+    if (component.name, generation.name) != ("component_resolution", "system_generation")
+        || supplied.associations.len() != 2
+    {
+        return Err(unsupported);
+    }
+    check_package_format_call_with(supplied, |caller, callee, count| {
+        resolve_declared_package_format_sibling(
+            supplied, caller, callee, count, component.name, generation.name,
+        )
+    })
+}
+
+#[test]
+fn closed_root_consumes_exact_edges_before_checking_the_real_sibling_call() {
+    let (root, _) = PACKAGE_FORMAT_UNITS[0].split_once("pub use ").unwrap();
+    assert_eq!(root, "mod component_resolution;\nmod system_generation;\n");
+    let [component, generation] = super::Parser::new(root)
+        .observe_complete_bare_module_pair_for_test()
+        .unwrap();
+    assert_eq!(component.name_span, crate::Span { start: 4, end: 24 });
+    assert_eq!(component.span, crate::Span { start: 0, end: 25 });
+    assert_eq!(generation.name_span, crate::Span { start: 30, end: 47 });
+    assert_eq!(generation.span, crate::Span { start: 26, end: 48 });
+    let units = [root, PACKAGE_FORMAT_UNITS[1], PACKAGE_FORMAT_UNITS[2]];
+    let [caller, provider] = PACKAGE_FORMAT_ASSOCIATIONS;
+    let associations = [provider, caller];
+    let supplied = package_format_source_set(&units, &associations).unwrap();
+    assert_eq!(check_closed_package_format_sibling_call(&supplied), Ok((2, 1)));
+
+    let unsupported = crate::CodegenErrorKind::RuntimeExpressionUnsupported;
+    let missing = package_format_source_set(&units, &associations[1..]).unwrap();
+    assert_eq!(check_closed_package_format_sibling_call(&missing), Err(unsupported));
+    assert_eq!(
+        package_format_source_set(&units, &[caller, caller]).err(),
+        Some(SourceSetError::DuplicateAssociation(1)),
+    );
+    let duplicate_child = SourceAssociation { child: caller.child, ..provider };
+    let shared_child = [caller, duplicate_child];
+    let supplied_alias = package_format_source_set(&units, &shared_child).unwrap();
+    assert_eq!(check_closed_package_format_sibling_call(&supplied_alias), Err(unsupported));
+
+    for root in [
+        PACKAGE_FORMAT_UNITS[0],
+        "mod component_resolution; mod system_generation; mod extra;",
+        "mod component_resolution; mod component_resolution;",
+        "mod component_resolution;",
+        "mod component_resolution; pub mod system_generation;",
+        "mod component_resolution; mod system_generation {}",
+        "mod component_resolution; mod system_generation; /// trailing doc comment",
+    ] {
+        let units = [root, PACKAGE_FORMAT_UNITS[1], PACKAGE_FORMAT_UNITS[2]];
+        let supplied = package_format_source_set(&units, &associations).unwrap();
+        assert_eq!(check_closed_package_format_sibling_call(&supplied), Err(unsupported), "{root}");
+    }
 }

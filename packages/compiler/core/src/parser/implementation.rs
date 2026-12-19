@@ -11292,6 +11292,42 @@ impl<'source> Parser<'source> {
     }
 
     #[cfg(test)]
+    pub(crate) fn observe_complete_bare_module_pair_for_test(
+        mut self,
+    ) -> Option<[InspectedModuleDeclaration<'source>; 2]> {
+        let first = self.observe_bare_module_head()?;
+        let second = self.observe_bare_module_head()?;
+        if first.name == second.name || self.peek().ok()?.is_some() {
+            return None;
+        }
+
+        // The ordinary lexer skips trivia. The closed root admits only whitespace
+        // in the gaps between the parser-proven tokens.
+        let whitespace = |range: core::ops::Range<usize>| {
+            self.source.get(range).is_some_and(|text| {
+                text.bytes().all(|byte| byte.is_ascii_whitespace())
+            })
+        };
+        let mut end = 0;
+        for head in [first, second] {
+            let keyword_end = head.span.start.checked_add("mod".len())?;
+            let semicolon = head.span.end.checked_sub(1)?;
+            if ![
+                end..head.span.start,
+                keyword_end..head.name_span.start,
+                head.name_span.end..semicolon,
+            ]
+            .into_iter()
+            .all(whitespace)
+            {
+                return None;
+            }
+            end = head.span.end;
+        }
+        whitespace(end..self.source.len()).then_some([first, second])
+    }
+
+    #[cfg(test)]
     pub(crate) fn parse_module_observing_crate_function_for_test<
         const MAX_ITEMS: usize,
         const MAX_PARAMETERS: usize,
