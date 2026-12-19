@@ -926,6 +926,40 @@ mod tests {
     }
 
     #[test]
+    fn full_file_copy_requires_an_exact_bounded_destination() {
+        const N: usize = 11 * BLOCK_BYTES;
+        let descriptor =
+            BlockDeviceDescriptor::new(BlockDeviceId::new(43).unwrap(), BLOCK_BYTES as u32, 11)
+                .unwrap();
+        let mut service = BlockService::<1, 2>::new();
+        service.register_device(descriptor).unwrap();
+        let reader = service.grant(descriptor.id(), owner(7), BlockRights::READ).unwrap();
+        let backing = OwnedMemoryCowBlocks::<N, BLOCK_BYTES, 2, 2>::from_admitted(
+            service, reader, owner(7), recovered_file_image(),
+        ).ok().unwrap();
+        let pin = backing.pin().unwrap();
+        let recovered = pin.recover_image::<32, 16, 16, 16>().unwrap();
+        let file = StorageObjectId::new(VolumeId::new([7; 16]).unwrap(), 7).unwrap();
+
+        // copy_file requests every byte in the destination. It must refuse an
+        // overlong full-file request rather than return a truncated success.
+        let mut overlong = [0xa5; 2 * BLOCK_BYTES + 6];
+        assert_eq!(
+            recovered.copy_file(file, 0, &mut overlong),
+            Err(crate::OwnedCowFileError::Read(crate::FileReadError::OutOfRange))
+        );
+        assert_eq!(overlong, [0; 2 * BLOCK_BYTES + 6]);
+
+        let mut exact = [0xa5; 2 * BLOCK_BYTES + 5];
+        assert_eq!(recovered.copy_file(file, 0, &mut exact), Ok(exact.len()));
+        assert_eq!(&exact[..BLOCK_BYTES], &[b'A'; BLOCK_BYTES]);
+        assert_eq!(&exact[BLOCK_BYTES..2 * BLOCK_BYTES], &[0; BLOCK_BYTES]);
+        assert_eq!(&exact[2 * BLOCK_BYTES..], b"BBBBB");
+        drop(recovered);
+        pin.release();
+    }
+
+    #[test]
     fn block_overlay_pin_keeps_recovered_extents_stable_across_successor_range() {
         const N: usize = 11 * BLOCK_BYTES;
         let descriptor =
