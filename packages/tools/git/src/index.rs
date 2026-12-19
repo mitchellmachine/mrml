@@ -15,6 +15,11 @@ pub struct IndexEntry {
     pub stage: u8,
 }
 
+pub(crate) struct IntentToAdd {
+    pub(crate) path: Text,
+    pub(crate) mode: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Index {
     pub version: u32,
@@ -63,6 +68,24 @@ impl Index {
         format: ObjectFormat,
         linked: bool,
     ) -> Result<Self, IndexError> {
+        Self::parse_entries(source, format, linked, None)
+    }
+
+    pub(crate) fn parse_for_v2_status(
+        source: &[u8],
+        format: ObjectFormat,
+    ) -> Result<(Self, Vector<IntentToAdd>), IndexError> {
+        let mut intents = Vector::new();
+        let index = Self::parse_entries(source, format, true, Some(&mut intents))?;
+        Ok((index, intents))
+    }
+
+    fn parse_entries(
+        source: &[u8],
+        format: ObjectFormat,
+        linked: bool,
+        mut intents: Option<&mut Vector<IntentToAdd>>,
+    ) -> Result<Self, IndexError> {
         let checksum_length = format.hash_len();
         if source.len() < HEADER_LENGTH + checksum_length {
             return Err(IndexError::Truncated);
@@ -85,6 +108,9 @@ impl Index {
 
         let mut cursor = HEADER_LENGTH;
         let mut entries = Vector::new();
+        let mut previous = None;
+        let mut ordered = true;
+        let empty_blob = intents.is_some().then(|| ObjectId::blob_with_format(format, b""));
         let hash_length = format.hash_len();
         let fixed_entry_length = 42usize
             .checked_add(hash_length)
@@ -108,8 +134,16 @@ impl Index {
             .ok_or(IndexError::ObjectFormat)?;
             let flags = be_u16(source, cursor + 40 + hash_length)?;
             cursor += fixed_entry_length;
-            if flags & 0xc000 != 0 {
-                return Err(IndexError::UnsupportedFlags);
+            let intent = flags & 0xc000 != 0;
+            if intent {
+                if empty_blob != Some(id) || version != 3 || flags & 0xf000 != 0x4000
+                    || size != 0 || !matches!(mode, 0o100644 | 0o100755)
+                    || cursor.checked_add(2).is_none_or(|end| end > body_length)
+                    || be_u16(source, cursor)? != 0x2000
+                {
+                    return Err(IndexError::UnsupportedFlags);
+                }
+                cursor += 2;
             }
             let nul = source[cursor..body_length]
                 .iter()
@@ -119,13 +153,17 @@ impl Index {
             let path =
                 core::str::from_utf8(&source[cursor..nul]).map_err(|_| IndexError::InvalidPath)?;
             validate_path(path)?;
-            entries.push(IndexEntry {
-                path: path.into(),
-                id,
-                mode,
-                size,
-                stage: ((flags >> 12) & 3) as u8,
-            });
+            let stage = ((flags >> 12) & 3) as u8;
+            if let Some(intents) = intents.as_deref_mut() {
+                ordered &= previous.is_none_or(|entry| entry < (path, stage));
+                previous = Some((path, stage));
+                if intent {
+                    intents.push(IntentToAdd { path: path.into(), mode });
+                }
+            }
+            if !intent {
+                entries.push(IndexEntry { path: path.into(), id, mode, size, stage });
+            }
             let unpadded = nul.checked_add(1).ok_or(IndexError::Truncated)? - start;
             let padded = unpadded.checked_add(7).ok_or(IndexError::Truncated)? & !7;
             cursor = start.checked_add(padded).ok_or(IndexError::Truncated)?;
@@ -134,6 +172,9 @@ impl Index {
             }
         }
 
+        if !ordered && intents.is_some_and(|entries| !entries.is_empty()) {
+            return Err(IndexError::InvalidPath);
+        }
         while cursor < body_length {
             if cursor.checked_add(8).is_none_or(|end| end > body_length) {
                 return Err(IndexError::InvalidExtension);

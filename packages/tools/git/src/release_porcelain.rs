@@ -803,9 +803,12 @@ impl Repository {
             }
         };
         let image = read_index()?;
-        let index = match &image {
-            Some(bytes) => Index::parse_for_update(bytes, repo.object_format, true)?,
-            None if head.is_none() => Index::empty_with_format(repo.object_format),
+        let allow_intent = v2 && nul && !print_branch && !exact_renames && !show_stash
+            && untracked == StatusUntracked::No && repo.linked_admin.is_none() && merge_image.is_none();
+        let (index, intents) = match &image {
+            Some(bytes) if allow_intent => Index::parse_for_v2_status(bytes, repo.object_format)?,
+            Some(bytes) => (Index::parse_for_update(bytes, repo.object_format, true)?, Vector::new()),
+            None if head.is_none() => (Index::empty_with_format(repo.object_format), Vector::new()),
             None => return Err(RepositoryError::UnsupportedLayout),
         };
         if index.entries.windows(2).any(|pair| {
@@ -816,6 +819,15 @@ impl Repository {
         for entry in base.entries.iter().chain(index.entries.iter()) {
             if !ordinary(&entry.path) || !matches!(entry.mode,0o100644|0o100755)
                 || entry.path.split('/' ).any(|s| (entry.path.as_str() != ".gitattributes" && s.eq_ignore_ascii_case(".gitattributes")) || s.eq_ignore_ascii_case(".gitmodules")) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        for intent in &intents {
+            let path = intent.path.as_str();
+            if !ordinary(path) || path.contains('/') || path.starts_with('.')
+                || base.entry(path).is_some()
+                || index.entries.binary_search_by(|entry| entry.path.as_str().cmp(path)).is_ok()
+            {
                 return Err(RepositoryError::UnsupportedLayout);
             }
         }
@@ -920,7 +932,27 @@ impl Repository {
         }
         let mut added = false;
         let mut deleted = false;
-        for (h, i) in rows {
+        let mut rows = rows.into_iter().peekable();
+        let mut intents = intents.iter().peekable();
+        loop {
+            if let Some(intent) = intents.peek().copied()
+                && rows.peek().and_then(|(h, i)| (*i).or(*h))
+                    .is_none_or(|entry| intent.path < entry.path)
+            {
+                intents.next();
+                let mode = repo.with_tracked_worktree_file(&intent.path, |_file| {
+                    let _file = _file.ok_or(RepositoryError::UnsupportedLayout)?;
+                    #[cfg(target_os = "linux")]
+                    if monitors_mode {
+                        return Ok(if _file.metadata()?.mode & 0o100 != 0 { 0o100755 } else { 0o100644 });
+                    }
+                    Ok(intent.mode)
+                })?;
+                let row = tracked_v2(repo.object_format, (' ', 'A'), (None, None), mode, &intent.path);
+                append_v2(&mut out, row, nul)?;
+                continue;
+            }
+            let Some((h, i)) = rows.next() else { break };
             let Some(entry) = i.or(h) else { continue };
             let path = &entry.path;
             let x = match (h,i) {
