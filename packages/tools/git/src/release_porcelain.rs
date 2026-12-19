@@ -1186,6 +1186,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_v2_distinguishes_intent_to_add_from_staged_empty() {
+        let intent_path = "intent.txt";
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let root = join_path(
+                &mrml_runtime::temporary_directory(),
+                &mrml_runtime::mrml_format!(
+                    "mrml-status-intent-{format:?}-{}",
+                    mrml_runtime::process_id(),
+                ),
+            );
+            let repo = Repository::init_with_format(&root, format).unwrap();
+            repo.set_config_value("core", "filemode", "false").unwrap();
+            write_file(&join_path(&root, intent_path), b"pending\n").unwrap();
+            write_file(&join_path(&root, "staged.txt"), b"").unwrap();
+            repo.stage(&[Text::from("staged.txt")]).unwrap();
+
+            let status = || {
+                Repository::release_porcelain_v2_at(
+                    &root, Some(StatusUntracked::No), false, true, false,
+                ).unwrap()
+            };
+            let index_path = join_path(&repo.git_dir, "index");
+            let original = read_file_bounded(&index_path, 4096).unwrap();
+            let zero = ObjectId::zero(format);
+            let empty = ObjectId::blob_with_format(format, b"");
+            let staged = mrml_runtime::mrml_format!(
+                "1 A. N... 000000 100644 100644 {zero} {empty} staged.txt\0",
+            );
+            assert_eq!(status(), staged);
+            assert_eq!(read_file_bounded(&index_path, 4096).unwrap(), original);
+
+            let mut index = repo.index().unwrap();
+            index.upsert(IndexEntry {
+                path: intent_path.into(),
+                id: empty,
+                mode: 0o100644,
+                size: 0,
+                stage: 0,
+            });
+            let mut image = index.encode().unwrap();
+            // The first entry has room for the extended word in its existing padding.
+            let flags = 12 + 40 + format.hash_len();
+            let name = flags + 2;
+            let name_end = name + intent_path.len() + 1;
+            assert_eq!(&image[name..name_end], b"intent.txt\0");
+            assert_eq!(&image[name_end..name_end + 2], &[0, 0]);
+            image.copy_within(name..name_end, name + 2);
+            image[4..8].copy_from_slice(&3u32.to_be_bytes());
+            image[flags] |= 0x40;
+            image[name..name + 2].copy_from_slice(&0x2000u16.to_be_bytes());
+            let checksum_start = image.len() - format.hash_len();
+            let checksum = format.hash_bytes(&image[..checksum_start]);
+            image[checksum_start..].copy_from_slice(checksum.as_bytes());
+            write_file(&index_path, &image).unwrap();
+
+            let expected = mrml_runtime::mrml_format!(
+                "1 .A N... 000000 000000 100644 {zero} {zero} intent.txt\0{staged}",
+            );
+            assert_eq!(status(), expected);
+            assert_eq!(read_file_bounded(&index_path, 4096).unwrap(), image);
+            mrml_runtime::remove_dir_all(&root).unwrap();
+        }
+    }
+
+
+    #[test]
     fn status_ignores_only_the_supported_ssh_signing_settings() {
         for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
             let root = join_path(
