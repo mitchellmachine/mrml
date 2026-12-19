@@ -903,6 +903,48 @@ fn prove_closed_export_provider<'source>(
     Ok(proved)
 }
 
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum AttachedNamedExportError {
+    Association(RootAssociationError),
+    MissingNamedExport,
+    Proof(RootTypeExportError),
+}
+
+#[cfg(test)]
+impl<'source> SuppliedSourceSet<'source> {
+    /// Proves one explicit named re-export after completing root attachment.
+    pub(super) fn prove_attached_named_export<const ITEMS: usize>(
+        &self,
+        owner: &str,
+    ) -> Result<[Option<ResolvedRootExport>; 4], AttachedNamedExportError> {
+        use crate::parser::{ObservedRootItem, RootExportSelection};
+        use AttachedNamedExportError as Error;
+
+        let attached = self.associate_complete_root::<ITEMS>().map_err(Error::Association)?;
+        let export = attached.iter().flatten().find_map(|entry| match entry.observation {
+            ObservedRootItem::Export(export)
+                if export.owner == owner && matches!(export.selection, RootExportSelection::Named(_)) =>
+            {
+                Some(export)
+            }
+            _ => None,
+        }).ok_or(Error::MissingNamedExport)?;
+        let (unit, source) = attached.iter().flatten().find_map(|entry| match entry.observation {
+            ObservedRootItem::Module { declaration, .. } if declaration.name == export.owner =>
+                entry.child,
+            _ => None,
+        }).ok_or(Error::Proof(RootTypeExportError::InvalidEdges))?;
+        let session = SourceSession { source, target: self.target, features: self.features };
+        let proved = prove_closed_export_provider(session, unit, export.selection).map_err(Error::Proof)?;
+        Ok(proved.map(|member| member.map(|member| ResolvedRootExport {
+            unit,
+            declaration: member.observation,
+            export_span: export.span,
+        })))
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum RootImportGroupError {
     UnsupportedTarget,

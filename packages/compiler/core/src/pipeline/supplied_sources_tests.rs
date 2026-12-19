@@ -1113,3 +1113,93 @@ fn complete_package_format_root_refuses_incomplete_or_invalid_associations() {
     let attached = at_limit.associate_complete_root::<2>().unwrap();
     assert_eq!(attached[0].unwrap().child, Some((1, "data")));
 }
+
+const ALTERNATE_ONLINE_STATEMENT: &str = concat!(
+    "pub struct UnverifiedUpdateStatement { tag: u8 }\n",
+    "pub const ONLINE_STATEMENT_PREFIX: usize = 7;\n",
+    "pub enum StatementError { Format }\n",
+    "mod unsupported;",
+);
+
+fn prove_package_format_statement_export(
+    source: &str,
+) -> Result<
+    [Option<super::supplied_source_check::ResolvedRootExport>; 4],
+    super::supplied_source_check::AttachedNamedExportError,
+> {
+    use super::supplied_source_check::HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES;
+
+    let mut units = PACKAGE_FORMAT_ASSOCIATION_UNITS;
+    units[2] = source;
+    let edges = package_format_association_edges();
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let supplied = SuppliedSourceSet::new::<32, 32, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+        &units, &edges, target, features,
+    ).unwrap();
+    supplied.prove_attached_named_export::<32>("online_statement")
+}
+
+#[test]
+fn attached_package_root_proves_the_complete_named_statement_export() {
+    use crate::parser::{DeclarationNamespace::{Type, Value}, PublicDeclarationObservation};
+    use crate::Span;
+
+    let end = ALTERNATE_ONLINE_STATEMENT.find("mod unsupported;").unwrap();
+    let complete = &ALTERNATE_ONLINE_STATEMENT[..end];
+    let exports = prove_package_format_statement_export(complete).unwrap();
+    assert_eq!(exports.iter().flatten().count(), 3);
+    for (export, (name, namespace, item)) in exports.into_iter().flatten().zip([
+        ("ONLINE_STATEMENT_PREFIX", Value, 1),
+        ("StatementError", Type, 2),
+        ("UnverifiedUpdateStatement", Type, 0),
+    ]) {
+        let start = complete.find(name).unwrap();
+        assert_eq!(export.unit, 2);
+        assert_eq!(export.export_span, Span { start: 487, end: 582 });
+        assert_eq!(export.declaration, PublicDeclarationObservation {
+            item,
+            namespace,
+            name_span: Span { start, end: start + name.len() },
+        });
+    }
+}
+
+#[test]
+fn attached_package_root_refuses_partial_or_unparsed_statement_exports() {
+    use super::supplied_source_check::{AttachedNamedExportError as Error, RootTypeExportError as Proof};
+    use crate::{CompileError, CompileErrorKind, ParseErrorKind, Span};
+
+    let signed_provider = PACKAGE_FORMAT_ASSOCIATION_UNITS[2];
+    assert_eq!(&signed_provider[148..149], ";");
+    assert_eq!(
+        prove_package_format_statement_export(signed_provider),
+        Err(Error::Proof(Proof::ProviderParse {
+            unit: 2,
+            error: CompileError {
+                kind: CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath),
+                span: Some(Span { start: 148, end: 149 }),
+            },
+        })),
+    );
+
+    let start = ALTERNATE_ONLINE_STATEMENT.find("pub const ONLINE_STATEMENT_PREFIX").unwrap();
+    let end = ALTERNATE_ONLINE_STATEMENT.find("mod unsupported;").unwrap();
+    assert_eq!(
+        prove_package_format_statement_export(&ALTERNATE_ONLINE_STATEMENT[start..end]),
+        Err(Error::Proof(Proof::UnprovenNamedMember {
+            unit: 2,
+            span: Span { start: 555, end: 580 },
+        })),
+    );
+    assert_eq!(
+        prove_package_format_statement_export(ALTERNATE_ONLINE_STATEMENT),
+        Err(Error::Proof(Proof::ProviderParse {
+            unit: 2,
+            error: CompileError {
+                kind: CompileErrorKind::Parse(ParseErrorKind::ExpectedItem),
+                span: Some(Span { start: end, end: end + 3 }),
+            },
+        })),
+    );
+}
