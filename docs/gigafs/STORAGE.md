@@ -696,6 +696,14 @@ To check EOF, use `LENGTH` as the offset and `0` as the read length. It exits
 This workflow uses ordinary files in controlled scratch and the inspector's
 1 MiB regular-image limit. The digest pins bytes for readback.
 
+On Windows PowerShell 5.1 and PowerShell versions earlier than 7.4, use the
+[Windows binary capture example](#verified-windows-offline-reopen) below
+instead of `>` for the raw readback. Capture stdout to a fresh file such as
+`readback.bin`, keep stderr separate, and compare `readback.bin` with the
+original `payload.bin` as bytes. PowerShell 7.4 and later [preserve native
+stdout bytes with `>`](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_redirection#example-7-redirecting-binary-data-from-a-native-command)
+when stderr is not merged.
+
 #### Verified Windows offline reopen
 
 Use the Windows fixture harness and inspector built with Oracle 6 r2,
