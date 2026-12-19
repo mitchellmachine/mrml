@@ -279,6 +279,20 @@ fn retained_bodies_match_memory_and_refuse_short_read_budget() {
     }
 }
 
+// Counts copied from the live fixture, with no record IDs or retained handles.
+fn frontier_progress_record(
+    frontier: &Slots,
+    visited: &Slots,
+    reads: usize,
+    work: u64,
+) -> String {
+    format!(
+        "offline-fixture-frontier-v1 pending_records={} visited_records={} \
+         body_reads_remaining={reads} body_work_units_remaining={work} restart=disabled",
+        frontier.len, visited.len,
+    )
+}
+
 #[test]
 #[ignore = "run with an absolute nonexistent disposable frontier directory"]
 fn retained_frontier_pause_keeps_read_budget() {
@@ -321,25 +335,29 @@ fn retained_frontier_pause_keeps_read_budget() {
         let mut frontier = Slots::create(&root.join(format!("frontier-{read_limit}")), 3).unwrap();
         let mut visited = Slots::create(&root.join(format!("visited-{read_limit}")), 4).unwrap();
         seed_frontier(&roots, &mut frontier).unwrap();
-        let result = {
-            let mut load = |id| {
-                for pack in &mut retained {
-                    if let Some(body) = pack.read(id, &mut reads, &mut work)? {
-                        return Ok(body);
-                    }
+        let mut load = |id, reads: &mut usize, work: &mut u64| {
+            for pack in &mut retained {
+                if let Some(body) = pack.read(id, reads, work)? {
+                    return Ok(body);
                 }
-                Err(RepositoryError::ReferenceMissing)
-            };
-            assert!(visit_next(&mut frontier, &mut visited, &mut load).unwrap());
-            assert_eq!(visited.len, 1);
-            assert!(frontier.len > 0);
-            assert_eq!(fs::read(&selected).unwrap(), before.as_bytes());
+            }
+            Err(RepositoryError::ReferenceMissing)
+        };
+        assert!(visit_next(&mut frontier, &mut visited, &mut |id| {
+            load(id, &mut reads, &mut work)
+        }).unwrap());
+        assert_eq!(visited.len, 1);
+        assert!(frontier.len > 0);
+        let paused = frontier_progress_record(&frontier, &visited, reads, work);
+        assert_eq!(fs::read(&selected).unwrap(), before.as_bytes());
+        assert_eq!(frontier_progress_record(&frontier, &visited, reads, work), paused);
 
-            loop {
-                match visit_next(&mut frontier, &mut visited, &mut load) {
-                    Ok(true) => (),
-                    result => break result,
-                }
+        let result = loop {
+            match visit_next(&mut frontier, &mut visited, &mut |id| {
+                load(id, &mut reads, &mut work)
+            }) {
+                Ok(true) => (),
+                result => break result,
             }
         };
         assert_eq!(reads, 0);
@@ -352,6 +370,18 @@ fn retained_frontier_pause_keeps_read_budget() {
                 (id, kind.unwrap())
             }).collect();
             assert_eq!(actual, expected);
+            let complete = frontier_progress_record(&frontier, &visited, reads, work);
+            assert_eq!(
+                paused,
+                "offline-fixture-frontier-v1 pending_records=3 visited_records=1 \
+                 body_reads_remaining=5 body_work_units_remaining=15954 restart=disabled",
+            );
+            assert_eq!(
+                complete,
+                "offline-fixture-frontier-v1 pending_records=0 visited_records=4 \
+                 body_reads_remaining=0 body_work_units_remaining=15109 restart=disabled",
+            );
+            println!("{paused}\n{complete}");
         } else {
             assert!(matches!(result, Err(RepositoryError::Pack(PackError::TooLarge))));
         }
