@@ -309,63 +309,43 @@ fn application_main() -> Result<()> {
                 write_source_inspection_json,
             );
         }
+        Some(mode @ ("--link-coff" | "--link-elf"))
+            if arguments.len() >= 7
+                && arguments[arguments.len() - 4] == "--entry"
+                && arguments[arguments.len() - 2] == "-o" =>
+        {
+            let format = if mode == "--link-coff" {
+                ObjectFormat::Coff
+            } else {
+                ObjectFormat::Elf64
+            };
+            let output = &arguments[arguments.len() - 1];
+            if mrml_runtime::path_exists(output) {
+                return Err(anyhow!("refusing to overwrite compiler output"));
+            }
+            let entry = &arguments[arguments.len() - 3];
+            let objects = read_link_objects(&arguments[2..arguments.len() - 4], format, entry)?;
+            let object_refs = link_object_refs(&objects, format, entry)?;
+            return match format {
+                ObjectFormat::Coff => write_linked_pe(
+                    &object_refs.bytes,
+                    &object_refs.archive_group,
+                    &object_refs.archive_member,
+                    &object_refs.import_alias,
+                    &object_refs.archive_indexed,
+                    entry,
+                    output,
+                ),
+                ObjectFormat::Elf64 => write_linked_elf(
+                    &object_refs.bytes,
+                    &object_refs.archive_group,
+                    &object_refs.archive_member,
+                    entry,
+                    output,
+                ),
+            };
+        }
         _ => {}
-    }
-    if arguments.len() >= 7
-        && arguments[1] == "--link-coff"
-        && arguments[arguments.len() - 4] == "--entry"
-        && arguments[arguments.len() - 2] == "-o"
-    {
-        let output = &arguments[arguments.len() - 1];
-        if mrml_runtime::path_exists(output) {
-            return Err(anyhow!("refusing to overwrite compiler output"));
-        }
-        let objects = read_link_objects(
-            &arguments[2..arguments.len() - 4],
-            ObjectFormat::Coff,
-            &arguments[arguments.len() - 3],
-        )?;
-        let object_refs = link_object_refs(
-            &objects,
-            ObjectFormat::Coff,
-            &arguments[arguments.len() - 3],
-        )?;
-        return write_linked_pe(
-            &object_refs.bytes,
-            &object_refs.archive_group,
-            &object_refs.archive_member,
-            &object_refs.import_alias,
-            &object_refs.archive_indexed,
-            &arguments[arguments.len() - 3],
-            output,
-        );
-    }
-    if arguments.len() >= 7
-        && arguments[1] == "--link-elf"
-        && arguments[arguments.len() - 4] == "--entry"
-        && arguments[arguments.len() - 2] == "-o"
-    {
-        let output = &arguments[arguments.len() - 1];
-        if mrml_runtime::path_exists(output) {
-            return Err(anyhow!("refusing to overwrite compiler output"));
-        }
-        let objects = read_link_objects(
-            &arguments[2..arguments.len() - 4],
-            ObjectFormat::Elf64,
-            &arguments[arguments.len() - 3],
-        )?;
-        let object_refs = link_object_refs(
-            &objects,
-            ObjectFormat::Elf64,
-            &arguments[arguments.len() - 3],
-        )?;
-        return write_linked_elf(
-            &object_refs.bytes,
-            &object_refs.archive_group,
-            &object_refs.archive_member,
-            &arguments[arguments.len() - 3],
-            output,
-        );
     }
     let (arguments, target_os) = match &arguments[..] {
         [arguments @ .., option, os] if option == "--target-os" => (arguments, Some(os.as_str())),
