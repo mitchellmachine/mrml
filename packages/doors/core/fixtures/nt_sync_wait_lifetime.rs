@@ -286,6 +286,46 @@ mod tests {
     }
 
     #[test]
+    fn closing_hosted_launch_cancels_and_retires_only_its_waits() {
+        let mut closing = FixtureOwner::new();
+        let mixed = closing.queue_wait(&[PRIMARY, PEER]).unwrap();
+        let alias = closing.queue_wait(&[ALIAS]).unwrap();
+
+        let mut survivor = FixtureOwner::new();
+        let surviving_wait = survivor.queue_wait(&[PRIMARY, PEER]).unwrap();
+        assert_eq!(surviving_wait, mixed);
+        let surviving_slot = survivor.waits[surviving_wait.slot];
+
+        // Model closing all grants in this launch's own fixture table.
+        assert_eq!(closing.revoke_grant(PRIMARY), Ok([Some(mixed), None]));
+        assert_eq!(closing.revoke_grant(PEER), Ok([None; MAX_REGISTRATIONS]));
+        assert_eq!(closing.revoke_grant(ALIAS), Ok([None, Some(alias)]));
+        assert_eq!(closing.retained_reference_count(SHARED_OBJECT), 0);
+        assert_eq!(closing.retained_reference_count(PEER_OBJECT), 0);
+
+        for wait in [mixed, alias] {
+            assert_eq!(
+                closing.validate_ready_reference(wait, SHARED_OBJECT),
+                Err(Refusal::WaitNotPending)
+            );
+            assert_eq!(closing.retire_cancelled(wait), Ok(()));
+            assert_eq!(
+                closing.validate_ready_reference(wait, SHARED_OBJECT),
+                Err(Refusal::StaleWait)
+            );
+        }
+        assert_eq!(closing.queue_wait(&[PRIMARY]), Err(Refusal::UnknownGrant));
+
+        assert_eq!(survivor.waits[surviving_wait.slot], surviving_slot);
+        assert_eq!(
+            survivor.validate_ready_reference(surviving_wait, SHARED_OBJECT),
+            Ok(())
+        );
+        assert_eq!(survivor.retained_reference_count(SHARED_OBJECT), 1);
+        assert_eq!(survivor.retained_reference_count(PEER_OBJECT), 1);
+    }
+
+    #[test]
     fn stale_object_incarnation_refuses_the_set_before_registration() {
         let mut owner = FixtureOwner::new();
         let replacement = ObjectId {

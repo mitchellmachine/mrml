@@ -1,4 +1,4 @@
-//! Hosted event mutation through the real task-local capability check.
+//! Hosted event ownership with task-local capability checks and retirement.
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
@@ -6,7 +6,7 @@ mod tests {
     use mrml_kernel::arch::x86_64::UserContext;
     use mrml_kernel::{
         Capability, IpcError, ObjectId, PhysAddr, Priority, Rights, TaskId, TaskRuntime,
-        TaskRuntimeError,
+        TaskRuntimeError, TaskTermination, TaskTerminationDispatchError,
     };
     use mrml_windows_compat::nt_sync::{Event, EventResetMode};
 
@@ -25,11 +25,18 @@ mod tests {
         Authorization(TaskRuntimeError),
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct PendingEventWait {
+        task: TaskId,
+        event: EventId,
+    }
+
     struct HostedEventOwner {
         runtime: TaskRuntime<1, 2>,
         task: TaskId,
         next_id: u64,
         events: [Option<OwnedEvent>; 2],
+        pending_wait: Option<PendingEventWait>,
     }
 
     impl HostedEventOwner {
@@ -47,6 +54,7 @@ mod tests {
                 task,
                 next_id: 1,
                 events: [None, None],
+                pending_wait: None,
             }
         }
 
@@ -96,6 +104,38 @@ mod tests {
             Ok(entry.event.set())
         }
 
+        fn register_pending_wait(&mut self, id: EventId, grant: Capability) {
+            assert!(self.pending_wait.is_none());
+            assert_eq!(self.runtime.current(), Some(self.task));
+            let entry = self
+                .events
+                .iter()
+                .flatten()
+                .find(|entry| entry.id == id)
+                .unwrap();
+            assert!(!entry.event.is_signaled());
+            // This hosted observation uses INSPECT while the fixture task stays runnable.
+            self.runtime
+                .authorize_capability(self.task, grant, Rights::INSPECT, id.0)
+                .unwrap();
+            self.pending_wait = Some(PendingEventWait {
+                task: self.task,
+                event: id,
+            });
+        }
+
+        fn finish_task_retirement(
+            &mut self,
+            retirement: TaskTermination,
+        ) -> Result<Option<PendingEventWait>, TaskTerminationDispatchError> {
+            let dispatch = self.runtime.dispatch_after_termination(retirement)?;
+            // This single-task runtime always retires to idle.
+            assert!(self.runtime.consume_idle_dispatch(dispatch).is_ok());
+            Ok(self
+                .pending_wait
+                .take_if(|wait| wait.task == retirement.task()))
+        }
+
         fn signals(&self) -> [Option<bool>; 2] {
             self.events
                 .each_ref()
@@ -131,5 +171,43 @@ mod tests {
         assert_eq!(owner.signals(), [Some(false), Some(false)]);
         assert_eq!(owner.set_event(replacement, replacement_signal), Ok(false));
         assert_eq!(owner.signals(), [Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn hosted_task_retirement_withdraws_only_its_runtime_wait() {
+        let mut owner = HostedEventOwner::new();
+        let mut peer = HostedEventOwner::new();
+        let (event, inspect) = owner.admit(Rights::INSPECT);
+        let (peer_event, peer_inspect) = peer.admit(Rights::INSPECT);
+        assert_eq!(owner.task, peer.task);
+        assert_eq!(event, peer_event);
+        owner.runtime.start();
+        peer.runtime.start();
+        owner.register_pending_wait(event, inspect);
+        peer.register_pending_wait(peer_event, peer_inspect);
+        let wait = Some(PendingEventWait {
+            task: owner.task,
+            event,
+        });
+
+        let retirement = owner.runtime.terminate_current().unwrap();
+        assert_eq!(retirement.task(), owner.task);
+        assert_eq!(owner.pending_wait, wait);
+        assert_eq!(
+            peer.finish_task_retirement(retirement),
+            Err(TaskTerminationDispatchError::RetirementRuntimeMismatch)
+        );
+        assert_eq!(peer.pending_wait, wait);
+
+        assert_eq!(owner.finish_task_retirement(retirement), Ok(wait));
+        assert_eq!(owner.pending_wait, None);
+        assert_eq!(
+            owner.finish_task_retirement(retirement),
+            Err(TaskTerminationDispatchError::NoPendingTermination)
+        );
+        assert_eq!(owner.signals(), [Some(false), None]);
+        assert_eq!(peer.signals(), [Some(false), None]);
+        assert_eq!(peer.pending_wait, wait);
+        assert_eq!(peer.runtime.current(), Some(peer.task));
     }
 }
