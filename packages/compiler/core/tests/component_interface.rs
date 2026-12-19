@@ -829,47 +829,77 @@ pub extern "C" fn answer() -> i32 {
 
 #[test]
 fn av1_bits_required_compiles_with_runtime_argument() {
-    const SIGNATURE: &str = "fn bits_required(value: u32) -> u8 {";
-    const EXPORT: &str = concat!(
-        "\n#[mrml_abi::export(version = 1)]\n",
-        "pub fn av1_bits_required_probe(value: u32) -> u8 {\n",
-        "    bits_required(value)\n",
-        "}\n",
+    assert_av1_helper_compiles(
+        "fn bits_required(value: u32) -> u8 {",
+        concat!(
+            "\n#[mrml_abi::export(version = 1)]\n",
+            "pub fn av1_bits_required_probe(value: u32) -> u8 {\n",
+            "    bits_required(value)\n",
+            "}\n",
+        ),
+        "av1_bits_required_probe",
     );
+}
 
+#[test]
+fn av1_tile_log2_compiles_with_runtime_arguments() {
+    assert_av1_helper_compiles(
+        "fn tile_log2(block_size: u32, target: u32) -> u32 {",
+        concat!(
+            "\n#[mrml_abi::export(version = 1)]\n",
+            "pub fn av1_tile_log2_probe(block_size: u32, target: u32) -> u32 {\n",
+            "    tile_log2(block_size, target)\n",
+            "}\n",
+        ),
+        "av1_tile_log2_probe",
+    );
+}
+
+fn assert_av1_helper_compiles(signature: &str, export: &str, symbol: &str) {
     let mut lines = include_str!("../../../libraries/av1/src/encoder.rs").lines();
-    let signature = lines
-        .find(|line| *line == SIGNATURE)
-        .expect("AV1 bits_required signature");
-    let body = lines.next().expect("AV1 bits_required body");
-    let closing = lines
-        .next()
-        .filter(|line| *line == "}")
-        .expect("AV1 bits_required must have a single-line body");
-    assert!(!lines.any(|line| line == SIGNATURE));
+    let first_line = lines
+        .find(|line| *line == signature)
+        .expect("AV1 helper signature");
 
-    let mut source_bytes = [0; 256];
+    let mut source_bytes = [0; 512];
     let mut length = 0;
-    for part in [signature, "\n", body, "\n", closing, "\n", EXPORT] {
+    let mut append = |part: &str| {
         let end = length + part.len();
         source_bytes
             .get_mut(length..end)
             .expect("AV1 compile probe fits the source buffer")
             .copy_from_slice(part.as_bytes());
         length = end;
+    };
+    append(first_line);
+    append("\n");
+    loop {
+        let line = lines.next().expect("AV1 helper closing brace");
+        append(line);
+        append("\n");
+        if line == "}" {
+            break;
+        }
     }
+    assert!(!lines.any(|line| line == signature));
+    append(export);
+
     let source = core::str::from_utf8(&source_bytes[..length]).unwrap();
     let object = compile_source_function::<4096, 4096, 8, 4, 8, 64>(
         source,
-        "av1_bits_required_probe",
+        symbol,
         ObjectFormat::Coff,
         TargetLayout::hosted_x86_64(HostedTargetOs::Windows),
     )
-    .expect("the unchanged AV1 helper compiles with a runtime argument");
+    .expect("the unchanged AV1 helper compiles with runtime arguments");
+    assert_eq!(
+        mrml_rustc::x86_64_coff_text_fragment_count(object.bytes()).unwrap(),
+        1,
+    );
     let inventory = mrml_rustc::inventory_x86_64_coff_symbols(object.bytes()).unwrap();
     let mut symbols = inventory.symbols();
     let definition = symbols.next().expect("COFF export").unwrap();
-    assert_eq!(definition.name, "av1_bits_required_probe");
+    assert_eq!(definition.name, symbol);
     assert_eq!(definition.kind, mrml_rustc::CoffObjectSymbolKind::Definition);
     assert!(symbols.next().is_none());
 }
@@ -978,4 +1008,51 @@ fn object_compilation_checks_aliased_array_argument_length() {
     let span = error.span.unwrap();
     assert_eq!((span.start, span.end), (195, 210));
     assert_eq!(&short[span.start..span.end], "[first, second]");
+}
+
+#[test]
+fn object_compilation_reports_constant_array_read_bounds() {
+    let valid = concat!(
+        "#[unsafe(no_mangle)]\n",
+        "pub extern \"C\" fn answer(first: u64, second: u64) -> u64 {\n",
+        "    let values = [first, second];\n",
+        "    values[1usize]\n",
+        "}\n",
+    );
+    let invalid = concat!(
+        "#[unsafe(no_mangle)]\n",
+        "pub extern \"C\" fn answer(first: u64, second: u64) -> u64 {\n",
+        "    let values = [first, second];\n",
+        "    values[2usize]\n",
+        "}\n",
+    );
+    let unrelated = concat!(
+        "#[unsafe(no_mangle)]\n",
+        "pub extern \"C\" fn answer(first: u64, second: u64) -> u64 {\n",
+        "    let values = [first, second];\n",
+        "    missing(first)\n",
+        "}\n",
+    );
+    let compile = |source: &str| {
+        compile_source_function::<4096, 2048, 8, 8, 8, 256>(
+            source,
+            "answer",
+            ObjectFormat::Coff,
+            TargetLayout::hosted_x86_64(HostedTargetOs::Windows),
+        )
+    };
+
+    assert_eq!(compile(valid).unwrap().bytes().len(), 132);
+    let error = compile(invalid).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Codegen(mrml_rustc::CodegenErrorKind::ConstantArrayReadIndexOutOfBounds),
+    );
+    assert_eq!(error.message(), "constant array index is out of bounds");
+    let span = error.span.unwrap();
+    assert_eq!((span.start, span.end), (125, 131));
+    assert_eq!(&invalid[span.start..span.end], "2usize");
+
+    let error = compile(unrelated).unwrap_err();
+    assert_eq!(error.message(), "machine-code generation failed");
 }
