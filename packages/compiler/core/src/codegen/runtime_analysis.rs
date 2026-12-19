@@ -16672,11 +16672,14 @@ fn runtime_non_binary_expression_type<
                 index,
                 depth + 1,
             )?;
-            if !matches!(
-                index_type,
-                RuntimeExpressionType::Integer(None)
-                    | RuntimeExpressionType::Integer(Some(crate::IntegerType::Usize))
-            ) {
+            let valid_index = match index_type {
+                RuntimeExpressionType::Integer(None) => true,
+                RuntimeExpressionType::Integer(Some(source)) => {
+                    crate::expression::allows_typed_builtin_index(crate::ScalarType::Integer(source))
+                }
+                _ => false,
+            };
+            if !valid_index {
                 return Err(CodegenErrorKind::RuntimeTypeMismatch);
             }
             let base_type = runtime_expression_type_with_locals(

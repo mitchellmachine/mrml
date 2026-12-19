@@ -284,7 +284,8 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
             return Err(error);
         }
     }
-    check_explicit_character_cast_operands(module, selected)
+    check_explicit_character_cast_operands(module, selected)?;
+    check_explicit_fixed_array_index_operands(module, selected)
 }
 
 fn check_explicit_character_cast_operands<const ITEMS: usize, const PARAMETERS: usize>(
@@ -354,6 +355,91 @@ fn check_explicit_character_cast_operands<const ITEMS: usize, const PARAMETERS: 
             };
             return Err(SemanticError {
                 kind: SemanticErrorKind::InvalidCharacterCastOperand,
+                span: crate::Span { start, end },
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_explicit_fixed_array_index_operands<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    selected: &crate::Function<'_, PARAMETERS>,
+) -> Result<(), SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
+        return Ok(());
+    }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Some(return_type) = function.return_type else { continue };
+        if !matches!(
+            resolve_local_signature_scalar_type(module, return_type, true),
+            LocalScalarTypeResolution::Resolved("usize")
+        )
+        {
+            continue;
+        }
+        let Ok(body) = function.parse_body::<1>() else { continue };
+        let [Some(crate::BodyStatement::Return(return_index))] = body.statements() else { continue };
+        if !body.tail_diverges || !body.tail_expression.is_empty() {
+            continue;
+        }
+        let Some(returned) = body.returns().get(*return_index).and_then(Option::as_ref) else { continue };
+        let Ok(tree) = returned.parse_value::<6>() else { continue };
+        let Some(expression) = tree.expression(tree.root()) else { continue };
+        let crate::ExprKind::Index { base, index: operand } = expression.kind else { continue };
+        let Some(base) = tree.expression(base) else { continue };
+        let crate::ExprKind::Array { elements, element_count: 3 } = base.kind else { continue };
+        // The leading usize literal fixes the element type of the two remaining literals.
+        if !elements.iter().take(3).enumerate().all(|(position, element)| {
+            let Some(element) = element.and_then(|id| tree.expression(id)) else { return false };
+            let crate::ExprKind::Integer(literal) = element.kind else { return false };
+            literal.suffix == (if position == 0 { Some("usize") } else { None })
+                && literal.value <= u128::from(u16::MAX)
+        }) {
+            continue;
+        }
+        let Some(operand) = tree.expression(operand) else { continue };
+        let crate::ExprKind::Identifier(name) = operand.kind else { continue };
+        if returned.value.get(operand.span.start..operand.span.end) != Some(name)
+            || crate::parser::flat_type_name(name) != Some((name, false))
+            || module.value_item(name).is_some()
+            || module.binding_conflicts_with_value(name)
+        {
+            continue;
+        }
+        let mut bindings = function.parameters().iter().flatten().filter(|binding| binding.name == name);
+        let Some(binding) = bindings.next() else { continue };
+        if bindings.next().is_some() {
+            continue;
+        }
+        let source = match resolve_local_signature_scalar_type(module, binding.ty, true) {
+            LocalScalarTypeResolution::Resolved("bool") => crate::ScalarType::Bool,
+            LocalScalarTypeResolution::Resolved("u64") => crate::ScalarType::Integer(crate::IntegerType::U64),
+            LocalScalarTypeResolution::Resolved("usize") => crate::ScalarType::Integer(crate::IntegerType::Usize),
+            _ => continue,
+        };
+        if !crate::expression::allows_typed_builtin_index(source) {
+            let Some(offset) = function.body_expression_span.start.checked_add(returned.value_span.start) else {
+                continue;
+            };
+            let (Some(start), Some(end)) = (
+                offset.checked_add(operand.span.start),
+                offset.checked_add(operand.span.end),
+            ) else {
+                continue;
+            };
+            return Err(SemanticError {
+                kind: SemanticErrorKind::InvalidBuiltinArrayIndexOperand,
                 span: crate::Span { start, end },
             });
         }

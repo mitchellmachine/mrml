@@ -235,6 +235,10 @@ pub enum ScalarType {
     },
 }
 
+pub(crate) const fn allows_typed_builtin_index(source: ScalarType) -> bool {
+    matches!(source, ScalarType::Integer(IntegerType::Usize))
+}
+
 pub(crate) const fn allows_typed_char_cast(source: ScalarType) -> bool {
     matches!(source, ScalarType::Char | ScalarType::Integer(IntegerType::U8))
 }
