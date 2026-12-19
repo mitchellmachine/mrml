@@ -952,6 +952,80 @@ fn closed_consumer_group_binds_exact_namespaces_and_refuses_partial_groups() {
     );
 }
 
+#[test]
+fn attached_root_group_returns_only_a_complete_import_plan() {
+    use super::supplied_source_check::{
+        AttachedRootImportGroupError as AttachedError, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES,
+        RootImportGroupError as Error, RootTypeExportError, SuppliedSourceSet,
+    };
+    use crate::parser::DeclarationNamespace::{Type, Value};
+    use crate::Span;
+
+    const ROOT: &str = concat!(
+        "#![no_std]\n",
+        "mod catalog; mod timeline; mod inventory; mod consumer;\n",
+        "pub use catalog::*; pub use timeline::*; pub use inventory::{MARKER};\n",
+        "#[cfg(test)]\nmod test_support;\n",
+    );
+    const CATALOG: &str = "const RESERVED: usize = 1; pub enum CatalogError { Format }";
+    const TIMELINE: &str = "pub enum GenerationError { Format }";
+    const INVENTORY: &str = "pub const MARKER: usize = 3;";
+    const CONSUMER: &str = "use crate::{CatalogError, GenerationError, MARKER};";
+    let edges = [
+        SourceAssociation { declaring: 0, child: 3, name: "inventory" },
+        SourceAssociation { declaring: 0, child: 2, name: "consumer" },
+        SourceAssociation { declaring: 0, child: 4, name: "catalog" },
+        SourceAssociation { declaring: 0, child: 1, name: "timeline" },
+    ];
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let check = |catalog, timeline, consumer| {
+        let units = [ROOT, timeline, consumer, INVENTORY, catalog];
+        let supplied = SuppliedSourceSet::new::<5, 4, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+            &units, &edges, target, features,
+        ).unwrap();
+        supplied.check_attached_root_import_group::<9>("consumer")
+    };
+
+    let found = check(CATALOG, TIMELINE, CONSUMER).unwrap();
+    assert_eq!(found.consumer_unit(), 2);
+    assert_eq!(found.members().count(), 3);
+    for (bound, (source, unit, item, name, namespace, export)) in found.members().zip([
+        (CATALOG, 4, 1, "CatalogError", Type, "pub use catalog::*;"),
+        (TIMELINE, 1, 0, "GenerationError", Type, "pub use timeline::*;"),
+        (INVENTORY, 3, 0, "MARKER", Value, "pub use inventory::{MARKER};"),
+    ]) {
+        assert_eq!(
+            (bound.provider_unit(), bound.provider_item(), bound.namespace()),
+            (unit, item, namespace),
+        );
+        let import = bound.import_span();
+        assert_eq!(&CONSUMER[import.start..import.end], name);
+        let declaration = bound.provider.declaration.name_span;
+        assert_eq!(&source[declaration.start..declaration.end], name);
+        let export_span = bound.provider.export_span;
+        assert_eq!(&ROOT[export_span.start..export_span.end], export);
+    }
+
+    let missing = "use crate::{CatalogError, Absent};";
+    assert_eq!(
+        check(CATALOG, TIMELINE, missing),
+        Err(AttachedError::Check(Error::MissingMember(Span { start: 26, end: 32 }))),
+    );
+
+    let competing_catalog = "pub enum CatalogError { Format } pub const GenerationError: usize = 7;";
+    assert_eq!(
+        check(competing_catalog, TIMELINE, CONSUMER),
+        Err(AttachedError::Check(Error::AmbiguousMember(Span { start: 26, end: 41 }))),
+    );
+
+    let incomplete = "pub enum GenerationError { Format } mod unproved;";
+    assert!(matches!(
+        check(CATALOG, incomplete, "use crate::{CatalogError, MARKER};"),
+        Err(AttachedError::Check(Error::Root(RootTypeExportError::ProviderParse { unit: 1, .. }))),
+    ));
+}
+
 const PACKAGE_FORMAT_ASSOCIATION_UNITS: [&str; 12] = [
     include_str!("../../../../libraries/package-format/src/lib.rs"),
     include_str!("../../../../libraries/package-format/src/system_release.rs"),

@@ -799,7 +799,6 @@ type ClosedRootExports<'source> = [Option<(&'source str, ResolvedRootExport)>; 8
 fn prove_closed_root_exports<'source, const CHILDREN: usize>(
     supplied: &SuppliedSourceSet<'source>,
 ) -> Result<ClosedRootExports<'source>, RootTypeExportError> {
-    use crate::parser::DeclarationNamespace;
     use RootTypeExportError as Error;
 
     let root = supplied.units.first().ok_or(Error::UnsupportedRoot)?;
@@ -815,12 +814,22 @@ fn prove_closed_root_exports<'source, const CHILDREN: usize>(
         return Err(Error::InvalidEdges);
     }
 
-    // At most two export paths with at most four proved declarations each.
-    // Complete every path and check conflicts before satisfying any query.
+    prove_root_exports(exports.into_iter().flatten(), |owner| {
+        supplied.child_session(0, owner).map_err(|_| Error::InvalidEdges)
+    })
+}
+
+fn prove_root_exports<'source>(
+    exports: impl Iterator<Item = crate::parser::RootPublicExport<'source>>,
+    mut provider_session: impl FnMut(&str) -> Result<(usize, SourceSession<'source>), RootTypeExportError>,
+) -> Result<ClosedRootExports<'source>, RootTypeExportError> {
+    use crate::parser::DeclarationNamespace;
+    use RootTypeExportError as Error;
+
+    // Complete every export path and check conflicts before satisfying any query.
     let mut merged: ClosedRootExports<'source> = [None; 8];
-    for export in exports.into_iter().flatten() {
-        let (unit, session) = supplied.child_session(0, export.owner)
-            .map_err(|_| Error::InvalidEdges)?;
+    for export in exports {
+        let (unit, session) = provider_session(export.owner)?;
         for member in prove_closed_export_provider(session, unit, export.selection)?
             .into_iter().flatten()
         {
@@ -1248,6 +1257,48 @@ pub(super) fn check_closed_root_import_group(
     let associations = associations.try_into()
         .map_err(|_| RootImportGroupError::Root(RootTypeExportError::InvalidEdges))?;
     HostedImportGroupCheck::new(associations, target, features, consumer_module)?.check(units)
+}
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum AttachedRootImportGroupError {
+    Association(RootAssociationError),
+    Check(RootImportGroupError),
+}
+
+#[cfg(test)]
+impl<'source> SuppliedSourceSet<'source> {
+    /// Plans one grouped import using the completed root and its explicitly attached children.
+    /// Every root export must be proved before returning any member identity.
+    pub(super) fn check_attached_root_import_group<const ITEMS: usize>(
+        &self,
+        consumer_module: &str,
+    ) -> Result<CheckedRootImportGroup, AttachedRootImportGroupError> {
+        use crate::parser::ObservedRootItem;
+        use AttachedRootImportGroupError as Error;
+
+        let attached = self.associate_complete_root::<ITEMS>().map_err(Error::Association)?;
+        let child_session = |name: &str| {
+            attached.iter().flatten().find_map(|entry| match entry.observation {
+                ObservedRootItem::Module { declaration, .. } if declaration.name == name =>
+                    entry.child.map(|(unit, source)| {
+                        (unit, SourceSession { source, target: self.target, features: self.features })
+                    }),
+                _ => None,
+            })
+        };
+        let (consumer_unit, consumer) = child_session(consumer_module)
+            .ok_or(Error::Check(RootImportGroupError::InvalidConsumer))?;
+        let exports = attached.iter().flatten().filter_map(|entry| match entry.observation {
+            ObservedRootItem::Export(export) => Some(export),
+            _ => None,
+        });
+        let proved = prove_root_exports(exports, |owner| {
+            child_session(owner).ok_or(RootTypeExportError::InvalidEdges)
+        }).map_err(RootImportGroupError::Root).map_err(Error::Check)?;
+        let members = bind_root_import_group(consumer, &proved).map_err(Error::Check)?;
+        Ok(CheckedRootImportGroup { consumer_unit, members })
+    }
 }
 
 #[inline(never)]
