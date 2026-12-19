@@ -2074,7 +2074,49 @@ impl<
             )
             .map_err(|kind| self.error(kind))?;
             if !runtime_types_compatible(actual, return_type) {
-                return Err(self.error(CodegenErrorKind::RuntimeTypeMismatch));
+                let field_error = (|| {
+                    let RuntimeExpressionType::Tuple {
+                        elements: actual, element_count: actual_count,
+                    } = actual else { return None };
+                    let RuntimeExpressionType::Tuple {
+                        elements: expected, element_count: expected_count,
+                    } = return_type else { return None };
+                    let ExprKind::Tuple { elements, element_count } =
+                        tree.expression(tree.root())?.kind
+                    else { return None };
+                    if actual_count != expected_count || actual_count != element_count {
+                        return None;
+                    }
+                    let mut field = None;
+                    for ((actual, expected), expression) in actual[..actual_count]
+                        .iter()
+                        .zip(&expected[..expected_count])
+                        .zip(&elements[..element_count])
+                    {
+                        if !runtime_types_compatible(
+                            runtime_type_from_tuple_element((*actual)?),
+                            runtime_type_from_tuple_element((*expected)?),
+                        ) {
+                            field = Some(tree.expression((*expression)?)?.span);
+                            break;
+                        }
+                    }
+                    let field = field?;
+                    let origin = self.resolver.runtime_call_body_origin(
+                        target.name, target.parameter_count, target.body_expression,
+                    )?;
+                    let tail_start = origin.start.checked_add(body.tail_span.start)?;
+                    let start = tail_start.checked_add(field.start)?;
+                    let end = tail_start.checked_add(field.end)?;
+                    let tail_end = origin.start.checked_add(body.tail_span.end)?;
+                    (start <= end && end <= tail_end && tail_end <= origin.end).then_some(
+                        CodegenError {
+                            kind: CodegenErrorKind::InlineTupleReturnFieldTypeMismatch,
+                            span: Span { start, end },
+                        },
+                    )
+                })();
+                return Err(field_error.unwrap_or_else(|| self.error(CodegenErrorKind::RuntimeTypeMismatch)));
             }
             if runtime_type_is_fat_reference(return_type) {
                 self.emit_inline_fat_value(&tree, tree.root(), depth)

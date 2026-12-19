@@ -2214,6 +2214,12 @@ pub trait ConstantResolver {
     ) -> Option<RuntimeCallTarget<'_, MAX_PARAMETERS>> {
         None
     }
+
+    /// Source origin for an exact resolved body in the current compilation unit.
+    #[doc(hidden)]
+    fn runtime_call_body_origin(&self, _: &str, _: usize, _: &str) -> Option<crate::Span> {
+        None
+    }
 }
 
 pub struct NoConstants;

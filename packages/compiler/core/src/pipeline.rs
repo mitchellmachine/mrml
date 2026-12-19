@@ -289,6 +289,19 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
             body_expression: function.body_expression,
         })
     }
+
+    fn runtime_call_body_origin(
+        &self,
+        name: &str,
+        argument_count: usize,
+        body: &str,
+    ) -> Option<crate::Span> {
+        let function = self.local_runtime_function(name, argument_count)?;
+        let span = function.body_expression_span;
+        (core::ptr::eq(function.body_expression, body)
+            && span.end.checked_sub(span.start) == Some(body.len()))
+            .then_some(span)
+    }
 }
 
 impl<'source, const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
@@ -1268,6 +1281,9 @@ impl CompileError {
             }
             CompileErrorKind::Codegen(CodegenErrorKind::ArrayTailReturnElementTypeMismatch) => {
                 "returned array element type does not match the declared return type"
+            }
+            CompileErrorKind::Codegen(CodegenErrorKind::InlineTupleReturnFieldTypeMismatch) => {
+                "returned tuple field type does not match the declared return type"
             }
             CompileErrorKind::Codegen(_) => "machine-code generation failed",
             CompileErrorKind::Object(_) => "object emission failed",
