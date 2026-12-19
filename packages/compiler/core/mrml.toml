@@ -128,3 +128,11 @@ kind = "external-command"
 line = 32
 path = "packages/compiler/core/tests/semantic_execution.rs"
 reason = "Construct one audited current-test executable command used by bounded child processes so generated traps cannot terminate the parent semantic harness."
+
+[[build_input]]
+fingerprint = "fnv1a64:26b521afc2eebee8"
+id = "included-file.av1-bits-required-source"
+kind = "included-file"
+line = 812
+path = "packages/compiler/core/tests/component_interface.rs"
+reason = "Read the checked-in AV1 encoder source to compile its unchanged bits_required helper through a runtime argument."

@@ -798,3 +798,50 @@ pub extern "C" fn answer() -> i32 {
     );
     assert_eq!(error.span, None);
 }
+
+#[test]
+fn av1_bits_required_compiles_with_runtime_argument() {
+    const SIGNATURE: &str = "fn bits_required(value: u32) -> u8 {";
+    const EXPORT: &str = concat!(
+        "\n#[mrml_abi::export(version = 1)]\n",
+        "pub fn av1_bits_required_probe(value: u32) -> u8 {\n",
+        "    bits_required(value)\n",
+        "}\n",
+    );
+
+    let mut lines = include_str!("../../../libraries/av1/src/encoder.rs").lines();
+    let signature = lines
+        .find(|line| *line == SIGNATURE)
+        .expect("AV1 bits_required signature");
+    let body = lines.next().expect("AV1 bits_required body");
+    let closing = lines
+        .next()
+        .filter(|line| *line == "}")
+        .expect("AV1 bits_required must have a single-line body");
+    assert!(!lines.any(|line| line == SIGNATURE));
+
+    let mut source_bytes = [0; 256];
+    let mut length = 0;
+    for part in [signature, "\n", body, "\n", closing, "\n", EXPORT] {
+        let end = length + part.len();
+        source_bytes
+            .get_mut(length..end)
+            .expect("AV1 compile probe fits the source buffer")
+            .copy_from_slice(part.as_bytes());
+        length = end;
+    }
+    let source = core::str::from_utf8(&source_bytes[..length]).unwrap();
+    let object = compile_source_function::<4096, 4096, 8, 4, 8, 64>(
+        source,
+        "av1_bits_required_probe",
+        ObjectFormat::Coff,
+        TargetLayout::hosted_x86_64(HostedTargetOs::Windows),
+    )
+    .expect("the unchanged AV1 helper compiles with a runtime argument");
+    let inventory = mrml_rustc::inventory_x86_64_coff_symbols(object.bytes()).unwrap();
+    let mut symbols = inventory.symbols();
+    let definition = symbols.next().expect("COFF export").unwrap();
+    assert_eq!(definition.name, "av1_bits_required_probe");
+    assert_eq!(definition.kind, mrml_rustc::CoffObjectSymbolKind::Definition);
+    assert!(symbols.next().is_none());
+}
