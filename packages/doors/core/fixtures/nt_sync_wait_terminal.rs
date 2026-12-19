@@ -333,6 +333,47 @@ mod tests {
     }
 
     #[test]
+    fn presignaled_manual_event_survives_pending_and_completed_wait_all() {
+        let mut event = Event::new(EventResetMode::Manual, true);
+        let two_permits = NonZeroU32::new(2).unwrap();
+        let mut semaphore = Semaphore::new(0, two_permits).unwrap();
+        let mut wait = Registration::pending(WAIT, DEADLINE);
+
+        let notify =
+            |wait: &mut Registration, now, event: &mut Event, semaphore: &mut Semaphore| {
+                wait.advance_with_acquire(WAIT, Action::Ready, now, || {
+                    if !event.is_signaled() || semaphore.count() == 0 {
+                        return false;
+                    }
+                    assert!(event.try_acquire());
+                    assert!(semaphore.try_acquire());
+                    true
+                })
+            };
+        assert_eq!(
+            notify(&mut wait, Tick(7), &mut event, &mut semaphore),
+            Ok(Progress::Pending)
+        );
+        assert!(event.is_signaled());
+        assert_eq!(semaphore.count(), 0);
+
+        assert_eq!(semaphore.release(two_permits), Ok(0));
+        assert_eq!(
+            notify(&mut wait, Tick(8), &mut event, &mut semaphore),
+            Ok(Progress::Committed(Outcome::Acquired))
+        );
+        assert!(event.is_signaled());
+        assert_eq!(semaphore.count(), 1);
+
+        assert_eq!(
+            notify(&mut wait, Tick(9), &mut event, &mut semaphore),
+            Err(Refusal::AlreadyTerminal(Outcome::Acquired))
+        );
+        assert!(event.is_signaled());
+        assert_eq!(semaphore.count(), 1);
+    }
+
+    #[test]
     fn manual_event_satisfies_two_pending_waits_before_reset() {
         let mut event = Event::new(EventResetMode::Manual, false);
         let peer_id = WaitId { slot: 1, ..WAIT };
