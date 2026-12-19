@@ -270,8 +270,18 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         let return_type = crate::ScalarType::from_name(return_type_name)?;
         let mut parameters = [None; CALL_PARAMETERS];
         for (index, parameter) in function.parameters().iter().flatten().enumerate() {
-            let ty =
-                crate::ScalarType::from_name(runtime_type_name(self.module, parameter.ty.text))?;
+            let parameter_type = match crate::semantics::resolve_module_type_name(
+                self.module, parameter.ty.text,
+            ) {
+                Ok(crate::semantics::ResolvedSourceType::Scalar(name)) => name,
+                Ok(crate::semantics::ResolvedSourceType::Array {
+                    source,
+                    alias_index: Some(_),
+                    ..
+                }) => source,
+                _ => parameter.ty.text,
+            };
+            let ty = crate::ScalarType::from_name(parameter_type)?;
             if ty == crate::ScalarType::Never {
                 return None;
             }
