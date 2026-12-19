@@ -200,3 +200,99 @@ kind = "included-file"
 line = 688
 path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
 reason = "Read the original online_statement grouped export and verify its member names and spans in the bounded mixed root fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:813909503c8cc68e"
+id = "included-file.package-format-association-lib"
+kind = "included-file"
+line = 956
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Read the signed package-format root for the explicit active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:bcc667ff58f4464a"
+id = "included-file.package-format-association-system-release"
+kind = "included-file"
+line = 957
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in system_release text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:2b54027b0da7369c"
+id = "included-file.package-format-association-online-statement"
+kind = "included-file"
+line = 958
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in online_statement text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:8484c0fddad82e5a"
+id = "included-file.package-format-association-interface-catalog"
+kind = "included-file"
+line = 959
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in interface_catalog text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:6f2ea4f99217fc01"
+id = "included-file.package-format-association-activation"
+kind = "included-file"
+line = 960
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in activation text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:b788b11301f366c8"
+id = "included-file.package-format-association-release"
+kind = "included-file"
+line = 961
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in release text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:8736b49f5f3605b4"
+id = "included-file.package-format-association-admission"
+kind = "included-file"
+line = 962
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in admission text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:c631fd3282b1ae92"
+id = "included-file.package-format-association-runtime-inventory"
+kind = "included-file"
+line = 963
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in runtime_inventory text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:a5871cc92ff0340e"
+id = "included-file.package-format-association-core"
+kind = "included-file"
+line = 964
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in core text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:e02ac4b0c550f8b2"
+id = "included-file.package-format-association-component-launch"
+kind = "included-file"
+line = 965
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in component_launch text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:15fa16bd1c713b85"
+id = "included-file.package-format-association-system-generation"
+kind = "included-file"
+line = 966
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in system_generation text as an explicit source unit for the active-child association fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:f0ec3a476a7080c7"
+id = "included-file.package-format-association-component-resolution"
+kind = "included-file"
+line = 967
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Supply the checked-in component_resolution text as an explicit source unit for the active-child association fixture."

@@ -951,3 +951,165 @@ fn closed_consumer_group_binds_exact_namespaces_and_refuses_partial_groups() {
         Err(Error::MissingGroup),
     );
 }
+
+const PACKAGE_FORMAT_ASSOCIATION_UNITS: [&str; 12] = [
+    include_str!("../../../../libraries/package-format/src/lib.rs"),
+    include_str!("../../../../libraries/package-format/src/system_release.rs"),
+    include_str!("../../../../libraries/package-format/src/online_statement.rs"),
+    include_str!("../../../../libraries/package-format/src/interface_catalog.rs"),
+    include_str!("../../../../libraries/package-format/src/activation.rs"),
+    include_str!("../../../../libraries/package-format/src/release.rs"),
+    include_str!("../../../../libraries/package-format/src/admission.rs"),
+    include_str!("../../../../libraries/package-format/src/runtime_inventory.rs"),
+    include_str!("../../../../libraries/package-format/src/core.rs"),
+    include_str!("../../../../libraries/package-format/src/component_launch.rs"),
+    include_str!("../../../../libraries/package-format/src/system_generation.rs"),
+    include_str!("../../../../libraries/package-format/src/component_resolution.rs"),
+];
+
+const PACKAGE_FORMAT_ACTIVE_MODULES: [(&str, usize); 11] = [
+    ("activation", 4),
+    ("admission", 6),
+    ("component_launch", 9),
+    ("component_resolution", 11),
+    ("core", 8),
+    ("interface_catalog", 3),
+    ("release", 5),
+    ("runtime_inventory", 7),
+    ("system_generation", 10),
+    ("system_release", 1),
+    ("online_statement", 2),
+];
+
+fn package_format_association_edges() -> [SourceAssociation<'static>; 11] {
+    PACKAGE_FORMAT_ACTIVE_MODULES.map(|(name, child)| SourceAssociation {
+        declaring: 0,
+        name,
+        child,
+    })
+}
+
+#[test]
+fn complete_package_format_root_associates_explicit_children_in_source_order() {
+    use super::supplied_source_check::HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES;
+    use crate::parser::ObservedRootItem;
+
+    let units = PACKAGE_FORMAT_ASSOCIATION_UNITS;
+    assert_eq!(units[0].len(), 629);
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let edges = package_format_association_edges();
+    let mut reordered = edges;
+    reordered.reverse();
+    for associations in [&edges, &reordered] {
+        let supplied = SuppliedSourceSet::new::<32, 32, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+            &units, associations, target, features,
+        ).unwrap();
+        let attached = supplied.associate_complete_root::<32>().unwrap();
+        assert_eq!(attached.iter().flatten().count(), 24);
+
+        let mut active = PACKAGE_FORMAT_ACTIVE_MODULES.into_iter();
+        let mut inactive = 0;
+        let mut exports = 0;
+        for entry in attached.into_iter().flatten() {
+            match entry.observation {
+                ObservedRootItem::Module { declaration, inactive_test_attribute: None } => {
+                    let (name, expected_unit) = active.next().unwrap();
+                    assert_eq!(declaration.name, name);
+                    assert_eq!(&units[0][declaration.name_span.start..declaration.name_span.end], name);
+                    let (unit, source) = entry.child.unwrap();
+                    assert_eq!(unit, expected_unit);
+                    assert!(core::ptr::eq(source, units[expected_unit]));
+                }
+                ObservedRootItem::Module { declaration, inactive_test_attribute: Some(attribute) } => {
+                    assert_eq!(declaration.name, "gigafs_boot_source_fixture");
+                    assert_eq!(attribute, crate::Span { start: 584, end: 596 });
+                    assert!(entry.child.is_none());
+                    inactive += 1;
+                }
+                ObservedRootItem::Export(_) => {
+                    assert!(entry.child.is_none());
+                    exports += 1;
+                }
+                ObservedRootItem::NoStd(_) => assert!(entry.child.is_none()),
+            }
+        }
+        assert_eq!(active.next(), None);
+        assert_eq!(inactive, 1);
+        assert_eq!(exports, 11);
+    }
+}
+
+#[test]
+fn complete_package_format_root_refuses_incomplete_or_invalid_associations() {
+    use super::supplied_source_check::{HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES, RootAssociationError as Error};
+    use crate::Span;
+
+    let units = PACKAGE_FORMAT_ASSOCIATION_UNITS;
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let edges = package_format_association_edges();
+    let check = |units: &[&str], edges: &[SourceAssociation<'_>]| {
+        SuppliedSourceSet::new::<32, 32, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+            units, edges, target, features,
+        ).unwrap().associate_complete_root::<32>().err()
+    };
+    assert_eq!(check(&units, &edges[..10]), Some(Error::MissingChild(Span { start: 469, end: 485 })));
+
+    let mut bad = edges;
+    bad[10].child = bad[0].child;
+    assert_eq!(check(&units, &bad), Some(Error::InvalidRootEdges));
+
+    bad = edges;
+    bad[10].declaring = 1;
+    assert_eq!(check(&units, &bad), Some(Error::InvalidRootEdges));
+
+    bad = edges;
+    bad[10].name = bad[0].name;
+    assert_eq!(
+        SuppliedSourceSet::new::<32, 32, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+            &units, &bad, target, features,
+        ).err(),
+        Some(SourceSetError::DuplicateAssociation(10)),
+    );
+
+    bad = edges;
+    bad[10].child = 0;
+    assert_eq!(
+        SuppliedSourceSet::new::<32, 32, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+            &units, &bad, target, features,
+        ).err(),
+        Some(SourceSetError::SelfAssociation(0)),
+    );
+
+    bad[10].child = units.len();
+    assert_eq!(
+        SuppliedSourceSet::new::<32, 32, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+            &units, &bad, target, features,
+        ).err(),
+        Some(SourceSetError::MissingChildUnit(units.len())),
+    );
+
+    let mut extra_units = [""; 13];
+    extra_units[..units.len()].copy_from_slice(&units);
+    assert_eq!(check(&extra_units, &edges), Some(Error::UnattachedUnit));
+
+    let mut extra_edges = [SourceAssociation { declaring: 0, name: "unknown", child: 12 }; 12];
+    extra_edges[..edges.len()].copy_from_slice(&edges);
+    assert_eq!(check(&extra_units, &extra_edges), Some(Error::ExtraEdge));
+    extra_edges[11].name = "gigafs_boot_source_fixture";
+    assert_eq!(
+        check(&extra_units, &extra_edges),
+        Some(Error::InactiveChild(Span { start: 601, end: 627 })),
+    );
+
+    let tiny = ["mod a;", "data"];
+    let tiny_edge = [SourceAssociation { declaring: 0, name: "a", child: 1 }];
+    assert_eq!(
+        SuppliedSourceSet::new::<2, 1, 9>(&tiny, &tiny_edge, target, features).err(),
+        Some(SourceSetError::SourceByteLimit),
+    );
+    let at_limit = SuppliedSourceSet::new::<2, 1, 10>(&tiny, &tiny_edge, target, features).unwrap();
+    let attached = at_limit.associate_complete_root::<2>().unwrap();
+    assert_eq!(attached[0].unwrap().child, Some((1, "data")));
+}

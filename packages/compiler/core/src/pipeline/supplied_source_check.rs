@@ -374,6 +374,80 @@ fn distinct_root_children(associations: &[SourceAssociation<'_>]) -> bool {
     })
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RootAssociationError {
+    MissingRoot,
+    RootParse(crate::ParseError),
+    InvalidRootEdges,
+    MissingChild(crate::Span),
+    InactiveChild(crate::Span),
+    ExtraEdge,
+    UnattachedUnit,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct AssociatedRootEntry<'source> {
+    pub(super) observation: crate::parser::ObservedRootItem<'source>,
+    pub(super) child: Option<(usize, &'source str)>,
+}
+
+#[cfg(test)]
+impl<'source> SuppliedSourceSet<'source> {
+    /// Associates all active modules with distinct explicitly supplied units.
+    /// The returned observations stay in source order, including inactive modules.
+    pub(super) fn associate_complete_root<const ITEMS: usize>(
+        &self,
+    ) -> Result<[Option<AssociatedRootEntry<'source>>; ITEMS], RootAssociationError> {
+        use crate::parser::ObservedRootItem;
+        use RootAssociationError as Error;
+
+        let root = self.units.first().copied().ok_or(Error::MissingRoot)?;
+        let observations = super::Parser::new(root)
+            .observe_complete_non_test_root::<ITEMS>()
+            .map_err(Error::RootParse)?;
+        if !distinct_root_children(self.associations) {
+            return Err(Error::InvalidRootEdges);
+        }
+
+        let mut entries = [None; ITEMS];
+        let mut attached = 0;
+        for (entry, observation) in entries.iter_mut().zip(observations) {
+            let Some(observation) = observation else {
+                break;
+            };
+            let child = if let ObservedRootItem::Module { declaration, inactive_test_attribute } =
+                observation
+            {
+                let edge = self.associations.iter().find(|edge| edge.name == declaration.name);
+                match (inactive_test_attribute, edge) {
+                    (Some(_), Some(_)) => return Err(Error::InactiveChild(declaration.name_span)),
+                    (Some(_), None) => None,
+                    (None, None) => return Err(Error::MissingChild(declaration.name_span)),
+                    (None, Some(edge)) => {
+                        let source = self.units.get(edge.child).copied()
+                            .ok_or(Error::InvalidRootEdges)?;
+                        attached += 1;
+                        Some((edge.child, source))
+                    }
+                }
+            } else {
+                None
+            };
+            *entry = Some(AssociatedRootEntry { observation, child });
+        }
+
+        if attached != self.associations.len() {
+            return Err(Error::ExtraEdge);
+        }
+        if self.units.len().checked_sub(1) != Some(attached) {
+            return Err(Error::UnattachedUnit);
+        }
+        Ok(entries)
+    }
+}
+
 fn validate_hosted_selection(
     associations: &[SourceAssociation<'_>],
     unit_count: usize,
