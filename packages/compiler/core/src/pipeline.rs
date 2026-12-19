@@ -8608,3 +8608,6 @@ fn nested_const_bool_runtime_byte_call_reports_the_call_span() {
     );
     assert_eq!(error.message(), "machine-code generation failed");
 }
+
+#[cfg(test)]
+mod supplied_sources_tests;
