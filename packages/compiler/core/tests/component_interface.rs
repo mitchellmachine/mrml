@@ -1119,3 +1119,56 @@ fn object_compilation_reports_constant_array_read_bounds() {
     let error = compile(unrelated).unwrap_err();
     assert_eq!(error.message(), "machine-code generation failed");
 }
+
+#[test]
+fn percent_encoding_nibble_composition_compiles_with_runtime_arguments() {
+    const SIGNATURE: &str =
+        "pub fn decode_to<'a>(input: &str, output: &'a mut [u8]) -> Result<&'a str, DecodeToError> {";
+    const EXPRESSION: &str = "high << 4 | low";
+    const SYMBOL: &str = "percent_encoding_combine_nibbles_probe";
+    const PREFIX: &str = concat!(
+        "#[mrml_abi::export(version = 1)]\n",
+        "pub fn percent_encoding_combine_nibbles_probe(high: u8, low: u8) -> u8 {\n",
+        "    ",
+    );
+    const SUFFIX: &str = "\n}\n";
+
+    let module = include_str!("../../../libraries/percent-encoding/src/lib.rs");
+    let mut lines = module.lines();
+    lines
+        .find(|line| *line == SIGNATURE)
+        .expect("percent-encoding decode_to signature");
+    let expression = lines
+        .take_while(|line| *line != "}")
+        .find_map(|line| line.trim().strip_prefix("output[written] = "))
+        .and_then(|assignment| assignment.strip_suffix(';'))
+        .expect("decode_to nibble assignment");
+    assert_eq!(expression, EXPRESSION);
+
+    // Compile only the assignment expression with two runtime nibble inputs.
+    let mut source_bytes = [0; PREFIX.len() + EXPRESSION.len() + SUFFIX.len()];
+    let (prefix, rest) = source_bytes.split_at_mut(PREFIX.len());
+    let (body, suffix) = rest.split_at_mut(EXPRESSION.len());
+    prefix.copy_from_slice(PREFIX.as_bytes());
+    body.copy_from_slice(expression.as_bytes());
+    suffix.copy_from_slice(SUFFIX.as_bytes());
+    let source = core::str::from_utf8(&source_bytes).unwrap();
+
+    let object = compile_source_function::<4096, 4096, 8, 4, 8, 64>(
+        source,
+        SYMBOL,
+        ObjectFormat::Coff,
+        TargetLayout::hosted_x86_64(HostedTargetOs::Windows),
+    )
+    .expect("the percent-encoding nibble expression compiles");
+    assert_eq!(
+        mrml_rustc::x86_64_coff_text_fragment_count(object.bytes()).unwrap(),
+        1,
+    );
+    let inventory = mrml_rustc::inventory_x86_64_coff_symbols(object.bytes()).unwrap();
+    let mut symbols = inventory.symbols();
+    let definition = symbols.next().expect("COFF export").unwrap();
+    assert_eq!(definition.name, SYMBOL);
+    assert_eq!(definition.kind, mrml_rustc::CoffObjectSymbolKind::Definition);
+    assert!(symbols.next().is_none());
+}

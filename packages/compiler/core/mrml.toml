@@ -144,3 +144,11 @@ kind = "included-file"
 line = 892
 path = "packages/compiler/core/tests/component_interface.rs"
 reason = "Read the checked-in AV1 library source to compile the unchanged mi_dimension helper with closed alignment inputs."
+
+[[build_input]]
+fingerprint = "fnv1a64:4c080bcf70b851af"
+id = "included-file.percent-encoding-decode-to-nibble-expression"
+kind = "included-file"
+line = 1136
+path = "packages/compiler/core/tests/component_interface.rs"
+reason = "Read the checked-in percent-encoding decoder to compile its nibble expression with runtime inputs."
