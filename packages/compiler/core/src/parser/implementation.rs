@@ -11277,13 +11277,6 @@ impl<'source> Parser<'source> {
         Some(InspectedModuleDeclaration { name: name.text, name_span: name.span, span: span? })
     }
 
-    #[cfg(test)]
-    pub(crate) fn observe_bare_module_head_for_test(
-        &mut self,
-    ) -> Option<InspectedModuleDeclaration<'source>> {
-        self.observe_bare_module_head()
-    }
-
     pub(crate) fn observe_leading_module_declarations(
         mut self,
     ) -> [Option<InspectedModuleDeclaration<'source>>; 2] {
@@ -11299,25 +11292,19 @@ impl<'source> Parser<'source> {
     }
 
     #[cfg(test)]
-    pub(crate) fn observe_crate_visibility_after_const_for_test<const MAX_PARAMETERS: usize>(
-        mut self,
-        function: &Function<'source, MAX_PARAMETERS>,
-    ) -> Option<bool> {
-        let public = self.visibility().ok()? == Some(true);
-        self.take_text("const").ok()??;
-        self.const_item(public).ok()?;
-
-        let visibility = self.parse_visibility().ok()?;
-        self.take_text("fn").ok()??;
-        let name = self.named_identifier().ok()?;
-        if name.text != function.name || name.span != function.name_span {
-            return None;
-        }
-        match visibility {
-            ParsedVisibility::Crate => Some(true),
-            ParsedVisibility::SelfModule => Some(false),
+    pub(crate) fn parse_module_observing_crate_function_for_test<
+        const MAX_ITEMS: usize,
+        const MAX_PARAMETERS: usize,
+    >(
+        self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        name: &str,
+    ) -> Result<Option<(usize, Span)>, ParseError> {
+        let scope = self.parse_empty_module_with_observations_into(module, None, Some(name))?;
+        Ok(match scope {
+            Some((item, span, ParsedVisibility::Crate)) => Some((item, span)),
             _ => None,
-        }
+        })
     }
 
     pub fn parse_module<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(

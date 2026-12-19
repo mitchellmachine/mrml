@@ -263,6 +263,7 @@ struct FixtureFunction<'source> {
     unit: usize,
     item: usize,
     body: &'source str,
+    parameter_name: &'source str,
     parameter_type: crate::ScalarType,
     return_type: crate::ScalarType,
 }
@@ -275,27 +276,35 @@ fn resolve_fixture_function<'source>(
     argument_count: usize,
     require_crate_visibility: bool,
 ) -> Option<FixtureFunction<'source>> {
-    let source = session.source;
     let target = session.target;
     let mut module = Module::<2, 1>::empty();
-    let parsed = parse_source_session_into(session, &mut module, None).ok()?;
-    let constants = super::analyze_constants::<1, 8, 2, 1>(parsed.module, target).ok()?;
-    let resolver = super::PipelineResolver { module: parsed.module, constants: &constants, target };
+    let crate_function = if require_crate_visibility {
+        Some(
+            super::Parser::new(session.source)
+                .with_target_layout(target)
+                .with_source_features(session.features)
+                .parse_module_observing_crate_function_for_test(&mut module, name)
+                .ok()??,
+        )
+    } else {
+        parse_source_session_into(session, &mut module, None).ok()?;
+        None
+    };
+    let constants = super::analyze_constants::<1, 8, 2, 1>(&module, target).ok()?;
+    let resolver = super::PipelineResolver { module: &module, constants: &constants, target };
     let function = resolver.local_runtime_function(name, argument_count)?;
-    if require_crate_visibility
-        && super::Parser::new(source).observe_crate_visibility_after_const_for_test(function)
-            != Some(true)
-    {
-        return None;
-    }
-    let item = parsed.module.items().iter().position(|item| {
+    let item = module.items().iter().position(|item| {
         matches!(item, Some(Item::Function(candidate)) if core::ptr::eq(candidate, function))
     })?;
+    if crate_function.is_some_and(|observed| observed != (item, function.name_span)) {
+        return None;
+    }
     let signature = crate::ConstantResolver::resolve_runtime_call::<1>(&resolver, name, argument_count)?;
     Some(FixtureFunction {
         unit,
         item,
         body: function.body_expression,
+        parameter_name: function.parameters().first()?.as_ref()?.name,
         parameter_type: signature.parameters[0]?.ty,
         return_type: signature.return_type,
     })
@@ -316,9 +325,9 @@ fn resolve_package_format_sibling<'source>(
         return None;
     }
 
-    let mut root = super::Parser::new(root_source);
-    let component = root.observe_bare_module_head_for_test()?;
-    let generation = root.observe_bare_module_head_for_test()?;
+    let [Some(component), Some(generation)] = super::inspect_leading_module_declarations(root_source) else {
+        return None;
+    };
     let (caller_unit, _) = supplied.child_session(0, component.name).ok()?;
     if caller_unit != caller || generation.name != child_name {
         return None;
@@ -377,4 +386,94 @@ fn supplied_package_format_call_binds_only_the_crate_visible_sibling() {
         Some(sibling),
     );
     assert!(resolve_package_format_sibling(&self_supplied, caller, callee, argument_count).is_none());
+}
+
+#[inline(never)]
+fn check_fixture_caller<const NODES: usize>(
+    session: SourceSession<'_>,
+    local: &FixtureFunction<'_>,
+    tree: &crate::ExpressionTree<'_, NODES>,
+    target: crate::codegen::qualified_call_check::BoundQualifiedCall<'_>,
+) -> Result<(usize, usize), crate::CodegenErrorKind> {
+    let unsupported = crate::CodegenErrorKind::RuntimeExpressionUnsupported;
+    let mut module = Module::<2, 1>::empty();
+    let parsed = parse_source_session_into(session, &mut module, None).map_err(|_| unsupported)?;
+    let Some(Some(Item::Function(caller))) = parsed.module.items().get(local.item) else {
+        return Err(unsupported);
+    };
+    if !core::ptr::eq(caller.body_expression, local.body) {
+        return Err(unsupported);
+    }
+    crate::codegen::qualified_call_check::check_bound_call(caller, tree, target)
+}
+
+fn check_package_format_sibling_call(
+    supplied: &SuppliedSourceSet<'_>,
+) -> Result<(usize, usize), crate::CodegenErrorKind> {
+    let unsupported = crate::CodegenErrorKind::RuntimeExpressionUnsupported;
+    let (caller, session) = supplied.child_session(0, "component_resolution").map_err(|_| unsupported)?;
+    let local = resolve_fixture_function(caller, session, "package_identifier", 1, false)
+        .ok_or(unsupported)?;
+    let tree = crate::expression::tests::parse_crate_child_call_for_test(local.body)
+        .map_err(|_| unsupported)?;
+    let Some(crate::ExprKind::Call { callee, argument_count, .. }) =
+        tree.expression(tree.root()).map(|expression| expression.kind)
+    else {
+        return Err(unsupported);
+    };
+    let sibling = resolve_package_format_sibling(supplied, caller, callee, argument_count)
+        .ok_or(unsupported)?;
+    let bound = crate::codegen::qualified_call_check::BoundQualifiedCall {
+        owner: (sibling.unit, sibling.item),
+        callee,
+        parameter: crate::RuntimeCallParameter {
+            name: sibling.parameter_name,
+            ty: sibling.parameter_type,
+        },
+        result: sibling.return_type,
+        body: sibling.body,
+    };
+    let (_, session) = supplied.child_session(0, "component_resolution").map_err(|_| unsupported)?;
+    check_fixture_caller(session, &local, &tree, bound)
+}
+
+#[test]
+fn supplied_package_format_qualified_call_uses_the_runtime_type_checker() {
+    let units = PACKAGE_FORMAT_UNITS;
+    let associations = PACKAGE_FORMAT_ASSOCIATIONS;
+    let supplied = package_format_source_set(&units, &associations).unwrap();
+    assert_eq!(check_package_format_sibling_call(&supplied), Ok((2, 1)));
+
+    let unsupported = crate::CodegenErrorKind::RuntimeExpressionUnsupported;
+    let missing = package_format_source_set(&units, &associations[..1]).unwrap();
+    assert_eq!(check_package_format_sibling_call(&missing), Err(unsupported));
+
+    let original = associations[1];
+    let conflicting = SourceAssociation { child: 1, ..original };
+    assert_eq!(
+        package_format_source_set(&units, &[original, conflicting]).err(),
+        Some(SourceSetError::DuplicateAssociation(1)),
+    );
+
+    let mut self_source = [0; PACKAGE_FORMAT_UNITS[2].len() - 1];
+    let (prefix, suffix) = units[2].split_once("pub(crate)").unwrap();
+    let (before, rest) = self_source.split_at_mut(prefix.len());
+    before.copy_from_slice(prefix.as_bytes());
+    let (visibility, after) = rest.split_at_mut(b"pub(self)".len());
+    visibility.copy_from_slice(b"pub(self)");
+    after.copy_from_slice(suffix.as_bytes());
+    let self_units = [units[0], units[1], core::str::from_utf8(&self_source).unwrap()];
+    let self_supplied = package_format_source_set(&self_units, &associations).unwrap();
+    assert_eq!(check_package_format_sibling_call(&self_supplied), Err(unsupported));
+
+    let mut bad_caller = [0; PACKAGE_FORMAT_UNITS[1].len()];
+    bad_caller.copy_from_slice(units[1].as_bytes());
+    let parameter_type = units[1].find("&str").unwrap();
+    bad_caller[parameter_type..parameter_type + b"bool".len()].copy_from_slice(b"bool");
+    let bad_units = [units[0], core::str::from_utf8(&bad_caller).unwrap(), units[2]];
+    let bad_supplied = package_format_source_set(&bad_units, &associations).unwrap();
+    assert_eq!(
+        check_package_format_sibling_call(&bad_supplied),
+        Err(crate::CodegenErrorKind::RuntimeTypeMismatch),
+    );
 }
