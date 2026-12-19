@@ -4962,6 +4962,14 @@ enum TypeScanMode<'a> {
     MethodReturn,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum ParsedVisibility {
+    Inherited,
+    Public,
+    Crate,
+    SelfModule,
+}
+
 pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
@@ -10153,22 +10161,32 @@ impl<'source> Parser<'source> {
 
     // A restricted visibility is explicit, but does not create a public export.
     fn visibility(&mut self) -> Result<Option<bool>, ParseError> {
+        Ok(match self.parse_visibility()? {
+            ParsedVisibility::Inherited => None,
+            ParsedVisibility::Public => Some(true),
+            ParsedVisibility::Crate | ParsedVisibility::SelfModule => Some(false),
+        })
+    }
+
+    fn parse_visibility(&mut self) -> Result<ParsedVisibility, ParseError> {
         if self.take_text("pub")?.is_none() {
-            return Ok(None);
+            return Ok(ParsedVisibility::Inherited);
         }
         if self.take_text("(")?.is_none() {
-            return Ok(Some(true));
+            return Ok(ParsedVisibility::Public);
         }
         self.take_text("in")?;
         let scope = self.take()?;
-        if !scope.is_some_and(|token| matches!(token.text, "crate" | "self")) {
-            return Err(self.error(ParseErrorKind::UnsupportedVisibilityScope, scope));
-        }
+        let visibility = match scope.map(|token| token.text) {
+            Some("crate") => ParsedVisibility::Crate,
+            Some("self") => ParsedVisibility::SelfModule,
+            _ => return Err(self.error(ParseErrorKind::UnsupportedVisibilityScope, scope)),
+        };
         self.expect_kind(
             TokenKind::CloseParen,
             ParseErrorKind::ExpectedVisibilityDelimiter,
         )?;
-        Ok(Some(false))
+        Ok(visibility)
     }
 
     fn member_cfg_condition(

@@ -613,6 +613,24 @@ mod tests {
     }
 
     #[test]
+    fn visibility_parser_distinguishes_crate_and_self_scopes() {
+        for (source, expected_scope, expected_legacy, item_start) in [
+            ("fn step() {}", ParsedVisibility::Inherited, None, 0),
+            ("pub fn step() {}", ParsedVisibility::Public, Some(true), 4),
+            ("pub(crate) fn step() {}", ParsedVisibility::Crate, Some(false), 11),
+            ("pub(self) fn step() {}", ParsedVisibility::SelfModule, Some(false), 10),
+        ] {
+            let mut parser = Parser::new(source);
+            assert_eq!(parser.parse_visibility().unwrap(), expected_scope, "{source}");
+            let item = parser.take().unwrap().unwrap();
+            assert_eq!(item.text, "fn", "{source}");
+            assert_eq!(item.span, Span { start: item_start, end: item_start + 2 });
+
+            assert_eq!(Parser::new(source).visibility().unwrap(), expected_legacy, "{source}");
+        }
+    }
+
+    #[test]
     fn parses_root_visibility_without_promoting_items_to_public() {
         let source = "pub(crate) fn step() {} pub(self) const SEED: i32 = 42; \
                       pub(in crate) static BASE: i32 = 41; pub(in self) trait Shape {}";
