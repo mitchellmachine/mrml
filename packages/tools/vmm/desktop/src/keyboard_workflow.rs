@@ -1369,6 +1369,46 @@ fn workspace_keyboard_close_and_reopen() {
 }
 
 #[test]
+#[ignore = "opt-in hosted first virtual page after replacing a panned terminal"]
+fn replacing_a_panned_terminal_draws_the_new_focus_on_its_first_page() {
+    with_console(|c| {
+        c.refresh().unwrap();
+        c.command("open").unwrap();
+        for command in ["help", "status", "help", "status"] {
+            c.command(&format!("type {command}")).unwrap();
+            c.command("enter").unwrap();
+        }
+        c.command("next").unwrap();
+        c.command("pan prev").unwrap();
+        c.command("pan prev").unwrap();
+        let original = c.view.instance();
+        assert_ne!(original, 0);
+        assert_eq!(c.view.focus(), Control::CloseTerminal);
+        assert_eq!(c.braille.first_visible_cell(), 40);
+        let old_page = ", echo Shell ready Commands: status, hel";
+        assert_eq!(c.braille.description(c.view), old_page);
+        assert_eq!(c.braille.cells(), &braille::preview_cells(old_page)[..40]);
+
+        // Each Enter refreshes synchronously. Inspect its only draw before any review command.
+        for (focus, page) in [
+            (Control::OpenTerminal, "Open terminal button focused"),
+            (Control::Terminal, "CLISHELL terminal focused"),
+        ] {
+            let epoch = c.braille.epoch();
+            c.command("enter").unwrap();
+            assert_eq!(c.braille.epoch(), epoch + 1);
+            assert_eq!(c.view.focus(), focus);
+            assert_eq!(c.braille.first_visible_cell(), 0);
+            assert_eq!(c.braille.description(c.view), page);
+            assert_eq!(c.braille.cells(), &braille::preview_cells(page)[..40]);
+        }
+        assert!(c.view.instance() > original);
+        assert!(c.view.history().next().is_none());
+        assert_eq!(c.view.output_cursor(), None);
+    });
+}
+
+#[test]
 #[ignore = "opt-in guest-free review across same-workspace terminal replacement"]
 fn reopened_terminal_discards_the_previously_reviewed_row() {
     with_console(|c| {
