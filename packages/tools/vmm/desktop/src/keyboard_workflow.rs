@@ -68,6 +68,9 @@ pub(super) fn with_console(run: impl FnOnce(&mut Console<'_>)) -> Route {
                     );
                 }
             }
+            [4, slot, 0, 0] if slot == Control::Terminal.slot() => {
+                assert!(desktop.focus_node(Control::Terminal, route.generation));
+            }
             [4, slot, 0, 0] if slot == Control::CloseTerminal.slot() => {
                 assert!(desktop.focus_node(Control::CloseTerminal, route.generation));
             }
@@ -983,6 +986,41 @@ fn text_history_rollover_retains_terminal_identity() {
         ]
     );
     print!("{output}");
+}
+
+#[test]
+#[ignore = "opt-in hosted routing from an older public terminal row"]
+fn routing_an_older_public_row_preserves_the_latest_output_cursor() {
+    with_console(|console| {
+        console.refresh().unwrap();
+        for command in [
+            "open", "type help", "enter", "type status", "enter",
+            "next", "cells 8", "review latest", "pan prev",
+        ] {
+            console.command(command).unwrap();
+        }
+        let before = console.view;
+        let help = "Commands: status, help, echo";
+        assert_eq!(before.focus(), Control::CloseTerminal);
+        assert!(before.history().map(|row| row.text()).eq([help, "Shell ready"]));
+        assert_eq!(before.output_cursor(), Some((2, 11)));
+        assert_eq!(console.braille.description(before), "p, echo ");
+        assert_eq!(console.braille.cells(), &[15, 2, 0, 17, 9, 19, 21, 0]);
+
+        // The cell belongs to the terminal. Its public row is not an insertion point.
+        console.command("route 1").unwrap();
+        let focused = console.view;
+        assert_eq!(focused.focus(), Control::Terminal);
+        assert_eq!(focused.instance(), before.instance());
+        assert_eq!(focused.sequence(), before.sequence());
+        assert!(focused.history().eq(before.history()));
+        assert_eq!(focused.output_cursor(), Some((2, 11)));
+
+        console.command("review latest").unwrap();
+        assert_eq!(console.view, focused);
+        assert_eq!(console.braille.description(focused), "Shell re");
+        assert_eq!(console.braille.cells(), &[14, 19, 17, 7, 7, 0, 23, 17]);
+    });
 }
 
 #[test]
