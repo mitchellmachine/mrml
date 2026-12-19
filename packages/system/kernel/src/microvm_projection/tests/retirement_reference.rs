@@ -8,9 +8,10 @@ use crate::{
     AdmittedApplicationGuestFactory, ApplicationMicrovmEndpoint, Capability, CapabilityError,
     CapabilitySpace, CpuBudgetTable, CpuResourceError, IsolationAdmissionTable,
     IsolationApplicationSpec, IsolationMode, IsolationPlacement, MemoryObjectId, MemoryPoolTable,
-    MemoryResourceError, MicrovmProjectionIdentity, MicrovmProjectionKind, MicrovmProjectionPlan,
-    MicrovmProjectionRequirements, ObjectId, PreparedMicrovmApplicationBackend,
-    RetiredApplicationMicrovm, Rights, RoutedIsolationApplication, VcpuReservationId,
+    MemoryResourceError, MicrovmProjectionDescriptor, MicrovmProjectionIdentity,
+    MicrovmProjectionKind, MicrovmProjectionPlan, MicrovmProjectionRequirements, ObjectId,
+    PreparedMicrovmApplicationBackend, PreparedMicrovmGuestRam, RetiredApplicationMicrovm, Rights,
+    RoutedIsolationApplication, VcpuReservationId,
     admit_microvm_projection, route_isolation_application,
 };
 
@@ -34,6 +35,61 @@ struct ReferenceRetirement {
     projection: MicrovmProjectionIdentity,
     memory: MemoryObjectId,
     vcpus: VcpuReservationId,
+}
+
+#[must_use = "the original guest retirement and outstanding projection resources remain owned"]
+struct PendingReferenceRelease {
+    owner: ReferenceOwner,
+    guest: RetiredApplicationMicrovm,
+    projection: MicrovmProjectionIdentity,
+    reservation: VcpuReservationId,
+    vcpus: Option<VcpuReservationId>,
+    descriptor: Option<MicrovmProjectionDescriptor>,
+    ram: Option<PreparedMicrovmGuestRam>,
+}
+
+impl PendingReferenceRelease {
+    fn outstanding(&self) -> usize {
+        usize::from(self.vcpus.is_some())
+            + usize::from(self.descriptor.is_some())
+            + usize::from(self.ram.is_some())
+    }
+
+    fn complete(mut self) -> Result<ReferenceRetirement, (Self, Refusal)> {
+        if let Some(vcpus) = self.vcpus {
+            if let Err(error) = self.owner.cpu.release_vcpus(
+                vcpus,
+                self.owner.cpu_capability,
+                &self.owner.capabilities,
+            ) {
+                return Err((self, Refusal::Vcpus(error)));
+            }
+            self.vcpus = None;
+        }
+        if let Some(descriptor) = self.descriptor {
+            if let Err(error) = self.owner.capabilities.revoke(descriptor.capability()) {
+                return Err((self, Refusal::Projection(error)));
+            }
+            self.descriptor = None;
+        }
+        if self.ram.is_some() {
+            if let Err(error) = self.owner.memory.release_object(
+                self.owner.memory_object,
+                self.owner.ram_capability,
+                &mut self.owner.capabilities,
+            ) {
+                return Err((self, Refusal::Ram(error)));
+            }
+            self.ram = None;
+        }
+        debug_assert_eq!(self.outstanding(), 0);
+        Ok(ReferenceRetirement {
+            guest: self.guest,
+            projection: self.projection,
+            memory: self.owner.memory_object,
+            vcpus: self.reservation,
+        })
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -98,6 +154,36 @@ impl ReferenceOwner {
 
     fn retire_guest(&mut self) -> RetiredApplicationMicrovm {
         self.backend.retire_guest(self.route.endpoint()).unwrap()
+    }
+
+    fn begin_checked(
+        mut self,
+        guest: RetiredApplicationMicrovm,
+    ) -> Result<PendingReferenceRelease, (Self, RetiredApplicationMicrovm, Refusal)> {
+        if guest.endpoint() != *self.route.endpoint() {
+            return Err((self, guest, Refusal::DifferentGuest));
+        }
+        if self.route.is_live_in(&self.admission) {
+            return Err((self, guest, Refusal::IngressOpen));
+        }
+        let Some(plan) = self.plan.as_ref() else {
+            return Err((self, guest, Refusal::AlreadyAttempted));
+        };
+        if plan.guest_ram().remaining_pages() != plan.guest_ram().total_pages() {
+            return Err((self, guest, Refusal::AllocationStarted));
+        }
+        let plan = self.plan.take().expect("checked plan remains owned");
+        let projection = plan.requirements().identity();
+        let (ram, reservation, [descriptor]) = plan.into_parts();
+        Ok(PendingReferenceRelease {
+            owner: self,
+            guest,
+            projection,
+            reservation,
+            vcpus: Some(reservation),
+            descriptor,
+            ram: Some(ram),
+        })
     }
 
     fn finish(&mut self, guest: RetiredApplicationMicrovm) -> Result<ReferenceRetirement, Refusal> {
@@ -273,4 +359,62 @@ fn partial_release_yields_no_retirement() {
             .is_err()
     );
     assert!(owner.memory.object_backing(owner.memory_object).is_ok());
+}
+
+#[test]
+fn checked_partial_release_retains_only_outstanding_resources_and_original_guest() {
+    let mut owner = ReferenceOwner::new();
+    let endpoint = *owner.route.endpoint();
+    let plan = owner.plan.as_ref().unwrap();
+    let cpu = plan.vcpus();
+    let capability = plan.descriptors().next().unwrap().capability();
+    let memory = owner.memory_object;
+    // This ordinary fixture refusal occurs after CPU and descriptor release.
+    owner.capabilities.revoke(owner.ram_capability).unwrap();
+    owner.route.retire_in(&mut owner.admission).unwrap();
+    let guest = owner.retire_guest();
+    let pending = owner.begin_checked(guest).ok().unwrap();
+    assert_eq!(pending.outstanding(), 3);
+
+    let (pending, failure) = pending.complete().err().unwrap();
+    assert!(matches!(failure, Refusal::Ram(_)));
+    assert_eq!(pending.guest.endpoint(), endpoint);
+    assert_eq!(pending.outstanding(), 1);
+    assert!(pending.vcpus.is_none());
+    assert!(pending.descriptor.is_none());
+    assert!(pending.ram.is_some());
+    assert!(pending
+        .owner
+        .cpu
+        .inspect_vcpu_reservation(cpu, pending.owner.cpu_capability, &pending.owner.capabilities)
+        .is_err());
+    assert!(pending
+        .owner
+        .capabilities
+        .authorize(capability, Rights::SIGNAL)
+        .is_err());
+    assert!(pending.owner.memory.object_backing(memory).is_ok());
+
+    // A second attempt cannot re-release the confirmed CPU or descriptor.
+    // The held RAM obligation still prevents a completion result.
+    let (pending, failure) = pending.complete().err().unwrap();
+    assert!(matches!(failure, Refusal::Ram(_)));
+    assert_eq!(pending.outstanding(), 1);
+    assert_eq!(pending.guest.endpoint(), endpoint);
+    assert!(pending.owner.memory.object_backing(memory).is_ok());
+
+    // A distinct owner with all three releases confirmed can report success.
+    let mut successful = ReferenceOwner::new();
+    let successful_endpoint = *successful.route.endpoint();
+    successful.route.retire_in(&mut successful.admission).unwrap();
+    let guest = successful.retire_guest();
+    let proof = successful
+        .begin_checked(guest)
+        .ok()
+        .unwrap()
+        .complete()
+        .ok()
+        .unwrap();
+    assert_eq!(proof.guest.endpoint(), successful_endpoint);
+    assert_ne!(proof.guest.endpoint(), endpoint);
 }

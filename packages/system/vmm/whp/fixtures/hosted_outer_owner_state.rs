@@ -279,13 +279,28 @@ fn pending_shutdown_returns_same_supervisor_until_one_task_returns() {
 }
 
 #[test]
-fn stale_completion_cannot_release_a_later_generation() {
+fn late_completion_after_shutdown_cannot_release_a_later_generation() {
     let counts = Rc::new(Counters::default());
     let mut supervisor = Supervisor::new(counts.clone());
+    let first_owner = Owner::new(1, counts.clone());
+    let first_identity = first_owner.identity();
     let first = supervisor
-        .reserve(Owner::new(1, counts.clone()))
+        .reserve(first_owner)
         .ok()
         .unwrap();
+    let first_join = supervisor.join_identity();
+    let mut supervisor = match supervisor.request_shutdown() {
+        Err(supervisor) => supervisor,
+        Ok(_) => panic!("shutdown cannot release a pending launch"),
+    };
+    assert_eq!(supervisor.owner_identity(), Some(first_identity));
+    assert_eq!(supervisor.join_identity(), first_join);
+    assert_eq!(counts.blocked_shutdowns.get(), 1);
+    assert_eq!(counts.confirmed_returns.get(), 0);
+    assert_eq!(counts.teardown_grants.get(), 0);
+
+    // The original task returns after cancellation was requested. Only that
+    // exact move-only return can complete the first reservation.
     assert!(supervisor.accept(first.complete()).is_ok());
     drop(supervisor.release().ok().unwrap());
     let second_owner = Owner::new(2, counts.clone());
