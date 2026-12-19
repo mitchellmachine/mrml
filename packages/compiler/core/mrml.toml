@@ -136,3 +136,11 @@ kind = "included-file"
 line = 859
 path = "packages/compiler/core/tests/component_interface.rs"
 reason = "Read the checked-in AV1 encoder source to compile the unchanged bits_required and tile_log2 helpers with runtime arguments."
+
+[[build_input]]
+fingerprint = "fnv1a64:d187372071b37897"
+id = "included-file.av1-mi-dimension-source"
+kind = "included-file"
+line = 892
+path = "packages/compiler/core/tests/component_interface.rs"
+reason = "Read the checked-in AV1 library source to compile the unchanged mi_dimension helper with closed alignment inputs."

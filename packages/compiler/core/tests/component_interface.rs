@@ -856,7 +856,80 @@ fn av1_tile_log2_compiles_with_runtime_arguments() {
 }
 
 fn assert_av1_helper_compiles(signature: &str, export: &str, symbol: &str) {
-    let mut lines = include_str!("../../../libraries/av1/src/encoder.rs").lines();
+    let encoder = include_str!("../../../libraries/av1/src/encoder.rs");
+    let object = compile_av1_helper(encoder, signature, export, symbol);
+    assert_eq!(
+        mrml_rustc::x86_64_coff_text_fragment_count(object.bytes()).unwrap(),
+        1,
+    );
+    let inventory = mrml_rustc::inventory_x86_64_coff_symbols(object.bytes()).unwrap();
+    let mut symbols = inventory.symbols();
+    let definition = symbols.next().expect("COFF export").unwrap();
+    assert_eq!(definition.name, symbol);
+    assert_eq!(definition.kind, mrml_rustc::CoffObjectSymbolKind::Definition);
+    assert!(symbols.next().is_none());
+}
+
+#[test]
+fn av1_mi_dimension_folds_closed_alignment_inputs() {
+    use mrml_rustc::{
+        LinkDefinition, LinkDefinitionTarget, LinkRelocation, LinkRelocationTarget,
+        MAX_LINK_DEFINITIONS, MAX_LINK_RELOCATIONS, decode_x86_64_coff_with_definitions,
+    };
+
+    const SYMBOL: &str = "av1_mi_dimension_probe";
+    const EXPORT: &str = concat!(
+        "\nconst PACKED_MI_DIMENSIONS: u32 =\n",
+        "    mi_dimension(0u32)\n",
+        "    | (mi_dimension(7u32) << 8)\n",
+        "    | (mi_dimension(8u32) << 16)\n",
+        "    | (mi_dimension(9u32) << 24);\n",
+        "\n#[unsafe(no_mangle)]\n",
+        "pub extern \"C\" fn av1_mi_dimension_probe() -> u32 {\n",
+        "    PACKED_MI_DIMENSIONS\n",
+        "}\n",
+    );
+    let av1 = include_str!("../../../libraries/av1/src/lib.rs");
+    let object = compile_av1_helper(
+        av1,
+        "const fn mi_dimension(pixels: u32) -> u32 {",
+        EXPORT,
+        SYMBOL,
+    );
+    let mut relocations = [LinkRelocation {
+        offset: 0,
+        target: LinkRelocationTarget::Symbol("unused"),
+        addend: 0,
+    }; MAX_LINK_RELOCATIONS];
+    let mut definitions = [LinkDefinition {
+        symbol: "unused",
+        target: LinkDefinitionTarget::Text(0),
+    }; MAX_LINK_DEFINITIONS];
+    let output =
+        decode_x86_64_coff_with_definitions(object.bytes(), &mut relocations, &mut definitions)
+            .expect("a Windows x86-64 COFF object with one text fragment");
+    assert_eq!(output.symbol, SYMBOL);
+    assert!(output.additional_definitions.is_empty());
+    assert!(output.relocations.is_empty());
+    let LinkDefinitionTarget::Text(entry) = output.symbol_target else {
+        panic!("expected a defined text symbol");
+    };
+
+    // The x86-64 constant-return path emits MOV RAX, imm64 followed by RET.
+    let Some([0x48, 0xb8, immediate @ .., 0xc3]) = output.text.get(entry..) else {
+        panic!("expected an x86-64 immediate return at the decoded entry");
+    };
+    let value = u64::from_le_bytes(immediate.try_into().expect("64-bit return immediate"));
+    assert_eq!(value, 0x0402_0200);
+}
+
+fn compile_av1_helper(
+    module: &str,
+    signature: &str,
+    export: &str,
+    symbol: &str,
+) -> mrml_rustc::ObjectFile<4096> {
+    let mut lines = module.lines();
     let first_line = lines
         .find(|line| *line == signature)
         .expect("AV1 helper signature");
@@ -885,23 +958,13 @@ fn assert_av1_helper_compiles(signature: &str, export: &str, symbol: &str) {
     append(export);
 
     let source = core::str::from_utf8(&source_bytes[..length]).unwrap();
-    let object = compile_source_function::<4096, 4096, 8, 4, 8, 64>(
+    compile_source_function::<4096, 4096, 8, 4, 8, 64>(
         source,
         symbol,
         ObjectFormat::Coff,
         TargetLayout::hosted_x86_64(HostedTargetOs::Windows),
     )
-    .expect("the unchanged AV1 helper compiles with runtime arguments");
-    assert_eq!(
-        mrml_rustc::x86_64_coff_text_fragment_count(object.bytes()).unwrap(),
-        1,
-    );
-    let inventory = mrml_rustc::inventory_x86_64_coff_symbols(object.bytes()).unwrap();
-    let mut symbols = inventory.symbols();
-    let definition = symbols.next().expect("COFF export").unwrap();
-    assert_eq!(definition.name, symbol);
-    assert_eq!(definition.kind, mrml_rustc::CoffObjectSymbolKind::Definition);
-    assert!(symbols.next().is_none());
+    .expect("the unchanged AV1 helper compiles")
 }
 
 #[test]
