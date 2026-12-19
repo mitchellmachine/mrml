@@ -235,6 +235,10 @@ pub enum ScalarType {
     },
 }
 
+pub(crate) fn allows_logical_operand(operand: ScalarType) -> bool {
+    matches!(operand, ScalarType::Bool)
+}
+
 pub(crate) fn unify_integer_operand_types(
     left: Option<IntegerType>,
     right: Option<IntegerType>,

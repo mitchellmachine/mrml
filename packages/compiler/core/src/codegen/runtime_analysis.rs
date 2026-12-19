@@ -19733,8 +19733,15 @@ fn runtime_binary_expression_type(
         operator,
         BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr
     ) {
-        if infer(left)? == RuntimeExpressionType::Bool
-            && infer(right)? == RuntimeExpressionType::Bool
+        let allows_operand = |ty| {
+            let scalar = match ty {
+                RuntimeExpressionType::Bool => crate::ScalarType::Bool,
+                RuntimeExpressionType::Integer(Some(integer)) => crate::ScalarType::Integer(integer),
+                _ => return false,
+            };
+            crate::expression::allows_logical_operand(scalar)
+        };
+        if allows_operand(infer(left)?) && allows_operand(infer(right)?)
         {
             return Ok(RuntimeExpressionType::Bool);
         }

@@ -286,7 +286,8 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
     }
     check_explicit_character_cast_operands(module, selected)?;
     check_explicit_fixed_array_index_operands(module, selected)?;
-    check_ordered_integer_comparison_operands(module, selected)
+    check_ordered_integer_comparison_operands(module, selected)?;
+    check_boolean_and_operands(module, selected)
 }
 
 fn check_explicit_character_cast_operands<const ITEMS: usize, const PARAMETERS: usize>(
@@ -507,6 +508,79 @@ fn check_ordered_integer_comparison_operands<const ITEMS: usize, const PARAMETER
             ) else { continue };
             return Err(SemanticError {
                 kind: SemanticErrorKind::OrderedIntegerOperandTypeMismatch,
+                span: crate::Span { start, end },
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_boolean_and_operands<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    selected: &crate::Function<'_, PARAMETERS>,
+) -> Result<(), SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
+        return Ok(());
+    }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Some(result) = function.return_type else { continue };
+        if !matches!(
+            resolve_local_signature_scalar_type(module, result, false),
+            LocalScalarTypeResolution::Resolved("bool")
+        ) {
+            continue;
+        }
+        let Ok(body) = function.parse_body_expression::<3>() else { continue };
+        let Some(expression) = body.expression(body.root()) else { continue };
+        let crate::ExprKind::Binary { operator: crate::BinaryOperator::LogicalAnd, left, right } =
+            expression.kind
+        else { continue };
+        let parameter_type = |id| {
+            let operand = body.expression(id)?;
+            let crate::ExprKind::Identifier(name) = operand.kind else { return None };
+            if function.body_expression.get(operand.span.start..operand.span.end) != Some(name)
+                || crate::parser::flat_type_name(name) != Some((name, false))
+                || module.value_item(name).is_some()
+                || module.binding_conflicts_with_value(name)
+            {
+                return None;
+            }
+            let mut bindings = function.parameters().iter().flatten().filter(|binding| binding.name == name);
+            let binding = bindings.next()?;
+            if bindings.next().is_some() { return None; }
+            let LocalScalarTypeResolution::Resolved(ty) =
+                resolve_local_signature_scalar_type(module, binding.ty, false)
+            else { return None };
+            let ty = if ty == "bool" {
+                crate::ScalarType::Bool
+            } else {
+                crate::ScalarType::Integer(crate::IntegerType::from_name(ty)?)
+            };
+            Some((ty, operand.span))
+        };
+        let (Some(left), Some(right)) = (parameter_type(left), parameter_type(right))
+        else { continue };
+        if let Some((_, operand_span)) = [left, right]
+            .into_iter()
+            .find(|(ty, _)| !crate::expression::allows_logical_operand(*ty))
+        {
+            let offset = function.body_expression_span.start;
+            let (Some(start), Some(end)) = (
+                offset.checked_add(operand_span.start),
+                offset.checked_add(operand_span.end),
+            ) else { continue };
+            return Err(SemanticError {
+                kind: SemanticErrorKind::LogicalOperandTypeMismatch,
                 span: crate::Span { start, end },
             });
         }
