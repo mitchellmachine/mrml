@@ -1755,9 +1755,9 @@ mod tests {
         let (f, n) = Http3Frame::decode(&wire).unwrap();
         assert_eq!(n, wire.len());
         assert_eq!(Http3Server::new().request(&f).unwrap().method, "GET");
-        let wire = Http3Server::new().response(200, &[]).unwrap();
-        let (f, _) = Http3Frame::decode(&wire).unwrap();
-        assert_eq!(c.response(&f).unwrap().status, 200)
+        let response = read_empty_get_response(&c);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.headers[0].value, "0");
     }
     #[test]
     fn buffered_response_reports_size_limit_without_appending_an_overflowing_chunk() {
@@ -2109,5 +2109,43 @@ mod tests {
         assert_eq!(consumed, get_data.len());
         assert_eq!(data.kind, Http3FrameKind::Data);
         assert_eq!(&data.payload[..], b"hello");
+    }
+
+    fn read_empty_get_response(client: &Http3Client) -> ResponseHead {
+        let prepared = prepare_response(Http3ResponseJob {
+            stream_id: 0,
+            status: 200,
+            headers: [Header {
+                name: "content-length".into(),
+                value: "0".into(),
+            }]
+            .into(),
+            body: Vector::new(),
+        })
+        .unwrap();
+        let [QuicFrame::Stream {
+            id: 0,
+            offset: 0,
+            fin: true,
+            data,
+        }] = &prepared.frames[..]
+        else {
+            panic!("empty GET must finish with only a HEADERS frame");
+        };
+        let expected = Http3Server::new()
+            .response(200, &[("content-length", "0")])
+            .unwrap();
+        assert_eq!(data, &expected);
+
+        let mut stream = QuicStreamAssembler::new(1024);
+        stream.insert(0, data, true).unwrap();
+        let used = complete_frame_length(stream.contiguous()).unwrap().unwrap();
+        let (frame, decoded) = Http3Frame::decode(&stream.contiguous()[..used]).unwrap();
+        assert_eq!(used, decoded);
+        let response = client.response(&frame).unwrap();
+        stream.consume(used).unwrap();
+        assert!(stream.is_finished());
+        assert!(stream.contiguous().is_empty());
+        response
     }
 }
