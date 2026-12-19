@@ -934,3 +934,48 @@ fn object_compilation_rejects_a_constant_pattern_in_an_exported_parameter() {
     assert_eq!((span.start, span.end), (71, 81));
     assert_eq!(&invalid[span.start..span.end], "OFFSET: u8");
 }
+
+#[test]
+fn object_compilation_checks_aliased_array_argument_length() {
+    let valid = concat!(
+        "type Words = [u16; 3];\n",
+        "fn sum(values: Words) -> u16 {\n",
+        "    values[0] + values[1] + values[2]\n",
+        "}\n",
+        "\n",
+        "#[unsafe(no_mangle)]\n",
+        "pub extern \"C\" fn answer(first: u16, second: u16, third: u16) -> u16 {\n",
+        "    sum([first, second, third])\n",
+        "}\n",
+    );
+    let short = concat!(
+        "type Words = [u16; 3];\n",
+        "fn sum(values: Words) -> u16 {\n",
+        "    values[0] + values[1] + values[2]\n",
+        "}\n",
+        "\n",
+        "#[unsafe(no_mangle)]\n",
+        "pub extern \"C\" fn answer(first: u16, second: u16, third: u16) -> u16 {\n",
+        "    sum([first, second])\n",
+        "}\n",
+    );
+    let compile = |source: &str| {
+        compile_source_function::<4096, 2048, 8, 8, 8, 256>(
+            source,
+            "answer",
+            ObjectFormat::Coff,
+            TargetLayout::hosted_x86_64(HostedTargetOs::Windows),
+        )
+    };
+
+    let object = compile(valid).unwrap();
+    assert_eq!(object.bytes().len(), 285);
+    let error = compile(short).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Codegen(mrml_rustc::CodegenErrorKind::ArrayArgumentLengthMismatch),
+    );
+    let span = error.span.unwrap();
+    assert_eq!((span.start, span.end), (195, 210));
+    assert_eq!(&short[span.start..span.end], "[first, second]");
+}
