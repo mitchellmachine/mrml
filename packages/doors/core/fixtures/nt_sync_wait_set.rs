@@ -308,6 +308,13 @@ mod tests {
             );
             assert_eq!(snapshot(&objects), before);
         }
+
+        // Retry with the original signal and the valid semaphore.
+        assert_eq!(
+            wait_now(&mut objects, &[0, 1], WaitMode::All),
+            Ok(WaitResult::AllAcquired)
+        );
+        assert_eq!(snapshot(&objects), [State::Signal(false), State::Count(1)]);
     }
 
     #[test]
