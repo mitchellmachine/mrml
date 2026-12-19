@@ -1280,6 +1280,9 @@ impl CompileError {
             CompileErrorKind::Codegen(CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported) => {
                 "this compiler profile requires constant arguments for calls to const functions"
             }
+            CompileErrorKind::Codegen(CodegenErrorKind::ArrayArgumentLengthMismatch) => {
+                "array argument length does not match the parameter type"
+            }
             CompileErrorKind::Codegen(CodegenErrorKind::ArrayTailReturnLengthMismatch) => {
                 "returned array length does not match the declared return type"
             }

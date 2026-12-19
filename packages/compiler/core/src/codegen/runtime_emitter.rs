@@ -1829,6 +1829,7 @@ impl<
     fn emit_runtime_call<const MAX_NODES: usize>(
         &mut self,
         caller_tree: &crate::ExpressionTree<'_, MAX_NODES>,
+        call_site: (&str, Span),
         arguments: &[Option<crate::ExprId>],
         target: crate::RuntimeCallTarget<'tree, MAX_PARAMETERS>,
         const_argument: Option<(&'tree str, crate::IntegerType, u64)>,
@@ -1869,7 +1870,42 @@ impl<
             )
             .map_err(|kind| self.error(kind))?;
             if !runtime_types_compatible(actual, expected) {
-                return Err(self.error(CodegenErrorKind::RuntimeTypeMismatch));
+                let length_error = (|| {
+                    let (
+                        RuntimeExpressionType::Array {
+                            element: RuntimeArrayElementType::Integer(Some(actual_element)),
+                            count: actual_count,
+                        },
+                        RuntimeExpressionType::Array {
+                            element: RuntimeArrayElementType::Integer(Some(expected_element)),
+                            count: expected_count,
+                        },
+                    ) = (actual, expected) else { return None };
+                    let argument = caller_tree.expression(argument)?;
+                    if actual_element != expected_element || actual_count == expected_count
+                        || !matches!(argument.kind, ExprKind::Array { .. })
+                    {
+                        return None;
+                    }
+                    let (callee, call_span) = call_site;
+                    let body = self.function.body_expression;
+                    let call_start = callee.as_ptr().addr().checked_sub(body.as_ptr().addr())?;
+                    let call_end = call_start.checked_add(call_span.end.checked_sub(call_span.start)?)?;
+                    let source_name = body.get(call_start..call_start.checked_add(callee.len())?)?;
+                    if !core::ptr::eq(source_name, callee) || call_end > body.len()
+                        || argument.span.end > call_span.end
+                    {
+                        return None;
+                    }
+                    let start = call_start.checked_add(argument.span.start.checked_sub(call_span.start)?)?;
+                    let end = call_start.checked_add(argument.span.end.checked_sub(call_span.start)?)?;
+                    let origin = self.function.body_expression_span.start;
+                    Some(CodegenError {
+                        kind: CodegenErrorKind::ArrayArgumentLengthMismatch,
+                        span: Span { start: origin.checked_add(start)?, end: origin.checked_add(end)? },
+                    })
+                })();
+                return Err(length_error.unwrap_or_else(|| self.error(CodegenErrorKind::RuntimeTypeMismatch)));
             }
             let previous_width = self.width;
             if let Some(width) = runtime_expression_width(expected) {
@@ -5860,7 +5896,7 @@ impl<
                 {
                     let const_argument = self.resolver.runtime_const_argument(callee, argument_count)
                         .map_err(|kind| self.error(kind))?;
-                    return self.emit_runtime_call(tree, &arguments, target, const_argument, depth + 1);
+                    return self.emit_runtime_call(tree, (callee, expression.span), &arguments, target, const_argument, depth + 1);
                 }
                 let arguments =
                     evaluate_runtime_call_arguments(tree, arguments, argument_count, self.resolver)
@@ -7534,7 +7570,7 @@ impl<
                 }
                 let const_argument = self.resolver.runtime_const_argument(callee, argument_count)
                     .map_err(|kind| self.error(kind))?;
-                return self.emit_runtime_call(tree, &arguments, target, const_argument, 1);
+                return self.emit_runtime_call(tree, (callee, expression.span), &arguments, target, const_argument, 1);
             }
             let RuntimeExpressionType::Integer(Some(expected_integer_type)) = expected_type else {
                 return Err(self.error(CodegenErrorKind::RuntimeTypeMismatch));
