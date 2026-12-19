@@ -144,6 +144,7 @@ pub enum CodegenErrorKind {
     ArrayTailReturnElementTypeMismatch,
     InlineTupleReturnFieldTypeMismatch,
     TupleFieldInitializerTypeMismatch,
+    NamedConstantInitializerTypeMismatch,
     ClosedRecordFieldValueTypeMismatch,
     LocalConstGenericArgumentType,
     InvalidRangeType,
@@ -667,8 +668,21 @@ pub fn compile_x86_64_constant_function<
             expression_type,
             RuntimeExpressionType::Integer(Some(local_type)),
         ) {
+            let kind = if local.ty.is_some()
+                && let (
+                    Some(ExprKind::Identifier(name)),
+                    RuntimeExpressionType::Integer(Some(actual)),
+                ) = (tree.expression(tree.root()).map(|expression| expression.kind), expression_type)
+                && local.initializer == name
+                && !local_values[..local_count].iter().flatten().any(|binding| binding.name == name)
+                && resolver.resolve_type(name) == Some(actual)
+            {
+                CodegenErrorKind::NamedConstantInitializerTypeMismatch
+            } else {
+                CodegenErrorKind::RuntimeTypeMismatch
+            };
             return Err(CodegenError {
-                kind: CodegenErrorKind::RuntimeTypeMismatch,
+                kind,
                 span: translate_span(function.body_expression_span.start, local.initializer_span),
             });
         }

@@ -921,7 +921,8 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::ImmutableLocalReassignment) => {
                 "cannot assign to an initialized immutable local"
             }
-            CompileErrorKind::Semantic(SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch) => {
+            CompileErrorKind::Semantic(SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch)
+            | CompileErrorKind::Codegen(CodegenErrorKind::NamedConstantInitializerTypeMismatch) => {
                 "local initializer type does not match its declared type"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstCallArityMismatch) => {
