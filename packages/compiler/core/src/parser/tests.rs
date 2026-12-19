@@ -4,6 +4,64 @@ mod tests {
 
     type TestModule<'source> = Module<'source, 4, 4>;
 
+    #[test]
+    fn observes_exact_provider_group_names_with_source_spans() {
+        let provider = include_str!("../../../../libraries/package-format/src/system_release.rs");
+        let start = provider.find("use crate::{").unwrap();
+        let end = start + provider[start..].find("};").unwrap() + 2;
+        let source = &provider[start..end];
+        let mut module = Module::<1, 0>::empty();
+        let imports = Parser::new(source)
+            .parse_module_observing_same_crate_imports(&mut module)
+            .unwrap().unwrap();
+        for (actual, expected) in imports.names.iter().zip([
+            "InterfaceCatalogError",
+            "InterfaceCatalogView",
+            "RuntimeInventoryError",
+            "RuntimeInventoryView",
+            "SystemGenerationDecodeError",
+            "SystemGenerationView",
+        ]) {
+            let actual = actual.as_ref().unwrap();
+            let offset = source.find(expected).unwrap();
+            assert_eq!(actual.name, expected);
+            assert_eq!(actual.name_span, Span { start: offset, end: offset + expected.len() });
+            assert_eq!(&provider[start + actual.name_span.start..start + actual.name_span.end], expected);
+        }
+        assert_eq!(module.item_count(), 0);
+    }
+
+    #[test]
+    fn grouped_same_crate_observation_refuses_duplicates_and_unsupported_members() {
+        let mut module = Module::<1, 0>::empty();
+        let duplicate = "use crate::{Name, r#Name};";
+        let error = Parser::new(duplicate)
+            .parse_module_observing_same_crate_imports(&mut module)
+            .err().unwrap();
+        let offset = duplicate.find("r#Name").unwrap();
+        assert_eq!(error.kind, ParseErrorKind::UnsupportedUsePath);
+        assert_eq!(error.span, Span { start: offset, end: offset + "r#Name".len() });
+        let excess = "use crate::{A, B, C, D, E, F, G};";
+        let error = Parser::new(excess)
+            .parse_module_observing_same_crate_imports(&mut module)
+            .err().unwrap();
+        assert_eq!(error.kind, ParseErrorKind::TooManyImports);
+        assert_eq!(&excess[error.span.start..error.span.end], "G");
+        for refused in [
+            "use crate::{};",
+            "use crate::{*};",
+            "use crate::{child::Name};",
+            "use crate::{{Name}};",
+            "use crate::{Name as Alias};",
+            "use crate::{Name",
+        ] {
+            assert!(Parser::new(refused)
+                .parse_module_observing_same_crate_imports(&mut module)
+                .is_err());
+        }
+        assert_eq!(module.item_count(), 0);
+    }
+
     fn observe_public_declaration(
         source: &str,
         name: &str,

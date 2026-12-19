@@ -527,6 +527,7 @@ pub(super) enum SameCrateImportError {
     UnsupportedRoot,
     InvalidEdges,
     MissingImport,
+    UnprovenImport(crate::Span),
     ShadowedImport,
     ConsumerParse(crate::ParseError),
     ProviderParse(crate::ParseError),
@@ -599,13 +600,19 @@ fn observe_consumer_import(
     use SameCrateImportError as Error;
 
     let mut module = Module::<4, 1>::empty();
-    let import = super::Parser::new(session.source)
+    let imports = super::Parser::new(session.source)
         .with_target_layout(session.target)
         .with_source_features(session.features)
-        .parse_module_observing_same_crate_value_import(&mut module)
+        .parse_module_observing_same_crate_imports(&mut module)
         .map_err(Error::ConsumerParse)?
-        .filter(|import| import.name == exported_name)
         .ok_or(Error::MissingImport)?;
+    let import = imports.names.iter().flatten().find(|import| import.name == exported_name)
+        .ok_or(Error::MissingImport)?;
+    // The checked root names exactly one value export. Other group members
+    // require their own declaration proof before any of the group can bind.
+    if let Some(unproven) = imports.names.iter().flatten().find(|name| name.name != exported_name) {
+        return Err(Error::UnprovenImport(unproven.name_span));
+    }
     if module.declares_value(import.name)
         || module.type_item(import.name).is_some_and(|(_, item)| {
             matches!(item, Item::Struct(declaration) if declaration.has_value_constructor)

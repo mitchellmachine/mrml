@@ -5007,9 +5007,14 @@ pub(crate) struct NamedRootValueExport<'source> {
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
-pub(crate) struct SameCrateValueImport<'source> {
+pub(crate) struct SameCrateImportName<'source> {
     pub(crate) name: &'source str,
     pub(crate) name_span: Span,
+}
+
+#[cfg(test)]
+pub(crate) struct SameCrateImports<'source> {
+    pub(crate) names: [Option<SameCrateImportName<'source>>; 6],
 }
 
 pub struct Parser<'source> {
@@ -11134,6 +11139,20 @@ impl<'source> Parser<'source> {
         })
     }
 
+    fn use_group_members(
+        &mut self,
+        mut parse_member: impl FnMut(&mut Self) -> Result<(), ParseError>,
+    ) -> Result<(), ParseError> {
+        while self.take_text("}")?.is_none() {
+            parse_member(self)?;
+            if self.take_text("}")?.is_some() {
+                break;
+            }
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedUseSeparator)?;
+        }
+        Ok(())
+    }
+
     fn use_tree<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         &mut self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
@@ -11173,14 +11192,9 @@ impl<'source> Parser<'source> {
             if group_depth == MAX_DELIMITER_DEPTH {
                 return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(open)));
             }
-            while self.take_text("}")?.is_none() {
-                self.use_tree(module, scope, group_depth + 1, public)?;
-                if self.take_text("}")?.is_some() {
-                    break;
-                }
-                self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedUseSeparator)?;
-            }
-            return Ok(());
+            return self.use_group_members(|parser| {
+                parser.use_tree(module, scope, group_depth + 1, public)
+            });
         }
 
         let absolute = scope == UseScope::Root && self.take_text("::")?.is_some();
@@ -11416,16 +11430,41 @@ impl<'source> Parser<'source> {
     }
 
     #[cfg(test)]
-    pub(crate) fn parse_module_observing_same_crate_value_import<
+    fn same_crate_import_names(&mut self) -> Result<SameCrateImports<'source>, ParseError> {
+        let mut imports = SameCrateImports { names: [None; 6] };
+        let mut record_name = |parser: &mut Self| {
+            let name = parser.named_identifier()?;
+            if imports.names.iter().flatten().any(|previous| previous.name == name.text) {
+                return Err(parser.error(ParseErrorKind::UnsupportedUsePath, Some(name)));
+            }
+            let slot = imports.names.iter_mut().find(|entry| entry.is_none())
+                .ok_or_else(|| parser.error(ParseErrorKind::TooManyImports, Some(name)))?;
+            *slot = Some(SameCrateImportName { name: name.text, name_span: name.span });
+            Ok(())
+        };
+        if let Some(open) = self.take_text("{")? {
+            self.use_group_members(record_name)?;
+            if imports.names[0].is_none() {
+                return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(open)));
+            }
+        } else {
+            record_name(self)?;
+        }
+        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+        Ok(imports)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_module_observing_same_crate_imports<
         const MAX_ITEMS: usize,
         const MAX_PARAMETERS: usize,
     >(
         self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
-    ) -> Result<Option<SameCrateValueImport<'source>>, ParseError> {
-        let mut import = None;
-        self.parse_empty_module_with_observations_into(module, None, None, Some(&mut import))?;
-        Ok(import)
+    ) -> Result<Option<SameCrateImports<'source>>, ParseError> {
+        let mut imports = None;
+        self.parse_empty_module_with_observations_into(module, None, None, Some(&mut imports))?;
+        Ok(imports)
     }
 
     #[cfg(test)]
@@ -11577,7 +11616,7 @@ impl<'source> Parser<'source> {
         declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
         observed_function_name: Option<&str>,
         #[cfg(test)]
-        mut observed_same_crate_import: Option<&mut Option<SameCrateValueImport<'source>>>,
+        mut observed_same_crate_import: Option<&mut Option<SameCrateImports<'source>>>,
     ) -> Result<Option<ParsedFunctionScope>, ParseError> {
         debug_assert_eq!(module.item_count, 0);
         let mut function_scope = None;
@@ -11713,11 +11752,8 @@ impl<'source> Parser<'source> {
                         return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
                     }
                     self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-                    let name = self.named_identifier()?;
-                    self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
-                    // The private source-set binder resolves this observation after EOF.
-                    // Ordinary import targets are intentionally left alone.
-                    *import = Some(SameCrateValueImport { name: name.text, name_span: name.span });
+                    // Only the private source-set binder can consume this observation after EOF.
+                    *import = Some(self.same_crate_import_names()?);
                     continue;
                 }
                 self.use_declaration(module, public, enabled)?;

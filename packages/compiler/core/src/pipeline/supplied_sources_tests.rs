@@ -576,3 +576,42 @@ fn same_crate_import_requires_one_explicit_public_provider() {
         [root, provider, refused], &edges, "online", target, features,
     ), Err(Error::ConsumerParse(_))));
 }
+
+#[test]
+fn grouped_same_crate_binding_requires_proof_for_every_member() {
+    use super::supplied_source_check::{SameCrateImportError as Error, check_same_crate_value_import};
+
+    let root = "mod online; mod system_release; pub use system_release::parse_system_release;";
+    let provider = "const SEED: usize = 7; pub fn parse_system_release(value: &str) -> bool { value.is_empty() }";
+    let edges = [
+        SourceAssociation { declaring: 0, name: "online", child: 2 },
+        SourceAssociation { declaring: 0, name: "system_release", child: 1 },
+    ];
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let check = |consumer| {
+        check_same_crate_value_import([root, provider, consumer], &edges, "online", target, features)
+    };
+
+    let name = "parse_system_release";
+    let grouped = "use crate::{parse_system_release,}; pub fn inspect() -> bool { true }";
+    let result = check(grouped).unwrap();
+    let start = grouped.find(name).unwrap();
+    assert_eq!((result.consumer_unit, result.provider_unit, result.provider_item), (2, 1, 1));
+    assert_eq!(result.import_span, crate::Span { start, end: start + name.len() });
+    assert_eq!(result.parameter_type, crate::ScalarType::StrReference { mutable: false });
+    assert_eq!(result.result_type, crate::ScalarType::Bool);
+
+    let mixed = "use crate::{parse_system_release, InterfaceCatalogError};";
+    let unproven = "InterfaceCatalogError";
+    let start = mixed.find(unproven).unwrap();
+    assert_eq!(check(mixed), Err(Error::UnprovenImport(crate::Span { start, end: start + unproven.len() })));
+
+    let shadowed = "use crate::{parse_system_release}; fn parse_system_release(value: &str) -> bool { false }";
+    assert_eq!(check(shadowed), Err(Error::ShadowedImport));
+    let alias = "use crate::{parse_system_release}; use core::mem::size_of as parse_system_release;";
+    assert_eq!(check(alias), Err(Error::ShadowedImport));
+
+    let refused = "use crate::{parse_system_release}; mod unsupported;";
+    assert!(matches!(check(refused), Err(Error::ConsumerParse(_))));
+}
