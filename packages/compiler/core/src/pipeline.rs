@@ -1308,6 +1308,9 @@ impl CompileError {
             CompileErrorKind::Codegen(CodegenErrorKind::TupleFieldInitializerTypeMismatch) => {
                 "tuple field type does not match the local type annotation"
             }
+            CompileErrorKind::Codegen(CodegenErrorKind::ConstantArrayReadIndexOutOfBounds) => {
+                "constant array index is out of bounds"
+            }
             CompileErrorKind::Codegen(_) => "machine-code generation failed",
             CompileErrorKind::Object(_) => "object emission failed",
         }

@@ -141,6 +141,7 @@ pub enum CodegenErrorKind {
     UnknownRuntimeName,
     RuntimeTypeMismatch,
     ArrayArgumentLengthMismatch,
+    ConstantArrayReadIndexOutOfBounds,
     ArrayTailReturnLengthMismatch,
     ArrayTailReturnElementTypeMismatch,
     InlineTupleReturnFieldTypeMismatch,
@@ -2628,7 +2629,26 @@ fn compile_x86_64_typed_runtime_body<
             span: translate_span(function.body_expression_span.start, body.tail_span),
         });
     }
-    emitter.emit_typed_return(&tree, tree.root(), expected_type)?;
+    emitter.emit_typed_return(&tree, tree.root(), expected_type).map_err(|error| {
+        // Only this parsed tail has a known file origin here. An identifier base
+        // and literal index cannot themselves contain another failing access.
+        if error.kind == CodegenErrorKind::Execution(ExecutionError::Arithmetic(
+            crate::ConstEvalError::ArrayIndexOutOfBounds,
+        ))
+            && let Some(ExprKind::Index { base, index }) =
+                tree.expression(tree.root()).map(|expression| expression.kind)
+            && matches!(tree.expression(base).map(|expression| expression.kind), Some(ExprKind::Identifier(_)))
+            && let Some(crate::Expr { kind: ExprKind::Integer(_), span }) = tree.expression(index)
+            && span.end <= body.tail_span.end - body.tail_span.start
+        {
+            CodegenError {
+                kind: CodegenErrorKind::ConstantArrayReadIndexOutOfBounds,
+                span: translate_span(function.body_expression_span.start + body.tail_span.start, *span),
+            }
+        } else {
+            error
+        }
+    })?;
     emitter.finish()
 }
 
