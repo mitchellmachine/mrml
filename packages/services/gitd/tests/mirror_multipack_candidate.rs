@@ -633,6 +633,55 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "paged_index_fixture")]
+    #[test]
+    fn stock_paged_indexes_feed_fallible_merge_under_one_budget() {
+        use mrml_git_core::with_stock_paged_index_rows;
+        use std::cell::Cell;
+
+        let id = |hex| sha1_id(ObjectId::parse(hex).unwrap());
+        let shared = id("36d523c2bdbad462d28b3872ae505ddc5fce9f1b");
+        let expected = [
+            (id("2e65268ea0ef831df056ebadd124f4f378202220"), LEFT),
+            (shared, LEFT | RIGHT),
+            (id("4b825dc642cb6eb9a060e54bf8d69288fbee4904"), LEFT),
+        ];
+        let row_id = |entry: mrml_git_core::PackIndexEntry, shared_offset| {
+            let object = sha1_id(entry.id);
+            if object == shared {
+                assert_eq!((entry.offset, entry.crc32), (shared_offset, 0xda61_ea2d));
+            }
+            object
+        };
+        let compare = |remaining: &Cell<usize>| {
+            with_stock_paged_index_rows(remaining, |cold, incremental| {
+                check_sorted_rows(
+                    cold.map(|row| {
+                        row.map(|entry| row_id(entry, 145)).map_err(|_| MergeRefusal::RowUnavailable)
+                    }),
+                    incremental.map(|row| {
+                        row.map(|entry| row_id(entry, 12)).map_err(|_| MergeRefusal::RowUnavailable)
+                    }),
+                    expected.into_iter(),
+                    MergeLimits { row_bytes: 112, pack_entries: 4, unique_objects: 3, head_slots: 2 },
+                )
+            })
+        };
+
+        // Both digest passes (1,156 + 1,100), both opens (2,292 + 2,180),
+        // then two cold pages and one incremental page (56 + 28 + 28).
+        let exact = Cell::new(6840);
+        assert_eq!(
+            compare(&exact),
+            Ok(Ok(MergeTotals { row_bytes: 112, pack_entries: 4, unique_objects: 3 })),
+        );
+        assert_eq!(exact.get(), 0);
+
+        let short = Cell::new(6839);
+        assert_eq!(compare(&short), Ok(Err(MergeRefusal::RowUnavailable)));
+        assert_eq!(short.get(), 3); // The final four-byte offset read refuses.
+    }
+
     fn read_stock_index<const BYTES: usize>(
         root: &std::path::Path,
         name: &str,

@@ -29,6 +29,8 @@ pub use pack::{
     encode_pack_with_format, hash_object, parse_pack, parse_pack_with_format,
     parse_pack_with_index, parse_pack_with_index_bounded, write_pack_without_deltas,
 };
+#[cfg(feature = "paged_index_fixture")]
+pub use pack_index::paged_sha1::with_stock_paged_index_rows;
 pub use pack_index::{
     DEFAULT_MAX_PACK_INDEX_OBJECTS, PackIndex, PackIndexEntry, PackIndexError,
     build_pack_index_v2, parse_pack_index_v2,

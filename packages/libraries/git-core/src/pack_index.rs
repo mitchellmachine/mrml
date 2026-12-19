@@ -419,10 +419,10 @@ mod tests {
 }
 
 
-#[cfg(test)]
-mod paged_sha1 {
+#[cfg(any(test, feature = "paged_index_fixture"))]
+pub(crate) mod paged_sha1 {
     use super::{MAGIC, PackIndexEntry, PackIndexError, VERSION};
-    use crate::{ObjectId, Sha1};
+    use crate::{ObjectFormat, ObjectId, Sha1};
     use core::cell::Cell;
     use core::cmp::Ordering;
 
@@ -619,6 +619,7 @@ mod paged_sha1 {
             Ok(page)
         }
 
+        #[cfg(test)]
         fn find(&mut self, id: ObjectId) -> Result<Option<PackIndexEntry>, PackIndexError> {
             let ObjectId::Sha1(bytes) = id else {
                 return Ok(None);
@@ -643,44 +644,137 @@ mod paged_sha1 {
             .ok_or(PackIndexError::InputTooLarge)
     }
 
+    // The non-repeating bytes of the retained stock indexes are copied verbatim.
+    // Expand the fanout runs and compare the complete bytes to the archived digests.
+    const COLD: &str = concat!(
+        "2e65268ea0ef831df056ebadd124f4f378202220",
+        "36d523c2bdbad462d28b3872ae505ddc5fce9f1b",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        "d47d997cda61ea2dc2b642580000000c0000009100000133",
+        "a52a5284e8cc24d7ad78dd255ca009162236ead9",
+        "477dea284ffab07a69bd4311a40a9d6e8c1e278e",
+    );
+    const INCREMENTAL: &str = concat!(
+        "36d523c2bdbad462d28b3872ae505ddc5fce9f1b",
+        "da61ea2d0000000c",
+        "72d8c7d9725c451c0aa918af67b13703f27b24d5",
+        "fd88593269dd04ee82983f915b593126136809fb",
+    );
+
+    fn decode_hex(text: &str, output: &mut [u8]) {
+        assert_eq!(text.len(), output.len() * 2);
+        for (hex, byte) in text.as_bytes().as_chunks::<2>().0.iter().zip(output) {
+            let hex = core::str::from_utf8(hex).unwrap();
+            *byte = u8::from_str_radix(hex, 16).unwrap();
+        }
+    }
+
+    fn fixture_bytes<const LEN: usize>(buckets: &[u8], suffix: &str) -> [u8; LEN] {
+        let mut bytes = [0; LEN];
+        decode_hex("ff744f6300000002", &mut bytes[..8]);
+        for (bucket, word) in bytes[8..NAMES_START].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let count = buckets.iter().filter(|&&value| usize::from(value) <= bucket).count();
+            *word = (count as u32).to_be_bytes();
+        }
+        decode_hex(suffix, &mut bytes[NAMES_START..]);
+        bytes
+    }
+
+    fn slice_reader(input: &[u8]) -> impl FnMut(usize, &mut [u8]) -> Result<usize, PackIndexError> + '_ {
+        move |offset, output| {
+            let source = input.get(offset..offset + output.len()).ok_or(PackIndexError::Truncated)?;
+            output.copy_from_slice(source);
+            Ok(output.len())
+        }
+    }
+
+    const COLD_DIGEST: &str = "ea55f8f84208d9e6dd71a0ce6f995f1eb77750cfd650071eac8c875490bec572";
+    const INCREMENTAL_DIGEST: &str = "1a22f8df7889237ac6c07f8755d310e93e90a2d85203f05457b554b3b8f10f33";
+
+    fn open_bound_index<'a>(
+        bytes: &'a [u8],
+        remaining: &'a Cell<usize>,
+        index_digest: &str,
+        pack_len: usize,
+        pack_id: &str,
+        entries: u32,
+    ) -> Result<
+        PagedIndex<'a, impl FnMut(usize, &mut [u8]) -> Result<usize, PackIndexError> + 'a>,
+        PackIndexError,
+    > {
+        let after_digest = remaining.get().checked_sub(bytes.len())
+            .ok_or(PackIndexError::InputTooLarge)?;
+        remaining.set(after_digest);
+        let mut expected = [0; 32];
+        decode_hex(index_digest, &mut expected);
+        if ObjectFormat::Sha256.hash_bytes(bytes) != ObjectId::Sha256(expected) {
+            return Err(PackIndexError::ChecksumMismatch);
+        }
+
+        let index = PagedIndex::open(slice_reader(bytes), remaining, bytes.len(), pack_len, entries)?;
+        let mut trailer = [0; SHA1_BYTES];
+        decode_hex(pack_id, &mut trailer);
+        if index.pack_checksum != ObjectId::Sha1(trailer) || index.count != entries as usize {
+            return Err(PackIndexError::ChecksumMismatch);
+        }
+        Ok(index)
+    }
+
+    #[cfg(feature = "paged_index_fixture")]
+    fn rows<R>(
+        mut index: PagedIndex<'_, R>,
+    ) -> impl Iterator<Item = Result<PackIndexEntry, PackIndexError>>
+    where
+        R: FnMut(usize, &mut [u8]) -> Result<usize, PackIndexError>,
+    {
+        let mut position = 0;
+        let mut page: Option<RowPage> = None;
+        core::iter::from_fn(move || {
+            if position == index.count {
+                return None;
+            }
+            let slot = position % PAGE_ROWS;
+            if slot == 0 {
+                match index.page(position) {
+                    Ok(next) => page = Some(next),
+                    Err(error) => {
+                        position = index.count;
+                        return Some(Err(error));
+                    }
+                }
+            }
+            position += 1;
+            Some(page.as_ref().and_then(|page| page.row(slot)).ok_or(PackIndexError::Truncated))
+        })
+    }
+
+    /// Lend the exact two stock fixture indexes for one in-memory comparison.
+    /// The independently pinned companion IDs identify the packs; no pack body is read.
+    #[cfg(feature = "paged_index_fixture")]
+    pub fn with_stock_paged_index_rows<T>(
+        remaining: &Cell<usize>,
+        compare: impl FnOnce(
+            &mut dyn Iterator<Item = Result<PackIndexEntry, PackIndexError>>,
+            &mut dyn Iterator<Item = Result<PackIndexEntry, PackIndexError>>,
+        ) -> T,
+    ) -> Result<T, PackIndexError> {
+        let cold = fixture_bytes::<1156>(&[46, 54, 75], COLD);
+        let incremental = fixture_bytes::<1100>(&[54], INCREMENTAL);
+        let cold_index = open_bound_index(
+            &cold, remaining, COLD_DIGEST, 336, "a52a5284e8cc24d7ad78dd255ca009162236ead9", 3,
+        )?;
+        let incremental_index = open_bound_index(
+            &incremental, remaining, INCREMENTAL_DIGEST, 194, "72d8c7d9725c451c0aa918af67b13703f27b24d5", 1,
+        )?;
+        Ok(compare(&mut rows(cold_index), &mut rows(incremental_index)))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::ObjectFormat;
-
-        // The non-repeating bytes of the retained stock indexes are copied verbatim.
-        // Expand the fanout runs and compare the complete bytes to the archived digests.
-        const COLD: &str = concat!(
-            "2e65268ea0ef831df056ebadd124f4f378202220",
-            "36d523c2bdbad462d28b3872ae505ddc5fce9f1b",
-            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-            "d47d997cda61ea2dc2b642580000000c0000009100000133",
-            "a52a5284e8cc24d7ad78dd255ca009162236ead9",
-            "477dea284ffab07a69bd4311a40a9d6e8c1e278e",
-        );
-        const INCREMENTAL: &str = concat!(
-            "36d523c2bdbad462d28b3872ae505ddc5fce9f1b",
-            "da61ea2d0000000c",
-            "72d8c7d9725c451c0aa918af67b13703f27b24d5",
-            "fd88593269dd04ee82983f915b593126136809fb",
-        );
-
-        fn decode_hex(text: &str, output: &mut [u8]) {
-            assert_eq!(text.len(), output.len() * 2);
-            for (hex, byte) in text.as_bytes().as_chunks::<2>().0.iter().zip(output) {
-                let hex = core::str::from_utf8(hex).unwrap();
-                *byte = u8::from_str_radix(hex, 16).unwrap();
-            }
-        }
 
         fn fixture<const LEN: usize>(buckets: &[u8], suffix: &str, digest: &str) -> [u8; LEN] {
-            let mut bytes = [0; LEN];
-            decode_hex("ff744f6300000002", &mut bytes[..8]);
-            for (bucket, word) in bytes[8..NAMES_START].as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let count = buckets.iter().filter(|&&value| usize::from(value) <= bucket).count();
-                *word = (count as u32).to_be_bytes();
-            }
-            decode_hex(suffix, &mut bytes[NAMES_START..]);
+            let bytes = fixture_bytes(buckets, suffix);
             let mut expected = [0; 32];
             decode_hex(digest, &mut expected);
             assert_eq!(ObjectFormat::Sha256.hash_bytes(&bytes).as_bytes(), &expected);
@@ -688,19 +782,11 @@ mod paged_sha1 {
         }
 
         fn cold() -> [u8; 1156] {
-            fixture(&[46, 54, 75], COLD, "ea55f8f84208d9e6dd71a0ce6f995f1eb77750cfd650071eac8c875490bec572")
+            fixture(&[46, 54, 75], COLD, COLD_DIGEST)
         }
 
         fn incremental() -> [u8; 1100] {
-            fixture(&[54], INCREMENTAL, "1a22f8df7889237ac6c07f8755d310e93e90a2d85203f05457b554b3b8f10f33")
-        }
-
-        fn slice_reader(input: &[u8]) -> impl FnMut(usize, &mut [u8]) -> Result<usize, PackIndexError> + '_ {
-            move |offset, output| {
-                let source = input.get(offset..offset + output.len()).ok_or(PackIndexError::Truncated)?;
-                output.copy_from_slice(source);
-                Ok(output.len())
-            }
+            fixture(&[54], INCREMENTAL, INCREMENTAL_DIGEST)
         }
 
         fn oid(hex: &str) -> ObjectId {
@@ -787,49 +873,12 @@ mod paged_sha1 {
 
         #[test]
         fn paged_sha1_fixture_binds_index_and_companion_to_one_budget() {
-            // Immutable test bytes only. A mounted provider must supply its own
-            // generation-bound pair loan before this shape can be used on disk.
-            fn open_fixture_pair<'a>(
-                bytes: &'a [u8],
-                remaining: &'a Cell<usize>,
-                expected_pack: ObjectId,
-            ) -> Result<
-                PagedIndex<'a, impl FnMut(usize, &mut [u8]) -> Result<usize, PackIndexError> + 'a>,
-                PackIndexError,
-            > {
-                const INDEX_LEN: usize = 1156;
-                if bytes.len() != INDEX_LEN {
-                    return Err(PackIndexError::Truncated);
-                }
-                // The fixture takes a separate digest pass. Charge the same
-                // allowance that the paged index borrows for later requests.
-                let after_digest = remaining
-                    .get()
-                    .checked_sub(INDEX_LEN)
-                    .ok_or(PackIndexError::InputTooLarge)?;
-                remaining.set(after_digest);
-                let mut expected_digest = [0; 32];
-                decode_hex(
-                    "ea55f8f84208d9e6dd71a0ce6f995f1eb77750cfd650071eac8c875490bec572",
-                    &mut expected_digest,
-                );
-                if ObjectFormat::Sha256.hash_bytes(bytes) != ObjectId::Sha256(expected_digest) {
-                    return Err(PackIndexError::ChecksumMismatch);
-                }
-                let index = PagedIndex::open(slice_reader(bytes), remaining, INDEX_LEN, 336, 3)?;
-                if index.pack_checksum != expected_pack {
-                    return Err(PackIndexError::ChecksumMismatch);
-                }
-                Ok(index)
-            }
-
             let bytes = cold();
             let wrong_pair_budget = Cell::new(8192);
             assert!(matches!(
-                open_fixture_pair(
-                    &bytes,
-                    &wrong_pair_budget,
-                    oid("72d8c7d9725c451c0aa918af67b13703f27b24d5"),
+                open_bound_index(
+                    &bytes, &wrong_pair_budget, COLD_DIGEST, 336,
+                    "72d8c7d9725c451c0aa918af67b13703f27b24d5", 3,
                 ),
                 Err(PackIndexError::ChecksumMismatch),
             ));
@@ -838,10 +887,9 @@ mod paged_sha1 {
             // then 56 and 28 for the two exposed pages.
             let remaining = Cell::new(3532);
             {
-                let mut view = open_fixture_pair(
-                    &bytes,
-                    &remaining,
-                    oid("a52a5284e8cc24d7ad78dd255ca009162236ead9"),
+                let mut view = open_bound_index(
+                    &bytes, &remaining, COLD_DIGEST, 336,
+                    "a52a5284e8cc24d7ad78dd255ca009162236ead9", 3,
                 ).unwrap();
                 assert_eq!(view.page(0).unwrap().row(1).unwrap().offset, 145);
                 assert_eq!(view.page(PAGE_ROWS).unwrap().row(0).unwrap().offset, 307);

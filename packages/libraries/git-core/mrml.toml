@@ -45,5 +45,8 @@ targets = ["LINUX", "WINDOWS"]
 [[feature]]
 name = "direct_id_fixture"
 
+[[feature]]
+name = "paged_index_fixture"
+
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
