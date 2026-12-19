@@ -556,6 +556,59 @@ marked `verification=bytes-only`, and one record each for `KERNEL.mrp` and
 stdout. The report establishes byte integrity for the supplied image. It
 provides no native volume access, signature verification, or boot authority.
 
+#### Reproduce the trailing-byte refusal
+
+Use the same 2,494,464-byte image and its independently recorded SHA3-256 pin.
+Feed the image followed by one byte (`0x01`), then close stdin. Append the byte
+to the stream so the source image stays intact. Record the source file's
+SHA-256 before and after the run and require equality.
+
+On Debian, use the same `PIN` and `IMAGE` as above. Write the two output
+streams to separate files in a fresh scratch directory.
+
+~~~bash
+before=$(sha256sum -- "$IMAGE") || exit 1
+rc=0
+{ cat -- "$IMAGE" && printf '\001'; } |
+  timeout 15s ./gigafs_inspect --offline-boot-volume-stdin "$PIN" \
+    >trailing.stdout 2>trailing.stderr || rc=$?
+after=$(sha256sum -- "$IMAGE") || exit 1
+test "$before" = "$after" && test "$rc" -eq 1 &&
+  test ! -s trailing.stdout &&
+  printf '%s\n' 'gigafs_inspect: trailing bytes after boot-volume image' |
+    cmp - trailing.stderr
+~~~
+
+On Windows, use the PowerShell 7 binary-stdin example above. Record the
+source hash with `(Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash`
+before starting and again after disposing `$source`. Redirect stdout and
+stderr separately before starting the child and start both asynchronous reads
+immediately after launch:
+
+~~~powershell
+# Before starting the child.
+$start.RedirectStandardOutput = $true
+$start.RedirectStandardError = $true
+
+# Immediately after starting the child.
+$stdout = $child.StandardOutput.ReadToEndAsync()
+$stderr = $child.StandardError.ReadToEndAsync()
+~~~
+
+After the image copy succeeds, insert
+`$child.StandardInput.BaseStream.WriteByte(1)` immediately before
+`$child.StandardInput.Close()`. Keep the transfer and exit timeouts. After
+the child exits, require exit 1, an empty `$stdout.GetAwaiter().GetResult()`,
+and exactly this diagnostic followed by a line ending in
+`$stderr.GetAwaiter().GetResult()`:
+
+~~~text
+gigafs_inspect: trailing bytes after boot-volume image
+~~~
+
+Require that both source hashes match. This subprocess check verifies
+input framing and output handling for the offline byte inventory.
+
 #### Compare separately recorded member digests
 
 Keep the whole-image pin and obtain both member SHA3-256 pins from a separate
