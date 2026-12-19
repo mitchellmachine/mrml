@@ -20,7 +20,7 @@ use crate::{
     FilesystemOpenBroker, FilesystemOpenError, MAX_APPLICATION_FILE_READ, MetadataError,
     MetadataPointer, RecoveredReachableState, RecoveryError, SUPERBLOCK_BYTES,
     StorageAuthorityTable, StorageHandle, StorageName, StorageObjectId, StorageObjectKind,
-    StorageRights, VOLUME_HEADER_BYTES, VolumeHeader,
+    StorageAuthorityError, StorageRights, VOLUME_HEADER_BYTES, VolumeHeader,
 };
 
 const MAX_TRACKED_BLOCKS: usize = 256;
@@ -59,6 +59,7 @@ pub enum OwnedCowCheckedOpenError {
     WrongSelection,
     Broker(FilesystemOpenError),
     File(ApplicationFileReadError<OwnedCowExtentError>),
+    Close(StorageAuthorityError),
 }
 
 /// Extent backend scoped to a checked in-memory read. Its private field is
@@ -86,8 +87,23 @@ impl OwnedCowCheckedExtent<'_> {
 
 struct ScopedCowFileAuthority<'a, const A: usize> {
     authorities: &'a mut RefCell<StorageAuthorityTable<A>>,
-    child: StorageHandle,
+    child: Option<StorageHandle>,
     principal: StoragePrincipal,
+}
+
+impl<const A: usize> ScopedCowFileAuthority<'_, A> {
+    fn checked_close(&mut self) -> Result<(), StorageAuthorityError> {
+        if let Some(child) = self.child {
+            self.authorities.get_mut().revoke(child, self.principal)?;
+            self.child = None;
+        }
+        Ok(())
+    }
+
+    fn finish_provisional<R>(&mut self, provisional: R) -> Result<R, StorageAuthorityError> {
+        self.checked_close()?;
+        Ok(provisional)
+    }
 }
 
 impl<const A: usize> Drop for ScopedCowFileAuthority<'_, A> {
@@ -95,10 +111,9 @@ impl<const A: usize> Drop for ScopedCowFileAuthority<'_, A> {
         // The table is exclusively borrowed for this operation, and the
         // callback receives only the checked read. It cannot leave a table
         // borrow or modify the capability lineage.
-        let _ = self
-            .authorities
-            .get_mut()
-            .revoke(self.child, self.principal);
+        if let Some(child) = self.child {
+            let _ = self.authorities.get_mut().revoke(child, self.principal);
+        }
     }
 }
 /// An offline recovered graph and the same original pinned block generation.
@@ -637,8 +652,9 @@ impl<
     /// Opens a named file in the recovered root under an independent directory
     /// LOOKUP + OPEN_CHILD grant, then lends the original checked READ and exact
     /// pinned extent backend together. Neither the file state nor its origin is
-    /// supplied by the caller. The derived grant is retired when the callback
-    /// returns; neither the borrow nor an application loan can escape it.
+    /// supplied by the caller. The provisional callback value is returned only
+    /// after the exact derived grant is conclusively retired; neither the
+    /// borrow nor an application loan can escape it.
     ///
     /// This supports only an admitted offline image; no mounted or installed
     /// file ownership is asserted.
@@ -694,9 +710,9 @@ impl<
                 StorageRights::READ,
             )
             .map_err(OwnedCowCheckedOpenError::Directory)?;
-        let scope = ScopedCowFileAuthority {
+        let mut scope = ScopedCowFileAuthority {
             authorities,
-            child,
+            child: Some(child),
             principal: owner,
         };
         if issued.object() != entry.object()
@@ -730,7 +746,10 @@ impl<
             )
             .and_then(|checked| checked.require_scoped_liveness(&live))
             .map_err(OwnedCowCheckedOpenError::File)?;
-        Ok(consume(checked))
+        let provisional = consume(checked);
+        scope
+            .finish_provisional(provisional)
+            .map_err(OwnedCowCheckedOpenError::Close)
     }
 
     fn read_root_metadata<'s>(
@@ -889,6 +908,54 @@ mod tests {
             .grant(descriptor.id(), principal(8), BlockRights::WRITE)
             .unwrap();
         (service, reader, writer)
+    }
+
+    #[test]
+    fn provisional_value_requires_its_own_checked_child_close() {
+        let (service, reader, _) = admitted();
+        let backing = OwnedMemoryCowBlocks::<IMAGE_BYTES, BLOCK_BYTES, 3, 2>::from_admitted(
+            service, reader, principal(7), [0x10; IMAGE_BYTES],
+        )
+        .ok()
+        .unwrap();
+        let pin = backing.pin().unwrap();
+        let generation = pin.generation();
+        let volume = crate::VolumeId::new([7; 16]).unwrap();
+        let root = StorageObjectId::new(volume, 1).unwrap();
+        let file = StorageObjectId::new(volume, 2).unwrap();
+        let mut table = RefCell::new(StorageAuthorityTable::<3>::new());
+        let parent = table.get_mut().insert(
+            root, StorageObjectKind::Directory,
+            StorageRights::LOOKUP.union(StorageRights::OPEN_CHILD), principal(7),
+        ).unwrap();
+        let child = table.get_mut().insert_child_derived(
+            parent, principal(7), StorageRights::OPEN_CHILD,
+            file, StorageObjectKind::File, StorageRights::READ,
+        ).unwrap();
+        let mut scope = ScopedCowFileAuthority {
+            authorities: &mut table, child: Some(child), principal: principal(7),
+        };
+        assert_eq!(scope.finish_provisional(generation), Ok(generation));
+        drop(scope);
+        assert!(table.get_mut().authorize(
+            child, principal(7), StorageObjectKind::File, StorageRights::READ,
+        ).is_err());
+
+        let child = table.get_mut().insert_child_derived(
+            parent, principal(7), StorageRights::OPEN_CHILD,
+            file, StorageObjectKind::File, StorageRights::READ,
+        ).unwrap();
+        let mut foreign = ScopedCowFileAuthority {
+            authorities: &mut table, child: Some(child), principal: principal(8),
+        };
+        assert_eq!(foreign.finish_provisional(generation), Err(StorageAuthorityError::InvalidHandle));
+        drop(foreign);
+        assert!(table.get_mut().authorize(
+            child, principal(7), StorageObjectKind::File, StorageRights::READ,
+        ).is_ok());
+        table.get_mut().revoke(child, principal(7)).unwrap();
+        assert_eq!(pin.generation(), generation);
+        pin.release();
     }
 
     #[test]
