@@ -5062,6 +5062,17 @@ pub(crate) struct SameCrateImports<'source> {
     pub(crate) grouped: bool,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum ObservedRootItem<'source> {
+    NoStd(Span),
+    Module {
+        declaration: InspectedModuleDeclaration<'source>,
+        inactive_test_attribute: Option<Span>,
+    },
+    Export(RootPublicExport<'source>),
+}
+
 pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
@@ -11483,74 +11494,218 @@ impl<'source> Parser<'source> {
             if self.peek().ok()?.is_none() {
                 break;
             }
-            let public = self.take_text("pub").ok()??;
-            let keyword = self.take_text("use").ok()??;
-            let owner = self.named_identifier().ok()?;
-            let separator = self.take_text("::").ok()??;
-            if !heads.iter().any(|head| head.name == owner.text)
-                || exports[..index].iter().flatten().any(|export| export.owner == owner.text)
+            let export = self.root_public_export(end)?;
+            if !heads.iter().any(|head| head.name == export.owner)
+                || exports[..index].iter().flatten().any(|earlier| earlier.owner == export.owner)
+                || matches!(export.selection, RootExportSelection::Named(_))
+                    && exports[..index].iter().flatten().any(|earlier| {
+                        matches!(earlier.selection, RootExportSelection::Named(_))
+                    })
             {
                 return None;
             }
-            for token in [public, keyword, owner, separator] {
-                if !whitespace(end..token.span.start) {
-                    return None;
-                }
-                end = token.span.end;
-            }
-
-            let selection = if let Some(star) = self.take_text("*").ok()? {
-                if !whitespace(end..star.span.start) {
-                    return None;
-                }
-                end = star.span.end;
-                RootExportSelection::Wildcard
-            } else {
-                if exports[..index].iter().flatten().any(|export| {
-                    matches!(export.selection, RootExportSelection::Named(_))
-                }) {
-                    return None;
-                }
-                let open = self.take_text("{").ok()??;
-                if !whitespace(end..open.span.start) {
-                    return None;
-                }
-                let names = self.observe_flat_use_group::<3>(open).ok()?;
-                end = open.span.end;
-                // The group parser already proved the punctuation. Check only
-                // the closed root's whitespace requirement between its tokens.
-                for member in names.iter().flatten() {
-                    if !self.source.get(end..member.name_span.start)?.bytes()
-                        .all(|byte| byte.is_ascii_whitespace() || byte == b',')
-                    {
-                        return None;
-                    }
-                    end = member.name_span.end;
-                }
-                let terminator_start = self.peek().ok()??.span.start;
-                if !self.source.get(end..terminator_start)?.bytes()
-                    .all(|byte| byte.is_ascii_whitespace() || matches!(byte, b',' | b'}'))
-                {
-                    return None;
-                }
-                end = terminator_start;
-                RootExportSelection::Named(names)
-            };
-
-            let terminator = self.take_text(";").ok()??;
-            if !whitespace(end..terminator.span.start) {
-                return None;
-            }
-            end = terminator.span.end;
-            exports[index] = Some(RootPublicExport {
-                owner: owner.text,
-                span: Span { start: public.span.start, end },
-                selection,
-            });
+            end = export.span.end;
+            exports[index] = Some(export);
         }
 
         (self.peek().ok()?.is_none() && whitespace(end..self.source.len()))
             .then_some((heads, exports))
+    }
+
+    fn root_whitespace(&self, range: core::ops::Range<usize>) -> bool {
+        self.source.get(range).is_some_and(|text| text.bytes().all(|byte| byte.is_ascii_whitespace()))
+    }
+
+    fn root_public_export(&mut self, mut end: usize) -> Option<RootPublicExport<'source>> {
+        let public = self.take_text("pub").ok()??;
+        let keyword = self.take_text("use").ok()??;
+        let owner = self.named_identifier().ok()?;
+        let separator = self.take_text("::").ok()??;
+        for token in [public, keyword, owner, separator] {
+            if !self.root_whitespace(end..token.span.start) {
+                return None;
+            }
+            end = token.span.end;
+        }
+
+        let selection = if let Some(star) = self.take_text("*").ok()? {
+            if !self.root_whitespace(end..star.span.start) {
+                return None;
+            }
+            end = star.span.end;
+            RootExportSelection::Wildcard
+        } else {
+            let open = self.take_text("{").ok()??;
+            if !self.root_whitespace(end..open.span.start) {
+                return None;
+            }
+            let names = self.observe_flat_use_group::<3>(open).ok()?;
+            end = open.span.end;
+            // The group parser already proved the punctuation. Check only
+            // the closed root's whitespace requirement between its tokens.
+            for member in names.iter().flatten() {
+                if !self.source.get(end..member.name_span.start)?.bytes()
+                    .all(|byte| byte.is_ascii_whitespace() || byte == b',')
+                {
+                    return None;
+                }
+                end = member.name_span.end;
+            }
+            let terminator_start = self.peek().ok()??.span.start;
+            if !self.source.get(end..terminator_start)?.bytes()
+                .all(|byte| byte.is_ascii_whitespace() || matches!(byte, b',' | b'}'))
+            {
+                return None;
+            }
+            end = terminator_start;
+            RootExportSelection::Named(names)
+        };
+
+        let terminator = self.take_text(";").ok()??;
+        if !self.root_whitespace(end..terminator.span.start) {
+            return None;
+        }
+        end = terminator.span.end;
+        Some(RootPublicExport {
+            owner: owner.text,
+            span: Span { start: public.span.start, end },
+            selection,
+        })
+    }
+
+    #[cfg(test)]
+    fn expect_root_text(
+        &mut self,
+        text: &str,
+        kind: ParseErrorKind,
+    ) -> Result<Token<'source>, ParseError> {
+        let token = self.take()?;
+        token.filter(|token| token.text == text).ok_or_else(|| self.error(kind, token))
+    }
+
+    #[cfg(test)]
+    fn inactive_root_test_attribute(&mut self, pound: Token<'source>) -> Result<Span, ParseError> {
+        let invalid = ParseErrorKind::UnsupportedAttribute;
+        self.expect_root_text("[", invalid)?;
+        self.expect_root_text("cfg", invalid)?;
+        self.expect_root_text("(", invalid)?;
+        let predicate = self.peek()?;
+        if !predicate.is_some_and(|token| token.text == "test") || self.configuration_predicate(0)? {
+            return Err(self.error(ParseErrorKind::UnsupportedConfigurationPredicate, predicate));
+        }
+        self.expect_root_text(")", invalid)?;
+        let close = self.expect_root_text("]", invalid)?;
+        let span = Span { start: pound.span.start, end: close.span.end };
+        if self.source.get(span.start..span.end) != Some("#[cfg(test)]") {
+            return Err(ParseError { kind: invalid, span });
+        }
+        Ok(span)
+    }
+
+    #[cfg(test)]
+    fn observed_root_module(
+        &mut self,
+        start: usize,
+        inactive_test_attribute: Option<Span>,
+    ) -> Result<ObservedRootItem<'source>, ParseError> {
+        let keyword = self.expect_root_text("mod", ParseErrorKind::ExpectedItem)?;
+        let (name, declaration) = self.module_declaration_head(keyword)?;
+        let Some(span) = declaration else {
+            let next = self.peek()?;
+            return Err(self.error(ParseErrorKind::ExpectedSemicolon, next));
+        };
+        if !self.root_whitespace(start..keyword.span.start)
+            || !self.root_whitespace(keyword.span.end..name.span.start)
+            || !self.root_whitespace(name.span.end..span.end - 1)
+        {
+            return Err(self.error(ParseErrorKind::ExpectedItem, Some(keyword)));
+        }
+        Ok(ObservedRootItem::Module {
+            declaration: InspectedModuleDeclaration { name: name.text, name_span: name.span, span },
+            inactive_test_attribute,
+        })
+    }
+
+    /// Observes a complete restricted root in the parser's non-test configuration.
+    /// The caller chooses storage capacity. A result requires EOF and proves syntax and
+    /// source-local names only. Inactive declarations remain in source order as evidence.
+    #[cfg(test)]
+    pub(crate) fn observe_complete_non_test_root<const ITEMS: usize>(
+        mut self,
+    ) -> Result<[Option<ObservedRootItem<'source>>; ITEMS], ParseError> {
+        let mut items = [None; ITEMS];
+        let mut used = 0;
+        let mut end = 0;
+        while let Some(next) = self.peek()? {
+            if used == ITEMS {
+                return Err(self.error(ParseErrorKind::TooManyDeclarations, Some(next)));
+            }
+            if !self.root_whitespace(end..next.span.start) {
+                return Err(self.error(ParseErrorKind::ExpectedItem, Some(next)));
+            }
+            let item = match next.text {
+                "#" => {
+                    self.take()?;
+                    if used == 0 && self.take_text("!")?.is_some() {
+                        let invalid = ParseErrorKind::UnsupportedAttribute;
+                        self.expect_root_text("[", invalid)?;
+                        self.expect_root_text("no_std", invalid)?;
+                        let close = self.expect_root_text("]", invalid)?;
+                        let span = Span { start: next.span.start, end: close.span.end };
+                        if self.source.get(span.start..span.end) != Some("#![no_std]") {
+                            return Err(ParseError { kind: invalid, span });
+                        }
+                        ObservedRootItem::NoStd(span)
+                    } else {
+                        let attribute = self.inactive_root_test_attribute(next)?;
+                        self.observed_root_module(attribute.end, Some(attribute))?
+                    }
+                }
+                "mod" => self.observed_root_module(end, None)?,
+                "pub" => ObservedRootItem::Export(
+                    self.root_public_export(end)
+                        .ok_or_else(|| self.error(ParseErrorKind::UnsupportedPublicUseTarget, Some(next)))?,
+                ),
+                _ => return Err(self.error(ParseErrorKind::ExpectedItem, Some(next))),
+            };
+            let previous = &items[..used];
+            end = match item {
+                ObservedRootItem::NoStd(span) => span.end,
+                ObservedRootItem::Module { declaration, .. } => {
+                    if previous.iter().flatten().any(|item| matches!(
+                        item,
+                        ObservedRootItem::Module { declaration: earlier, .. } if earlier.name == declaration.name
+                    )) {
+                        return Err(ParseError { kind: ParseErrorKind::ExpectedItem, span: declaration.name_span });
+                    }
+                    declaration.span.end
+                }
+                ObservedRootItem::Export(export) => {
+                    let active_owner = previous.iter().flatten().any(|item| matches!(
+                        item,
+                        ObservedRootItem::Module { declaration, inactive_test_attribute: None }
+                            if declaration.name == export.owner
+                    ));
+                    let repeated_owner = previous.iter().flatten().any(|item| matches!(
+                        item,
+                        ObservedRootItem::Export(earlier) if earlier.owner == export.owner
+                    ));
+                    if !active_owner || repeated_owner {
+                        return Err(ParseError { kind: ParseErrorKind::UnsupportedPublicUseTarget, span: export.span });
+                    }
+                    export.span.end
+                }
+            };
+            items[used] = Some(item);
+            used += 1;
+        }
+        if !self.root_whitespace(end..self.source.len()) {
+            return Err(ParseError {
+                kind: ParseErrorKind::ExpectedItem,
+                span: Span { start: end, end: self.source.len() },
+            });
+        }
+        Ok(items)
     }
 
     #[cfg(test)]

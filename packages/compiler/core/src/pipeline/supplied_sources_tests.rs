@@ -709,7 +709,110 @@ fn mixed_root_parses_the_exact_online_statement_group() {
         assert_eq!(&actual[start + begin..start + end], name);
     }
     assert!(super::Parser::new(actual).observe_closed_root_exports().is_none());
+    assert_complete_package_format_root(actual);
 }
+
+fn assert_complete_package_format_root(source: &str) {
+    use crate::{ParseError, ParseErrorKind, Span};
+    use crate::parser::{ObservedRootItem, RootExportSelection};
+
+    let items = super::Parser::new(source).observe_complete_non_test_root::<32>().unwrap();
+    let expected = [
+        ("header", "no_std", 0, 10),
+        ("module", "activation", 12, 27),
+        ("module", "admission", 28, 42),
+        ("module", "component_launch", 43, 64),
+        ("module", "component_resolution", 65, 90),
+        ("module", "core", 91, 100),
+        ("module", "interface_catalog", 101, 123),
+        ("module", "release", 124, 136),
+        ("module", "runtime_inventory", 137, 159),
+        ("module", "system_generation", 160, 182),
+        ("module", "system_release", 183, 202),
+        ("wildcard", "activation", 204, 226),
+        ("wildcard", "admission", 227, 248),
+        ("wildcard", "component_launch", 249, 277),
+        ("wildcard", "component_resolution", 278, 310),
+        ("wildcard", "core", 311, 327),
+        ("wildcard", "interface_catalog", 328, 357),
+        ("wildcard", "release", 358, 377),
+        ("wildcard", "runtime_inventory", 378, 407),
+        ("wildcard", "system_generation", 408, 437),
+        ("wildcard", "system_release", 438, 464),
+        ("module", "online_statement", 465, 486),
+        ("named", "online_statement", 487, 582),
+        ("inactive", "gigafs_boot_source_fixture", 597, 628),
+    ];
+    assert_eq!(source.len(), 629);
+    assert_eq!(items.iter().flatten().count(), expected.len());
+    for (item, expected) in items.into_iter().flatten().zip(expected) {
+        let (kind, name, span) = match item {
+            ObservedRootItem::NoStd(span) => ("header", "no_std", span),
+            ObservedRootItem::Module { declaration, inactive_test_attribute } => {
+                assert_eq!(
+                    &source[declaration.name_span.start..declaration.name_span.end],
+                    declaration.name,
+                );
+                let kind = if let Some(attribute) = inactive_test_attribute {
+                    assert_eq!(attribute, Span { start: 584, end: 596 });
+                    assert_eq!(declaration.name_span, Span { start: 601, end: 627 });
+                    "inactive"
+                } else {
+                    "module"
+                };
+                (kind, declaration.name, declaration.span)
+            }
+            ObservedRootItem::Export(export) => match export.selection {
+                RootExportSelection::Wildcard => ("wildcard", export.owner, export.span),
+                RootExportSelection::Named(members) => {
+                    for (member, (name, start, end)) in members.into_iter().zip([
+                        ("ONLINE_STATEMENT_PREFIX", 514, 537),
+                        ("StatementError", 539, 553),
+                        ("UnverifiedUpdateStatement", 555, 580),
+                    ]) {
+                        let member = member.unwrap();
+                        assert_eq!(member.name, name);
+                        assert_eq!(member.name_span, Span { start, end });
+                    }
+                    ("named", export.owner, export.span)
+                }
+            },
+        };
+        assert_eq!((kind, name, span.start, span.end), expected);
+    }
+    assert_eq!(
+        super::Parser::new(source).parse_module::<1, 0>().err(),
+        Some(ParseError { kind: ParseErrorKind::ExpectedItem, span: Span { start: 12, end: 15 } }),
+    );
+}
+
+#[test]
+fn complete_non_test_root_refuses_unsupported_and_over_capacity_input() {
+    use crate::{ParseError, ParseErrorKind::*, Span};
+
+    for (source, kind, start, end) in [
+        ("mod a; fn unsupported() {}", ExpectedItem, 7, 9),
+        ("#[cfg(unix)] mod native;", UnsupportedConfigurationPredicate, 6, 10),
+        ("#[cfg(test)] pub mod tests;", ExpectedItem, 13, 16),
+        ("#[cfg(test)] mod tests {}", ExpectedSemicolon, 23, 24),
+        ("mod a; mod a;", ExpectedItem, 11, 12),
+        ("mod a; pub use b::*;", UnsupportedPublicUseTarget, 7, 20),
+        ("#[cfg(test)] mod tests; pub use tests::*;", UnsupportedPublicUseTarget, 24, 41),
+        ("mod a; pub use a::*; pub use a::*;", UnsupportedPublicUseTarget, 21, 34),
+    ] {
+        assert_eq!(
+            super::Parser::new(source).observe_complete_non_test_root::<4>().err(),
+            Some(ParseError { kind, span: Span { start, end } }),
+        );
+    }
+
+    let root = "mod a; mod b; mod c;";
+    assert_eq!(
+        super::Parser::new(root).observe_complete_non_test_root::<2>().err(),
+        Some(ParseError { kind: TooManyDeclarations, span: Span { start: 14, end: 17 } }),
+    );
+}
+
 
 #[test]
 fn mixed_root_proves_every_named_member_before_merging() {
