@@ -455,34 +455,39 @@ mod tests {
         unique_objects: usize,
     }
 
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum MergeRefusal {
         HeadSlots,
         RowBytes,
         PackEntries,
         UniqueObjects,
+        RowUnavailable,
         MissingRequired(Id),
         WrongMembership,
     }
 
-    // The synthetic producer already supplies strictly sorted IDs across
-    // each input's pages. The caller-owned oracle records exact membership.
-    // The merge keeps two lookahead references and exposes only final totals.
-    fn check_sorted_fixture_merge(
-        left_pages: &[&[Id]],
-        right_pages: &[&[Id]],
-        expected: &[(Id, u8)],
+    // The caller supplies sorted, verified rows from each input. The merge
+    // holds one lookahead per input and consumes the oracle in lockstep.
+    // Reader failure returns no completed totals.
+    fn check_sorted_rows(
+        left: impl Iterator<Item = Result<Id, MergeRefusal>>,
+        right: impl Iterator<Item = Result<Id, MergeRefusal>>,
+        mut expected: impl Iterator<Item = (Id, u8)>,
         limits: MergeLimits,
     ) -> Result<MergeTotals, MergeRefusal> {
         if limits.head_slots < 2 {
             return Err(MergeRefusal::HeadSlots);
         }
-        let mut left = left_pages.iter().flat_map(|page| page.iter()).peekable();
-        let mut right = right_pages.iter().flat_map(|page| page.iter()).peekable();
+        let mut left = left.peekable();
+        let mut right = right.peekable();
         let mut totals = MergeTotals::default();
 
         loop {
-            let (id, members) = match (left.peek().copied(), right.peek().copied()) {
+            let heads = (
+                left.peek().copied().transpose()?,
+                right.peek().copied().transpose()?,
+            );
+            let (id, members) = match heads {
                 (Some(left), Some(right)) if left == right => (left, LEFT | RIGHT),
                 (Some(left), Some(right)) if left < right => (left, LEFT),
                 (_, Some(right)) => (right, RIGHT),
@@ -498,12 +503,12 @@ mod tests {
                 .filter(|&bytes| bytes <= limits.row_bytes)
                 .ok_or(MergeRefusal::RowBytes)?;
 
-            let Some((required, required_members)) = expected.get(totals.unique_objects) else {
+            let Some((required, required_members)) = expected.next() else {
                 return Err(MergeRefusal::WrongMembership);
             };
-            match id.cmp(required) {
-                core::cmp::Ordering::Greater => return Err(MergeRefusal::MissingRequired(*required)),
-                core::cmp::Ordering::Equal if members == *required_members => {}
+            match id.cmp(&required) {
+                core::cmp::Ordering::Greater => return Err(MergeRefusal::MissingRequired(required)),
+                core::cmp::Ordering::Equal if members == required_members => {}
                 _ => return Err(MergeRefusal::WrongMembership),
             }
             if totals.unique_objects == limits.unique_objects {
@@ -521,10 +526,68 @@ mod tests {
             totals.unique_objects += 1;
         }
 
-        if let Some((required, _)) = expected.get(totals.unique_objects) {
-            return Err(MergeRefusal::MissingRequired(*required));
+        if let Some((required, _)) = expected.next() {
+            return Err(MergeRefusal::MissingRequired(required));
         }
         Ok(totals)
+    }
+
+    fn check_sorted_fixture_merge(
+        left_pages: &[&[Id]],
+        right_pages: &[&[Id]],
+        expected: &[(Id, u8)],
+        limits: MergeLimits,
+    ) -> Result<MergeTotals, MergeRefusal> {
+        check_sorted_rows(
+            left_pages.iter().flat_map(|page| page.iter().copied()).map(Ok),
+            right_pages.iter().flat_map(|page| page.iter().copied()).map(Ok),
+            expected.iter().copied(),
+            limits,
+        )
+    }
+
+    #[test]
+    fn fallible_sorted_merge_pulls_rows_without_materializing_inputs() {
+        let id = |value| {
+            let mut bytes = [0; 20];
+            bytes[19] = value;
+            bytes
+        };
+        let exact = MergeLimits {
+            row_bytes: 128 * SHA1_INDEX_ROW_BYTES,
+            pack_entries: 128,
+            unique_objects: 96,
+            head_slots: 2,
+        };
+        let check = |unavailable: Option<u8>| {
+            check_sorted_rows(
+                (1..=64).map(|value| Ok(id(value))),
+                (33..=96).map(|value| {
+                    if unavailable == Some(value) {
+                        return Err(MergeRefusal::RowUnavailable);
+                    }
+                    Ok(id(value))
+                }),
+                (1..=96).map(|value| {
+                    let members = match value {
+                        1..=32 => LEFT,
+                        33..=64 => LEFT | RIGHT,
+                        _ => RIGHT,
+                    };
+                    (id(value), members)
+                }),
+                exact,
+            )
+        };
+        assert_eq!(
+            check(None),
+            Ok(MergeTotals {
+                row_bytes: 128 * SHA1_INDEX_ROW_BYTES,
+                pack_entries: 128,
+                unique_objects: 96,
+            }),
+        );
+        assert_eq!(check(Some(96)), Err(MergeRefusal::RowUnavailable));
     }
 
     #[test]
