@@ -2842,6 +2842,8 @@ struct ParsedEnumPayload<'source> {
     needs_type_resolution: bool,
     uses_nominal_lifetime: bool,
     native_field: Option<TypeRef<'source>>,
+    #[cfg(test)]
+    nominal_tuple_field: Option<TypeRef<'source>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2912,6 +2914,39 @@ impl<'source> ExternalUnitEnum<'source> {
 
     pub(crate) fn layout_is_unresolved(&self) -> bool {
         self.declaration.pending_payload.is_some()
+    }
+
+    // Observe a tuple field of an already validated hosted descriptor. The
+    // returned span is relative to the declaration's stored variant source.
+    #[cfg(test)]
+    fn observe_nominal_tuple_payload(
+        &self,
+        variant_name: &str,
+    ) -> Result<Option<TypeRef<'source>>, ParseError> {
+        if self.has_lifetime
+            || self.declaration.pending_payload != Some(PendingEnumPayload::NominalExternal)
+        {
+            return Ok(None);
+        }
+        let mut parser = self.declaration.variant_parser();
+        let mut previous = None;
+        while parser.peek()?.is_some_and(|token| token.kind != TokenKind::CloseBrace) {
+            if let Some(variant) = parser.enum_variant(
+                crate::IntegerType::Isize,
+                1 << 63,
+                u128::from(u64::MAX),
+                previous,
+                Some(EnumPayloadLayout::NominalExternal(None)),
+                None,
+            )? {
+                if variant.name.text == variant_name {
+                    return Ok(variant.payload_layout.and_then(|payload| payload.nominal_tuple_field));
+                }
+                previous = Some(variant.value);
+            }
+            parser.enum_variant_separator()?;
+        }
+        Ok(None)
     }
 }
 
@@ -10475,6 +10510,8 @@ impl<'source> Parser<'source> {
             needs_type_resolution: false,
             uses_nominal_lifetime: false,
             native_field: None,
+            #[cfg(test)]
+            nominal_tuple_field: None,
         };
         let mut names = [None; MAX_STRUCT_FIELDS];
         let mut count = 0;
@@ -10520,6 +10557,10 @@ impl<'source> Parser<'source> {
                     payload.uses_nominal_lifetime |=
                         nominal_enum_field_lifetime(ungrouped_type(ty.text), lifetime)
                             .ok_or(invalid)?;
+                    #[cfg(test)]
+                    if !named {
+                        payload.nominal_tuple_field = Some(ty);
+                    }
                 } else if matches!(representation, EnumPayloadLayout::NativeTuple) {
                     if flat_type_name(ty.text).is_none() || payload.native_field.replace(ty).is_some() {
                         return Err(ParseError {

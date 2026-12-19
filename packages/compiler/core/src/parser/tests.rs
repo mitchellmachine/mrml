@@ -3876,4 +3876,71 @@ mod tests {
             .unwrap_err();
         assert_eq!(ty.kind, ParseErrorKind::ExpectedType);
     }
+
+    const INTERFACE_CATALOG_SOURCE: &str =
+        include_str!("../../../../libraries/package-format/src/interface_catalog.rs");
+    const COMPONENT_RESOLUTION_SOURCE: &str =
+        include_str!("../../../../libraries/package-format/src/component_resolution.rs");
+
+    fn exact_package_format_enum<'source>(source: &'source str, head: &str) -> &'source str {
+        let enum_start = source.find(head).unwrap();
+        let derive_start = source[..enum_start].rfind("#[derive(").unwrap();
+        let end = enum_start + source[enum_start..].find("\n}").unwrap() + 2;
+        &source[derive_start..end]
+    }
+
+    #[test]
+    fn actual_interface_catalog_error_has_an_explicit_nominal_payload_owner() {
+        use crate::semantics::{ResolvedSourceType, resolve_module_type_name};
+
+        let interface = exact_package_format_enum(
+            INTERFACE_CATALOG_SOURCE, "pub enum InterfaceCatalogError {",
+        );
+        let component = exact_package_format_enum(
+            COMPONENT_RESOLUTION_SOURCE, "pub enum ComponentResolutionError {",
+        );
+        let target = crate::TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+        let interface = ExternalUnitEnum::parse_hosted("mrml_package_format", interface, target).unwrap();
+        let supplied_owner = ExternalUnitEnum::parse_hosted("mrml_package_format", component, target).unwrap();
+        assert_eq!(interface.declaration.name, "InterfaceCatalogError");
+        assert!(interface.layout_is_unresolved());
+        assert!(supplied_owner.layout_is_unresolved());
+        let payload = interface.observe_nominal_tuple_payload("Declaration").unwrap().unwrap();
+        assert_eq!(payload.text, "ComponentResolutionError");
+        assert_eq!(
+            &interface.declaration.variants[payload.span.start..payload.span.end],
+            payload.text,
+        );
+
+        // An explicit descriptor scope proves only the supplied nominal type.
+        // It does not resolve the package root's same-crate imports or globs.
+        let mut module = Module::<1, 0>::empty();
+        module.external_unit_enum = Some(supplied_owner);
+        Parser::new("use ::mrml_package_format::ComponentResolutionError;")
+            .with_target_layout(target)
+            .parse_empty_module_into(&mut module).unwrap();
+        let binding = module.import_targets(0);
+        assert_eq!(binding.type_binding, Some(TypeBinding::ExternalUnitEnum(0)));
+        assert!(binding.value.is_none());
+        let Ok(ResolvedSourceType::ExternalNominalEnum(owner)) =
+            resolve_module_type_name(&module, payload.text)
+        else {
+            panic!("the payload did not resolve to the explicitly supplied nominal enum");
+        };
+        assert!(core::ptr::eq(owner, module.external_unit_enum.as_ref().unwrap()));
+        assert_eq!(owner.crate_name, "mrml_package_format");
+        assert_eq!(owner.declaration.name, "ComponentResolutionError");
+    }
+
+    #[test]
+    fn actual_interface_catalog_error_refuses_its_unchanged_derives() {
+        let source = exact_package_format_enum(
+            INTERFACE_CATALOG_SOURCE, "pub enum InterfaceCatalogError {",
+        );
+        assert!(source.starts_with("#[derive(Clone, Copy, Debug, Eq, PartialEq)]"));
+        let mut module = Module::<1, 0>::empty();
+        let error = Parser::new(source).parse_empty_module_into(&mut module).unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::UnsupportedDeriveExpansion);
+        assert_eq!(error.span, Span { start: 2, end: 8 });
+    }
 }

@@ -160,3 +160,19 @@ kind = "included-file"
 line = 9
 path = "packages/compiler/core/src/parser/tests.rs"
 reason = "Read the checked-in package-format provider source to verify exact names and spans in its grouped same-crate import."
+
+[[build_input]]
+fingerprint = "fnv1a64:8484c0fddad82e5a"
+id = "included-file.package-format-interface-catalog-error"
+kind = "included-file"
+line = 3881
+path = "packages/compiler/core/src/parser/tests.rs"
+reason = "Read the original attributed InterfaceCatalogError declaration for nominal observation and ordinary refusal."
+
+[[build_input]]
+fingerprint = "fnv1a64:f0ec3a476a7080c7"
+id = "included-file.package-format-interface-error-payload-owner"
+kind = "included-file"
+line = 3883
+path = "packages/compiler/core/src/parser/tests.rs"
+reason = "Read the original ComponentResolutionError declaration for explicit nominal payload type resolution."
