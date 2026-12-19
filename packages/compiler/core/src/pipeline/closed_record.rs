@@ -127,9 +127,9 @@ impl<'module, 'source> WindowsCRecordReturn<'module, 'source> {
     pub(super) fn constant_value<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         &self,
         module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
-        body: &'source str,
-    ) -> Option<WindowsCRecordValue> {
-        let mut lexer = Lexer::new(body);
+        function: &Function<'source, MAX_PARAMETERS>,
+    ) -> Option<Result<WindowsCRecordValue, CompileError>> {
+        let mut lexer = Lexer::new(function.body_expression);
         let mut next = || lexer.next_token().ok();
         let constructor = next()??.value_identifier()?;
         if !module.local_record(constructor.text).is_some_and(|owner| core::ptr::eq(owner, self.declaration))
@@ -138,13 +138,22 @@ impl<'module, 'source> WindowsCRecordReturn<'module, 'source> {
             return None;
         }
         let mut values = [None; 3];
+        let mut mismatch = None;
         for index in 0..self.size {
             let name = next()??.value_identifier()?.text;
             let (_, offset) = self.fields[..self.size].iter().find(|(field, _)| *field == name)?;
             if values[*offset].is_some() || next()??.text != ":" {
                 return None;
             }
-            values[*offset] = Some(next()??.text.parse::<u8>().ok()?);
+            let value = next()??;
+            values[*offset] = Some(match value.text.parse::<u8>() {
+                Ok(byte) => Ok(byte),
+                Err(_) if matches!(value.text, "true" | "false") => {
+                    mismatch.get_or_insert(value.span);
+                    Err(())
+                }
+                Err(_) => return None,
+            });
             let separator = next()??.text;
             if index + 1 < self.size {
                 if separator != "," {
@@ -157,11 +166,23 @@ impl<'module, 'source> WindowsCRecordReturn<'module, 'source> {
         if next()?.is_some() {
             return None;
         }
+        if let Some(span) = mismatch {
+            let origin = function.body_expression_span;
+            let start = origin.start.checked_add(span.start)?;
+            let end = origin.start.checked_add(span.end)?;
+            if end > origin.end {
+                return None;
+            }
+            return Some(Err(CompileError {
+                kind: CompileErrorKind::Codegen(CodegenErrorKind::ClosedRecordFieldValueTypeMismatch),
+                span: Some(Span { start, end }),
+            }));
+        }
         match values[..self.size] {
-            [Some(first), Some(second)] =>
-                Some(WindowsCRecordValue::Direct(u16::from_le_bytes([first, second]))),
-            [Some(first), Some(second), Some(third)] =>
-                Some(WindowsCRecordValue::Indirect([first, second, third])),
+            [Some(Ok(first)), Some(Ok(second))] =>
+                Some(Ok(WindowsCRecordValue::Direct(u16::from_le_bytes([first, second])))),
+            [Some(Ok(first)), Some(Ok(second)), Some(Ok(third))] =>
+                Some(Ok(WindowsCRecordValue::Indirect([first, second, third]))),
             _ => None,
         }
     }

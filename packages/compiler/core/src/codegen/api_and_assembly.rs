@@ -143,6 +143,7 @@ pub enum CodegenErrorKind {
     ArrayTailReturnLengthMismatch,
     ArrayTailReturnElementTypeMismatch,
     InlineTupleReturnFieldTypeMismatch,
+    ClosedRecordFieldValueTypeMismatch,
     LocalConstGenericArgumentType,
     InvalidRangeType,
     InvalidRangeBounds,

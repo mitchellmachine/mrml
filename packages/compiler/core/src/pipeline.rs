@@ -1285,6 +1285,9 @@ impl CompileError {
             CompileErrorKind::Codegen(CodegenErrorKind::InlineTupleReturnFieldTypeMismatch) => {
                 "returned tuple field type does not match the declared return type"
             }
+            CompileErrorKind::Codegen(CodegenErrorKind::ClosedRecordFieldValueTypeMismatch) => {
+                "record field value must have type u8"
+            }
             CompileErrorKind::Codegen(_) => "machine-code generation failed",
             CompileErrorKind::Object(_) => "object emission failed",
         }
@@ -2334,7 +2337,8 @@ fn compile_source_function_with_import_storage<
             ),
         }
     } else if let Some(value) = closed_record::WindowsCRecordReturn::resolve(&module, function, format, target)
-        .and_then(|descriptor| descriptor.constant_value(&module, function.body_expression))
+        .and_then(|descriptor| descriptor.constant_value(&module, function))
+        .transpose()?
     {
         let code = match value {
             closed_record::WindowsCRecordValue::Direct(bytes) =>
