@@ -1024,6 +1024,47 @@ fn routing_an_older_public_row_preserves_the_latest_output_cursor() {
 }
 
 #[test]
+#[ignore = "opt-in hosted routing from the right edge of a panned history page"]
+fn routing_cell_40_on_a_panned_history_page_keeps_the_latest_cursor() {
+    with_console(|console| {
+        console.refresh().unwrap();
+        console.command("open").unwrap();
+        for command in ["help", "status", "help", "status"] {
+            console.command(&format!("type {command}")).unwrap();
+            console.command("enter").unwrap();
+        }
+        console.command("next").unwrap();
+        let before = console.view;
+        assert_eq!(before.focus(), Control::CloseTerminal);
+        assert_eq!(before.output_cursor(), Some((4, 11)));
+
+        // From Close, step back onto the terminal's last page, then one full page left.
+        console.command("pan prev").unwrap();
+        assert_eq!(console.braille.first_visible_cell(), 80);
+        console.command("pan prev").unwrap();
+        assert_eq!(console.view, before);
+        assert_eq!(console.braille.first_visible_cell(), 40);
+        let page = ", echo Shell ready Commands: status, hel";
+        assert_eq!(console.braille.description(before), page);
+        assert_eq!(console.braille.cells(), &braille::preview_cells(page)[..40]);
+
+        // Cell 40 shows the 'l' from row 3. The output cursor belongs to row 4.
+        console.command("route 40").unwrap();
+        let routed = console.view;
+        assert_eq!(routed.focus(), Control::Terminal);
+        assert_eq!(routed.instance(), before.instance());
+        assert!(routed.history().eq(before.history()));
+        assert_eq!(routed.sequence(), before.sequence());
+        assert_eq!(routed.output_cursor(), Some((4, 11)));
+
+        console.command("review latest").unwrap();
+        assert_eq!(console.view, routed);
+        assert_eq!(console.braille.description(routed), "Shell ready");
+        assert_eq!(console.braille.cells(), &braille::preview_cells("Shell ready")[..40]);
+    });
+}
+
+#[test]
 #[ignore = "opt-in hosted routing from a later public label segment"]
 fn later_page_routes_to_close_without_activating_it() {
     with_console(|peer| {
