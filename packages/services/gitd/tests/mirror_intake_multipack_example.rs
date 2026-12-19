@@ -7,7 +7,7 @@ mod mirror_snapshot_signer_fixture;
 
 use mirror_multipack_candidate::{
     AdmittedExport, Candidate, ExpectedSelection, ExportView, PairBytes, PairRecord, SnapshotProof,
-    admit, candidate_statement, hex, report_declared_bounds,
+    OFFLINE_LIMITS, admit, candidate_statement, hex, report_declared_bounds,
 };
 use mrml_crypto::Sha256;
 use mrml_git_core::{
@@ -287,8 +287,45 @@ fn declared_bounds(args: &[std::ffi::OsString]) -> Option<(String, u8)> {
     Some(report_declared_bounds(positive(pack_bytes)?, positive(entries)?))
 }
 
+fn declared_expansion(args: &[std::ffi::OsString]) -> Option<(String, u8)> {
+    let [body_bytes] = args else {
+        return None;
+    };
+    let text = body_bytes.to_str()?;
+    let body_bytes: usize = text.parse().ok()?;
+    if body_bytes.to_string() != text {
+        return None;
+    }
+    let limit = OFFLINE_LIMITS.expanded_bytes;
+    // Every final body is charged. Delta instructions contribute additional
+    // bytes, so a body-byte lower bound at or below the limit cannot prove fit.
+    let (result, status) = if body_bytes > limit {
+        ("over-limit", 2)
+    } else {
+        ("indeterminate", 1)
+    };
+    Some((
+        format!(
+            "offline-multipack-expansion-v1 result={result} input=declared \
+             decoded_body_bytes_lower_bound={body_bytes} expansion_limit_bytes={limit} \
+             decoder_work=unknown backing=unverified admission=not-assessed"
+        ),
+        status,
+    ))
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [option, operands @ ..] = args.as_slice()
+        && option == "--preflight-expansion"
+    {
+        let Some((record, status)) = declared_expansion(operands) else {
+            eprintln!("usage: mirror-intake-multipack-example --preflight-expansion DECODED_BODY_BYTES_LOWER_BOUND");
+            return ExitCode::from(64);
+        };
+        println!("{record}");
+        return ExitCode::from(status);
+    }
     if let [option, operands @ ..] = args.as_slice()
         && option == "--preflight-bounds"
     {
@@ -311,7 +348,7 @@ fn main() -> ExitCode {
         }
     }
     if !args.is_empty() {
-        eprintln!("usage: mirror-intake-multipack-example [--write-stock-fixture NEW_DIRECTORY | --preflight-bounds LARGEST_PACK_BYTES GENERATION_PACK_ENTRIES]");
+        eprintln!("usage: mirror-intake-multipack-example [--write-stock-fixture NEW_DIRECTORY | --preflight-bounds LARGEST_PACK_BYTES GENERATION_PACK_ENTRIES | --preflight-expansion DECODED_BODY_BYTES_LOWER_BOUND]");
         return ExitCode::FAILURE;
     }
 
@@ -850,6 +887,27 @@ mod tests {
                 )),
             );
         }
+    }
+
+    #[test]
+    fn declared_expansion_distinguishes_proven_excess_from_indeterminate_fit() {
+        for (bytes, result, status) in [
+            ("16777216", "indeterminate", 1),
+            ("17718197", "over-limit", 2),
+        ] {
+            assert_eq!(
+                super::declared_expansion(&[bytes.into()]),
+                Some((
+                    format!(
+                        "offline-multipack-expansion-v1 result={result} input=declared \
+                         decoded_body_bytes_lower_bound={bytes} expansion_limit_bytes=16777216 \
+                         decoder_work=unknown backing=unverified admission=not-assessed"
+                    ),
+                    status,
+                )),
+            );
+        }
+        assert!(super::declared_expansion(&["017718197".into()]).is_none());
     }
 
     #[test]

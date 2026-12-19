@@ -1327,6 +1327,22 @@ expansion ceiling. The measured decoded object bodies alone total
 reported limits supplies no new closure verification, immutable Storage
 custody, production signer approval, or deployed TLS evidence.
 
+#### Check a decoded-body lower bound
+
+After matching the saved selection, the private example can compare a
+caller-supplied decoded-body lower bound with the shared expansion ceiling:
+
+    "$BOUNDS_EXAMPLE" --preflight-expansion 17718197
+
+For the retained mrml.ca generation-1 receipt, this reports
+`result=over-limit` and exits 2, even though the encoded pack bytes and
+entry count fit. Every final body is charged, and delta instructions can
+add to that charge. At or below the ceiling, it reports
+`result=indeterminate` and exits 1. Invalid operands exit 64. The
+report opens no files and leaves decoder work unknown, backing
+unverified, and admission unassessed. A decoder's generic `TooLarge`
+error alone does not establish which limit was exceeded.
+
 #### Reopen a saved pending fixture
 
 Build `packages/services/gitd/tests/mirror_intake_multipack_example.rs` as a
