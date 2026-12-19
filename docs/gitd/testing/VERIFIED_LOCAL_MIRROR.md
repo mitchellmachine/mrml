@@ -1343,6 +1343,21 @@ report opens no files and leaves decoder work unknown, backing
 unverified, and admission unassessed. A decoder's generic `TooLarge`
 error alone does not establish which limit was exceeded.
 
+For the fixed synthetic two-pack fixture, ask the same example for the
+exact successful expansion charge:
+
+    "$BOUNDS_EXAMPLE" --report-checked-expansion
+
+This report appears only after every declared pair and the complete
+selected closure pass. The charge is the shared expansion limit minus
+the final remainder. It includes the bytes charged for reconstructed
+bodies and delta instructions. An omitted pair or a failed decode
+returns the existing refusal without an exact charge. A partial read
+supplies no complete measurement. If a separate receipt provides a
+body-byte lower bound, use the declared mode above. The exact charge
+covers the checked fixture, leaves decoder work unknown, and carries
+no backing or admission claim.
+
 #### Reopen a saved pending fixture
 
 Build `packages/services/gitd/tests/mirror_intake_multipack_example.rs` as a

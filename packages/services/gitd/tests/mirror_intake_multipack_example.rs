@@ -6,7 +6,7 @@ mod mirror_pending_reopen_fixture;
 mod mirror_snapshot_signer_fixture;
 
 use mirror_multipack_candidate::{
-    AdmittedExport, Candidate, ExpectedSelection, ExportView, PairBytes, PairRecord, SnapshotProof,
+    AdmittedExport, Candidate, CheckedPairs, ExpectedSelection, ExportView, PairBytes, PairRecord, SnapshotProof,
     OFFLINE_LIMITS, admit, candidate_statement, hex, report_declared_bounds,
 };
 use mrml_crypto::Sha256;
@@ -314,6 +314,16 @@ fn declared_expansion(args: &[std::ffi::OsString]) -> Option<(String, u8)> {
     ))
 }
 
+fn checked_expansion_record(checked: &CheckedPairs<'_>) -> String {
+    format!(
+        "offline-multipack-checked-expansion-v1 result=complete input=synthetic \
+         expansion_limit_bytes={} expansion_charged_bytes={} decoder_work=unknown \
+         backing=unverified admission=not-assessed",
+        checked.expansion_limit_bytes,
+        checked.expansion_charged_bytes,
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [option, operands @ ..] = args.as_slice()
@@ -347,8 +357,10 @@ fn main() -> ExitCode {
             };
         }
     }
-    if !args.is_empty() {
-        eprintln!("usage: mirror-intake-multipack-example [--write-stock-fixture NEW_DIRECTORY | --preflight-bounds LARGEST_PACK_BYTES GENERATION_PACK_ENTRIES | --preflight-expansion DECODED_BODY_BYTES_LOWER_BOUND]");
+    let report_checked_expansion =
+        matches!(args.as_slice(), [option] if option == "--report-checked-expansion");
+    if !args.is_empty() && !report_checked_expansion {
+        eprintln!("usage: mirror-intake-multipack-example [--write-stock-fixture NEW_DIRECTORY | --preflight-bounds LARGEST_PACK_BYTES GENERATION_PACK_ENTRIES | --preflight-expansion DECODED_BODY_BYTES_LOWER_BOUND | --report-checked-expansion]");
         return ExitCode::FAILURE;
     }
 
@@ -358,6 +370,10 @@ fn main() -> ExitCode {
     match admit_fixture(&fixture, 2, &records, &files) {
         Ok(admitted) => {
             let checked = admitted.report();
+            if report_checked_expansion {
+                println!("{}", checked_expansion_record(checked));
+                return ExitCode::SUCCESS;
+            }
             println!(
                 "offline-multipack-candidate-v1 result=closure-checked pairs={} encoded_bytes={} objects={} reachable={} statement_sha256={} closure=complete input=fixture-signature-verified backing=unverified admission=not-assessed",
                 records.len(),
@@ -887,6 +903,32 @@ mod tests {
                 )),
             );
         }
+    }
+
+    #[test]
+    fn checked_expansion_report_requires_complete_pairs_and_decode() {
+        let fixture = Fixture::new();
+        let records = [fixture.first.record(), fixture.second.record()];
+        let files = [fixture.first.bytes(), fixture.second.bytes()];
+        let candidate = fixture.candidate(&records);
+        // The direct tree, commit, and blob bodies have 34, 156, and 17 bytes.
+        let exact = Limits { expanded_bytes: 207, ..OFFLINE_LIMITS };
+        let report = |files, limits| {
+            check_bounded(&candidate, files, limits)
+                .map(|checked| checked_expansion_record(&checked))
+        };
+
+        assert_eq!(
+            report(&files, exact),
+            Ok(concat!(
+                "offline-multipack-checked-expansion-v1 result=complete input=synthetic ",
+                "expansion_limit_bytes=207 expansion_charged_bytes=207 decoder_work=unknown ",
+                "backing=unverified admission=not-assessed",
+            ).to_owned()),
+        );
+        assert_eq!(report(&files[..1], exact), Err(Refusal::MissingPair));
+        let short = Limits { expanded_bytes: 206, ..exact };
+        assert_eq!(report(&files, short), Err(Refusal::Pack));
     }
 
     #[test]

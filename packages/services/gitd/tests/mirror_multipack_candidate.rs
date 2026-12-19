@@ -119,6 +119,8 @@ pub(super) struct CheckedPairs<'a> {
     pub(super) encoded_bytes: usize,
     pub(super) objects: usize,
     pub(super) reachable: usize,
+    pub(super) expansion_limit_bytes: usize,
+    pub(super) expansion_charged_bytes: usize,
     #[cfg(test)]
     reachable_ids: std::collections::BTreeSet<ObjectId>,
     #[cfg(test)]
@@ -418,6 +420,8 @@ fn check_declared<'a>(
         encoded_bytes,
         objects,
         reachable,
+        expansion_limit_bytes: limits.expanded_bytes,
+        expansion_charged_bytes: limits.expanded_bytes - expanded_remaining,
         #[cfg(test)]
         reachable_ids,
         #[cfg(test)]
