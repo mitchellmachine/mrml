@@ -662,6 +662,52 @@ fn hidden_terminal_review_session() {
 }
 
 #[test]
+#[ignore = "opt-in announcement mode change during off-focus review"]
+fn plain_events_preserve_the_off_focus_reviewed_row() {
+    let text = captured_session("keyboard_workflow::off_focus_announcement_mode_session");
+    assert_eq!(text, "-- previous --\nCLISHELL terminal\n");
+}
+
+#[test]
+#[ignore = "child of plain_events_preserve_the_off_focus_reviewed_row"]
+fn off_focus_announcement_mode_session() {
+    with_console(|c| {
+        c.refresh().unwrap();
+        for command in ["events labeled", "open", "type status", "enter", "next", "review latest"] {
+            c.command(command).unwrap();
+        }
+        let view = c.view;
+        assert!(c.labeled_events);
+        assert_eq!(view.focus(), Control::CloseTerminal);
+        assert!(view.history().map(|row| row.text()).eq(["Shell ready"]));
+        let row = "Shell ready";
+        let cells = braille::preview_cells(row);
+        assert_eq!(c.braille.description(view), row);
+        assert_eq!(c.braille.cells(), &cells[..40]);
+        let offset = c.braille.first_visible_cell();
+        let epoch = c.braille.epoch();
+        let revision = c.revision;
+        assert!(offset > 0);
+
+        println!("BEGIN HOSTED TRANSCRIPT");
+        c.command("events plain").unwrap();
+        assert_eq!(c.view, view);
+        assert_eq!(c.revision, revision);
+        assert_eq!(c.braille.first_visible_cell(), offset);
+        assert_eq!(c.braille.epoch(), epoch);
+        assert_eq!(c.braille.description(c.view), row);
+        assert_eq!(c.braille.cells(), &cells[..40]);
+
+        println!("-- previous --");
+        c.command("previous").unwrap();
+        assert_eq!(c.view.focus(), Control::Terminal);
+        assert_eq!(c.view.instance(), view.instance());
+        assert!(c.refresh().unwrap().is_empty());
+        println!("END HOSTED TRANSCRIPT");
+    });
+}
+
+#[test]
 #[ignore = "opt-in hosted punctuation in a public review row"]
 fn pan_public_help_punctuation() {
     with_console(|console| {
@@ -1241,6 +1287,43 @@ fn workspace_keyboard_close_and_reopen() {
         )
     );
     print!("{text}");
+}
+
+#[test]
+#[ignore = "opt-in guest-free review across same-workspace terminal replacement"]
+fn reopened_terminal_discards_the_previously_reviewed_row() {
+    with_console(|c| {
+        c.refresh().unwrap();
+        for command in ["open", "type status", "enter", "next", "review latest"] {
+            c.command(command).unwrap();
+        }
+        let original = c.view.instance();
+        assert_ne!(original, 0);
+        assert!(c.view.selected(Control::Workspace(1)));
+        assert_eq!(c.view.focus(), Control::CloseTerminal);
+        assert_eq!(c.braille.description(c.view), "Shell ready");
+        assert_eq!(c.braille.cells(), &braille::preview_cells("Shell ready")[..40]);
+
+        c.command("enter").unwrap();
+        assert_eq!(c.view.focus(), Control::OpenTerminal);
+        assert_eq!(c.view.instance(), 0);
+        c.command("enter").unwrap();
+        let fresh = c.view;
+        assert!(fresh.instance() > original);
+        assert!(fresh.selected(Control::Workspace(1)));
+        assert_eq!(fresh.focus(), Control::Terminal);
+        assert!(fresh.history().next().is_none());
+        assert_eq!(fresh.output_cursor(), None);
+
+        let epoch = c.braille.epoch();
+        c.command("review latest").unwrap();
+        assert_eq!(c.view, fresh);
+        assert_eq!(c.braille.epoch(), epoch);
+        assert_eq!(c.braille.first_visible_cell(), 0);
+        let heading = "CLISHELL terminal focused";
+        assert_eq!(c.braille.description(fresh), heading);
+        assert_eq!(c.braille.cells(), &braille::preview_cells(heading)[..40]);
+    });
 }
 
 #[test]
