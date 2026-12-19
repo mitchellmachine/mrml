@@ -996,6 +996,7 @@ pub(super) struct AttachedPublicFunctionDeclaration<'source, const MAX_PARAMETER
     pub(super) unit: usize,
     pub(super) owner: crate::parser::InspectedModuleDeclaration<'source>,
     pub(super) syntax: crate::parser::PublicFunctionDeclarationSyntax<'source, MAX_PARAMETERS>,
+    source: &'source str,
 }
 
 #[cfg(test)]
@@ -1023,8 +1024,117 @@ impl<'source> SuppliedSourceSet<'source> {
             .with_source_features(self.features)
             .observe_public_function_declaration::<MAX_PARAMETERS>(span, name)
             .map_err(|error| Error::Declaration { unit, error })?;
-        Ok(AttachedPublicFunctionDeclaration { unit, owner, syntax })
+        Ok(AttachedPublicFunctionDeclaration { unit, owner, syntax, source })
     }
+}
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum AttachedResultArgumentError {
+    Function(AttachedFunctionDeclarationError),
+    UnsupportedResultShape,
+    Candidate { unit: usize, error: crate::ParseError },
+    CandidateMismatch(crate::Span),
+}
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum LocalResultArgumentScopeError {
+    ProviderParse { unit: usize, error: super::CompileError },
+    Name { span: crate::Span, error: crate::parser::LocalNominalTypeError },
+    DifferentDeclaration(crate::Span),
+}
+
+/// Nominal evidence for the arguments of a syntactic Result application.
+/// The constructor and the lifetime term still need independent resolution.
+#[cfg(test)]
+pub(super) struct AttachedResultArgumentEvidence<'source> {
+    pub(super) unit: usize,
+    pub(super) constructor: crate::parser::TypeRef<'source>,
+    pub(super) lifetime_term: crate::parser::TypeRef<'source>,
+    pub(super) artifact: crate::parser::PublicNominalTypeCandidate<'source>,
+    pub(super) error: crate::parser::PublicNominalTypeCandidate<'source>,
+    pub(super) local_scope: Result<
+        [crate::parser::PublicDeclarationObservation; 2],
+        LocalResultArgumentScopeError,
+    >,
+}
+
+#[cfg(test)]
+impl<'source> SuppliedSourceSet<'source> {
+    pub(super) fn observe_attached_result_arguments<const ITEMS: usize>(
+        &self,
+        owner: &str,
+        function_span: crate::Span,
+        function: &str,
+        declaration_spans: [crate::Span; 2],
+    ) -> Result<AttachedResultArgumentEvidence<'source>, AttachedResultArgumentError> {
+        use crate::parser::{NominalTypeKind, flat_type_name};
+        use AttachedResultArgumentError as Error;
+
+        let observed = self.observe_attached_public_function_declaration::<ITEMS, 1>(
+            owner, function_span, function,
+        ).map_err(Error::Function)?;
+        let application = observed.syntax.function.return_type
+            .and_then(|ty| ty.observe_named_type_application::<2>())
+            .filter(|application| application.name.text == "Result")
+            .ok_or(Error::UnsupportedResultShape)?;
+        let [artifact, error] = application.arguments;
+        let artifact = artifact.observe_named_type_application::<1>()
+            .ok_or(Error::UnsupportedResultShape)?;
+        let [lifetime_term] = artifact.arguments;
+        if lifetime_term.text != "'_" || flat_type_name(error.text).is_none() {
+            return Err(Error::UnsupportedResultShape);
+        }
+        let [artifact_span, error_span] = declaration_spans;
+        let candidate = |name: crate::parser::TypeRef<'source>, span, kind, lifetimes| {
+            let declaration = super::Parser::new(observed.source)
+                .observe_public_nominal_candidate(observed.owner.name, span, kind, self.target)
+                .map_err(|error| Error::Candidate { unit: observed.unit, error })?;
+            if declaration.name.text != name.text || declaration.lifetime_parameters != lifetimes {
+                return Err(Error::CandidateMismatch(name.span));
+            }
+            Ok(declaration)
+        };
+        let artifact = candidate(artifact.name, artifact_span, NominalTypeKind::Record, 1)?;
+        let error = candidate(error, error_span, NominalTypeKind::Enum, 0)?;
+        let local_scope = prove_local_result_argument_scope(
+            SourceSession { source: observed.source, target: self.target, features: self.features },
+            observed.unit,
+            [artifact, error],
+        );
+        Ok(AttachedResultArgumentEvidence {
+            unit: observed.unit,
+            constructor: application.name,
+            lifetime_term,
+            artifact,
+            error,
+            local_scope,
+        })
+    }
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn prove_local_result_argument_scope<'source>(
+    session: SourceSession<'source>,
+    unit: usize,
+    [artifact, error]: [crate::parser::PublicNominalTypeCandidate<'source>; 2],
+) -> Result<[crate::parser::PublicDeclarationObservation; 2], LocalResultArgumentScopeError> {
+    use LocalResultArgumentScopeError as Error;
+
+    let mut module = Module::<8, 0>::empty();
+    let parsed = parse_source_session_into(session, &mut module, None)
+        .map_err(|error| Error::ProviderParse { unit, error })?;
+    let bind = |candidate: crate::parser::PublicNominalTypeCandidate<'source>| {
+        let proof = parsed.module.resolve_public_local_nominal_type(candidate.name.text, candidate.kind)
+            .map_err(|error| Error::Name { span: candidate.name.span, error })?;
+        if proof.name_span != candidate.name.span {
+            return Err(Error::DifferentDeclaration(candidate.name.span));
+        }
+        Ok(proof)
+    };
+    Ok([bind(artifact)?, bind(error)?])
 }
 
 #[derive(Debug, Eq, PartialEq)]

@@ -5186,6 +5186,74 @@ impl<'source> TypeRef<'source> {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NominalTypeKind {
+    Record,
+    Enum,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PublicNominalTypeCandidate<'source> {
+    pub(crate) name: TypeRef<'source>,
+    pub(crate) declaration: Span,
+    pub(crate) kind: NominalTypeKind,
+    pub(crate) lifetime_parameters: usize,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LocalNominalTypeError {
+    Missing,
+    Duplicate,
+    Shadowed,
+    WrongKind,
+    Private,
+}
+
+#[cfg(test)]
+impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
+    Module<'source, MAX_ITEMS, MAX_PARAMETERS>
+{
+    /// Checks the type namespace of a module after a complete parse.
+    pub(crate) fn resolve_public_local_nominal_type(
+        &self,
+        name: &str,
+        expected: NominalTypeKind,
+    ) -> Result<PublicDeclarationObservation, LocalNominalTypeError> {
+        use LocalNominalTypeError as Error;
+
+        let mut found = None;
+        for (item, member) in self.members() {
+            let (name_span, public, kind) = match member {
+                ModuleMember::Import(alias) if alias.binds_name() && alias.name == name =>
+                    return Err(Error::Shadowed),
+                ModuleMember::Item(Item::Struct(declaration)) if declaration.name == name =>
+                    (declaration.name_span, declaration.public, Some(NominalTypeKind::Record)),
+                ModuleMember::Item(Item::Enum(declaration)) if declaration.name == name =>
+                    (declaration.name_span, declaration.public, Some(NominalTypeKind::Enum)),
+                ModuleMember::Item(Item::TypeAlias(alias)) if alias.name == name =>
+                    (alias.name_span, alias.public, None),
+                ModuleMember::Item(Item::Trait(declaration)) if declaration.name == name =>
+                    (declaration.name_span, declaration.public, None),
+                _ => continue,
+            };
+            if found.replace((item, name_span, public, kind)).is_some() {
+                return Err(Error::Duplicate);
+            }
+        }
+        let (item, name_span, public, kind) = found.ok_or(Error::Missing)?;
+        if kind != Some(expected) {
+            return Err(Error::WrongKind);
+        }
+        if !public {
+            return Err(Error::Private);
+        }
+        Ok(PublicDeclarationObservation { item, namespace: DeclarationNamespace::Type, name_span })
+    }
+}
+
 pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
@@ -7964,14 +8032,8 @@ impl<'source> Parser<'source> {
         })
     }
 
-    /// Parses one exact caller-selected declaration without admitting any other
-    /// item in its unit. The prefix walk only proves a lexical item boundary.
     #[cfg(test)]
-    pub(crate) fn observe_public_function_declaration<const MAX_PARAMETERS: usize>(
-        self,
-        span: Span,
-        expected_name: &str,
-    ) -> Result<PublicFunctionDeclarationSyntax<'source, MAX_PARAMETERS>, ParseError> {
+    fn parser_at_top_level_declaration(self, span: Span) -> Result<Self, ParseError> {
         let unsupported = ParseErrorKind::ExpectedItem;
         let prefix = self.source.get(..span.end)
             .filter(|text| text.get(span.start..).is_some() && span.start < span.end)
@@ -8003,6 +8065,20 @@ impl<'source> Parser<'source> {
         if !item_boundary || !start.is_some_and(|token| token.span.start == span.start) {
             return Err(parser.error(unsupported, start));
         }
+        Ok(parser)
+    }
+
+    /// Parses one exact caller-selected declaration without admitting any other
+    /// item in its unit. The prefix walk only proves a lexical item boundary.
+    #[cfg(test)]
+    pub(crate) fn observe_public_function_declaration<const MAX_PARAMETERS: usize>(
+        self,
+        span: Span,
+        expected_name: &str,
+    ) -> Result<PublicFunctionDeclarationSyntax<'source, MAX_PARAMETERS>, ParseError> {
+        let unsupported = ParseErrorKind::ExpectedItem;
+        let mut parser = self.parser_at_top_level_declaration(span)?;
+        let start = parser.peek()?;
         if parser.parse_visibility()? != ParsedVisibility::Public {
             return Err(parser.error(unsupported, start));
         }
@@ -8017,6 +8093,50 @@ impl<'source> Parser<'source> {
             return Err(ParseError { kind: unsupported, span: function.name_span });
         }
         Ok(PublicFunctionDeclarationSyntax { span, function })
+    }
+
+    /// Reads one complete nominal declaration out of an explicitly supplied unit.
+    /// An isolated declaration cannot establish the unit's type namespace.
+    #[cfg(test)]
+    pub(crate) fn observe_public_nominal_candidate(
+        self,
+        owner_name: &'source str,
+        span: Span,
+        kind: NominalTypeKind,
+        target: crate::TargetLayout,
+    ) -> Result<PublicNominalTypeCandidate<'source>, ParseError> {
+        let parser = self.parser_at_top_level_declaration(span)?;
+        let source = &parser.source[span.start..span.end];
+        let (name, relative_span, lifetime_parameters) = match kind {
+            NominalTypeKind::Record => {
+                let record = ExternalRecord::parse(owner_name, source, target)
+                    .map_err(|error| Self::offset_declaration_error(error, span.start))?;
+                (record.declaration.name, record.declaration.name_span, record.lifetime_count)
+            }
+            NominalTypeKind::Enum => {
+                let enumeration = ExternalUnitEnum::parse_hosted(owner_name, source, target)
+                    .map_err(|error| Self::offset_declaration_error(error, span.start))?;
+                (enumeration.declaration.name, enumeration.declaration.name_span, enumeration.has_lifetime as usize)
+            }
+        };
+        // The standalone parsers compute name spans inside the supplied slice.
+        let name_span = Span {
+            start: span.start + relative_span.start,
+            end: span.start + relative_span.end,
+        };
+        Ok(PublicNominalTypeCandidate {
+            name: TypeRef { text: name, span: name_span },
+            declaration: span,
+            kind,
+            lifetime_parameters,
+        })
+    }
+
+    #[cfg(test)]
+    fn offset_declaration_error(mut error: ParseError, start: usize) -> ParseError {
+        error.span.start += start;
+        error.span.end += start;
+        error
     }
 
     fn crate_attributes(&mut self) -> Result<(), ParseError> {

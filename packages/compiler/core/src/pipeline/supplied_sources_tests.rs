@@ -1391,3 +1391,82 @@ fn public_function_declaration_syntax_requires_bare_top_level_complete_span() {
             .is_err());
     }
 }
+
+#[test]
+fn attached_release_result_keeps_nominal_candidates_without_a_complete_type_scope() {
+    use super::supplied_source_check::{
+        HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES, LocalResultArgumentScopeError,
+    };
+    use crate::parser::{NominalTypeKind, TypeRef};
+    use crate::{CompileError, CompileErrorKind, ParseErrorKind, Span};
+
+    let units = PACKAGE_FORMAT_ASSOCIATION_UNITS;
+    let edges = package_format_association_edges();
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let supplied = SuppliedSourceSet::new::<32, 32, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+        &units, &edges, target, features,
+    ).unwrap();
+    let artifact_span = Span { start: 8098, end: 8358 };
+    let error_span = Span { start: 890, end: 1224 };
+    let evidence = supplied.observe_attached_result_arguments::<32>(
+        "system_release",
+        Span { start: 8974, end: 14714 },
+        "parse_system_release",
+        [artifact_span, error_span],
+    ).unwrap();
+
+    assert_eq!(evidence.unit, 1);
+    assert_eq!(evidence.constructor, TypeRef { text: "Result", span: Span { start: 9019, end: 9025 } });
+    assert_eq!(evidence.lifetime_term, TypeRef { text: "'_", span: Span { start: 9048, end: 9050 } });
+    assert_eq!(evidence.artifact.name, TypeRef {
+        text: "SystemReleaseArtifact", span: Span { start: 8154, end: 8175 },
+    });
+    assert_eq!(evidence.artifact.declaration, artifact_span);
+    assert_eq!(evidence.artifact.kind, NominalTypeKind::Record);
+    assert_eq!(evidence.artifact.lifetime_parameters, 1);
+    assert_eq!(evidence.error.name, TypeRef {
+        text: "SystemReleaseError", span: Span { start: 944, end: 962 },
+    });
+    assert_eq!(evidence.error.declaration, error_span);
+    assert_eq!(evidence.error.kind, NominalTypeKind::Enum);
+    assert_eq!(evidence.error.lifetime_parameters, 0);
+    assert_eq!(evidence.local_scope, Err(LocalResultArgumentScopeError::ProviderParse {
+        unit: 1,
+        error: CompileError {
+            kind: CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath),
+            span: Some(Span { start: 207, end: 208 }),
+        },
+    }));
+}
+
+#[test]
+fn complete_local_type_scope_proves_only_unique_public_nominal_owners() {
+    use crate::parser::{DeclarationNamespace, NominalTypeKind};
+    use crate::Span;
+
+    let mut module = Module::<4, 0>::empty();
+    super::Parser::new("const View: usize = 1; pub struct View { tag: u8 }")
+        .parse_empty_module_into(&mut module).unwrap();
+    let proof = module.resolve_public_local_nominal_type("View", NominalTypeKind::Record).unwrap();
+    assert_eq!(proof.item, 1);
+    assert_eq!(proof.namespace, DeclarationNamespace::Type);
+    assert_eq!(proof.name_span, Span { start: 34, end: 38 });
+}
+
+#[test]
+fn complete_local_type_scope_refuses_unproved_nominal_names() {
+    use crate::parser::{LocalNominalTypeError as Error, NominalTypeKind};
+
+    for (source, expected) in [
+        ("const View: usize = 1;", Error::Missing),
+        ("struct View { tag: u8 }", Error::Private),
+        ("pub enum View { Empty }", Error::WrongKind),
+        ("pub struct View { tag: u8 } pub struct View { other: u8 }", Error::Duplicate),
+        ("use self::Other as View; pub struct Other { tag: u8 } pub struct View { tag: u8 }", Error::Shadowed),
+    ] {
+        let mut module = Module::<4, 0>::empty();
+        super::Parser::new(source).parse_empty_module_into(&mut module).unwrap();
+        assert_eq!(module.resolve_public_local_nominal_type("View", NominalTypeKind::Record), Err(expected));
+    }
+}
