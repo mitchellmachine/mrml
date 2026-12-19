@@ -286,7 +286,7 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
     }
     check_explicit_character_cast_operands(module, selected)?;
     check_explicit_fixed_array_index_operands(module, selected)?;
-    check_ordered_integer_comparison_operands(module, selected)?;
+    check_integer_comparison_operands(module, selected)?;
     check_boolean_logical_operands(module, selected)?;
     check_boolean_negation_operands(module, selected)
 }
@@ -450,7 +450,7 @@ fn check_explicit_fixed_array_index_operands<const ITEMS: usize, const PARAMETER
     Ok(())
 }
 
-fn check_ordered_integer_comparison_operands<const ITEMS: usize, const PARAMETERS: usize>(
+fn check_integer_comparison_operands<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     selected: &crate::Function<'_, PARAMETERS>,
 ) -> Result<(), SemanticError> {
@@ -477,7 +477,7 @@ fn check_ordered_integer_comparison_operands<const ITEMS: usize, const PARAMETER
         }
         let Ok(body) = function.parse_body_expression::<3>() else { continue };
         let Some(expression) = body.expression(body.root()) else { continue };
-        let crate::ExprKind::Binary { operator: crate::BinaryOperator::Less, left, right } =
+        let crate::ExprKind::Binary { operator: crate::BinaryOperator::Less | crate::BinaryOperator::Equal | crate::BinaryOperator::NotEqual, left, right } =
             expression.kind
         else { continue };
         let parameter_type = |id| {
