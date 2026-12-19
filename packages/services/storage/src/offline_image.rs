@@ -431,6 +431,40 @@ mod boot_sized_fixture {
         }
     }
 
+    #[test]
+    #[ignore = "creates one disposable regular case-lookalike image"]
+    fn write_case_lookalike_boot_pair_inventory_fixture() {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let work = root.join("target/gigafs-boot-pair-case-lookalike");
+        assert_eq!(work.canonicalize().unwrap(), work);
+        assert!(std::fs::read_dir(&work).unwrap().next().is_none());
+
+        let kernel = b"kernel fixture\n";
+        let release = b"release fixture\n";
+        let image = build([("KERNEL.mrp", kernel), ("SYSTEM.MRS", release)]);
+        assert_eq!(image.len(), 13 * BLOCK);
+        let pin = digest(&image);
+        let (backing, recovered) = recover(&image, pin).unwrap();
+        assert_eq!(recovered.file_count(), 2);
+        assert!(recovered.select_boot_files().is_none());
+        for (name, expected) in [
+            ("KERNEL.mrp", kernel.as_slice()),
+            ("SYSTEM.MRS", release.as_slice()),
+        ] {
+            assert_eq!(read_named(backing, &recovered, name, expected.len()).unwrap(), expected);
+        }
+
+        let output = work.join("case-lookalike.img");
+        create_fixture_file(&output, &image).unwrap();
+        assert_eq!(read_fixture_file(&output, image.len()).as_slice(), image.as_ref());
+
+        std::print!("image_sha3_256=");
+        for byte in pin {
+            std::print!("{byte:02x}");
+        }
+        std::println!();
+    }
+
     fn build_with_extent_blocks(files: [(&str, &[u8]); 2], extent_blocks: usize) -> std::boxed::Box<[u8]> {
         let first_blocks = files[0].1.len().div_ceil(BLOCK);
         let second_blocks = files[1].1.len().div_ceil(BLOCK);
