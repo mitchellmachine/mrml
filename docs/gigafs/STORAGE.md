@@ -507,7 +507,7 @@ Use the hosted inspector and a prepared 2,494,464-byte regular image. Set
 the pin to the expected 64-digit SHA3-256 from a separate fixture receipt.
 For the verified generation-5 rehearsal image the pin is
 `f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c`.
-The inspector takes only the pin. The caller supplies one binary image,
+The whole-image pin is required. The caller supplies one binary image,
 closes stdin to signal EOF, and sets the timeout.
 
 On Debian, set `PIN` and `IMAGE` and run the inspector from the build output.
@@ -555,6 +555,49 @@ marked `verification=bytes-only`, and one record each for `KERNEL.mrp` and
 `SYSTEM.mrs`. A refused input exits 1 with a diagnostic on stderr and empty
 stdout. The report establishes byte integrity for the supplied image. It
 provides no native volume access, signature verification, or boot authority.
+
+#### Compare separately recorded member digests
+
+Keep the whole-image pin and obtain both member SHA3-256 pins from a separate
+receipt. Pass them in `KERNEL.mrp`, then `SYSTEM.mrs` order. The verified
+generation-5 rehearsal used these member pins.
+
+| Member | SHA3-256 |
+| --- | --- |
+| `KERNEL.mrp` | `df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e` |
+| `SYSTEM.mrs` | `dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4` |
+
+On Debian, set `KERNEL_PIN` and `SYSTEM_PIN` from the member receipt, then run:
+
+~~~sh
+timeout 15s ./gigafs_inspect --offline-boot-volume-stdin "$PIN" \
+  --expect-members "$KERNEL_PIN" "$SYSTEM_PIN" < "$IMAGE"
+~~~
+
+On Windows, set `$kernelPin` and `$systemPin` from the same receipt. Add
+these arguments immediately after `$start.ArgumentList.Add($pin)` in the
+binary-stdin example, then run the rest of that example unchanged.
+
+~~~powershell
+$start.ArgumentList.Add('--expect-members')
+$start.ArgumentList.Add($kernelPin)
+$start.ArgumentList.Add($systemPin)
+~~~
+
+The inspector checks the whole-image pin before recovery and compares the
+two observed member digests before printing the inventory. A wrong member
+pin exits 1 with empty stdout and a member-specific diagnostic on stderr.
+
+~~~text
+gigafs_inspect: SYSTEM.mrs SHA3-256 does not match
+~~~
+
+Without `--expect-members`, the same four-line inventory reports the observed
+member digests. With both pins matching, its output is byte-identical.
+The Windows and non-root Debian qualification of `e445edc37` recorded both
+success cases with stdout SHA-256
+`d68f6764d68db72e8511e3ec43826a94f784e493de9b7681e31b72f17ee16abc`
+and separate empty-stdout refusals for each wrong member.
 
 #### Create the exact rehearsal image before replay
 
