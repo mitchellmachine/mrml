@@ -185,14 +185,37 @@ impl MirrorSelection {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MirrorCheckFailure {
+    RepositoryCheckpointChanged,
+    VerificationUnavailable,
+}
+
 fn check_mirror_for_cli(
     config_path: &Path,
     report_error: impl FnOnce(&dyn std::fmt::Display),
-) -> Result<MirrorSelection, ()> {
-    let config = load_gitd_config(config_path).map_err(|_| ())?;
-    let catalog = load_deployment_catalog(&config).map_err(|_| ())?;
-    let (generation, head, tip) = mrml_gitd::check_configured_mirror(&config, &catalog)
-        .map_err(|error| report_error(&error))?;
+) -> Result<MirrorSelection, MirrorCheckFailure> {
+    let config = load_gitd_config(config_path).map_err(|_| MirrorCheckFailure::VerificationUnavailable)?;
+    let catalog = load_deployment_catalog(&config).map_err(|_| MirrorCheckFailure::VerificationUnavailable)?;
+    mirror_selection_from_check(mrml_gitd::check_configured_mirror(&config, &catalog), report_error)
+}
+
+fn mirror_selection_from_check(
+    checked: Result<
+        (u64, mrml_git::FullRefName, mrml_git_core::ObjectId),
+        Box<dyn std::error::Error>,
+    >,
+    report_error: impl FnOnce(&dyn std::fmt::Display),
+) -> Result<MirrorSelection, MirrorCheckFailure> {
+    let (generation, head, tip) = checked.map_err(|error| {
+        report_error(&error);
+        match error.downcast_ref::<mrml_git::RepositoryError>() {
+            Some(mrml_git::RepositoryError::CheckpointChanged) => {
+                MirrorCheckFailure::RepositoryCheckpointChanged
+            }
+            _ => MirrorCheckFailure::VerificationUnavailable,
+        }
+    })?;
     Ok(MirrorSelection { generation, head, tip: tip.to_hex() })
 }
 
@@ -435,7 +458,8 @@ fn run_arguments(arguments: Vec<String>) -> Result<(), ()> {
     if let Some((config_path, expected)) = mirror_check {
         let selected = check_mirror_for_cli(Path::new(config_path), |error| {
             eprintln!("component=mrml-gitd event=mirror_check_failed reason={error}");
-        })?;
+        })
+        .map_err(|_| ())?;
         if let Some((generation, head, tip)) = expected
             && !selected.matches(generation.as_ref(), head.as_ref(), tip.as_ref())
         {
@@ -1672,6 +1696,31 @@ mod tests {
                 0,
             ),
         );
+    }
+
+    #[test]
+    fn local_mirror_check_keeps_private_failure_before_probe_reporting() {
+        let changed = mrml_git::RepositoryError::CheckpointChanged;
+        let unrelated = std::io::Error::new(std::io::ErrorKind::NotFound, changed.to_string());
+        let cases: [(Box<dyn std::error::Error>, MirrorCheckFailure); 2] = [
+            (changed.into(), MirrorCheckFailure::RepositoryCheckpointChanged),
+            (unrelated.into(), MirrorCheckFailure::VerificationUnavailable),
+        ];
+
+        for (error, expected) in cases {
+            let legacy_reason = error.to_string();
+            let mut reported = None;
+            let selection = mirror_selection_from_check(Err(error), |error| {
+                reported = Some(error.to_string());
+            });
+
+            assert_eq!(selection.as_ref().err(), Some(&expected));
+            assert_eq!(reported.as_deref(), Some(legacy_reason.as_str()));
+            assert_eq!(
+                mirror_probe_report(selection.as_ref().ok(), None),
+                ("mirror-check-v1 result=unavailable".to_owned(), 1),
+            );
+        }
     }
 
     #[test]
