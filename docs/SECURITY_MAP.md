@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 32c354a4766bd9213d578d47ac8c1c2fb623232e (committed 2026-12-18T22:49:58-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
+Source revision 6d3911164ac3b1d9734db788ae0cb93992d1d6fa (committed 2026-12-18T23:06:37-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 240 | 225529 | 8239439 | 8239443 | 1647888–4119720 | 82.394–205.986 | Uncalibrated |
-| High | 729 | 562366 | 21441614 | 21441768 | 4288323–10720807 | 214.416–536.040 | Uncalibrated |
+| High | 729 | 562410 | 21443728 | 21443882 | 4288746–10721864 | 214.437–536.093 | Uncalibrated |
 | Medium | 222 | 111800 | 3992171 | 3992646 | 798435–1996086 | 39.922–99.804 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 273 | 87688 | 3548932 | 3549517 | 709787–1774466 | 35.489–88.723 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1470 | 988682 | 37263919 | 37265204 | 7452784–18631960 | 372.639–931.598 | Uncalibrated |
+| **Total** | 1470 | 988726 | 37266033 | 37267318 | 7453207–18633017 | 372.660–931.651 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -44,9 +44,9 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Hypervisor and platform execution | 38 | 39793 | 303282–758205 | 15.164–37.910 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 74 | 96174 | 682044–1705109 | 34.102–85.255 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 96 | 55708 | 407111–1017776 | 20.356–50.889 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
-| High | Compiler and build integrity | 37 | 172976 | 1441860–3604650 | 72.093–180.232 | Uncalibrated | Generated code and build inputs shared by trusted software |
+| High | Compiler and build integrity | 37 | 172977 | 1441954–3604884 | 72.098–180.244 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 83 | 41413 | 294706–736764 | 14.735–36.838 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 201 | 130751 | 991536–2478840 | 49.577–123.942 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Network and repository inputs | 201 | 130794 | 991866–2479663 | 49.593–123.983 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 157 | 66263 | 471554–1178885 | 23.578–58.944 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 40161 | 305829–764572 | 15.291–38.229 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 185 | 110802 | 782839–1957098 | 39.142–97.855 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
