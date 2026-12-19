@@ -845,3 +845,28 @@ fn av1_bits_required_compiles_with_runtime_argument() {
     assert_eq!(definition.kind, mrml_rustc::CoffObjectSymbolKind::Definition);
     assert!(symbols.next().is_none());
 }
+
+#[test]
+fn object_compilation_rejects_mutable_binding_of_a_module_constant() {
+    let body = "#[unsafe(no_mangle)] pub extern \"C\" fn answer(input: u8) -> u8 { let mut OFFSET: u8 = input; let copy: u8 = OFFSET; copy }";
+    let compile = |source: &str| compile_source_function::<4096, 2048, 8, 8, 8, 32>(
+        source, "answer", ObjectFormat::Coff, TargetLayout::X86_64,
+    );
+    let mut positive = [0; 256];
+    let prefix = "const OTHER_: u8 = 1u8; ";
+    let source_len = prefix.len() + body.len();
+    positive[..prefix.len()].copy_from_slice(prefix.as_bytes());
+    positive[prefix.len()..source_len].copy_from_slice(body.as_bytes());
+    assert!(compile(core::str::from_utf8(&positive[..source_len]).unwrap()).is_ok());
+
+    positive[6..12].copy_from_slice(b"OFFSET");
+    let source = core::str::from_utf8(&positive[..source_len]).unwrap();
+    let error = compile(source).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Semantic(SemanticErrorKind::MutableBindingShadowsConstant),
+    );
+    let span = error.span.unwrap();
+    assert_eq!(span.start, source.find("let mut OFFSET").unwrap() + "let mut ".len());
+    assert_eq!(&source[span.start..span.end], "OFFSET");
+}

@@ -921,6 +921,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::ImmutableLocalReassignment) => {
                 "cannot assign to an initialized immutable local"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::MutableBindingShadowsConstant) => {
+                "mutable bindings cannot shadow constants"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::AnnotatedLocalInitializerTypeMismatch)
             | CompileErrorKind::Codegen(CodegenErrorKind::NamedConstantInitializerTypeMismatch) => {
                 "local initializer type does not match its declared type"
@@ -2398,6 +2401,11 @@ fn compile_source_function_with_import_storage<
         })?;
         // Keep selected-body and reachable-body diagnostics ahead of the isolated check.
         crate::semantics::check_scalar_reassignments_outside_parameter_return(&module, function, &constants)
+            .map_err(|error| CompileError {
+                kind: CompileErrorKind::Semantic(error.kind),
+                span: Some(error.span),
+            })?;
+        crate::semantics::check_selected_mutable_local_constant_names(&module, function, &constants)
             .map_err(|error| CompileError {
                 kind: CompileErrorKind::Semantic(error.kind),
                 span: Some(error.span),

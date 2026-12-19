@@ -90,6 +90,35 @@ pub(crate) fn check_unselected_annotated_local_initializers<
     Ok(())
 }
 
+pub(crate) fn check_selected_mutable_local_constant_names<
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
+>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    selected: &crate::Function<'_, MAX_PARAMETERS>,
+    constants: &ConstantTable<'_, MAX_CONSTANTS>,
+) -> Result<(), SemanticError> {
+    let Ok(body) = selected.parse_body::<MAX_PARAMETERS>() else { return Ok(()) };
+    for statement in body.statements().iter().flatten() {
+        let crate::BodyStatement::Local(index) = *statement else { continue };
+        let Some(local) = body.locals().get(index).and_then(Option::as_ref) else { continue };
+        if local.mutable
+            && checked_scalar_constant_type(module, selected, constants, local.name).is_some()
+        {
+            let offset = selected.body_expression_span.start;
+            return Err(SemanticError {
+                kind: SemanticErrorKind::MutableBindingShadowsConstant,
+                span: crate::Span {
+                    start: offset + local.name_span.start,
+                    end: offset + local.name_span.end,
+                },
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_scalar_reassignments_outside_parameter_return<
     const MAX_ITEMS: usize,
     const MAX_PARAMETERS: usize,
