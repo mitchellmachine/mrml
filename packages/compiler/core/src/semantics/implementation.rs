@@ -293,6 +293,7 @@ pub enum SemanticErrorKind {
     InvalidBuiltinArrayIndexOperand,
     OrderedIntegerOperandTypeMismatch,
     LogicalOperandTypeMismatch,
+    BooleanArithmeticNegationOperand,
     DirectLocalCallArgumentTypeMismatch,
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,

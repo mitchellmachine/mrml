@@ -860,6 +860,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::FlatConditionalReturnTypeMismatch) => {
                 "conditional result type does not match the declared return type"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::BooleanArithmeticNegationOperand) => {
+                "cannot apply unary minus to a Boolean operand"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::LogicalOperandTypeMismatch) => {
                 "logical operator operand must have type bool"
             }
