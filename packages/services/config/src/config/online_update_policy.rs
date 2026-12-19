@@ -860,6 +860,19 @@ mod hosted_statement_retention {
         let right_reader = right_saved.restart_reader();
         assert!(left_reader.current.is_none());
         assert!(right_reader.current.is_none());
+
+        let saved_bytes = *left_reader.historical.as_bytes();
+        assert_eq!(
+            left_reader.historical.read(None),
+            Ok((
+                "Integrity: verified",
+                "Freshness: statement evidence not supplied",
+                Some(1),
+            ))
+        );
+        assert_eq!(left_reader.historical.as_bytes(), &saved_bytes);
+        assert!(left_reader.current.is_none());
+
         let interval = Some((10, 20));
         let display = (
             "Integrity: verified",
