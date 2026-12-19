@@ -104,7 +104,10 @@ pub(crate) fn check_selected_mutable_local_constant_names<
         let crate::BodyStatement::Local(index) = *statement else { continue };
         let Some(local) = body.locals().get(index).and_then(Option::as_ref) else { continue };
         if local.mutable
-            && checked_scalar_constant_type(module, selected, constants, local.name).is_some()
+            && !selected.parameters().iter().flatten().any(|parameter| parameter.name == local.name)
+            && crate::parser::flat_type_name(local.name) == Some((local.name, false))
+            && let Some(name) = module.value_name(local.name)
+            && checked_scalar_constant_type(module, selected, constants, name).is_some()
         {
             let offset = selected.body_expression_span.start;
             return Err(SemanticError {
