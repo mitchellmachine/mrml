@@ -4,6 +4,7 @@ mod supplied_source_check;
 
 pub use supplied_source_check::{
     HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES, HostedPackageCheck, HostedPackageCheckError,
+    HostedThreeSiblingCheck,
     SourceAssociation,
 };
 

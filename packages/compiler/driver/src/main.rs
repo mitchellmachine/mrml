@@ -10,7 +10,7 @@ use mrml_runtime::{
 };
 use mrml_rustc::pipeline::{
     HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES, HostedPackageCheck, HostedPackageCheckError,
-    SourceAssociation,
+    HostedThreeSiblingCheck, SourceAssociation,
 };
 #[cfg(test)]
 use mrml_rustc::{PeImportTarget, compile_source_function_with_options};
@@ -878,11 +878,11 @@ fn parse_source_inspection_edge(argument: &str) -> Option<SourceInspectionEdge<'
 }
 
 const SOURCE_SET_CHECK_USAGE: &str =
-    "expected --check-source-set [--caller MODULE::FUNCTION] --edge PARENT:NAME=CHILD --edge PARENT:NAME=CHILD --target-os linux|windows --features [NAME ...] -- ROOT CHILD CHILD";
+    "expected --check-source-set [--caller MODULE::FUNCTION] --edge PARENT:NAME=CHILD --edge PARENT:NAME=CHILD [--edge PARENT:NAME=CHILD] --target-os linux|windows --features [NAME ...] -- ROOT CHILD CHILD [CHILD]";
 
 fn check_hosted_source_set(
     arguments: &[Text],
-    mut read_source: impl FnMut(&str, usize) -> Result<Text>,
+    read_source: impl FnMut(&str, usize) -> Result<Text>,
 ) -> Result<(usize, usize)> {
     let (caller, arguments) = match arguments {
         [flag, selector, rest @ ..] if flag == "--caller" => (Some(selector.as_str()), rest),
@@ -894,34 +894,55 @@ fn check_hosted_source_set(
     if first_flag != "--edge" || second_flag != "--edge" {
         return Err(anyhow!("{}", SOURCE_SET_CHECK_USAGE));
     }
-    let associations = [
-        parse_source_check_association(first.as_str())?,
-        parse_source_check_association(second.as_str())?,
-    ];
+    let first = parse_source_check_association(first.as_str())?;
+    let second = parse_source_check_association(second.as_str())?;
+    let (third, remaining) = match remaining {
+        [flag, edge, rest @ ..] if flag == "--edge" && caller.is_some() => {
+            (Some(parse_source_check_association(edge.as_str())?), rest)
+        }
+        _ => (None, remaining),
+    };
     let mut names = [""; SourceFeatures::MAX_NAMES];
     let request = parse_source_inspection_inputs(remaining, &mut names, SOURCE_SET_CHECK_USAGE)?;
+    let map_check_error = |error| format_hosted_source_check_error(error, caller.is_some(), third.is_some());
+
+    if let (Some(selector), Some(third)) = (caller, third) {
+        let [root, first_child, second_child, third_child] = request.inputs else {
+            return Err(anyhow!("source check requires exactly four input paths for three edges"));
+        };
+        let check = HostedThreeSiblingCheck::new(
+            [first, second, third], request.target, request.features, selector,
+        ).map_err(map_check_error)?;
+        let sources = read_hosted_source_units([root, first_child, second_child, third_child], read_source)?;
+        return check.check(sources.each_ref().map(Text::as_str)).map_err(map_check_error);
+    }
+
     let [root, first_child, second_child] = request.inputs else {
         return Err(anyhow!("source check requires exactly three input paths after --"));
     };
-    let map_check_error = |error| format_hosted_source_check_error(error, caller.is_some());
     let check = match caller {
         Some(selector) => HostedPackageCheck::for_caller(
-            associations, request.target, request.features, selector,
+            [first, second], request.target, request.features, selector,
         ),
-        None => HostedPackageCheck::new(associations, request.target, request.features),
+        None => HostedPackageCheck::new([first, second], request.target, request.features),
     }.map_err(map_check_error)?;
+    let sources = read_hosted_source_units([root, first_child, second_child], read_source)?;
+    check.check(sources.each_ref().map(Text::as_str)).map_err(map_check_error)
+}
 
-    let mut remaining_bytes = HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES;
-    let mut read_unit = |path: &Text| {
-        let source = read_source(path.as_str(), remaining_bytes)
+fn read_hosted_source_units<const COUNT: usize>(
+    paths: [&Text; COUNT],
+    mut read_source: impl FnMut(&str, usize) -> Result<Text>,
+) -> Result<[Text; COUNT]> {
+    let mut remaining = HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES;
+    let mut sources = core::array::from_fn(|_| Text::new());
+    for (path, source) in paths.into_iter().zip(sources.iter_mut()) {
+        *source = read_source(path.as_str(), remaining)
             .map_err(|error| anyhow!("could not read source check input {}: {}", path, error))?;
-        remaining_bytes = remaining_bytes.checked_sub(source.len())
-            .ok_or_else(|| map_check_error(HostedPackageCheckError::SourceByteLimit))?;
-        Ok::<_, mrml_error::Error>(source)
-    };
-    let sources = [read_unit(root)?, read_unit(first_child)?, read_unit(second_child)?];
-    check.check(sources.each_ref().map(Text::as_str))
-        .map_err(map_check_error)
+        remaining = remaining.checked_sub(source.len())
+            .ok_or_else(|| anyhow!("source check total byte limit exceeded"))?;
+    }
+    Ok(sources)
 }
 
 fn parse_source_check_association(argument: &str) -> Result<SourceAssociation<'_>> {
@@ -934,7 +955,11 @@ fn parse_source_check_association(argument: &str) -> Result<SourceAssociation<'_
         .ok_or_else(|| anyhow!("expected --edge PARENT:NAME=CHILD"))
 }
 
-fn format_hosted_source_check_error(error: HostedPackageCheckError, explicit: bool) -> mrml_error::Error {
+fn format_hosted_source_check_error(
+    error: HostedPackageCheckError,
+    explicit: bool,
+    three_children: bool,
+) -> mrml_error::Error {
     match error {
         HostedPackageCheckError::UnsupportedTarget => anyhow!("source check requires a hosted x86-64 target"),
         HostedPackageCheckError::InvalidCaller =>
@@ -944,6 +969,8 @@ fn format_hosted_source_check_error(error: HostedPackageCheckError, explicit: bo
         HostedPackageCheckError::InvalidEdges =>
             anyhow!("source check requires unique root edges to distinct component_resolution and system_generation units"),
         HostedPackageCheckError::SourceByteLimit => anyhow!("source check total byte limit exceeded"),
+        HostedPackageCheckError::UnsupportedRoot if three_children =>
+            anyhow!("source check root must contain only three distinct private out-of-line module declarations"),
         HostedPackageCheckError::UnsupportedRoot if explicit =>
             anyhow!("source check root must contain only two distinct private out-of-line module declarations"),
         HostedPackageCheckError::UnsupportedRoot =>
@@ -4024,6 +4051,37 @@ mod tests {
                 "source check caller must be MODULE::FUNCTION for a supplied child",
             );
         }
+    }
+
+    #[test]
+    fn hosted_three_sibling_metadata_refuses_before_opening_files() {
+        let original = [
+            "--caller", "gateway::route", "--edge", "0:reserve=1", "--edge", "0:gateway=2",
+            "--edge", "0:readings=3", "--target-os", "windows", "--features", "--",
+            "missing-root", "missing-reserve", "missing-gateway", "missing-readings",
+        ];
+        let invalid_edges = "source check requires one root edge per declared module to distinct children";
+        for (index, value, expected) in [
+            (1, "unmatched::route", "source check caller must be MODULE::FUNCTION for a supplied child"),
+            (7, "0:reading=4", invalid_edges),
+            (7, "0:reserve=3", invalid_edges),
+            (7, "0:readings=1", invalid_edges),
+            (7, "1:readings=3", invalid_edges),
+            (7, "not-an-edge", "expected --edge PARENT:NAME=CHILD"),
+        ] {
+            let mut arguments = original.map(Text::from);
+            arguments[index] = Text::from(value);
+            let result = check_hosted_source_set(&arguments, |_, _| {
+                panic!("invalid three-edge metadata must refuse before reading")
+            });
+            assert_eq!(result.unwrap_err().as_str(), expected);
+        }
+
+        let arguments = original.map(Text::from);
+        let result = check_hosted_source_set(&arguments[..15], |_, _| {
+            panic!("wrong four-input count must refuse before reading")
+        });
+        assert_eq!(result.unwrap_err().as_str(), "source check requires exactly four input paths for three edges");
     }
 
     fn run_with_linker_stack(test: fn()) {

@@ -54,3 +54,23 @@ unique `pub(crate)` function with signature `(&str) -> bool`. Root declaration
 order and edge argument order are independent in this form. The same three-file
 limit, total byte budget and check-only scope apply. Omitting `--caller` uses
 the original package-format profile above.
+
+## Three declared children
+
+With `--caller`, a third `--edge` selects the four-input profile. Supply the
+complete root and all three child files in the indicated ordinal order.
+
+```text
+mrml-rustc --check-source-set --caller gateway::route --edge 0:reserve=1 --edge 0:gateway=2 --edge 0:readings=3 --target-os windows --features -- root.rs reserve.rs gateway.rs readings.rs
+```
+
+The root must consist of exactly three distinct private out-of-line module
+declarations and ASCII whitespace. Each declaration must match one supplied
+edge to a distinct child unit. For example, `gateway::route` with body
+`crate::readings::sample(value)` checks `readings::sample` even if `reserve`
+also defines `sample`. A missing or inaccessible selected function is refused.
+
+The Driver validates the selector, target, input count and edge metadata before
+opening paths. The same combined 1 MiB UTF-8 budget applies to all four files.
+This remains a check of one qualified call and produces no target artifact.
+The two-edge forms continue to use three input paths.

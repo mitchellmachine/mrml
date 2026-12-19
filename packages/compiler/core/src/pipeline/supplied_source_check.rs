@@ -346,25 +346,7 @@ impl<'source> HostedPackageCheck<'source> {
         features: SourceFeatures<'source>,
         caller: Option<CallerSelection<'source>>,
     ) -> Result<Self, HostedPackageCheckError> {
-        if !target.operating_system().is_some_and(|os| target == TargetLayout::hosted_x86_64(os)) {
-            return Err(HostedPackageCheckError::UnsupportedTarget);
-        }
-        let [first, second] = associations;
-        let names_valid = match caller {
-            Some(_) => is_bare_name(first.name) && is_bare_name(second.name),
-            None => matches!(
-                (first.name, second.name),
-                (CALLER_MODULE, PROVIDER_MODULE) | (PROVIDER_MODULE, CALLER_MODULE)
-            ),
-        };
-        if !names_valid || first.declaring != 0 || second.declaring != 0 || first.child == second.child {
-            return Err(HostedPackageCheckError::InvalidEdges);
-        }
-        validate_source_associations(3, &associations)
-            .map_err(|_| HostedPackageCheckError::InvalidEdges)?;
-        if caller.is_some_and(|caller| !associations.iter().any(|edge| edge.name == caller.module)) {
-            return Err(HostedPackageCheckError::InvalidCaller);
-        }
+        validate_hosted_selection(&associations, 3, target, caller)?;
         Ok(Self { associations, target, features, caller })
     }
 
@@ -385,6 +367,43 @@ impl<'source> HostedPackageCheck<'source> {
     }
 }
 
+fn distinct_root_children(associations: &[SourceAssociation<'_>]) -> bool {
+    associations.iter().enumerate().all(|(index, edge)| {
+        edge.declaring == 0
+            && !associations[..index].iter().any(|prior| prior.child == edge.child)
+    })
+}
+
+fn validate_hosted_selection(
+    associations: &[SourceAssociation<'_>],
+    unit_count: usize,
+    target: TargetLayout,
+    caller: Option<CallerSelection<'_>>,
+) -> Result<(), HostedPackageCheckError> {
+    if !target.operating_system().is_some_and(|os| target == TargetLayout::hosted_x86_64(os)) {
+        return Err(HostedPackageCheckError::UnsupportedTarget);
+    }
+    let names_valid = match caller {
+        Some(_) => associations.iter().all(|edge| is_bare_name(edge.name)),
+        None => matches!(
+            associations,
+            [first, second] if matches!(
+                (first.name, second.name),
+                (CALLER_MODULE, PROVIDER_MODULE) | (PROVIDER_MODULE, CALLER_MODULE)
+            )
+        ),
+    };
+    if !names_valid || !distinct_root_children(associations) {
+        return Err(HostedPackageCheckError::InvalidEdges);
+    }
+    validate_source_associations(unit_count, associations)
+        .map_err(|_| HostedPackageCheckError::InvalidEdges)?;
+    if caller.is_some_and(|caller| !associations.iter().any(|edge| edge.name == caller.module)) {
+        return Err(HostedPackageCheckError::InvalidCaller);
+    }
+    Ok(())
+}
+
 fn source_set_check_error(error: SourceSetError) -> HostedPackageCheckError {
     match error {
         SourceSetError::SourceByteLimit => HostedPackageCheckError::SourceByteLimit,
@@ -402,10 +421,7 @@ fn check_explicit_closed_root<const CHILDREN: usize>(
         .ok_or(HostedPackageCheckError::UnsupportedRoot)?;
     if supplied.units.len().checked_sub(1) != Some(CHILDREN)
         || supplied.associations.len() != CHILDREN
-        || supplied.associations.iter().enumerate().any(|(index, edge)| {
-            edge.declaring != 0
-                || supplied.associations[..index].iter().any(|prior| prior.child == edge.child)
-        })
+        || !distinct_root_children(supplied.associations)
         || !declarations.iter().all(|decl| {
             supplied.associations.iter().any(|edge| edge.name == decl.name)
         })
@@ -426,6 +442,41 @@ fn check_explicit_closed_root<const CHILDREN: usize>(
     .map_err(HostedPackageCheckError::Call)
 }
 
+/// An explicit four-unit, three-edge check on a hosted x86-64 target.
+///
+/// Unit zero is the complete declaration-only root. The selector identifies one
+/// caller in a child unit. Its qualified call determines which child provides
+/// the signature.
+pub struct HostedThreeSiblingCheck<'source> {
+    associations: [SourceAssociation<'source>; 3],
+    target: TargetLayout,
+    features: SourceFeatures<'source>,
+    caller: CallerSelection<'source>,
+}
+
+impl<'source> HostedThreeSiblingCheck<'source> {
+    /// Validate the complete request metadata before reading any source.
+    pub fn new(
+        associations: [SourceAssociation<'source>; 3],
+        target: TargetLayout,
+        features: SourceFeatures<'source>,
+        selector: &'source str,
+    ) -> Result<Self, HostedPackageCheckError> {
+        let caller = CallerSelection::parse(selector).ok_or(HostedPackageCheckError::InvalidCaller)?;
+        validate_hosted_selection(&associations, 4, target, Some(caller))?;
+        Ok(Self { associations, target, features, caller })
+    }
+
+    /// Check the selected sibling call against the four supplied units.
+    pub fn check(&self, units: [&str; 4]) -> Result<(usize, usize), HostedPackageCheckError> {
+        let supplied = SuppliedSourceSet::new::<4, 3, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+            &units, &self.associations, self.target, self.features,
+        )
+        .map_err(source_set_check_error)?;
+        check_explicit_closed_root::<3>(&supplied, self.caller)
+    }
+}
+
 #[cfg(test)]
 pub(super) fn check_three_declared_siblings(
     units: [&str; 4],
@@ -434,12 +485,9 @@ pub(super) fn check_three_declared_siblings(
     features: SourceFeatures<'_>,
     selector: &str,
 ) -> Result<(usize, usize), HostedPackageCheckError> {
-    let caller = CallerSelection::parse(selector).ok_or(HostedPackageCheckError::InvalidCaller)?;
-    let supplied = SuppliedSourceSet::new::<4, 3, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
-        &units, associations, TargetLayout::hosted_x86_64(os), features,
-    )
-    .map_err(source_set_check_error)?;
-    check_explicit_closed_root::<3>(&supplied, caller)
+    let edges = associations.try_into().map_err(|_| HostedPackageCheckError::InvalidEdges)?;
+    HostedThreeSiblingCheck::new(edges, TargetLayout::hosted_x86_64(os), features, selector)?
+        .check(units)
 }
 
 pub(super) fn closed_package_format_root(
