@@ -1625,6 +1625,25 @@ mod tests {
     }
 
     #[test]
+    fn in_place_body_parse_preserves_tail_and_span() {
+        extern crate std;
+
+        const SOURCE: &str = "value + 1";
+        static BODY: std::sync::Mutex<FunctionBody<'static, 2>> =
+            std::sync::Mutex::new(FunctionBody::empty());
+
+        let mut body = BODY.lock().unwrap();
+        BodyParser::new(SOURCE)
+            .parse_into::<2, MAX_BODY_TAIL_EXPRESSION_NODES>(&mut *body)
+            .unwrap();
+
+        assert_eq!(body.statement_count(), 0);
+        assert_eq!(body.while_loop_count(), 0);
+        assert_eq!(body.tail_expression, SOURCE);
+        assert_eq!(body.tail_span, Span { start: 0, end: 9 });
+    }
+
+    #[test]
     fn local_binding_reports_absent_initializer_at_the_original_span() {
         for (source, start, end) in [
             ("// caf\u{e9} \u{1f980}\nlet value = ;", 26, 27),

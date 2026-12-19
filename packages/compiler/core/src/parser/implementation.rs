@@ -1023,6 +1023,33 @@ pub struct FunctionBody<'source, const MAX_LOCALS: usize> {
 }
 
 impl<'source, const MAX_LOCALS: usize> FunctionBody<'source, MAX_LOCALS> {
+    const fn empty() -> Self {
+        Self {
+            statements: [None; MAX_BODY_STATEMENTS],
+            statement_count: 0,
+            locals: [None; MAX_LOCALS],
+            local_count: 0,
+            assignments: [None; MAX_LOCALS],
+            assignment_count: 0,
+            conditional_returns: [None; MAX_LOCALS],
+            conditional_return_count: 0,
+            conditional_return_elses: [None; MAX_LOCALS],
+            conditional_return_else_count: 0,
+            conditional_assignments: [None; MAX_BODY_CONDITIONAL_ASSIGNMENTS],
+            conditional_assignment_count: 0,
+            while_loops: [None; MAX_LOCALS],
+            while_loop_count: 0,
+            expression_statements: [None; MAX_BODY_EXPRESSION_STATEMENTS],
+            expression_statement_count: 0,
+            returns: [None; MAX_BODY_RETURNS],
+            return_count: 0,
+            tail_expression: "",
+            tail_span: Span { start: 0, end: 0 },
+            implicit_unit: false,
+            tail_diverges: false,
+        }
+    }
+
     pub fn statements(&self) -> &[Option<BodyStatement>] {
         &self.statements[..self.statement_count]
     }
@@ -6024,34 +6051,20 @@ impl<'source> BodyParser<'source> {
     }
 
     fn parse<const MAX_LOCALS: usize, const MAX_EXPRESSION_NODES: usize>(
-        mut self,
+        self,
     ) -> Result<FunctionBody<'source, MAX_LOCALS>, ParseError> {
-        let mut body = FunctionBody {
-            statements: [None; MAX_BODY_STATEMENTS],
-            statement_count: 0,
-            locals: [None; MAX_LOCALS],
-            local_count: 0,
-            assignments: [None; MAX_LOCALS],
-            assignment_count: 0,
-            conditional_returns: [None; MAX_LOCALS],
-            conditional_return_count: 0,
-            conditional_return_elses: [None; MAX_LOCALS],
-            conditional_return_else_count: 0,
-            conditional_assignments: [None; MAX_BODY_CONDITIONAL_ASSIGNMENTS],
-            conditional_assignment_count: 0,
-            while_loops: [None; MAX_LOCALS],
-            while_loop_count: 0,
-            expression_statements: [None; MAX_BODY_EXPRESSION_STATEMENTS],
-            expression_statement_count: 0,
-            returns: [None; MAX_BODY_RETURNS],
-            return_count: 0,
-            tail_expression: "",
-            tail_span: Span { start: 0, end: 0 },
-            implicit_unit: false,
-            tail_diverges: false,
-        };
+        let mut body = FunctionBody::empty();
+        self.parse_into::<MAX_LOCALS, MAX_EXPRESSION_NODES>(&mut body)?;
+        Ok(body)
+    }
+
+    // The caller supplies fresh empty storage and discards it on failure.
+    fn parse_into<const MAX_LOCALS: usize, const MAX_EXPRESSION_NODES: usize>(
+        mut self,
+        body: &mut FunctionBody<'source, MAX_LOCALS>,
+    ) -> Result<(), ParseError> {
         let tail = loop {
-            self.parse_non_loop_statements(&mut body)?;
+            self.parse_non_loop_statements(body)?;
             let tail = self.peek()?;
             let Some(header) =
                 tail.filter(|token| matches!(token.text, "while" | "loop") || token.is_lifetime())
@@ -6070,7 +6083,7 @@ impl<'source> BodyParser<'source> {
                         end: tail_end,
                     };
                     body.tail_expression = candidate;
-                    return Ok(body);
+                    return Ok(());
                 }
             }
             let mut probe = self.clone();
@@ -6789,7 +6802,7 @@ impl<'source> BodyParser<'source> {
                 body.implicit_unit = true;
             }
         }
-        Ok(body)
+        Ok(())
     }
 }
 
