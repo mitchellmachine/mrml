@@ -610,6 +610,58 @@ fn task_panel_review_and_traversal() {
 }
 
 #[test]
+#[ignore = "opt-in hosted review of a terminal hidden by a workspace switch"]
+fn latest_review_uses_only_the_selected_workspaces_public_history() {
+    let text = captured_session("keyboard_workflow::hidden_terminal_review_session");
+    assert_eq!(text, "No public terminal output\n");
+}
+
+#[test]
+#[ignore = "child of latest_review_uses_only_the_selected_workspaces_public_history"]
+fn hidden_terminal_review_session() {
+    with_console(|c| {
+        c.refresh().unwrap();
+        for command in ["open", "type status", "enter", "next", "review latest"] {
+            c.command(command).unwrap();
+        }
+        let terminal = c.view.instance();
+        assert_ne!(terminal, 0);
+        assert_eq!(c.view.focus(), Control::CloseTerminal);
+        assert_eq!(c.braille.description(c.view), "Shell ready");
+        assert_eq!(c.braille.cells(), &braille::preview_cells("Shell ready")[..40]);
+
+        c.command("workspace 2").unwrap();
+        let hidden = c.view;
+        assert_eq!(hidden.focus(), Control::Workspace(2));
+        assert!(hidden.selected(Control::Workspace(2)));
+        assert!(hidden.history().next().is_none());
+        let epoch = c.braille.epoch();
+        let revision = c.revision;
+        println!("BEGIN HOSTED TRANSCRIPT");
+        c.command("review latest").unwrap();
+        println!("END HOSTED TRANSCRIPT");
+        let tab = "Workspace two tab selected focused";
+        assert_eq!(c.view, hidden);
+        assert_eq!((c.revision, c.braille.epoch()), (revision, epoch));
+        assert_eq!(c.braille.description(hidden), tab);
+        assert_eq!(c.braille.cells(), &braille::preview_cells(tab)[..40]);
+
+        c.command("workspace 1").unwrap();
+        let returned = c.view;
+        assert_eq!(returned.focus(), Control::Workspace(1));
+        assert!(returned.selected(Control::Workspace(1)));
+        assert_eq!(returned.instance(), terminal);
+        assert!(returned.history().map(|line| line.text()).eq(["Shell ready"]));
+        let revision = c.revision;
+        c.command("review latest").unwrap();
+        assert_eq!(c.revision, revision);
+        assert_eq!(c.view, returned);
+        assert_eq!(c.braille.description(returned), "Shell ready");
+        assert_eq!(c.braille.cells(), &braille::preview_cells("Shell ready")[..40]);
+    });
+}
+
+#[test]
 #[ignore = "opt-in hosted punctuation in a public review row"]
 fn pan_public_help_punctuation() {
     with_console(|console| {
