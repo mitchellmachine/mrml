@@ -1,8 +1,8 @@
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn parse_crate_child_call_for_test(
+    pub(crate) fn parse_crate_child_call_for_test(
         source: &str,
     ) -> Result<ExpressionTree<'_, 8>, ExpressionError> {
         let mut parser = ExpressionParser::<8>::new(source);

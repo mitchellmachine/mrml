@@ -257,3 +257,124 @@ fn supplied_source_set_checks_bounds_before_lookup() {
         Some(SourceSetError::SourceByteLimit),
     );
 }
+
+#[derive(Debug, Eq, PartialEq)]
+struct FixtureFunction<'source> {
+    unit: usize,
+    item: usize,
+    body: &'source str,
+    parameter_type: crate::ScalarType,
+    return_type: crate::ScalarType,
+}
+
+#[inline(never)]
+fn resolve_fixture_function<'source>(
+    unit: usize,
+    session: SourceSession<'source>,
+    name: &str,
+    argument_count: usize,
+    require_crate_visibility: bool,
+) -> Option<FixtureFunction<'source>> {
+    let source = session.source;
+    let target = session.target;
+    let mut module = Module::<2, 1>::empty();
+    let parsed = parse_source_session_into(session, &mut module, None).ok()?;
+    let constants = super::analyze_constants::<1, 8, 2, 1>(parsed.module, target).ok()?;
+    let resolver = super::PipelineResolver { module: parsed.module, constants: &constants, target };
+    let function = resolver.local_runtime_function(name, argument_count)?;
+    if require_crate_visibility
+        && super::Parser::new(source).observe_crate_visibility_after_const_for_test(function)
+            != Some(true)
+    {
+        return None;
+    }
+    let item = parsed.module.items().iter().position(|item| {
+        matches!(item, Some(Item::Function(candidate)) if core::ptr::eq(candidate, function))
+    })?;
+    let signature = crate::ConstantResolver::resolve_runtime_call::<1>(&resolver, name, argument_count)?;
+    Some(FixtureFunction {
+        unit,
+        item,
+        body: function.body_expression,
+        parameter_type: signature.parameters[0]?.ty,
+        return_type: signature.return_type,
+    })
+}
+
+fn resolve_package_format_sibling<'source>(
+    supplied: &SuppliedSourceSet<'source>,
+    caller: usize,
+    callee: &str,
+    argument_count: usize,
+) -> Option<FixtureFunction<'source>> {
+    let (&root_source, _) = supplied.units.split_first()?;
+    if root_source != PACKAGE_FORMAT_UNITS[0] {
+        return None;
+    }
+    let (child_name, function_name) = callee.strip_prefix("crate::")?.split_once("::")?;
+    if function_name.contains("::") {
+        return None;
+    }
+
+    let mut root = super::Parser::new(root_source);
+    let component = root.observe_bare_module_head_for_test()?;
+    let generation = root.observe_bare_module_head_for_test()?;
+    let (caller_unit, _) = supplied.child_session(0, component.name).ok()?;
+    if caller_unit != caller || generation.name != child_name {
+        return None;
+    }
+    let (owner, session) = supplied.child_session(0, generation.name).ok()?;
+    if owner == caller {
+        return None;
+    }
+    resolve_fixture_function(owner, session, function_name, argument_count, true)
+}
+
+#[test]
+fn supplied_package_format_call_binds_only_the_crate_visible_sibling() {
+    let units = PACKAGE_FORMAT_UNITS;
+    let associations = PACKAGE_FORMAT_ASSOCIATIONS;
+    let supplied = package_format_source_set(&units, &associations).unwrap();
+    let (caller, caller_session) = supplied.child_session(0, "component_resolution").unwrap();
+    let local = resolve_fixture_function(caller, caller_session, "package_identifier", 1, false)
+        .unwrap();
+    assert_eq!((local.unit, local.item), (1, 0));
+    assert_eq!(local.parameter_type, crate::ScalarType::StrReference { mutable: false });
+    assert_eq!(local.return_type, crate::ScalarType::Bool);
+
+    let expression = crate::expression::tests::parse_crate_child_call_for_test(local.body)
+        .unwrap();
+    let call = expression.expression(expression.root()).unwrap();
+    let crate::ExprKind::Call { callee, argument_count, .. } = call.kind else {
+        panic!("expected the package-format sibling call");
+    };
+    assert_eq!(callee, "crate::system_generation::package_identifier");
+    assert_eq!(argument_count, 1);
+
+    let sibling = resolve_package_format_sibling(&supplied, caller, callee, argument_count).unwrap();
+    assert_eq!((sibling.unit, sibling.item), (2, 1));
+    let (_, provider_body) = units[2].split_once("-> bool {").unwrap();
+    assert_eq!(sibling.body, provider_body.strip_suffix("}\n").unwrap().trim());
+    assert_ne!(sibling.body, local.body);
+    assert_eq!(sibling.parameter_type, local.parameter_type);
+    assert_eq!(sibling.return_type, local.return_type);
+
+    let missing = package_format_source_set(&units, &associations[..1]).unwrap();
+    assert!(resolve_package_format_sibling(&missing, caller, callee, argument_count).is_none());
+
+    let mut self_source = [0; PACKAGE_FORMAT_UNITS[2].len() - 1];
+    let (prefix, tail) = units[2].split_once("pub(crate)").unwrap();
+    let (before, rest) = self_source.split_at_mut(prefix.len());
+    before.copy_from_slice(prefix.as_bytes());
+    let (visibility, after) = rest.split_at_mut(b"pub(self)".len());
+    visibility.copy_from_slice(b"pub(self)");
+    after.copy_from_slice(tail.as_bytes());
+    let self_units = [units[0], units[1], core::str::from_utf8(&self_source).unwrap()];
+    let self_supplied = package_format_source_set(&self_units, &associations).unwrap();
+    let (owner, owner_session) = self_supplied.child_session(0, "system_generation").unwrap();
+    assert_eq!(
+        resolve_fixture_function(owner, owner_session, "package_identifier", 1, false),
+        Some(sibling),
+    );
+    assert!(resolve_package_format_sibling(&self_supplied, caller, callee, argument_count).is_none());
+}
