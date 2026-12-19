@@ -878,12 +878,16 @@ fn parse_source_inspection_edge(argument: &str) -> Option<SourceInspectionEdge<'
 }
 
 const SOURCE_SET_CHECK_USAGE: &str =
-    "expected --check-source-set --edge PARENT:NAME=CHILD --edge PARENT:NAME=CHILD --target-os linux|windows --features [NAME ...] -- ROOT CHILD CHILD";
+    "expected --check-source-set [--caller MODULE::FUNCTION] --edge PARENT:NAME=CHILD --edge PARENT:NAME=CHILD --target-os linux|windows --features [NAME ...] -- ROOT CHILD CHILD";
 
 fn check_hosted_source_set(
     arguments: &[Text],
     mut read_source: impl FnMut(&str, usize) -> Result<Text>,
 ) -> Result<(usize, usize)> {
+    let (caller, arguments) = match arguments {
+        [flag, selector, rest @ ..] if flag == "--caller" => (Some(selector.as_str()), rest),
+        _ => (None, arguments),
+    };
     let [first_flag, first, second_flag, second, remaining @ ..] = arguments else {
         return Err(anyhow!("{}", SOURCE_SET_CHECK_USAGE));
     };
@@ -899,20 +903,25 @@ fn check_hosted_source_set(
     let [root, first_child, second_child] = request.inputs else {
         return Err(anyhow!("source check requires exactly three input paths after --"));
     };
-    let check = HostedPackageCheck::new(associations, request.target, request.features)
-        .map_err(format_hosted_source_check_error)?;
+    let map_check_error = |error| format_hosted_source_check_error(error, caller.is_some());
+    let check = match caller {
+        Some(selector) => HostedPackageCheck::for_caller(
+            associations, request.target, request.features, selector,
+        ),
+        None => HostedPackageCheck::new(associations, request.target, request.features),
+    }.map_err(map_check_error)?;
 
     let mut remaining_bytes = HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES;
     let mut read_unit = |path: &Text| {
         let source = read_source(path.as_str(), remaining_bytes)
             .map_err(|error| anyhow!("could not read source check input {}: {}", path, error))?;
         remaining_bytes = remaining_bytes.checked_sub(source.len())
-            .ok_or_else(|| format_hosted_source_check_error(HostedPackageCheckError::SourceByteLimit))?;
+            .ok_or_else(|| map_check_error(HostedPackageCheckError::SourceByteLimit))?;
         Ok::<_, mrml_error::Error>(source)
     };
     let sources = [read_unit(root)?, read_unit(first_child)?, read_unit(second_child)?];
     check.check(sources.each_ref().map(Text::as_str))
-        .map_err(format_hosted_source_check_error)
+        .map_err(map_check_error)
 }
 
 fn parse_source_check_association(argument: &str) -> Result<SourceAssociation<'_>> {
@@ -925,12 +934,18 @@ fn parse_source_check_association(argument: &str) -> Result<SourceAssociation<'_
         .ok_or_else(|| anyhow!("expected --edge PARENT:NAME=CHILD"))
 }
 
-fn format_hosted_source_check_error(error: HostedPackageCheckError) -> mrml_error::Error {
+fn format_hosted_source_check_error(error: HostedPackageCheckError, explicit: bool) -> mrml_error::Error {
     match error {
         HostedPackageCheckError::UnsupportedTarget => anyhow!("source check requires a hosted x86-64 target"),
+        HostedPackageCheckError::InvalidCaller =>
+            anyhow!("source check caller must be MODULE::FUNCTION for a supplied child"),
+        HostedPackageCheckError::InvalidEdges if explicit =>
+            anyhow!("source check requires one root edge per declared module to distinct children"),
         HostedPackageCheckError::InvalidEdges =>
             anyhow!("source check requires unique root edges to distinct component_resolution and system_generation units"),
         HostedPackageCheckError::SourceByteLimit => anyhow!("source check total byte limit exceeded"),
+        HostedPackageCheckError::UnsupportedRoot if explicit =>
+            anyhow!("source check root must contain only two distinct private out-of-line module declarations"),
         HostedPackageCheckError::UnsupportedRoot =>
             anyhow!("source check root must contain only private component_resolution and system_generation declarations, in that order"),
         HostedPackageCheckError::Call(kind) => anyhow!("source check refused the selected call: {:?}", kind),
@@ -3990,6 +4005,25 @@ mod tests {
         arguments[3] = Text::from("0:system_generation=2");
         let result = check_hosted_source_set(&arguments[..10], |_, _| panic!("wrong file count must refuse before reading"));
         assert_eq!(result.unwrap_err().as_str(), "source check requires exactly three input paths after --");
+    }
+
+    #[test]
+    fn hosted_source_check_refuses_bad_caller_selectors_before_reading() {
+        let mut arguments = [
+            "--caller", "gateway::route::extra", "--edge", "0:gateway=2",
+            "--edge", "0:readings=1", "--target-os", "windows", "--features",
+            "--", "root", "readings", "gateway",
+        ].map(Text::from);
+        for selector in ["gateway::route::extra", "other::route"] {
+            arguments[1] = Text::from(selector);
+            let result = check_hosted_source_set(&arguments, |_, _| {
+                panic!("invalid caller selector must refuse before reading")
+            });
+            assert_eq!(
+                result.unwrap_err().as_str(),
+                "source check caller must be MODULE::FUNCTION for a supplied child",
+            );
+        }
     }
 
     fn run_with_linker_stack(test: fn()) {

@@ -1,8 +1,8 @@
 use super::{Item, Module, TargetLayout, parse_source_session_into};
 use super::supplied_source_check::{
     SourceSetError, SuppliedSourceSet, ResolvedSourceFunction as FixtureFunction,
-    check_declared_package_format_call, check_package_format_call_with, closed_package_format_root,
-    resolve_declared_package_format_sibling, resolve_source_function as resolve_fixture_function,
+    check_declared_package_format_call, check_source_call_with, closed_package_format_root,
+    resolve_declared_sibling, resolve_source_function as resolve_fixture_function,
 };
 use super::SourceAssociation;
 use crate::SourceFeatures;
@@ -175,7 +175,7 @@ fn resolve_package_format_sibling<'source>(
     let [Some(component), Some(generation)] = super::inspect_leading_module_declarations(root_source) else {
         return None;
     };
-    resolve_declared_package_format_sibling(
+    resolve_declared_sibling(
         supplied, caller, callee, argument_count, component.name, generation.name,
     )
 }
@@ -232,7 +232,7 @@ fn supplied_package_format_call_binds_only_the_crate_visible_sibling() {
 fn check_package_format_sibling_call(
     supplied: &SuppliedSourceSet<'_>,
 ) -> Result<(usize, usize), crate::CodegenErrorKind> {
-    check_package_format_call_with(supplied, |caller, callee, count| {
+    check_source_call_with(supplied, "component_resolution", "package_identifier", |caller, callee, count| {
         resolve_package_format_sibling(supplied, caller, callee, count)
     })
 }
@@ -346,6 +346,10 @@ fn hosted_package_check_checks_the_real_call_and_refuses_unsupported_inputs() {
     let units = [root, PACKAGE_FORMAT_UNITS[1], PACKAGE_FORMAT_UNITS[2]];
     let check = HostedPackageCheck::new([provider, caller], target, features).unwrap();
     assert_eq!(check.check(units), Ok((2, 1)));
+    let explicit = HostedPackageCheck::for_caller(
+        [provider, caller], target, features, "component_resolution::package_identifier",
+    ).unwrap();
+    assert_eq!(explicit.check(units), Ok((2, 1)));
     let swapped = HostedPackageCheck::new(
         [SourceAssociation { child: 2, ..caller }, SourceAssociation { child: 1, ..provider }],
         target, features,
@@ -376,5 +380,66 @@ fn hosted_package_check_checks_the_real_call_and_refuses_unsupported_inputs() {
     assert_eq!(
         check.check([root, &wrong_arg, units[2]]),
         Err(HostedPackageCheckError::Call(crate::CodegenErrorKind::RuntimeTypeMismatch)),
+    );
+}
+
+const NEUTRAL_CHECK_UNITS: [&str; 3] = [
+    r#"mod readings;
+mod gateway;
+"#,
+    r#"fn unrelated(value: &str) -> bool { false }
+pub(crate) fn sample(value: &str) -> bool { value.is_empty() }
+"#,
+    r#"fn route(value: &str) -> bool { crate::readings::sample(value) }
+fn sample(value: &str) -> bool { false }
+"#,
+];
+
+#[test]
+fn hosted_explicit_caller_checks_the_parser_proven_sibling() {
+    use super::{HostedPackageCheck, HostedPackageCheckError as Error};
+
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let edges = [
+        SourceAssociation { declaring: 0, name: "gateway", child: 2 },
+        SourceAssociation { declaring: 0, name: "readings", child: 1 },
+    ];
+    let [root, provider, caller] = NEUTRAL_CHECK_UNITS;
+    let check = HostedPackageCheck::for_caller(edges, target, features, "gateway::route").unwrap();
+    assert_eq!(check.check(NEUTRAL_CHECK_UNITS), Ok((1, 1)));
+    let [gateway, readings] = edges;
+    let reordered = HostedPackageCheck::for_caller(
+        [readings, gateway], target, features, "gateway::route",
+    ).unwrap();
+    assert_eq!(reordered.check(["mod gateway; mod readings;", provider, caller]), Ok((1, 1)));
+
+    assert_eq!(
+        check.check(["mod gateway; mod unrelated;", provider, caller]),
+        Err(Error::InvalidEdges),
+    );
+    assert_eq!(
+        check.check(["mod gateway; mod readings; pub use readings::sample;", provider, caller]),
+        Err(Error::UnsupportedRoot),
+    );
+    let unsupported = Error::Call(crate::CodegenErrorKind::RuntimeExpressionUnsupported);
+    let self_call = "fn route(value: &str) -> bool { crate::gateway::sample(value) }";
+    assert_eq!(check.check([root, provider, self_call]), Err(unsupported));
+    let duplicate_caller = "fn route(value: &str) -> bool { crate::readings::sample(value) }
+fn route(value: &str) -> bool { crate::readings::sample(value) }";
+    assert_eq!(check.check([root, provider, duplicate_caller]), Err(unsupported));
+    let self_provider = "pub(self) fn sample(value: &str) -> bool { value.is_empty() }";
+    assert_eq!(check.check([root, self_provider, caller]), Err(unsupported));
+
+    for selector in ["gateway", "gateway::route::extra", "gateway::fn", " gateway::route", "other::route"] {
+        assert_eq!(
+            HostedPackageCheck::for_caller(edges, target, features, selector).err(),
+            Some(Error::InvalidCaller),
+        );
+    }
+    let duplicated_edge = SourceAssociation { child: 1, ..gateway };
+    assert_eq!(
+        HostedPackageCheck::for_caller([gateway, duplicated_edge], target, features, "gateway::route").err(),
+        Some(Error::InvalidEdges),
     );
 }

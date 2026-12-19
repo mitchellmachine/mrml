@@ -30,3 +30,27 @@ also refuses public or inline modules, comments, attributes, re-exports, and
 all other trailing syntax. Unsupported call shapes and provider scopes are
 refused. The check produces no object or executable. Use the existing modes
 for ordinary source inspection, object compilation and linking.
+
+## Explicit caller selection
+
+To check a different pair, put `--caller MODULE::FUNCTION` immediately before
+the two edges. For example, use the following root with a `route` function in
+the supplied `gateway` unit. The whole caller body is
+`crate::readings::sample(value)`, with `value` as its single parameter.
+
+```rust
+mod readings;
+mod gateway;
+```
+
+```text
+mrml-rustc --check-source-set --caller gateway::route --edge 0:gateway=2 --edge 0:readings=1 --target-os windows --features -- root.rs readings.rs gateway.rs
+```
+
+The names on both edges must match the declarations observed in the complete
+root. The selector chooses one bare, uniquely named caller in the indicated
+unit. The call's qualified name must select the other declared unit and a
+unique `pub(crate)` function with signature `(&str) -> bool`. Root declaration
+order and edge argument order are independent in this form. The same three-file
+limit, total byte budget and check-only scope apply. Omitting `--caller` uses
+the original package-format profile above.

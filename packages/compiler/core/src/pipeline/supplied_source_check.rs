@@ -170,23 +170,23 @@ pub(super) fn resolve_source_function<'source>(
     })
 }
 
-pub(super) fn resolve_declared_package_format_sibling<'source>(
+pub(super) fn resolve_declared_sibling<'source>(
     supplied: &SuppliedSourceSet<'source>,
     caller: usize,
     callee: &str,
     argument_count: usize,
-    component: &str,
-    generation: &str,
+    caller_module: &str,
+    provider_module: &str,
 ) -> Option<ResolvedSourceFunction<'source>> {
     let (child_name, function_name) = callee.strip_prefix("crate::")?.split_once("::")?;
     if function_name.contains("::") {
         return None;
     }
-    let (caller_unit, _) = supplied.child_session(0, component).ok()?;
-    if caller_unit != caller || generation != child_name {
+    let (caller_unit, _) = supplied.child_session(0, caller_module).ok()?;
+    if caller_unit != caller || provider_module != child_name {
         return None;
     }
-    let (owner, session) = supplied.child_session(0, generation).ok()?;
+    let (owner, session) = supplied.child_session(0, provider_module).ok()?;
     if owner == caller {
         return None;
     }
@@ -212,13 +212,15 @@ fn check_source_caller<const NODES: usize>(
     crate::codegen::qualified_call_check::check_bound_call(caller, tree, target)
 }
 
-pub(super) fn check_package_format_call_with<'source>(
+pub(super) fn check_source_call_with<'source>(
     supplied: &SuppliedSourceSet<'source>,
+    caller_module: &str,
+    caller_function: &str,
     resolve_sibling: impl FnOnce(usize, &str, usize) -> Option<ResolvedSourceFunction<'source>>,
 ) -> Result<(usize, usize), crate::CodegenErrorKind> {
     let unsupported = crate::CodegenErrorKind::RuntimeExpressionUnsupported;
-    let (caller, session) = supplied.child_session(0, "component_resolution").map_err(|_| unsupported)?;
-    let local = resolve_source_function(caller, session, "package_identifier", 1, false)
+    let (caller, session) = supplied.child_session(0, caller_module).map_err(|_| unsupported)?;
+    let local = resolve_source_function(caller, session, caller_function, 1, false)
         .ok_or(unsupported)?;
     let tree = crate::expression::parse_crate_child_call(local.body)
         .map_err(|_| unsupported)?;
@@ -238,28 +240,62 @@ pub(super) fn check_package_format_call_with<'source>(
         result: sibling.return_type,
         body: sibling.body,
     };
-    let (_, session) = supplied.child_session(0, "component_resolution").map_err(|_| unsupported)?;
+    let (_, session) = supplied.child_session(0, caller_module).map_err(|_| unsupported)?;
     check_source_caller(session, &local, &tree, bound)
 }
 
-/// Maximum combined UTF-8 source size for a hosted package-format call check.
+/// Maximum combined UTF-8 source size for a hosted sibling-call check.
 pub const HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 const CALLER_MODULE: &str = "component_resolution";
 const PROVIDER_MODULE: &str = "system_generation";
+const CALLER_FUNCTION: &str = "package_identifier";
 const QUALIFIED_CALLEE: &str = "crate::system_generation::package_identifier";
+const MAX_SOURCE_CHECK_NAME_BYTES: usize = 4096;
 
-/// Refusals from the experimental check-only package-format profile.
+#[derive(Clone, Copy)]
+struct CallerSelection<'source> {
+    module: &'source str,
+    function: &'source str,
+}
+
+impl<'source> CallerSelection<'source> {
+    fn parse(selector: &'source str) -> Option<Self> {
+        if selector.len() > MAX_SOURCE_CHECK_NAME_BYTES {
+            return None;
+        }
+        let (module, function) = selector.split_once("::")?;
+        (is_bare_name(module) && is_bare_name(function)).then_some(Self { module, function })
+    }
+}
+
+fn is_bare_name(source: &str) -> bool {
+    if source.len() > MAX_SOURCE_CHECK_NAME_BYTES {
+        return false;
+    }
+    let mut lexer = crate::lexer::Lexer::new(source);
+    let Ok(Some(token)) = lexer.next_token() else {
+        return false;
+    };
+    token.kind == crate::lexer::TokenKind::Identifier
+        && token.span.start == 0
+        && token.span.end == source.len()
+        && token.text != "_"
+        && token.value_identifier().is_some()
+}
+
+/// Refusals from the experimental check-only sibling-call profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostedPackageCheckError {
     UnsupportedTarget,
     InvalidEdges,
+    InvalidCaller,
     SourceByteLimit,
     UnsupportedRoot,
     Call(crate::CodegenErrorKind),
 }
 
-/// An explicit three-unit, two-edge package-format check on a hosted x86-64 target.
+/// An explicit three-unit, two-edge sibling-call check on a hosted x86-64 target.
 ///
 /// Unit 0 supplies the complete declaration-only root. The edges assign distinct
 /// supplied units to the caller and provider. The check returns the provider unit
@@ -268,29 +304,56 @@ pub struct HostedPackageCheck<'source> {
     associations: [SourceAssociation<'source>; 2],
     target: TargetLayout,
     features: SourceFeatures<'source>,
+    caller: Option<CallerSelection<'source>>,
 }
 
 impl<'source> HostedPackageCheck<'source> {
+    /// Use the original reduced package-format profile.
     pub fn new(
         associations: [SourceAssociation<'source>; 2],
         target: TargetLayout,
         features: SourceFeatures<'source>,
     ) -> Result<Self, HostedPackageCheckError> {
+        Self::with_selection(associations, target, features, None)
+    }
+
+    /// Select a caller by a bare `MODULE::FUNCTION` in one of the two supplied children.
+    pub fn for_caller(
+        associations: [SourceAssociation<'source>; 2],
+        target: TargetLayout,
+        features: SourceFeatures<'source>,
+        selector: &'source str,
+    ) -> Result<Self, HostedPackageCheckError> {
+        let caller = CallerSelection::parse(selector).ok_or(HostedPackageCheckError::InvalidCaller)?;
+        Self::with_selection(associations, target, features, Some(caller))
+    }
+
+    fn with_selection(
+        associations: [SourceAssociation<'source>; 2],
+        target: TargetLayout,
+        features: SourceFeatures<'source>,
+        caller: Option<CallerSelection<'source>>,
+    ) -> Result<Self, HostedPackageCheckError> {
         if !target.operating_system().is_some_and(|os| target == TargetLayout::hosted_x86_64(os)) {
             return Err(HostedPackageCheckError::UnsupportedTarget);
         }
-        validate_source_associations(3, &associations)
-            .map_err(|_| HostedPackageCheckError::InvalidEdges)?;
         let [first, second] = associations;
-        if first.declaring != 0 || second.declaring != 0 || first.child == second.child
-            || !matches!(
+        let names_valid = match caller {
+            Some(_) => is_bare_name(first.name) && is_bare_name(second.name),
+            None => matches!(
                 (first.name, second.name),
                 (CALLER_MODULE, PROVIDER_MODULE) | (PROVIDER_MODULE, CALLER_MODULE)
-            )
-        {
+            ),
+        };
+        if !names_valid || first.declaring != 0 || second.declaring != 0 || first.child == second.child {
             return Err(HostedPackageCheckError::InvalidEdges);
         }
-        Ok(Self { associations, target, features })
+        validate_source_associations(3, &associations)
+            .map_err(|_| HostedPackageCheckError::InvalidEdges)?;
+        if caller.is_some_and(|caller| !associations.iter().any(|edge| edge.name == caller.module)) {
+            return Err(HostedPackageCheckError::InvalidCaller);
+        }
+        Ok(Self { associations, target, features, caller })
     }
 
     /// Check the selected call's argument and result using the resolved signature.
@@ -302,6 +365,20 @@ impl<'source> HostedPackageCheck<'source> {
             SourceSetError::SourceByteLimit => HostedPackageCheckError::SourceByteLimit,
             _ => HostedPackageCheckError::InvalidEdges,
         })?;
+        if let Some(caller) = self.caller {
+            let [first, second] = super::Parser::new(units[0])
+                .observe_complete_bare_module_pair()
+                .ok_or(HostedPackageCheckError::UnsupportedRoot)?;
+            if ![first.name, second.name].into_iter()
+                .all(|name| self.associations.iter().any(|edge| edge.name == name))
+            {
+                return Err(HostedPackageCheckError::InvalidEdges);
+            }
+            let provider_module = if caller.module == first.name { second.name } else { first.name };
+            return check_declared_sibling_call(&supplied, caller, provider_module, None)
+                .map_err(HostedPackageCheckError::Call);
+        }
+
         let [component, generation] =
             closed_package_format_root(units[0]).ok_or(HostedPackageCheckError::UnsupportedRoot)?;
         check_declared_package_format_call(&supplied, component.name, generation.name)
@@ -322,12 +399,20 @@ pub(super) fn check_declared_package_format_call(
     component: &str,
     generation: &str,
 ) -> Result<(usize, usize), crate::CodegenErrorKind> {
-    check_package_format_call_with(supplied, |caller, callee, count| {
-        if callee != QUALIFIED_CALLEE {
+    let caller = CallerSelection { module: component, function: CALLER_FUNCTION };
+    check_declared_sibling_call(supplied, caller, generation, Some(QUALIFIED_CALLEE))
+}
+
+fn check_declared_sibling_call(
+    supplied: &SuppliedSourceSet<'_>,
+    caller: CallerSelection<'_>,
+    provider_module: &str,
+    required_callee: Option<&str>,
+) -> Result<(usize, usize), crate::CodegenErrorKind> {
+    check_source_call_with(supplied, caller.module, caller.function, |caller_unit, callee, count| {
+        if required_callee.is_some_and(|required| required != callee) {
             return None;
         }
-        resolve_declared_package_format_sibling(
-            supplied, caller, callee, count, component, generation,
-        )
+        resolve_declared_sibling(supplied, caller_unit, callee, count, caller.module, provider_module)
     })
 }
