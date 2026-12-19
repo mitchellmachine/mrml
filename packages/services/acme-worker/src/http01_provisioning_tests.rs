@@ -503,6 +503,39 @@ fn fixture_publisher_refuses_superseded_admission_and_order_record() {
 }
 
 #[test]
+fn active_http01_reply_stops_only_for_the_superseded_owner() {
+    let config = tests::local_http01_config();
+    let host = config.identifiers[0].unwrap();
+    let generation = config.policy_generation;
+    let account = JwkThumbprint([9; 32]);
+    let mut lifecycle = tests::local_http01_lifecycle(&config);
+    lifecycle.request.publisher_policy_generation = generation;
+    let mut neighbor_lifecycle = tests::local_http01_lifecycle(&config);
+    neighbor_lifecycle.request.publisher_policy_generation = generation;
+
+    let (owner, publisher) = provisioning::provision(host, generation);
+    owner.approve_order(lifecycle.request, account).unwrap();
+    let mut admitted = owner.admit(&publisher).unwrap();
+    let receipt = lifecycle.publish(&mut admitted).unwrap();
+
+    let (neighbor_owner, neighbor) = provisioning::provision(host, generation);
+    neighbor_owner.approve_order(neighbor_lifecycle.request, account).unwrap();
+    let mut neighbor_admitted = neighbor_owner.admit(&neighbor).unwrap();
+    let neighbor_receipt = neighbor_lifecycle.publish(&mut neighbor_admitted).unwrap();
+    assert!(receipt == neighbor_receipt);
+
+    let now = 150;
+    let active_reply = publisher.response(REQUEST, now).unwrap();
+    assert!(!active_reply.is_empty());
+    assert!(neighbor.response(REQUEST, now).as_deref() == Some(active_reply.as_slice()));
+
+    owner.advance_generation(generation + 1);
+
+    assert!(publisher.response(REQUEST, now).is_none());
+    assert!(neighbor.response(REQUEST, now).as_deref() == Some(active_reply.as_slice()));
+}
+
+#[test]
 fn recovered_http01_activation_requires_matching_owner_request_and_current_policy() {
     use provisioning::RecoveredActivation;
 
