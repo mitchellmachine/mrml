@@ -290,7 +290,17 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
     check_boolean_logical_operands(module, selected)?;
     check_boolean_negation_operands(module, selected)?;
     check_resolved_integer_binary_operands(module, selected, true)?;
-    check_boolean_right_shift_operands(module, selected)
+    check_boolean_right_shift_operands(module, selected)?;
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected) {
+            continue;
+        }
+        if let Some(error) = local_call_arity::one_u8_argument_return_mismatch(module, function) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn check_explicit_character_cast_operands<const ITEMS: usize, const PARAMETERS: usize>(

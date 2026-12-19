@@ -389,6 +389,57 @@ pub(super) fn zero_argument_scalar_return_type<'source, const ITEMS: usize, cons
     Some(actual)
 }
 
+pub(super) fn one_u8_argument_return_mismatch<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    caller: &Function<'_, PARAMETERS>,
+) -> Option<SemanticError> {
+    if !has_scalar_signature(module, caller) {
+        return None;
+    }
+    let source = caller.body_expression;
+    let body = caller.parse_body_expression::<2>().ok()?;
+    let expression = body.expression(body.root())?;
+    let ExprKind::Call { callee, arguments, argument_count: 1 } = expression.kind else {
+        return None;
+    };
+    let argument = body.expression(arguments[0]?)?;
+    let ExprKind::Identifier(name) = argument.kind else { return None };
+    if source.get(argument.span.start..argument.span.end) != Some(name)
+        || !super::is_unambiguous_u8_parameter(module, caller, argument.kind)
+    {
+        return None;
+    }
+    let callee = resolve_bare_scalar_callee(module, caller, source, callee)?;
+    if callee.parameter_count() != 1 {
+        return None;
+    }
+    let parameter = callee.parameters().iter().flatten().next()?;
+    if !matches!(
+        resolve_local_signature_scalar_type(module, parameter.ty, false),
+        LocalScalarTypeResolution::Resolved("u8")
+    ) {
+        return None;
+    }
+
+    let LocalScalarTypeResolution::Resolved(actual) =
+        resolve_local_signature_scalar_type(module, callee.return_type?, true)
+    else { return None };
+    let LocalScalarTypeResolution::Resolved(expected) =
+        resolve_local_signature_scalar_type(module, caller.return_type?, true)
+    else { return None };
+    if actual == expected {
+        return None;
+    }
+    let offset = caller.body_expression_span.start;
+    Some(SemanticError {
+        kind: SemanticErrorKind::ScalarCallReturnTypeMismatch,
+        span: Span {
+            start: offset.checked_add(expression.span.start)?,
+            end: offset.checked_add(expression.span.end)?,
+        },
+    })
+}
+
 fn resolve_bare_scalar_callee<'module, 'source, const ITEMS: usize, const PARAMETERS: usize>(
     module: &'module Module<'source, ITEMS, PARAMETERS>,
     caller: &Function<'source, PARAMETERS>,
