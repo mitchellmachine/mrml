@@ -1084,6 +1084,67 @@ mod tests {
         pin.release();
     }
     #[test]
+    fn short_file_read_refusal_closes_child_without_releasing_original_pin() {
+        use crate::{ApplicationFileReadError, FileReadError, StorageAuthorityTable, StorageRights};
+        use core::cell::RefCell;
+
+        const N: usize = 11 * BLOCK_BYTES;
+        let descriptor =
+            BlockDeviceDescriptor::new(BlockDeviceId::new(41).unwrap(), BLOCK_BYTES as u32, 11)
+                .unwrap();
+        let mut blocks = BlockService::<1, 2>::new();
+        blocks.register_device(descriptor).unwrap();
+        let reader = blocks.grant(descriptor.id(), owner(7), BlockRights::READ).unwrap();
+        let writer = blocks.grant(descriptor.id(), owner(8), BlockRights::WRITE).unwrap();
+        let backing = OwnedMemoryCowBlocks::<N, BLOCK_BYTES, 2, 2>::from_admitted(
+            blocks, reader, owner(7), recovered_file_image(),
+        ).ok().unwrap();
+        let pin = backing.pin().unwrap();
+        let original_generation = pin.generation();
+        let recovered = pin.recover_image::<32, 16, 16, 16>().unwrap();
+        let mut table = RefCell::new(StorageAuthorityTable::<2>::new());
+        let root = StorageObjectId::new(VolumeId::new([7; 16]).unwrap(), 1).unwrap();
+        let root_grant = table.get_mut().insert(
+            root, StorageObjectKind::Directory,
+            StorageRights::LOOKUP.union(StorageRights::OPEN_CHILD), owner(7),
+        ).unwrap();
+        let name = StorageName::new("sparse").unwrap();
+
+        // The file ends five bytes into its final block. A request crossing
+        // that end fails and clears the destination, but must not retire the
+        // original generation pin owned outside this checked file scope.
+        let refused: Result<(), ()> = recovered.with_checked_root_file::<16, _, _>(
+            &mut table, root_grant, owner(7), name, |mut file| {
+                let mut output = [0xa5; 2];
+                assert!(matches!(
+                    file.read_at((2 * BLOCK_BYTES + 4) as u64, &mut output),
+                    Err(ApplicationFileReadError::File(FileReadError::OutOfRange))
+                ));
+                assert_eq!(output, [0; 2]);
+                Err(())
+            },
+        ).unwrap();
+        assert_eq!(refused, Err(()));
+        assert!(table.get_mut().has_capacity());
+        assert_eq!(pin.generation(), original_generation);
+
+        backing.publish_range(writer, owner(8), (10 * BLOCK_BYTES) as u64, b"C").unwrap();
+        let second_generation = recovered.with_checked_root_file::<16, _, _>(
+            &mut table, root_grant, owner(7), name, |mut file| {
+                let mut output = [0xa5; 5];
+                file.read_at((2 * BLOCK_BYTES) as u64, &mut output).unwrap();
+                assert_eq!(&output, b"BBBBB");
+                file.version().unwrap().generation()
+            },
+        ).unwrap();
+        assert_eq!(second_generation, 3);
+        assert!(table.get_mut().has_capacity());
+        drop(recovered);
+        pin.release();
+        assert_eq!(backing.reclaim_inactive(), Ok(true));
+    }
+
+    #[test]
     fn scoped_root_file_open_reuses_slot_after_callback_refusal() {
         use crate::{
             DirectoryError, OwnedCowCheckedOpenError, StorageAuthorityError,
