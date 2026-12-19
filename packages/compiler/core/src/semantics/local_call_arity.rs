@@ -293,9 +293,9 @@ fn call_mismatch<const ITEMS: usize, const PARAMETERS: usize, const NODES: usize
             }
             _ => operand,
         };
-        let actual = if let ExprKind::Identifier(name) = binding_operand.kind {
-            // The complete bare-call body has no preceding local declaration.
-            if source.get(binding_operand.span.start..binding_operand.span.end) != Some(name)
+        let parameter_type = |candidate: &crate::Expr<'_>| {
+            let ExprKind::Identifier(name) = candidate.kind else { return None };
+            if source.get(candidate.span.start..candidate.span.end) != Some(name)
                 || crate::parser::flat_type_name(name) != Some((name, false))
                 || module.value_item(name).is_some()
                 || module.binding_conflicts_with_value(name)
@@ -303,26 +303,43 @@ fn call_mismatch<const ITEMS: usize, const PARAMETERS: usize, const NODES: usize
                     matches!(member, ModuleMember::Import(import) if import.name == name)
                 })
             {
-                continue;
+                return None;
             }
             let mut bindings =
                 caller.parameters().iter().flatten().filter(|binding| binding.name == name);
-            let Some(binding) = bindings.next() else { continue };
+            let binding = bindings.next()?;
             if bindings.next().is_some() {
-                continue;
+                return None;
             }
-            let binding_type = resolve_local_signature_scalar_type(module, binding.ty, false);
+            match resolve_local_signature_scalar_type(module, binding.ty, false) {
+                LocalScalarTypeResolution::Resolved(ty) => Some(ty),
+                LocalScalarTypeResolution::Unresolved => None,
+            }
+        };
+        let actual = if matches!(binding_operand.kind, ExprKind::Identifier(_)) {
+            let Some(binding_type) = parameter_type(binding_operand) else { continue };
             match (operand.kind, binding_type) {
-                (ExprKind::Cast { .. }, LocalScalarTypeResolution::Resolved("u16")) => {
+                (ExprKind::Cast { .. }, "u16") => {
                     ScalarConstantType::Integer(Some(crate::IntegerType::U8))
                 }
                 (ExprKind::Cast { .. }, _) => continue,
-                (_, LocalScalarTypeResolution::Resolved("bool")) => ScalarConstantType::Bool,
-                (_, LocalScalarTypeResolution::Resolved("u8")) => {
+                (_, "bool") => ScalarConstantType::Bool,
+                (_, "u8") => {
                     ScalarConstantType::Integer(Some(crate::IntegerType::U8))
                 }
                 _ => continue,
             }
+        } else if let ExprKind::Binary { operator: crate::BinaryOperator::Add, left, right } =
+            operand.kind
+        {
+            let (Some(left), Some(right)) = (
+                body.expression(left).and_then(&parameter_type).and_then(crate::IntegerType::from_name),
+                body.expression(right).and_then(&parameter_type).and_then(crate::IntegerType::from_name),
+            ) else { continue };
+            let Ok(Some(result)) =
+                crate::expression::unify_integer_operand_types(Some(left), Some(right))
+            else { continue };
+            ScalarConstantType::Integer(Some(result))
         } else if super::is_u8_parameter_less_than(module, caller, body, operand.kind) {
             ScalarConstantType::Bool
         } else if matches!(operand.kind, ExprKind::Call { .. }) {
