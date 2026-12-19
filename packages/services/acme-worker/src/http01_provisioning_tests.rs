@@ -174,7 +174,10 @@ mod provisioning {
             let observation = observation?;
             let expected = recovered.request;
             let current_generation = self.registry.generation.get();
+            let current_order = self.registry.order.get()?;
             if !Rc::ptr_eq(&self.registry, observation.registry)
+                || current_order.receipt != recovered.receipt
+                || current_order.state != Some(PublicationState::Active)
                 || observation.policy_generation != current_generation
                 || expected.publisher_policy_generation != current_generation
                 || recovered.receipt.publisher_generation != current_generation
@@ -611,6 +614,29 @@ fn recovered_http01_activation_requires_matching_owner_request_and_current_polic
             .reconcile_activation(&recovered, publisher.observe(), 150)
             .is_none()
     );
+}
+
+#[test]
+fn recovered_http01_activation_refuses_active_observation_after_retirement() {
+    let config = tests::local_http01_config();
+    let mut lifecycle = tests::local_http01_lifecycle(&config);
+    let generation = config.policy_generation;
+    lifecycle.request.publisher_policy_generation = generation;
+
+    let (owner, publisher) = provisioning::provision(config.identifiers[0].unwrap(), generation);
+    owner.approve_order(lifecycle.request, JwkThumbprint([9; 32])).unwrap();
+    let mut admitted = owner.admit(&publisher).unwrap();
+    let receipt = lifecycle.publish(&mut admitted).unwrap();
+    let recovered = provisioning::RecoveredActivation {
+        request: lifecycle.request,
+        receipt,
+    };
+    assert!(owner.reconcile_activation(&recovered, publisher.observe(), 150) == Some(receipt));
+    let active_observation = publisher.observe();
+
+    lifecycle.remove(&mut admitted).unwrap();
+    assert_eq!(admitted.authoritative_state(receipt), Ok(PublicationState::Removed));
+    assert!(owner.reconcile_activation(&recovered, active_observation, 150).is_none());
 }
 
 #[test]
