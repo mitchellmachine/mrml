@@ -618,11 +618,11 @@ fn source_inspection_json(
             ("status", "ok".into()),
         ]),
         Err(error) => {
-            let span = error.span.map(|span| {
-                let (line, column) = source_position(source, span.start).unzip();
+            let span = source_diagnostic_location(source, error).map(|location| {
+                let (line, column) = location.position.unzip();
                 mrml_json::object([
-                    ("byte_end", span.end.into()),
-                    ("byte_start", span.start.into()),
+                    ("byte_end", location.span.end.into()),
+                    ("byte_start", location.span.start.into()),
                     ("column", column.into()),
                     ("line", line.into()),
                 ])
@@ -776,11 +776,19 @@ fn parse_external_declarations<'source, Declaration>(
     Ok(declarations)
 }
 
-fn source_position(source: &str, byte: usize) -> Option<(usize, usize)> {
-    let prefix = source.get(..byte)?;
-    let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
-    let line_start = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
-    Some((line, line_start.chars().count() + 1))
+struct SourceDiagnosticLocation {
+    span: mrml_rustc::Span,
+    position: Option<(usize, usize)>,
+}
+
+fn source_diagnostic_location(source: &str, error: &CompileError) -> Option<SourceDiagnosticLocation> {
+    let span = error.span?;
+    let position = source.get(..span.start).map(|prefix| {
+        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+        let line_start = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
+        (line, line_start.chars().count() + 1)
+    });
+    Some(SourceDiagnosticLocation { span, position })
 }
 
 fn unexpected_character_message(source: &str, error: &CompileError) -> Option<mrml_error::Error> {
@@ -809,8 +817,10 @@ fn format_compile_error(input: &str, source: &str, error: CompileError) -> mrml_
             | CompileErrorKind::TraitDeclaration(_)
             | CompileErrorKind::TraitImplementation(_)
             | CompileErrorKind::TraitObligation(_)
-    ) && let Some(span) = error.span
-        && let Some((line, column)) = source_position(source, span.start)
+    ) && let Some(SourceDiagnosticLocation {
+        span,
+        position: Some((line, column)),
+    }) = source_diagnostic_location(source, &error)
     {
         if let Some(message) = unexpected_character_message(source, &error) {
             return mrml_error::formatted(format_args!(
