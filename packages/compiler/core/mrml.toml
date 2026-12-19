@@ -176,3 +176,19 @@ kind = "included-file"
 line = 3883
 path = "packages/compiler/core/src/parser/tests.rs"
 reason = "Read the original ComponentResolutionError declaration for explicit nominal payload type resolution."
+
+[[build_input]]
+fingerprint = "fnv1a64:15fa16bd1c713b85"
+id = "included-file.package-format-generation-payload-owner"
+kind = "included-file"
+line = 3948
+path = "packages/compiler/core/src/parser/tests.rs"
+reason = "Read the original SystemGenerationDecodeError declaration to check the explicit Generation payload type owner."
+
+[[build_input]]
+fingerprint = "fnv1a64:e02ac4b0c550f8b2"
+id = "included-file.package-format-launch-handoff-payload-owner"
+kind = "included-file"
+line = 3950
+path = "packages/compiler/core/src/parser/tests.rs"
+reason = "Read the original ComponentServiceLaunchHandoffError declaration to check the explicit LaunchHandoff payload type owner."

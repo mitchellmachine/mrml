@@ -3943,4 +3943,81 @@ mod tests {
         assert_eq!(error.kind, ParseErrorKind::UnsupportedDeriveExpansion);
         assert_eq!(error.span, Span { start: 2, end: 8 });
     }
+
+    const SYSTEM_GENERATION_PAYLOAD_SOURCE: &str =
+        include_str!("../../../../libraries/package-format/src/system_generation.rs");
+    const COMPONENT_LAUNCH_PAYLOAD_SOURCE: &str =
+        include_str!("../../../../libraries/package-format/src/component_launch.rs");
+
+    #[test]
+    fn actual_component_resolution_error_has_explicit_transitive_payload_owners() {
+        let crate_name = "mrml_package_format";
+        let target = crate::TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+        let source = exact_package_format_enum(
+            COMPONENT_RESOLUTION_SOURCE, "pub enum ComponentResolutionError {",
+        );
+        let component = ExternalUnitEnum::parse_hosted(crate_name, source, target).unwrap();
+        let declarations = [
+            exact_package_format_enum(
+                SYSTEM_GENERATION_PAYLOAD_SOURCE, "pub enum SystemGenerationDecodeError {",
+            ),
+            exact_package_format_enum(
+                COMPONENT_LAUNCH_PAYLOAD_SOURCE, "pub enum ComponentServiceLaunchHandoffError {",
+            ),
+        ];
+        let owners = declarations.map(|source| {
+            ExternalUnitEnum::parse_hosted(crate_name, source, target).unwrap()
+        });
+
+        // This descriptor scope checks nominal type bindings and deliberately
+        // does not resolve same-crate imports through the actual package root.
+        let bind = |payload: TypeRef<'_>, import: &str, supplied: &[ExternalUnitEnum<'_>]| {
+            let mut matching = supplied.iter().enumerate().filter(|(_, owner)| {
+                owner.crate_name == crate_name && owner.declaration.name == payload.text
+            });
+            let matched = matching.next();
+            if matching.next().is_some() {
+                // Reject the ambiguous key before the parser's first-match lookup.
+                return Err(ParseErrorKind::DuplicateExternalTypeInput);
+            }
+            let mut module = Module::<1, 0>::empty();
+            module.additional_external_enums = supplied;
+            Parser::new(import).with_target_layout(target)
+                .parse_empty_module_into(&mut module).map_err(|error| error.kind)?;
+
+            let (index, expected) = matched.ok_or(ParseErrorKind::UnsupportedUsePath)?;
+            let binding = module.import_targets(0);
+            assert_eq!(binding.type_binding, Some(TypeBinding::ExternalUnitEnum(index)));
+            assert!(binding.value.is_none());
+            let resolved = module.external_unit_enum_declaration(payload.text).unwrap();
+            assert!(core::ptr::eq(resolved, expected));
+            Ok(index)
+        };
+
+        for (index, (variant, name, import)) in [
+            (
+                "Generation",
+                "SystemGenerationDecodeError",
+                "use ::mrml_package_format::SystemGenerationDecodeError;",
+            ),
+            (
+                "LaunchHandoff",
+                "ComponentServiceLaunchHandoffError",
+                "use ::mrml_package_format::ComponentServiceLaunchHandoffError;",
+            ),
+        ].into_iter().enumerate() {
+            let payload = component.observe_nominal_tuple_payload(variant).unwrap().unwrap();
+            assert_eq!(payload.text, name);
+            assert_eq!(&component.declaration.variants[payload.span.start..payload.span.end], name);
+
+            let owner_span = owners[index].declaration.name_span;
+            assert_eq!(&declarations[index][owner_span.start..owner_span.end], name);
+            assert_eq!(bind(payload, import, &owners), Ok(index));
+
+            let wrong_owner = if index == 0 { &owners[1..] } else { &owners[..1] };
+            assert_eq!(bind(payload, import, wrong_owner), Err(ParseErrorKind::UnsupportedUsePath));
+            let duplicate = [owners[index], owners[index]];
+            assert_eq!(bind(payload, import, &duplicate), Err(ParseErrorKind::DuplicateExternalTypeInput));
+        }
+    }
 }
