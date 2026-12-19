@@ -152,3 +152,11 @@ kind = "included-file"
 line = 1136
 path = "packages/compiler/core/tests/component_interface.rs"
 reason = "Read the checked-in percent-encoding decoder to compile its nibble expression with runtime inputs."
+
+[[build_input]]
+fingerprint = "fnv1a64:a0c815c04e75978f"
+id = "included-file.package-format-grouped-import-source"
+kind = "included-file"
+line = 9
+path = "packages/compiler/core/src/parser/tests.rs"
+reason = "Read the checked-in package-format provider source to verify exact names and spans in its grouped same-crate import."
