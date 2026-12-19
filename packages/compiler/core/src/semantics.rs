@@ -1,10 +1,12 @@
 mod annotated_local_initializer;
+mod byte_record_layout;
 mod immutable_scalar_reassignment;
 mod local_call_arity;
 
 include!("semantics/implementation.rs");
 include!("semantics/tests.rs");
 
+pub(crate) use byte_record_layout::CheckedByteRecordLayout;
 pub(crate) use local_call_arity::check_direct_local_calls;
 
 pub(crate) fn check_unselected_annotated_local_initializers<

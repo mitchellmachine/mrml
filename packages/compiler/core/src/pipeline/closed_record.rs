@@ -2,6 +2,7 @@ use super::{CompileError, CompileErrorKind, runtime_type_name};
 use crate::expression::{
     ClosedRecordBinding, MAX_CLOSED_RECORD_BINDINGS, MAX_CLOSED_RECORD_CONDITION_NODES,
 };
+use crate::semantics::CheckedByteRecordLayout;
 use crate::{
     CodegenErrorKind, ExpressionError, ExpressionErrorKind, ExpressionParser, Function,
     FunctionAbi, IntegerType, Item, Lexer, Module, Span, StructDeclaration,
@@ -15,10 +16,7 @@ pub(super) enum WindowsCRecordValue {
 }
 
 pub(super) struct WindowsCRecordReturn<'module, 'source> {
-    declaration: &'module StructDeclaration<'source>,
-    fields: [(&'source str, usize); 3],
-    size: usize,
-    alignment: usize,
+    layout: CheckedByteRecordLayout<'module, 'source>,
 }
 
 struct WindowsCRecordResultSlot<'module, 'source> {
@@ -29,9 +27,7 @@ struct WindowsCRecordResultSlot<'module, 'source> {
 
 impl WindowsCRecordResultSlot<'_, '_> {
     fn field_stack_offset(&self, name: &str) -> Option<usize> {
-        let &(_, field_offset) = self.record.fields[..self.record.size]
-            .iter()
-            .find(|(field, _)| *field == name)?;
+        let field_offset = self.record.layout.field_offset(name)?;
         Some(self.offset + field_offset).filter(|offset| *offset < self.frame_size)
     }
 }
@@ -64,53 +60,12 @@ impl<'module, 'source> WindowsCRecordReturn<'module, 'source> {
         {
             return None;
         }
-        // Local declarations on this frontend reject lifetime parameters.
-        // Imported and unresolved types cannot resolve to a local record.
-        let declaration = module.local_record(ty)?;
-        if !declaration.c_repr || declaration.repr_transparent
-            || declaration.repr_align.is_some() || declaration.repr_pack.is_some()
-            || module.items().iter().flatten().any(|item| {
-                matches!(item, Item::TraitImplementation(implementation)
-                    if module.local_record(implementation.self_type.text)
-                        .is_some_and(|owner| core::ptr::eq(owner, declaration)))
-            })
-        {
-            return None;
-        }
-        let size = declaration.fields().len();
-        let alignment = usize::try_from(crate::semantics::resolve_module_type_alignment(
-            module, ty, target, &|_| None,
-        )?).ok()?;
-        if !matches!(size, 2 | 3)
-            || crate::semantics::resolve_module_type_size(module, ty, target, &|_| None)? != size as u128
-            || alignment != 1
-        {
-            return None;
-        }
-        let mut fields = [("", 0); 3];
-        let mut seen_offsets = [false; 3];
-        for (slot, field) in fields.iter_mut().zip(declaration.fields()) {
-            let field = field.as_ref()?;
-            if field.ty.text != "u8" || module.type_item("u8").is_some()
-                || module.imported_primitive("u8").is_some()
-                || module.imported_external_type("u8")
-            {
-                return None;
-            }
-            let name = field.name?;
-            let offset = crate::semantics::resolve_module_field_offset(module, ty, name, target, &|_| None)?;
-            let offset = usize::try_from(offset).ok().filter(|offset| *offset < size)?;
-            if seen_offsets[offset] {
-                return None;
-            }
-            seen_offsets[offset] = true;
-            *slot = (name, offset);
-        }
-        Some(Self { declaration, fields, size, alignment })
+        let layout = CheckedByteRecordLayout::resolve(module, ty, target)?;
+        Some(Self { layout })
     }
 
     fn caller_result_slot(self) -> Option<WindowsCRecordResultSlot<'module, 'source>> {
-        if self.size != 3 {
+        if self.layout.size() != 3 {
             return None;
         }
         // Four register home slots precede caller-owned storage. The incoming
@@ -118,8 +73,8 @@ impl<'module, 'source> WindowsCRecordReturn<'module, 'source> {
         const HOME_BYTES: usize = 32;
         const RETURN_ADDRESS_BYTES: usize = 8;
         const STACK_ALIGNMENT: usize = 16;
-        let offset = HOME_BYTES.next_multiple_of(self.alignment);
-        let frame_size = (offset + self.size + RETURN_ADDRESS_BYTES)
+        let offset = HOME_BYTES.next_multiple_of(self.layout.alignment());
+        let frame_size = (offset + self.layout.size() + RETURN_ADDRESS_BYTES)
             .next_multiple_of(STACK_ALIGNMENT) - RETURN_ADDRESS_BYTES;
         Some(WindowsCRecordResultSlot { record: self, offset, frame_size })
     }
@@ -132,21 +87,21 @@ impl<'module, 'source> WindowsCRecordReturn<'module, 'source> {
         let mut lexer = Lexer::new(function.body_expression);
         let mut next = || lexer.next_token().ok();
         let constructor = next()??.value_identifier()?;
-        if !module.local_record(constructor.text).is_some_and(|owner| core::ptr::eq(owner, self.declaration))
+        if !module.local_record(constructor.text).is_some_and(|owner| core::ptr::eq(owner, self.layout.declaration()))
             || next()??.text != "{"
         {
             return None;
         }
         let mut values = [None; 3];
         let mut mismatch = None;
-        for index in 0..self.size {
+        for index in 0..self.layout.size() {
             let name = next()??.value_identifier()?.text;
-            let (_, offset) = self.fields[..self.size].iter().find(|(field, _)| *field == name)?;
-            if values[*offset].is_some() || next()??.text != ":" {
+            let offset = self.layout.field_offset(name)?;
+            if values[offset].is_some() || next()??.text != ":" {
                 return None;
             }
             let value = next()??;
-            values[*offset] = Some(match value.text.parse::<u8>() {
+            values[offset] = Some(match value.text.parse::<u8>() {
                 Ok(byte) => Ok(byte),
                 Err(_) if matches!(value.text, "true" | "false") => {
                     mismatch.get_or_insert(value.span);
@@ -155,7 +110,7 @@ impl<'module, 'source> WindowsCRecordReturn<'module, 'source> {
                 Err(_) => return None,
             });
             let separator = next()??.text;
-            if index + 1 < self.size {
+            if index + 1 < self.layout.size() {
                 if separator != "," {
                     return None;
                 }
@@ -178,7 +133,7 @@ impl<'module, 'source> WindowsCRecordReturn<'module, 'source> {
                 span: Some(Span { start, end }),
             }));
         }
-        match values[..self.size] {
+        match values[..self.layout.size()] {
             [Some(Ok(first)), Some(Ok(second))] =>
                 Some(Ok(WindowsCRecordValue::Direct(u16::from_le_bytes([first, second])))),
             [Some(Ok(first)), Some(Ok(second)), Some(Ok(third))] =>
@@ -230,7 +185,7 @@ pub(super) fn checked_indirect_call<'source, const MAX_ITEMS: usize, const MAX_P
         return None;
     }
     let descriptor = WindowsCRecordReturn::resolve_type(module, callee.return_type.text, format, target)?;
-    if !core::ptr::eq(module.local_record(local.ty?.text)?, descriptor.declaration) {
+    if !core::ptr::eq(module.local_record(local.ty?.text)?, descriptor.layout.declaration()) {
         return None;
     }
     let slot = descriptor.caller_result_slot()?;
@@ -412,7 +367,7 @@ mod tests {
         let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
         let resolve = |name| WindowsCRecordReturn::resolve_type(&module, name, ObjectFormat::Coff, target);
         let slot = resolve("Reading").unwrap().caller_result_slot().unwrap();
-        assert_eq!((slot.record.size, slot.record.alignment), (3, 1));
+        assert_eq!((slot.record.layout.size(), slot.record.layout.alignment()), (3, 1));
         assert_eq!((slot.offset, slot.frame_size), (32, 40));
         assert_eq!(slot.field_stack_offset("level"), Some(32));
         assert_eq!(slot.field_stack_offset("channel"), Some(34));

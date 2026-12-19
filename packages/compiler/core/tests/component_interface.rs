@@ -51,6 +51,34 @@ fn explicit_component_descriptor_has_upstream_and_mrml_object_evidence() {
 }
 
 #[test]
+fn windows_byte_record_return_preserves_named_field_offsets() {
+    const DECLARATION_ORDER: &str = concat!(
+        "#[repr(C)] pub struct Pair { first: u8, second: u8 } ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> Pair ",
+        "{ Pair { first: 12, second: 29 } }",
+    );
+    const REVERSE_SOURCE_ORDER: &str = concat!(
+        "#[repr(C)] pub struct Pair { first: u8, second: u8 } ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> Pair ",
+        "{ Pair { second: 29, first: 12 } }",
+    );
+    const SWAPPED_VALUES: &str = concat!(
+        "#[repr(C)] pub struct Pair { first: u8, second: u8 } ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> Pair ",
+        "{ Pair { first: 29, second: 12 } }",
+    );
+    let compile = |source: &str| {
+        compile_source_function::<1024, 256, 4, 4, 4, 32>(
+            source, "answer", ObjectFormat::Coff, TargetLayout::hosted_x86_64(HostedTargetOs::Windows),
+        ).expect("existing Windows C byte-pair return compiles")
+    };
+    let expected = compile(DECLARATION_ORDER);
+    assert!(expected.bytes().starts_with(&[0x64, 0x86]));
+    assert_eq!(expected.bytes(), compile(REVERSE_SOURCE_ORDER).bytes());
+    assert_ne!(expected.bytes(), compile(SWAPPED_VALUES).bytes());
+}
+
+#[test]
 fn compound_boolean_expression_compiles_with_public_frontend_capacities() {
     let source = r#"
         #[unsafe(no_mangle)]
