@@ -870,3 +870,39 @@ fn object_compilation_rejects_mutable_binding_of_a_module_constant() {
     assert_eq!(span.start, source.find("let mut OFFSET").unwrap() + "let mut ".len());
     assert_eq!(&source[span.start..span.end], "OFFSET");
 }
+
+#[test]
+fn object_compilation_rejects_a_constant_pattern_in_an_exported_parameter() {
+    let valid = concat!(
+        "const OTHER_: u8 = 1u8;\n\n",
+        "#[unsafe(no_mangle)]\n",
+        "pub extern \"C\" fn answer(OFFSET: u8) -> u8 {\n",
+        "    OFFSET\n",
+        "}\n",
+    );
+    let invalid = concat!(
+        "const OFFSET: u8 = 1u8;\n\n",
+        "#[unsafe(no_mangle)]\n",
+        "pub extern \"C\" fn answer(OFFSET: u8) -> u8 {\n",
+        "    OFFSET\n",
+        "}\n",
+    );
+    let compile = |source: &str| {
+        compile_source_function::<4096, 2048, 8, 8, 8, 32>(
+            source,
+            "answer",
+            ObjectFormat::Coff,
+            TargetLayout::hosted_x86_64(HostedTargetOs::Windows),
+        )
+    };
+    let object = compile(valid).unwrap();
+    assert_eq!(object.bytes().len(), 96);
+    let error = compile(invalid).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedParameterPattern),
+    );
+    let span = error.span.unwrap();
+    assert_eq!((span.start, span.end), (71, 81));
+    assert_eq!(&invalid[span.start..span.end], "OFFSET: u8");
+}
