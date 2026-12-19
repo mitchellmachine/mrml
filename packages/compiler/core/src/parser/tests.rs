@@ -5,6 +5,65 @@ mod tests {
     type TestModule<'source> = Module<'source, 4, 4>;
 
     #[test]
+    fn module_declaration_head_captures_out_of_line_names_and_spans() {
+        let source = "// caf\u{e9}\r\nmod component_resolution; mod system_generation;";
+        let mut parser = Parser::new(source);
+        for (name, name_span, declaration_span) in [
+            ("component_resolution", (14, 34), (10, 35)),
+            ("system_generation", (40, 57), (36, 58)),
+        ] {
+            let keyword = parser.take_text("mod").unwrap().unwrap();
+            let (parsed, declaration) = parser.module_declaration_head(keyword).unwrap();
+            let declaration = declaration.expect("out-of-line declaration");
+            assert_eq!(parsed.text, name);
+            assert_eq!((parsed.span.start, parsed.span.end), name_span);
+            assert_eq!((declaration.start, declaration.end), declaration_span);
+        }
+        assert!(parser.take().unwrap().is_none());
+    }
+
+    #[test]
+    fn module_declaration_head_preserves_inline_body_and_missing_name() {
+        let mut inline = Parser::new("mod nested { fn child() {} }");
+        let keyword = inline.take_text("mod").unwrap().unwrap();
+        let (name, declaration) = inline.module_declaration_head(keyword).unwrap();
+        assert_eq!(name.text, "nested");
+        assert_eq!(declaration, None);
+        assert_eq!(
+            inline.peek().unwrap().map(|token| token.kind),
+            Some(TokenKind::OpenBrace),
+        );
+        assert!(inline.body().is_ok());
+        assert!(inline.take().unwrap().is_none());
+
+        let mut missing = Parser::new("mod ;");
+        let keyword = missing.take_text("mod").unwrap().unwrap();
+        let error = missing.module_declaration_head(keyword).unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::ExpectedIdentifier);
+        assert_eq!((error.span.start, error.span.end), (4, 5));
+    }
+
+    #[test]
+    fn active_module_declarations_still_refuse_in_the_flat_parser() {
+        for (source, start) in [
+            ("mod component_resolution; mod system_generation;", 0),
+            ("mod child; mod child;", 0),
+            ("pub mod child;", 4),
+            ("pub(crate) mod child;", 11),
+            ("mod child { fn nested() {} }", 0),
+        ] {
+            let error = Parser::new(source)
+                .inspect_module_item_count::<1, 0>(
+                    crate::TargetLayout::X86_64,
+                    SourceFeatures::new(&[]).unwrap(),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::ExpectedItem);
+            assert_eq!((error.span.start, error.span.end), (start, start + 3));
+        }
+    }
+
+    #[test]
     fn inspects_feature_attributes_with_caller_names_and_target() {
         let source = concat!(
             "#[cfg(all(feature = \"trace\", target_os = \"linux\"))] fn tracing() {} ",

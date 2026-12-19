@@ -11222,6 +11222,20 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    // The caller has consumed the mod keyword. A head without a semicolon
+    // leaves the next token available for the existing body parser.
+    fn module_declaration_head(
+        &mut self,
+        keyword: Token<'source>,
+    ) -> Result<(Token<'source>, Option<Span>), ParseError> {
+        let name = self.named_identifier()?;
+        let declaration = self.take_text(";")?.map(|semicolon| Span {
+            start: keyword.span.start,
+            end: semicolon.span.end,
+        });
+        Ok((name, declaration))
+    }
+
     pub fn parse_module<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         self,
     ) -> Result<Module<'source, MAX_ITEMS, MAX_PARAMETERS>, ParseError> {
@@ -11325,9 +11339,9 @@ impl<'source> Parser<'source> {
             {
                 return Err(self.error(ParseErrorKind::TooManyDeclarations, Some(start)));
             }
-            if !enabled && keyword.is_some_and(|token| token.text == "mod") {
-                self.named_identifier()?;
-                if self.take_text(";")?.is_none() {
+            if !enabled && let Some(keyword) = keyword.filter(|token| token.text == "mod") {
+                let (_, out_of_line_span) = self.module_declaration_head(keyword)?;
+                if out_of_line_span.is_none() {
                     self.body()?;
                 }
                 continue;
