@@ -1203,3 +1203,98 @@ fn attached_package_root_refuses_partial_or_unparsed_statement_exports() {
         })),
     );
 }
+
+fn unbound_root_import_fixture() -> (&'static str, &'static str, crate::Span, crate::ParseError) {
+    use crate::{ParseError, ParseErrorKind, Span};
+    let source = concat!(
+        "use core::primitive::u8;\n",
+        "use core::primitive::u16;\n",
+        "use crate::parse_system_release;\n",
+        "const LIMIT: usize = 7;",
+    );
+    let name = "parse_system_release";
+    let begin = source.find(name).unwrap();
+    let end = begin + name.len();
+    let expected = ParseError {
+        kind: ParseErrorKind::UnsupportedUsePath,
+        span: Span { start: end, end: end + 1 },
+    };
+    (source, name, Span { start: begin, end }, expected)
+}
+
+#[test]
+fn unbound_root_import_complete() {
+    use crate::parser::{ModuleMember, UnboundRootValueImport};
+    let (source, name, name_span, _) = unbound_root_import_fixture();
+    let mut module = Module::<6, 0>::empty();
+    let observed = super::Parser::new(source)
+        .parse_module_observing_unbound_root_value_import(&mut module, name);
+    assert_eq!(observed.parse_result, Ok(()));
+    assert_eq!(observed.request, Some(UnboundRootValueImport {
+        name,
+        name_span,
+    }));
+    assert!(module.members().filter_map(|(_, member)| match member {
+        ModuleMember::Import(alias) => Some(alias.name),
+        _ => None,
+    }).eq(["u8", "u16"]));
+    assert!(!module.declares_value(name));
+}
+
+#[test]
+fn unbound_root_import_wrong_name() {
+    let (source, _, _, expected) = unbound_root_import_fixture();
+    let mut module = Module::<6, 0>::empty();
+    let wrong = super::Parser::new(source)
+        .parse_module_observing_unbound_root_value_import(&mut module, "other");
+    assert_eq!(wrong.request, None);
+    assert_eq!(wrong.parse_result, Err(expected));
+}
+
+#[test]
+fn unbound_root_import_ordinary() {
+    let (source, _, _, expected) = unbound_root_import_fixture();
+    let mut module = Module::<6, 0>::empty();
+    assert_eq!(super::Parser::new(source).parse_empty_module_into(&mut module), Err(expected));
+}
+
+#[test]
+fn unbound_root_import_legacy() {
+    use crate::{ParseError, ParseErrorKind, Span};
+    let (source, _, _, _) = unbound_root_import_fixture();
+    let mut module = Module::<6, 0>::empty();
+    let legacy = super::Parser::new(source).parse_module_observing_same_crate_imports(&mut module);
+    assert_eq!(legacy.err(), Some(ParseError {
+        kind: ParseErrorKind::UnsupportedUsePath,
+        span: Span { start: 4, end: 8 },
+    }));
+}
+
+#[test]
+fn attached_statement_observes_unbound_import_before_the_next_provider_refusal() {
+    use super::supplied_source_check::HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES;
+    use crate::parser::UnboundRootValueImport;
+    use crate::{ParseError, ParseErrorKind, Span};
+
+    let units = PACKAGE_FORMAT_ASSOCIATION_UNITS;
+    let edges = package_format_association_edges();
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let supplied = SuppliedSourceSet::new::<32, 32, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+        &units, &edges, target, features,
+    ).unwrap();
+    let observed = supplied.observe_attached_root_value_import::<32>(
+        "online_statement", "parse_system_release",
+    ).unwrap();
+    assert_eq!(observed.consumer_unit, 2);
+    assert_eq!(&units[2][128..148], "parse_system_release");
+    assert_eq!(observed.syntax.request, Some(UnboundRootValueImport {
+        name: "parse_system_release",
+        name_span: Span { start: 128, end: 148 },
+    }));
+    assert_eq!(&units[2][277..283], "derive");
+    assert_eq!(observed.syntax.parse_result, Err(ParseError {
+        kind: ParseErrorKind::UnsupportedDeriveExpansion,
+        span: Span { start: 277, end: 283 },
+    }));
+}

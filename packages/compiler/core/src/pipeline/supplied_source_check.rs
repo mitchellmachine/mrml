@@ -945,6 +945,44 @@ impl<'source> SuppliedSourceSet<'source> {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum AttachedRootValueImportError {
+    Association(RootAssociationError),
+    InactiveOrMissingConsumer,
+}
+
+#[cfg(test)]
+pub(super) struct AttachedRootValueImportObservation<'source> {
+    pub(super) consumer_unit: usize,
+    pub(super) syntax: crate::parser::RootValueImportObservation<'source>,
+}
+
+#[cfg(test)]
+impl<'source> SuppliedSourceSet<'source> {
+    pub(super) fn observe_attached_root_value_import<const ITEMS: usize>(
+        &self,
+        consumer: &str,
+        expected_name: &str,
+    ) -> Result<AttachedRootValueImportObservation<'source>, AttachedRootValueImportError> {
+        use crate::parser::ObservedRootItem;
+        use AttachedRootValueImportError as Error;
+
+        let attached = self.associate_complete_root::<ITEMS>().map_err(Error::Association)?;
+        let (consumer_unit, source) = attached.iter().flatten().find_map(|entry| match entry.observation {
+            ObservedRootItem::Module { declaration, .. } if declaration.name == consumer =>
+                entry.child,
+            _ => None,
+        }).ok_or(Error::InactiveOrMissingConsumer)?;
+        let mut module = Module::<6, 0>::empty();
+        let syntax = super::Parser::new(source)
+            .with_target_layout(self.target)
+            .with_source_features(self.features)
+            .parse_module_observing_unbound_root_value_import(&mut module, expected_name);
+        Ok(AttachedRootValueImportObservation { consumer_unit, syntax })
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum RootImportGroupError {
     UnsupportedTarget,

@@ -5073,6 +5073,28 @@ pub(crate) enum ObservedRootItem<'source> {
     Export(RootPublicExport<'source>),
 }
 
+enum SameCrateImportObservation<'request, 'source> {
+    Leading(&'request mut Option<SameCrateImports<'source>>),
+    #[cfg(test)]
+    UnboundValue {
+        expected_name: &'request str,
+        request: &'request mut Option<UnboundRootValueImport<'source>>,
+    },
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct UnboundRootValueImport<'source> {
+    pub(crate) name: &'source str,
+    pub(crate) name_span: Span,
+}
+
+#[cfg(test)]
+pub(crate) struct RootValueImportObservation<'source> {
+    pub(crate) request: Option<UnboundRootValueImport<'source>>,
+    pub(crate) parse_result: Result<(), ParseError>,
+}
+
 pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
@@ -11786,6 +11808,56 @@ impl<'source> Parser<'source> {
         Ok(SameCrateImports { names, grouped })
     }
 
+    fn same_crate_import(&mut self) -> Result<SameCrateImports<'source>, ParseError> {
+        let root = self.take()?;
+        if !root.is_some_and(|token| token.text == "crate") {
+            return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
+        }
+        self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+        self.same_crate_import_names()
+    }
+
+    #[cfg(test)]
+    fn take_unbound_root_value_import(
+        &mut self,
+        expected_name: &str,
+    ) -> Option<UnboundRootValueImport<'source>> {
+        // A mismatch leaves the ordinary import parser at the same token.
+        let mut probe = Self::new(self.source);
+        probe.lexer = self.lexer.clone();
+        probe.lookahead = self.lookahead;
+        let import = probe.same_crate_import().ok()?;
+        let member = import.names[0]?;
+        if import.grouped || member.name != expected_name {
+            return None;
+        }
+        self.lexer = probe.lexer;
+        self.lookahead = probe.lookahead;
+        Some(UnboundRootValueImport { name: member.name, name_span: member.name_span })
+    }
+
+    /// Observes a requested unaliased crate-root value import after a prefix
+    /// of ordinary imports. A request alone does not establish a binding or
+    /// a successful parse. The observed import adds no name to the module.
+    #[cfg(test)]
+    pub(crate) fn parse_module_observing_unbound_root_value_import<
+        const MAX_ITEMS: usize,
+        const MAX_PARAMETERS: usize,
+    >(
+        self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        expected_name: &str,
+    ) -> RootValueImportObservation<'source> {
+        let mut request = None;
+        let parse_result = self.parse_empty_module_with_observations_into(
+            module,
+            None,
+            None,
+            Some(SameCrateImportObservation::UnboundValue { expected_name, request: &mut request }),
+        ).map(|_| ());
+        RootValueImportObservation { request, parse_result }
+    }
+
     pub(crate) fn parse_module_observing_same_crate_imports<
         const MAX_ITEMS: usize,
         const MAX_PARAMETERS: usize,
@@ -11794,7 +11866,9 @@ impl<'source> Parser<'source> {
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     ) -> Result<Option<SameCrateImports<'source>>, ParseError> {
         let mut imports = None;
-        self.parse_empty_module_with_observations_into(module, None, None, Some(&mut imports))?;
+        self.parse_empty_module_with_observations_into(
+            module, None, None, Some(SameCrateImportObservation::Leading(&mut imports)),
+        )?;
         Ok(imports)
     }
 
@@ -11944,7 +12018,7 @@ impl<'source> Parser<'source> {
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
         observed_function_name: Option<&str>,
-        mut observed_same_crate_import: Option<&mut Option<SameCrateImports<'source>>>,
+        mut observed_same_crate_import: Option<SameCrateImportObservation<'_, 'source>>,
     ) -> Result<Option<ParsedFunctionScope>, ParseError> {
         debug_assert_eq!(module.item_count, 0);
         let mut function_scope = None;
@@ -12066,22 +12140,30 @@ impl<'source> Parser<'source> {
                 if no_mangle || naked || export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
                 }
-                if let Some(import) = observed_same_crate_import.as_deref_mut()
-                    && let Some(keyword) = keyword
-                    && import.is_none()
-                    && enabled
+                if enabled
                     && visibility.is_none()
-                    && start.span == keyword.span
-                    && module.item_count == 0
+                    && keyword.is_some_and(|keyword| start.span == keyword.span)
                 {
-                    let root = self.take()?;
-                    if !root.is_some_and(|token| token.text == "crate") {
-                        return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
+                    match observed_same_crate_import.as_mut() {
+                        Some(SameCrateImportObservation::Leading(import))
+                            if import.is_none() && module.item_count == 0 =>
+                        {
+                            // The source-set binder consumes this observation after EOF.
+                            **import = Some(self.same_crate_import()?);
+                            continue;
+                        }
+                        #[cfg(test)]
+                        Some(SameCrateImportObservation::UnboundValue { expected_name, request })
+                            if request.is_none()
+                                && module.members().all(|(_, member)| matches!(member, ModuleMember::Import(_))) =>
+                        {
+                            if let Some(import) = self.take_unbound_root_value_import(expected_name) {
+                                **request = Some(import);
+                                continue;
+                            }
+                        }
+                        _ => {}
                     }
-                    self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-                    // Only the private source-set binder can consume this observation after EOF.
-                    *import = Some(self.same_crate_import_names()?);
-                    continue;
                 }
                 self.use_declaration(module, public, enabled)?;
                 continue;
