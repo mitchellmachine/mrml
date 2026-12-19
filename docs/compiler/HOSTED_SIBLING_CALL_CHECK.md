@@ -74,3 +74,29 @@ The Driver validates the selector, target, input count and edge metadata before
 opening paths. The same combined 1 MiB UTF-8 budget applies to all four files.
 This remains a check of one qualified call and produces no target artifact.
 The two-edge forms continue to use three input paths.
+
+## Grouped consumer import check
+
+Use `--consumer MODULE` with three explicit root edges and four explicit source
+paths. It is mutually exclusive with `--caller`.
+
+```text
+mrml-rustc --check-source-set --consumer consumer --edge 0:catalog=1 --edge 0:online=2 --edge 0:consumer=3 --target-os windows --features -- root.rs catalog.rs online.rs consumer.rs
+```
+
+The supported root contains three private out-of-line module declarations and up
+to two re-export statements. It can contain wildcard re-exports and at most one
+grouped named public re-export. Every root declaration needs an explicit edge
+to a distinct supplied child. The selected consumer starts with one
+`use crate::{…};` group of up to six names and must parse completely. Provider
+proofs are restricted to supported declarations in the supplied children.
+
+Target, consumer metadata and edge shape are checked before reads. The shared
+1 MiB UTF-8 limit applies to all four sources. After all imports are proved, the
+Driver writes one line per member in source order, for example
+`checked import InterfaceCatalogError type unit 1 item 0`. A refused check
+produces no binding output. No target file is created.
+
+This checks declaration identities in a bounded closed source set. Function-body
+type checking, derive expansion, layout validation for imported types, and the
+full MRML package import graph remain outside this profile.

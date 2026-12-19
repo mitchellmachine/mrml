@@ -9,8 +9,9 @@ use mrml_runtime::{
     MappedFile, Text, Vector, canonical_path, join_path, mrml_println as println, parent_path,
 };
 use mrml_rustc::pipeline::{
-    HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES, HostedPackageCheck, HostedPackageCheckError,
-    HostedThreeSiblingCheck, SourceAssociation,
+    DeclarationNamespace, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES, HostedImportGroupCheck,
+    HostedPackageCheck, HostedPackageCheckError, HostedThreeSiblingCheck, RootImportGroupError,
+    RootTypeExportError, SourceAssociation,
 };
 #[cfg(test)]
 use mrml_rustc::{PeImportTarget, compile_source_function_with_options};
@@ -309,6 +310,13 @@ fn application_main() -> Result<()> {
             let arguments = mrml_runtime::command_arguments_preserving_empty();
             if arguments.get(1).map(Text::as_str) != Some("--check-source-set") {
                 return Err(anyhow!("{}", SOURCE_SET_CHECK_USAGE));
+            }
+            if arguments.get(2).map(Text::as_str) == Some("--consumer") {
+                let output = check_hosted_consumer_source_set(&arguments[2..], |path, limit| {
+                    mrml_runtime::read_file_text_bounded(path, limit).map_err(Into::into)
+                })?;
+                return mrml_runtime::write_stdout(format_args!("{}", output.as_str()))
+                    .map_err(|_| anyhow!("could not write source import check result"));
             }
             let (unit, item) = check_hosted_source_set(&arguments[2..], |path, limit| {
                 mrml_runtime::read_file_text_bounded(path, limit).map_err(Into::into)
@@ -928,6 +936,78 @@ fn check_hosted_source_set(
     }.map_err(map_check_error)?;
     let sources = read_hosted_source_units([root, first_child, second_child], read_source)?;
     check.check(sources.each_ref().map(Text::as_str)).map_err(map_check_error)
+}
+
+const SOURCE_SET_CONSUMER_USAGE: &str =
+    "expected --check-source-set --consumer MODULE --edge PARENT:NAME=CHILD --edge PARENT:NAME=CHILD --edge PARENT:NAME=CHILD --target-os linux|windows --features [NAME ...] -- ROOT CHILD CHILD CHILD";
+
+fn check_hosted_consumer_source_set(
+    arguments: &[Text],
+    read_source: impl FnMut(&str, usize) -> Result<Text>,
+) -> Result<Text> {
+    use core::fmt::Write;
+
+    let [flag, consumer, first_flag, first, second_flag, second, third_flag, third, remaining @ ..] = arguments else {
+        return Err(anyhow!("{}", SOURCE_SET_CONSUMER_USAGE));
+    };
+    if flag != "--consumer" || first_flag != "--edge" || second_flag != "--edge" || third_flag != "--edge" {
+        return Err(anyhow!("{}", SOURCE_SET_CONSUMER_USAGE));
+    }
+    let associations = [
+        parse_source_check_association(first.as_str())?,
+        parse_source_check_association(second.as_str())?,
+        parse_source_check_association(third.as_str())?,
+    ];
+    let mut names = [""; SourceFeatures::MAX_NAMES];
+    let request = parse_source_inspection_inputs(remaining, &mut names, SOURCE_SET_CONSUMER_USAGE)?;
+    let [root, first_child, second_child, third_child] = request.inputs else {
+        return Err(anyhow!("source import check requires exactly four input paths for three edges"));
+    };
+    let check = HostedImportGroupCheck::new(
+        associations, request.target, request.features, consumer.as_str(),
+    ).map_err(format_hosted_import_check_error)?;
+    let sources = read_hosted_source_units([root, first_child, second_child, third_child], read_source)?;
+    let resolved = check.check(sources.each_ref().map(Text::as_str))
+        .map_err(format_hosted_import_check_error)?;
+    let consumer_source = sources.get(resolved.consumer_unit()).ok_or_else(|| {
+        anyhow!("source import check returned an invalid consumer unit")
+    })?;
+
+    let mut output = Text::new();
+    for member in resolved.members() {
+        let span = member.import_span();
+        let name = consumer_source.as_str().get(span.start..span.end)
+            .ok_or_else(|| anyhow!("source import check returned an invalid import span"))?;
+        let namespace = match member.namespace() {
+            DeclarationNamespace::Type => "type",
+            DeclarationNamespace::Value => "value",
+        };
+        writeln!(
+            &mut output, "checked import {name} {namespace} unit {} item {}",
+            member.provider_unit(), member.provider_item(),
+        ).map_err(|_| anyhow!("could not format source import check result"))?;
+    }
+    Ok(output)
+}
+
+fn format_hosted_import_check_error(error: RootImportGroupError) -> mrml_error::Error {
+    match error {
+        RootImportGroupError::UnsupportedTarget => anyhow!("source import check requires a hosted x86-64 target"),
+        RootImportGroupError::SourceByteLimit => anyhow!("source check total byte limit exceeded"),
+        RootImportGroupError::InvalidConsumer => anyhow!("source import check consumer must name a supplied child"),
+        RootImportGroupError::Root(RootTypeExportError::InvalidEdges) =>
+            anyhow!("source import check requires one root edge per declared module to distinct children"),
+        RootImportGroupError::Root(error) => anyhow!("source import check refused the root exports: {:?}", error),
+        RootImportGroupError::ConsumerParse(error) =>
+            anyhow!("source import check refused the consumer at {}..{}: {:?}", error.span.start, error.span.end, error.kind),
+        RootImportGroupError::MissingGroup => anyhow!("source import check requires a leading use crate::{{...}} group"),
+        RootImportGroupError::MissingMember(span) =>
+            anyhow!("source import member missing at {}..{}", span.start, span.end),
+        RootImportGroupError::AmbiguousMember(span) =>
+            anyhow!("source import member ambiguous at {}..{}", span.start, span.end),
+        RootImportGroupError::ShadowedMember(span) =>
+            anyhow!("source import member shadowed at {}..{}", span.start, span.end),
+    }
 }
 
 fn read_hosted_source_units<const COUNT: usize>(
@@ -4082,6 +4162,109 @@ mod tests {
             panic!("wrong four-input count must refuse before reading")
         });
         assert_eq!(result.unwrap_err().as_str(), "source check requires exactly four input paths for three edges");
+    }
+
+    const CONSUMER_CHECK_ARGS: [&str; 16] = [
+        "--consumer", "consumer",
+        "--edge", "0:catalog=1", "--edge", "0:online=2", "--edge", "0:consumer=3",
+        "--target-os", "windows", "--features", "--", "root", "catalog", "online", "consumer",
+    ];
+    const CONSUMER_CHECK_ROOT: &str = concat!(
+        "mod catalog; mod online; mod consumer; ",
+        "pub use catalog::*; pub use online::{PREFIX, StatementError, Statement};",
+    );
+    const CONSUMER_CHECK_CATALOG: &str = "pub enum InterfaceCatalogError { Format }";
+    const CONSUMER_CHECK_ONLINE: &str = concat!(
+        "pub const PREFIX: usize = 7; pub enum StatementError { Format } ",
+        "pub struct Statement { tag: u8 }",
+    );
+
+    #[test]
+    fn consumer_check_formats_complete_bindings_in_source_order() {
+        let arguments = CONSUMER_CHECK_ARGS.map(Text::from);
+        let inputs = [
+            ("root", CONSUMER_CHECK_ROOT),
+            ("catalog", CONSUMER_CHECK_CATALOG),
+            ("online", CONSUMER_CHECK_ONLINE),
+            ("consumer", "use crate::{Statement, InterfaceCatalogError, PREFIX, StatementError}; fn check() -> bool { true }"),
+        ];
+        let mut remaining = HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES;
+        let mut reads = 0;
+        let output = check_hosted_consumer_source_set(&arguments, |path, limit| {
+            let (expected_path, source) = inputs[reads];
+            assert_eq!((path, limit), (expected_path, remaining));
+            reads += 1;
+            remaining -= source.len();
+            Ok(Text::from(source))
+        }).unwrap();
+        assert_eq!(reads, 4);
+        assert_eq!(output.as_str(), concat!(
+            "checked import Statement type unit 2 item 2\n",
+            "checked import InterfaceCatalogError type unit 1 item 0\n",
+            "checked import PREFIX value unit 2 item 0\n",
+            "checked import StatementError type unit 2 item 1\n",
+        ));
+    }
+
+    #[test]
+    fn consumer_check_refuses_late_members_without_binding_output() {
+        let arguments = CONSUMER_CHECK_ARGS.map(Text::from);
+        for (catalog, consumer, name, reason) in [
+            (CONSUMER_CHECK_CATALOG, "use crate::{InterfaceCatalogError, Absent};", "Absent", "missing"),
+            ("pub enum InterfaceCatalogError { Format } pub const StatementError: usize = 8;",
+             "use crate::{InterfaceCatalogError, StatementError};", "StatementError", "ambiguous"),
+            (CONSUMER_CHECK_CATALOG,
+             "use crate::{InterfaceCatalogError, PREFIX}; const PREFIX: usize = 1;",
+             "PREFIX", "shadowed"),
+        ] {
+            let result = check_hosted_consumer_source_set(&arguments, |path, _| {
+                Ok(Text::from(match path {
+                    "root" => CONSUMER_CHECK_ROOT,
+                    "catalog" => catalog,
+                    "online" => CONSUMER_CHECK_ONLINE,
+                    "consumer" => consumer,
+                    _ => panic!("unexpected source check path"),
+                }))
+            });
+            let start = consumer.find(name).unwrap();
+            let expected = std::format!("source import member {reason} at {start}..{}", start + name.len());
+            assert_eq!(result.unwrap_err().as_str(), expected.as_str());
+        }
+    }
+
+    #[test]
+    fn consumer_check_refuses_invalid_metadata_before_reading() {
+        for (index, replacement, expected) in [
+            (1, "other::item", "source import check consumer must name a supplied child"),
+            (1, "unmatched", "source import check consumer must name a supplied child"),
+            (7, "0:consumer=2", "source import check requires one root edge per declared module to distinct children"),
+            (7, "0:online=3", "source import check requires one root edge per declared module to distinct children"),
+            (7, "1:consumer=3", "source import check requires one root edge per declared module to distinct children"),
+            (7, "0:consumer=4", "source import check requires one root edge per declared module to distinct children"),
+            (7, "malformed", "expected --edge PARENT:NAME=CHILD"),
+            (9, "other-os", "source inspection target OS must be linux or windows"),
+        ] {
+            let mut arguments = CONSUMER_CHECK_ARGS.map(Text::from);
+            arguments[index] = Text::from(replacement);
+            let error = check_hosted_consumer_source_set(&arguments, |_, _| {
+                panic!("invalid consumer metadata must refuse before reading")
+            }).unwrap_err();
+            assert_eq!(error.as_str(), expected);
+        }
+        let arguments = CONSUMER_CHECK_ARGS.map(Text::from);
+        let error = check_hosted_consumer_source_set(&arguments[..arguments.len() - 1], |_, _| {
+            panic!("invalid input count must refuse before reading")
+        }).unwrap_err();
+        assert_eq!(error.as_str(), "source import check requires exactly four input paths for three edges");
+
+        let consumer_first = ["--consumer", "consumer", "--caller", "consumer::check"].map(Text::from);
+        let caller_first = ["--caller", "consumer::check", "--consumer", "consumer"].map(Text::from);
+        assert_eq!(check_hosted_consumer_source_set(&consumer_first, |_, _| {
+            panic!("conflicting selectors must refuse before reading")
+        }).unwrap_err().as_str(), SOURCE_SET_CONSUMER_USAGE);
+        assert_eq!(check_hosted_source_set(&caller_first, |_, _| {
+            panic!("conflicting selectors must refuse before reading")
+        }).unwrap_err().as_str(), SOURCE_SET_CHECK_USAGE);
     }
 
     fn run_with_linker_stack(test: fn()) {

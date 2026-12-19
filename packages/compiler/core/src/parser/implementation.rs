@@ -5018,14 +5018,12 @@ impl ParsedVisibility {
 // The item ordinal and name span belong to the Module just parsed.
 type ParsedFunctionScope = (usize, Span, ParsedVisibility);
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeclarationNamespace {
+pub enum DeclarationNamespace {
     Type,
     Value,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PublicDeclarationObservation {
     pub(crate) item: usize,
@@ -5040,14 +5038,12 @@ pub(crate) struct NamedRootValueExport<'source> {
     pub(crate) name: &'source str,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) enum RootExportSelection<'source> {
     Wildcard,
     Named([Option<SameCrateImportName<'source>>; 3]),
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct RootPublicExport<'source> {
     pub(crate) owner: &'source str,
@@ -5055,14 +5051,12 @@ pub(crate) struct RootPublicExport<'source> {
     pub(crate) selection: RootExportSelection<'source>,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct SameCrateImportName<'source> {
     pub(crate) name: &'source str,
     pub(crate) name_span: Span,
 }
 
-#[cfg(test)]
 pub(crate) struct SameCrateImports<'source> {
     pub(crate) names: [Option<SameCrateImportName<'source>>; 6],
     pub(crate) grouped: bool,
@@ -11452,7 +11446,6 @@ impl<'source> Parser<'source> {
         self.observe_closed_root_exports_with_children()
     }
 
-    #[cfg(test)]
     pub(crate) fn observe_closed_root_exports_with_children<const CHILDREN: usize>(
         mut self,
     ) -> Option<(
@@ -11604,7 +11597,6 @@ impl<'source> Parser<'source> {
         ))
     }
 
-    #[cfg(test)]
     fn observe_flat_use_group<const COUNT: usize>(
         &mut self,
         open: Token<'source>,
@@ -11626,7 +11618,6 @@ impl<'source> Parser<'source> {
         Ok(names)
     }
 
-    #[cfg(test)]
     fn same_crate_import_names(&mut self) -> Result<SameCrateImports<'source>, ParseError> {
         let (names, grouped) = if let Some(open) = self.take_text("{")? {
             (self.observe_flat_use_group(open)?, true)
@@ -11640,7 +11631,6 @@ impl<'source> Parser<'source> {
         Ok(SameCrateImports { names, grouped })
     }
 
-    #[cfg(test)]
     pub(crate) fn parse_module_observing_same_crate_imports<
         const MAX_ITEMS: usize,
         const MAX_PARAMETERS: usize,
@@ -11718,7 +11708,6 @@ impl<'source> Parser<'source> {
     ) -> Result<Option<(usize, Span)>, ParseError> {
         let scope = self.parse_empty_module_with_observations_into(
             module, None, Some(name),
-            #[cfg(test)]
             None,
         )?;
         Ok(match scope {
@@ -11787,7 +11776,6 @@ impl<'source> Parser<'source> {
     ) -> Result<(), ParseError> {
         self.parse_empty_module_with_observations_into(
             module, declaration, None,
-            #[cfg(test)]
             None,
         )
             .map(|_| ())
@@ -11801,7 +11789,6 @@ impl<'source> Parser<'source> {
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
         observed_function_name: Option<&str>,
-        #[cfg(test)]
         mut observed_same_crate_import: Option<&mut Option<SameCrateImports<'source>>>,
     ) -> Result<Option<ParsedFunctionScope>, ParseError> {
         debug_assert_eq!(module.item_count, 0);
@@ -11924,7 +11911,6 @@ impl<'source> Parser<'source> {
                 if no_mangle || naked || export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
                 }
-                #[cfg(test)]
                 if let Some(import) = observed_same_crate_import.as_deref_mut()
                     && let Some(keyword) = keyword
                     && import.is_none()

@@ -2,10 +2,11 @@ mod closed_enum;
 mod closed_record;
 mod supplied_source_check;
 
+pub use crate::parser::DeclarationNamespace;
 pub use supplied_source_check::{
-    HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES, HostedPackageCheck, HostedPackageCheckError,
-    HostedThreeSiblingCheck,
-    SourceAssociation,
+    BoundRootImport, CheckedRootImportGroup, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES,
+    HostedImportGroupCheck, HostedPackageCheck, HostedPackageCheckError, HostedThreeSiblingCheck,
+    RootImportGroupError, RootTypeExportError, SourceAssociation,
 };
 
 use crate::parser::InspectedModuleDeclaration;

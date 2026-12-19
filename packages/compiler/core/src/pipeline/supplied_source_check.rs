@@ -346,7 +346,7 @@ impl<'source> HostedPackageCheck<'source> {
         features: SourceFeatures<'source>,
         caller: Option<CallerSelection<'source>>,
     ) -> Result<Self, HostedPackageCheckError> {
-        validate_hosted_selection(&associations, 3, target, caller)?;
+        validate_hosted_selection(&associations, 3, target, caller.map(|selection| selection.module))?;
         Ok(Self { associations, target, features, caller })
     }
 
@@ -378,12 +378,12 @@ fn validate_hosted_selection(
     associations: &[SourceAssociation<'_>],
     unit_count: usize,
     target: TargetLayout,
-    caller: Option<CallerSelection<'_>>,
+    selected_module: Option<&str>,
 ) -> Result<(), HostedPackageCheckError> {
     if !target.operating_system().is_some_and(|os| target == TargetLayout::hosted_x86_64(os)) {
         return Err(HostedPackageCheckError::UnsupportedTarget);
     }
-    let names_valid = match caller {
+    let names_valid = match selected_module {
         Some(_) => associations.iter().all(|edge| is_bare_name(edge.name)),
         None => matches!(
             associations,
@@ -398,7 +398,7 @@ fn validate_hosted_selection(
     }
     validate_source_associations(unit_count, associations)
         .map_err(|_| HostedPackageCheckError::InvalidEdges)?;
-    if caller.is_some_and(|caller| !associations.iter().any(|edge| edge.name == caller.module)) {
+    if selected_module.is_some_and(|module| !associations.iter().any(|edge| edge.name == module)) {
         return Err(HostedPackageCheckError::InvalidCaller);
     }
     Ok(())
@@ -463,7 +463,7 @@ impl<'source> HostedThreeSiblingCheck<'source> {
         selector: &'source str,
     ) -> Result<Self, HostedPackageCheckError> {
         let caller = CallerSelection::parse(selector).ok_or(HostedPackageCheckError::InvalidCaller)?;
-        validate_hosted_selection(&associations, 4, target, Some(caller))?;
+        validate_hosted_selection(&associations, 4, target, Some(caller.module))?;
         Ok(Self { associations, target, features, caller })
     }
 
@@ -661,9 +661,8 @@ fn resolve_public_import_provider(
     Ok((proof.item, proof.name_span, parameter.ty, signature.return_type))
 }
 
-#[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum RootTypeExportError {
+pub enum RootTypeExportError {
     UnsupportedRoot,
     InvalidEdges,
     ProviderParse { unit: usize, error: super::CompileError },
@@ -675,7 +674,6 @@ pub(super) enum RootTypeExportError {
     AmbiguousValue { first_unit: usize, second_unit: usize },
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ResolvedRootExport {
     pub(super) unit: usize,
@@ -722,10 +720,8 @@ pub(super) fn resolve_closed_root_export(
         })
 }
 
-#[cfg(test)]
 type ClosedRootExports<'source> = [Option<(&'source str, ResolvedRootExport)>; 8];
 
-#[cfg(test)]
 fn prove_closed_root_exports<'source, const CHILDREN: usize>(
     supplied: &SuppliedSourceSet<'source>,
 ) -> Result<ClosedRootExports<'source>, RootTypeExportError> {
@@ -773,7 +769,6 @@ fn prove_closed_root_exports<'source, const CHILDREN: usize>(
     Ok(merged)
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ProvedRootExport<'source> {
     name: &'source str,
@@ -781,7 +776,6 @@ struct ProvedRootExport<'source> {
     observation: crate::parser::PublicDeclarationObservation,
 }
 
-#[cfg(test)]
 #[inline(never)]
 fn prove_closed_export_provider<'source>(
     session: SourceSession<'source>,
@@ -835,9 +829,10 @@ fn prove_closed_export_provider<'source>(
     Ok(proved)
 }
 
-#[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum RootImportGroupError {
+pub enum RootImportGroupError {
+    UnsupportedTarget,
+    SourceByteLimit,
     Root(RootTypeExportError),
     InvalidConsumer,
     ConsumerParse(crate::ParseError),
@@ -847,18 +842,91 @@ pub(super) enum RootImportGroupError {
     ShadowedMember(crate::Span),
 }
 
-#[cfg(test)]
+/// One declaration proved by an explicit import in a closed consumer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct BoundRootImport {
+pub struct BoundRootImport {
     pub(super) import_span: crate::Span,
     pub(super) provider: ResolvedRootExport,
 }
 
-#[cfg(test)]
+impl BoundRootImport {
+    pub const fn import_span(&self) -> crate::Span {
+        self.import_span
+    }
+
+    pub const fn namespace(&self) -> crate::parser::DeclarationNamespace {
+        self.provider.declaration.namespace
+    }
+
+    pub const fn provider_unit(&self) -> usize {
+        self.provider.unit
+    }
+
+    pub const fn provider_item(&self) -> usize {
+        self.provider.declaration.item
+    }
+}
+
+/// The complete set of proved import identities, in consumer source order.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct CheckedRootImportGroup {
+pub struct CheckedRootImportGroup {
     pub(super) consumer_unit: usize,
     pub(super) members: [Option<BoundRootImport>; 6],
+}
+
+impl CheckedRootImportGroup {
+    pub const fn consumer_unit(&self) -> usize {
+        self.consumer_unit
+    }
+
+    pub fn members(&self) -> impl Iterator<Item = &BoundRootImport> {
+        self.members.iter().flatten()
+    }
+}
+
+/// Check one grouped same-crate import in a supported closed four-unit source set.
+pub struct HostedImportGroupCheck<'source> {
+    associations: [SourceAssociation<'source>; 3],
+    target: TargetLayout,
+    features: SourceFeatures<'source>,
+    consumer_module: &'source str,
+}
+
+impl<'source> HostedImportGroupCheck<'source> {
+    /// Validate the target, complete edge metadata and selected consumer before reading any source.
+    pub fn new(
+        associations: [SourceAssociation<'source>; 3],
+        target: TargetLayout,
+        features: SourceFeatures<'source>,
+        consumer_module: &'source str,
+    ) -> Result<Self, RootImportGroupError> {
+        use RootImportGroupError as Error;
+
+        validate_hosted_selection(&associations, 4, target, Some(consumer_module))
+            .map_err(|error| match error {
+                HostedPackageCheckError::UnsupportedTarget => Error::UnsupportedTarget,
+                HostedPackageCheckError::InvalidCaller => Error::InvalidConsumer,
+                _ => Error::Root(RootTypeExportError::InvalidEdges),
+            })?;
+        Ok(Self { associations, target, features, consumer_module })
+    }
+
+    /// Return identities only after all members of the consumer's group are proved.
+    pub fn check(&self, units: [&str; 4]) -> Result<CheckedRootImportGroup, RootImportGroupError> {
+        use RootImportGroupError as Error;
+
+        let supplied = SuppliedSourceSet::new::<4, 3, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+            &units, &self.associations, self.target, self.features,
+        ).map_err(|error| match error {
+            SourceSetError::SourceByteLimit => Error::SourceByteLimit,
+            _ => Error::Root(RootTypeExportError::InvalidEdges),
+        })?;
+        let exports = prove_closed_root_exports::<3>(&supplied).map_err(Error::Root)?;
+        let (consumer_unit, consumer) = supplied.child_session(0, self.consumer_module)
+            .map_err(|_| Error::InvalidConsumer)?;
+        let members = bind_root_import_group(consumer, &exports)?;
+        Ok(CheckedRootImportGroup { consumer_unit, members })
+    }
 }
 
 #[cfg(test)]
@@ -869,19 +937,11 @@ pub(super) fn check_closed_root_import_group(
     target: TargetLayout,
     features: SourceFeatures<'_>,
 ) -> Result<CheckedRootImportGroup, RootImportGroupError> {
-    use RootImportGroupError as Error;
-
-    let supplied = SuppliedSourceSet::new::<4, 3, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
-        &units, associations, target, features,
-    ).map_err(|_| Error::Root(RootTypeExportError::InvalidEdges))?;
-    let exports = prove_closed_root_exports::<3>(&supplied).map_err(Error::Root)?;
-    let (consumer_unit, consumer) = supplied.child_session(0, consumer_module)
-        .map_err(|_| Error::InvalidConsumer)?;
-    let members = bind_root_import_group(consumer, &exports)?;
-    Ok(CheckedRootImportGroup { consumer_unit, members })
+    let associations = associations.try_into()
+        .map_err(|_| RootImportGroupError::Root(RootTypeExportError::InvalidEdges))?;
+    HostedImportGroupCheck::new(associations, target, features, consumer_module)?.check(units)
 }
 
-#[cfg(test)]
 #[inline(never)]
 fn bind_root_import_group(
     session: SourceSession<'_>,
