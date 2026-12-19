@@ -586,7 +586,8 @@ target directory. Build the harness with the pinned host Rust compiler and the
 same release Storage and Crypto core archives as the inspector. In the command
 below, set HOST_LIB to target/mrml-native/linux/release or
 target/mrml-native/windows/release. On Windows, use the Oracle setup's linker.
-Use a .exe suffix for the Windows harness.
+Use a .exe suffix for the Windows harness. On Linux also pass
+`--extern mrml_runtime=HOST_LIB/libmrml_runtime.rlib`.
 
     rustc --edition 2024 --test -C panic=abort -Zpanic-abort-tests -D warnings -L dependency=HOST_LIB --extern mrml_storage=HOST_LIB/libmrml_storage.rlib --extern mrml_crypto=HOST_LIB/libmrml_crypto__core.rlib packages/services/storage/examples/gigafs_inspect.rs -o target/gigafs-fixtures
 
@@ -611,6 +612,37 @@ or the newly created target/gigafs-offline-*.img for the sparse selector.
 Use the matching image and digest for each command. The pin identifies the
 bytes of a generated test image and carries no access rights. The images stay
 in local test output.
+
+#### Create and inspect an image from your own payload
+
+From the worktree root, prepare an ordinary local `target/gigafs-single-file`
+directory with a regular `payload.bin` containing 1 to 4,096 bytes. Use a
+fresh scratch directory and leave `candidate.img` absent. With the hosted
+inspector test harness above, run this exact ignored selector on either host
+(append `.exe` to the executable name on Windows).
+
+~~~text
+target/gigafs-fixtures --ignored --exact write_single_file_offline_image --nocapture
+~~~
+
+The writer creates and syncs `target/gigafs-single-file/candidate.img` once.
+It refuses an existing destination. The image is 40,960 bytes and contains
+one regular file named `candidate.bin` with image-local object ID 7.
+
+Use the hosted inspector built above. Set `PIN` to the 64 hex digits from
+the whole-image SHA3-256 and `LENGTH` to the byte length of `payload.bin`.
+The final command writes the original bytes to stdout for binary comparison.
+
+~~~text
+gigafs_inspect --entries-primary target/gigafs-single-file/candidate.img
+openssl dgst -sha3-256 target/gigafs-single-file/candidate.img
+gigafs_inspect --offline-read PIN 7 0 LENGTH target/gigafs-single-file/candidate.img
+~~~
+
+To check EOF, use `LENGTH` as the offset and `0` as the read length. It exits
+0 with empty stdout. A one-byte read at that offset is refused.
+This workflow uses ordinary files in controlled scratch and the inspector's
+1 MiB regular-image limit. The digest pins bytes for readback.
 
 #### Verified Windows offline reopen
 
