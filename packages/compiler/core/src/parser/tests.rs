@@ -613,6 +613,52 @@ mod tests {
     }
 
     #[test]
+    fn observes_provider_scope_on_the_exact_parsed_item() {
+        for (source, expected_scope, name_span) in [
+            (
+                "const LIMIT: usize = 255; pub(crate) fn package_identifier(value: &str) -> bool { true }",
+                ParsedVisibility::Crate,
+                Span { start: 40, end: 58 },
+            ),
+            (
+                "const LIMIT: usize = 255; pub(self) fn package_identifier(value: &str) -> bool { true }",
+                ParsedVisibility::SelfModule,
+                Span { start: 39, end: 57 },
+            ),
+        ] {
+            let mut module = Module::<2, 1>::empty();
+            let (item, span, visibility) = Parser::new(source)
+                .parse_empty_module_with_observations_into(&mut module, None, Some("package_identifier"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(item, 1);
+            assert_eq!(span, name_span);
+            assert_eq!(visibility, expected_scope);
+            let Some(Item::Function(function)) = &module.items()[item] else {
+                panic!("expected the observed provider function");
+            };
+            assert_eq!(function.name, "package_identifier");
+            assert_eq!(function.name_span, name_span);
+            assert!(!function.public);
+        }
+    }
+
+    #[test]
+    fn does_not_return_provider_scope_after_a_module_refusal() {
+        let source = "pub(crate) fn step() {} mod child;";
+        let mut module = Module::<2, 0>::empty();
+        let mut declaration = None;
+        let error = Parser::new(source)
+            .parse_empty_module_with_observations_into(&mut module, Some(&mut declaration), Some("step"))
+            .unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::ExpectedItem);
+        assert_eq!(error.span, Span { start: 24, end: 27 });
+        let head = declaration.unwrap();
+        assert_eq!(head.name, "child");
+        assert_eq!(head.span, Span { start: 24, end: 34 });
+    }
+
+    #[test]
     fn visibility_parser_distinguishes_crate_and_self_scopes() {
         for (source, expected_scope, expected_legacy, item_start) in [
             ("fn step() {}", ParsedVisibility::Inherited, None, 0),

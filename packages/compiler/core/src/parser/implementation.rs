@@ -4970,6 +4970,19 @@ enum ParsedVisibility {
     SelfModule,
 }
 
+impl ParsedVisibility {
+    fn legacy(&self) -> Option<bool> {
+        match self {
+            Self::Inherited => None,
+            Self::Public => Some(true),
+            Self::Crate | Self::SelfModule => Some(false),
+        }
+    }
+}
+
+// The item ordinal and name span belong to the Module just parsed.
+type ParsedFunctionScope = (usize, Span, ParsedVisibility);
+
 pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
@@ -10161,11 +10174,7 @@ impl<'source> Parser<'source> {
 
     // A restricted visibility is explicit, but does not create a public export.
     fn visibility(&mut self) -> Result<Option<bool>, ParseError> {
-        Ok(match self.parse_visibility()? {
-            ParsedVisibility::Inherited => None,
-            ParsedVisibility::Public => Some(true),
-            ParsedVisibility::Crate | ParsedVisibility::SelfModule => Some(false),
-        })
+        Ok(self.parse_visibility()?.legacy())
     }
 
     fn parse_visibility(&mut self) -> Result<ParsedVisibility, ParseError> {
@@ -11347,11 +11356,26 @@ impl<'source> Parser<'source> {
         const MAX_ITEMS: usize,
         const MAX_PARAMETERS: usize,
     >(
-        mut self,
+        self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
     ) -> Result<(), ParseError> {
+        self.parse_empty_module_with_observations_into(module, declaration, None)
+            .map(|_| ())
+    }
+
+    fn parse_empty_module_with_observations_into<
+        const MAX_ITEMS: usize,
+        const MAX_PARAMETERS: usize,
+    >(
+        mut self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
+        observed_function_name: Option<&str>,
+    ) -> Result<Option<ParsedFunctionScope>, ParseError> {
         debug_assert_eq!(module.item_count, 0);
+        let mut function_scope = None;
+        let mut saw_named_function = false;
         self.lexer.skip_source_header();
         // The supported source subset already compiles without a standard library.
         self.crate_attributes()?;
@@ -11378,7 +11402,8 @@ impl<'source> Parser<'source> {
                 enum_repr,
                 ..
             } = item_attributes;
-            let visibility = self.visibility()?;
+            let parsed_visibility = self.parse_visibility()?;
+            let visibility = parsed_visibility.legacy();
             // Only unqualified pub satisfies the public export checks.
             let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
@@ -11711,6 +11736,14 @@ impl<'source> Parser<'source> {
             if enabled {
                 if let Item::Function(function) = &item {
                     self.validate_function_parameter_bindings(function)?;
+                    if observed_function_name == Some(function.name) {
+                        function_scope = if saw_named_function {
+                            None
+                        } else {
+                            Some((module.item_count, function.name_span, parsed_visibility))
+                        };
+                        saw_named_function = true;
+                    }
                 }
                 module.items[module.item_count] = Some(item);
                 module.item_count += 1;
@@ -11726,7 +11759,8 @@ impl<'source> Parser<'source> {
             return Err(error);
         }
         self.validate_named_sized_bounds(module)?;
-        module.validate_function_signature_annotations()
+        module.validate_function_signature_annotations()?;
+        Ok(function_scope)
     }
 
     fn validate_function_parameter_bindings<const MAX_PARAMETERS: usize>(
