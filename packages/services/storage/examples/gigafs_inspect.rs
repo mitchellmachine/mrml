@@ -229,7 +229,7 @@ fn inspect_boot_volume_stream(mut input: impl Read, pin: [u8; 32], member_pins: 
     let mut bytes = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES];
     input.read_exact(&mut bytes).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
-            "short boot-volume image read"
+            "short boot-volume image read; expected exactly 2494464 raw bytes on stdin"
         } else {
             "cannot read boot-volume image"
         }
@@ -1679,7 +1679,7 @@ fn proposed_boot_volume_stream_requires_exact_frame_before_recovery() {
     pin[0] ^= 1;
     assert_eq!(
         inspect_boot_volume_stream(Cursor::new(&inert[..BOOT_VOLUME_SNAPSHOT_BYTES - 1]), pin, None),
-        Err(BootInventoryError::Other("short boot-volume image read")),
+        Err(BootInventoryError::Other("short boot-volume image read; expected exactly 2494464 raw bytes on stdin")),
     );
     let mut oversized = Cursor::new(inert.as_slice());
     assert_eq!(
