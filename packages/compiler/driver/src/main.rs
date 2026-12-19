@@ -301,6 +301,14 @@ fn application_main() -> Result<()> {
             }
             return inspect_source(&arguments[2..], output);
         }
+        Some("--inspect-source-set-json") => {
+            let arguments = mrml_runtime::command_arguments_preserving_empty();
+            return inspect_source_set_json(
+                &arguments[2..],
+                inspect_source_json_file,
+                write_source_inspection_json,
+            );
+        }
         Some("--inspect-sources-json") => {
             let arguments = mrml_runtime::command_arguments_preserving_empty();
             return inspect_sources_json(
@@ -556,16 +564,24 @@ fn parse_source_inspection_batch<'a>(
     arguments: &'a [Text],
     names: &'a mut [&'a str; SourceFeatures::MAX_NAMES],
 ) -> Result<SourceInspectionBatch<'a>> {
+    parse_source_inspection_inputs(arguments, names, SOURCE_INSPECTION_BATCH_USAGE)
+}
+
+fn parse_source_inspection_inputs<'a>(
+    arguments: &'a [Text],
+    names: &'a mut [&'a str; SourceFeatures::MAX_NAMES],
+    usage: &str,
+) -> Result<SourceInspectionBatch<'a>> {
     let [target_flag, os, feature_flag, rest @ ..] = arguments else {
-        return Err(anyhow!("{}", SOURCE_INSPECTION_BATCH_USAGE));
+        return Err(anyhow!("{}", usage));
     };
     if target_flag != "--target-os" || feature_flag != "--features" {
-        return Err(anyhow!("{}", SOURCE_INSPECTION_BATCH_USAGE));
+        return Err(anyhow!("{}", usage));
     }
     let separator = rest
         .iter()
         .position(|argument| argument == "--")
-        .ok_or_else(|| anyhow!("{}", SOURCE_INSPECTION_BATCH_USAGE))?;
+        .ok_or_else(|| anyhow!("{}", usage))?;
     let (enabled, separator_and_inputs) = rest.split_at(separator);
     let inputs = &separator_and_inputs[1..];
     if inputs.is_empty() || inputs.len() > MAX_SOURCE_INSPECTION_BATCH_INPUTS {
@@ -710,19 +726,27 @@ fn inspect_source(arguments: &[Text], output: SourceInspectionOutput) -> Result<
 
 fn inspect_sources_json(
     arguments: &[Text],
-    mut inspect_file: impl FnMut(&SourceInspection<'_>) -> (mrml_json::Value, Result<()>),
+    inspect_file: impl FnMut(&SourceInspection<'_>) -> (mrml_json::Value, Result<()>),
     mut write_record: impl FnMut(&mrml_json::Value) -> Result<()>,
 ) -> Result<()> {
     let mut names = [""; SourceFeatures::MAX_NAMES];
     let request = parse_source_inspection_batch(arguments, &mut names)?;
+    inspect_source_batch(request, inspect_file, |_, record| write_record(&record))
+}
+
+fn inspect_source_batch(
+    request: SourceInspectionBatch<'_>,
+    mut inspect_file: impl FnMut(&SourceInspection<'_>) -> (mrml_json::Value, Result<()>),
+    mut write_record: impl FnMut(usize, mrml_json::Value) -> Result<()>,
+) -> Result<()> {
     let mut failed = false;
-    for input in request.inputs {
+    for (unit, input) in request.inputs.iter().enumerate() {
         let (record, outcome) = inspect_file(&SourceInspection {
             input: input.as_str(),
             target: request.target,
             features: request.features,
         });
-        write_record(&record)?;
+        write_record(unit, record)?;
         failed |= outcome.is_err();
     }
     if failed {
@@ -730,6 +754,94 @@ fn inspect_sources_json(
     } else {
         Ok(())
     }
+}
+
+const SOURCE_INSPECTION_SET_USAGE: &str =
+    "expected --inspect-source-set-json [--edge PARENT:NAME=CHILD ...] --target-os linux|windows --features [NAME ...] -- INPUT [INPUT ...]";
+
+struct SourceInspectionEdge<'a> {
+    parent: usize,
+    name: &'a str,
+    child: usize,
+}
+
+fn parse_source_inspection_edge(argument: &str) -> Option<SourceInspectionEdge<'_>> {
+    if argument.len() > MAX_SOURCE_INSPECTION_BATCH_PATH_BYTES {
+        return None;
+    }
+    let (parent, association) = argument.split_once(':')?;
+    let (name, child) = association.split_once('=')?;
+    if name.is_empty() || name.contains(':') {
+        return None;
+    }
+    Some(SourceInspectionEdge {
+        parent: parent.parse().ok()?,
+        name,
+        child: child.parse().ok()?,
+    })
+}
+
+fn inspect_source_set_json(
+    mut arguments: &[Text],
+    inspect_file: impl FnMut(&SourceInspection<'_>) -> (mrml_json::Value, Result<()>),
+    mut write_record: impl FnMut(&mrml_json::Value) -> Result<()>,
+) -> Result<()> {
+    let mut edges = Vector::<SourceInspectionEdge<'_>>::new();
+    while arguments.first().is_some_and(|flag| flag == "--edge") {
+        let [_, argument, remaining @ ..] = arguments else {
+            return Err(anyhow!("{}", SOURCE_INSPECTION_SET_USAGE));
+        };
+        if edges.len() == MAX_SOURCE_INSPECTION_BATCH_INPUTS {
+            return Err(anyhow!(
+                "source inspection set accepts at most {} edges",
+                MAX_SOURCE_INSPECTION_BATCH_INPUTS,
+            ));
+        }
+        let edge = parse_source_inspection_edge(argument.as_str())
+            .ok_or_else(|| anyhow!("expected --edge PARENT:NAME=CHILD"))?;
+        edges
+            .try_push(edge)
+            .map_err(|_| anyhow!("could not allocate source inspection edge"))?;
+        arguments = remaining;
+    }
+
+    let mut names = [""; SourceFeatures::MAX_NAMES];
+    let request =
+        parse_source_inspection_inputs(arguments, &mut names, SOURCE_INSPECTION_SET_USAGE)?;
+    for (index, edge) in edges.iter().enumerate() {
+        if edge.parent >= request.inputs.len() {
+            return Err(anyhow!("source inspection edge parent {} is not supplied", edge.parent));
+        }
+        if edge.child >= request.inputs.len() {
+            return Err(anyhow!("source inspection edge child {} is not supplied", edge.child));
+        }
+        if edge.parent == edge.child {
+            return Err(anyhow!("source inspection edge cannot point to its own parent"));
+        }
+        if edges[..index]
+            .iter()
+            .any(|prior| prior.parent == edge.parent && prior.name == edge.name)
+        {
+            return Err(anyhow!("duplicate source inspection edge {}:{}", edge.parent, edge.name));
+        }
+    }
+
+    inspect_source_batch(request, inspect_file, |unit, inspection| {
+        let mut supplied_children = Vector::new();
+        for edge in edges.iter().filter(|edge| edge.parent == unit) {
+            supplied_children
+                .try_push(mrml_json::object([
+                    ("name", edge.name.into()),
+                    ("unit", edge.child.into()),
+                ]))
+                .map_err(|_| anyhow!("could not allocate source inspection record"))?;
+        }
+        write_record(&mrml_json::object([
+            ("inspection", inspection),
+            ("supplied_children", mrml_json::Value::Array(supplied_children)),
+            ("unit", unit.into()),
+        ]))
+    })
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -4126,6 +4238,82 @@ mod tests {
             error.as_str(),
             "could not read source \"caf\u{e9}\\nfile.rs\": file is not valid UTF-8 text",
         );
+    }
+
+    #[test]
+    fn supplied_source_inspection_reports_declared_edges_by_input_ordinal() {
+        let arguments = [
+            "--edge", "0:second=2", "--edge", "0:first=1",
+            "--target-os", "windows", "--features", "--",
+            "root.rs", "repeated.rs", "repeated.rs",
+        ]
+        .map(Text::from);
+        let mut paths = std::vec::Vec::new();
+        let mut records = std::vec::Vec::new();
+        let result = inspect_source_set_json(
+            &arguments,
+            |request| {
+                paths.push(Text::from(request.input));
+                let source = if request.input == "root.rs" {
+                    "mod first; mod second;"
+                } else {
+                    "fn leaf() {}"
+                };
+                let result = parse_inspected_source::<1, 0>(request, source);
+                let record = source_inspection_json(request.input, source, &result);
+                (record, result.map(|_| ()).map_err(|_| anyhow!("source inspection failed")))
+            },
+            |record| {
+                records.push(mrml_json::stringify(record));
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().as_str(),
+            "source inspection failed for one or more files",
+        );
+        assert_eq!(
+            paths.iter().map(Text::as_str).collect::<std::vec::Vec<_>>(),
+            ["root.rs", "repeated.rs", "repeated.rs"],
+        );
+        assert_eq!(
+            records.iter().map(Text::as_str).collect::<std::vec::Vec<_>>(),
+            [
+                concat!(
+                    r#"{"inspection":{"diagnostic":{"message":"source parsing failed","span":{"byte_end":3,"byte_start":0,"column":1,"line":1}},"path":"root.rs","status":"error"},"#,
+                    r#""supplied_children":[{"name":"second","unit":2},{"name":"first","unit":1}],"unit":0}"#,
+                ),
+                r#"{"inspection":{"active_items":1,"path":"repeated.rs","status":"ok"},"supplied_children":[],"unit":1}"#,
+                r#"{"inspection":{"active_items":1,"path":"repeated.rs","status":"ok"},"supplied_children":[],"unit":2}"#,
+            ],
+        );
+    }
+
+    #[test]
+    fn supplied_source_inspection_rejects_invalid_edges_before_opening_inputs() {
+        for (edges, message) in [
+            (&["--edge", "invalid"][..], "expected --edge PARENT:NAME=CHILD"),
+            (&["--edge", "0:=1"][..], "expected --edge PARENT:NAME=CHILD"),
+            (&["--edge", "3:child=1"][..], "source inspection edge parent 3 is not supplied"),
+            (&["--edge", "0:child=3"][..], "source inspection edge child 3 is not supplied"),
+            (&["--edge", "0:child=0"][..], "source inspection edge cannot point to its own parent"),
+            (&["--edge", "0:child=1", "--edge", "0:child=1"][..], "duplicate source inspection edge 0:child"),
+            (&["--edge", "0:child=1", "--edge", "0:child=2"][..], "duplicate source inspection edge 0:child"),
+        ] {
+            let arguments = edges
+                .iter()
+                .copied()
+                .chain(["--target-os", "windows", "--features", "--", "root.rs", "first.rs", "second.rs"])
+                .map(Text::from)
+                .collect::<std::vec::Vec<_>>();
+            let error = inspect_source_set_json(
+                &arguments,
+                |_| panic!("invalid metadata must refuse before reading a source"),
+                |_| panic!("invalid metadata must refuse before writing a record"),
+            )
+            .unwrap_err();
+            assert_eq!(error.as_str(), message);
+        }
     }
 
     #[test]

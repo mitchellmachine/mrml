@@ -413,6 +413,30 @@ input list, exits with status 1 without writing records. An empty or
 overlong path identifies the first invalid path by its one-based position
 after the separator. An output write failure stops the batch.
 
+### Inspect an explicit source set
+
+Use `--inspect-source-set-json` to label a batch by source-unit ordinal and
+report caller-supplied module edges alongside the existing per-file inspection.
+Only the paths after `--` are opened. Ordinals are zero-based positions in
+that list, and repeated paths retain distinct ordinals.
+
+```text
+mrml-rustc --inspect-source-set-json --edge 0:child=1 --target-os windows --features -- src/lib.rs src/child.rs
+```
+
+An edge has the form `PARENT:NAME=CHILD`. The name is a nonempty caller label.
+The command accepts up to 64 edge operands of at most 4096 UTF-8 bytes each.
+It rejects an out-of-range ordinal, a self-edge, or a repeated parent/name
+pair before opening files or writing records. File-count, path-length, and
+per-file source limits match batch inspection.
+
+Each output line has `unit`, `supplied_children` and `inspection` fields.
+`supplied_children` lists the supplied `name` and child `unit` in edge argument
+order. `inspection` holds the existing per-file record. The command reports
+the supplied edges independently of the source parser. An active `mod`
+declaration still produces its ordinary parse error, and later input files
+are inspected. The command performs inspection only.
+
 ### Read a mixed batch result
 
 Save this as `review tuple.rs`.
