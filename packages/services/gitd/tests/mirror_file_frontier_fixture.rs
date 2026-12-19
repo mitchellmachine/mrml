@@ -90,24 +90,32 @@ impl Slots {
     }
 }
 
-fn traverse<Body: AsRef<[u8]>>(
+fn seed_frontier(
     roots: &[(FullRefName, ObjectId)],
     frontier: &mut Slots,
-    visited: &mut Slots,
-    mut load: impl FnMut(ObjectId) -> Result<(ObjectKind, Body), RepositoryError>,
 ) -> Result<(), RepositoryError> {
     for (name, id) in roots.iter().rev() {
         let kind = name.as_str().starts_with("refs/heads/").then_some(ObjectKind::Commit);
         frontier.push(*id, kind)?;
     }
-    while let Some((id, expected_kind)) = frontier.pop()? {
-        let (kind, contents) = load(id)?;
-        if expected_kind.is_some_and(|expected| expected != kind) {
-            return Err(RepositoryError::InvalidReference);
-        }
-        if visited.contains(id)? {
-            continue;
-        }
+    Ok(())
+}
+
+// A successful step leaves no object body in flight. A failed step invalidates
+// this disposable traversal, since it can already have changed both files.
+fn visit_next<Body: AsRef<[u8]>>(
+    frontier: &mut Slots,
+    visited: &mut Slots,
+    load: &mut impl FnMut(ObjectId) -> Result<(ObjectKind, Body), RepositoryError>,
+) -> Result<bool, RepositoryError> {
+    let Some((id, expected_kind)) = frontier.pop()? else {
+        return Ok(false);
+    };
+    let (kind, contents) = load(id)?;
+    if expected_kind.is_some_and(|expected| expected != kind) {
+        return Err(RepositoryError::InvalidReference);
+    }
+    if !visited.contains(id)? {
         if visited.len == visited.limit {
             return Err(RepositoryError::TooManyFiles);
         }
@@ -120,6 +128,17 @@ fn traverse<Body: AsRef<[u8]>>(
         )?;
         visited.push(id, Some(kind))?;
     }
+    Ok(true)
+}
+
+fn traverse<Body: AsRef<[u8]>>(
+    roots: &[(FullRefName, ObjectId)],
+    frontier: &mut Slots,
+    visited: &mut Slots,
+    mut load: impl FnMut(ObjectId) -> Result<(ObjectKind, Body), RepositoryError>,
+) -> Result<(), RepositoryError> {
+    seed_frontier(roots, frontier)?;
+    while visit_next(frontier, visited, &mut load)? {}
     Ok(())
 }
 
@@ -256,6 +275,85 @@ fn retained_bodies_match_memory_and_refuse_short_read_budget() {
             assert!(matches!(result, Err(RepositoryError::Pack(PackError::TooLarge))));
             assert!(work > 0);
             println!("read_limit={read_limit} result=refused selected_generation=2");
+        }
+    }
+}
+
+#[test]
+#[ignore = "run with an absolute nonexistent disposable frontier directory"]
+fn retained_frontier_pause_keeps_read_budget() {
+    let root = PathBuf::from(std::env::var_os("MRML_GITD_FRONTIER_ROOT").unwrap());
+    assert!(root.is_absolute());
+    fs::create_dir(&root).unwrap();
+
+    let active = Fixture::new();
+    let active_records = [active.first.record(), active.second.record()];
+    let before = check(
+        &active.candidate(&active_records),
+        &[active.first.bytes(), active.second.bytes()],
+    ).unwrap().statement;
+    let selected = root.join("selected.statement");
+    fs::write(&selected, before.as_bytes()).unwrap();
+
+    let pending = Fixture::at_generation(BlobPlacement::CommitPack, true);
+    let pairs = [pending.first.bytes(), pending.second.bytes()];
+    let records = [pending.first.record(), pending.second.record()];
+    let candidate = pending.candidate(&records);
+    let (_, roots) = parse_snapshot_inventory(
+        FORMAT, &pending.refs, std::str::from_utf8(HEAD).unwrap(),
+    ).unwrap();
+    let expected: BTreeMap<_, _> = {
+        let checked = check(&candidate, &pairs).unwrap();
+        checked.reachable_ids.iter().map(|id| (*id, checked.decoded[id].kind)).collect()
+    };
+    assert_eq!(expected.len(), 4);
+
+    let mut retained = [
+        retained_pair(&root.join("first.pack"), &root.join("first.extents"), pairs[0]),
+        retained_pair(&root.join("second.pack"), &root.join("second.extents"), pairs[1]),
+    ];
+
+    const EXACT_READS: usize = 6;
+    const WORK: u64 = 16 * 1024;
+    for read_limit in [EXACT_READS, EXACT_READS - 1] {
+        let mut reads = read_limit;
+        let mut work = WORK;
+        let mut frontier = Slots::create(&root.join(format!("frontier-{read_limit}")), 3).unwrap();
+        let mut visited = Slots::create(&root.join(format!("visited-{read_limit}")), 4).unwrap();
+        seed_frontier(&roots, &mut frontier).unwrap();
+        let result = {
+            let mut load = |id| {
+                for pack in &mut retained {
+                    if let Some(body) = pack.read(id, &mut reads, &mut work)? {
+                        return Ok(body);
+                    }
+                }
+                Err(RepositoryError::ReferenceMissing)
+            };
+            assert!(visit_next(&mut frontier, &mut visited, &mut load).unwrap());
+            assert_eq!(visited.len, 1);
+            assert!(frontier.len > 0);
+            assert_eq!(fs::read(&selected).unwrap(), before.as_bytes());
+
+            loop {
+                match visit_next(&mut frontier, &mut visited, &mut load) {
+                    Ok(true) => (),
+                    result => break result,
+                }
+            }
+        };
+        assert_eq!(reads, 0);
+        assert_eq!(fs::read(&selected).unwrap(), before.as_bytes());
+        if read_limit == EXACT_READS {
+            assert!(!result.unwrap());
+            assert_eq!(frontier.len, 0);
+            let actual: BTreeMap<_, _> = (0..visited.len).map(|slot| {
+                let (id, kind) = visited.read(slot).unwrap();
+                (id, kind.unwrap())
+            }).collect();
+            assert_eq!(actual, expected);
+        } else {
+            assert!(matches!(result, Err(RepositoryError::Pack(PackError::TooLarge))));
         }
     }
 }
