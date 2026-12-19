@@ -1,8 +1,9 @@
 #![no_std]
 
 use mrml_rustc::{
-    CompileErrorKind, HostedTargetOs, ObjectFormat, SemanticErrorKind, SourceFeatures, TargetLayout,
-    compile_source_function, inspect_source_module,
+    CodegenOptions, CompileErrorKind, ExternalUsizeConstant, HostedTargetOs, HostedTypeImports,
+    ObjectFormat, ParseErrorKind, SemanticErrorKind, SourceFeatures, TargetLayout,
+    compile_hosted_source_function_with_imports, compile_source_function, inspect_source_module,
 };
 
 const INTERFACE_GENERATION: u32 = 3;
@@ -743,4 +744,57 @@ fn object_compilation_checks_second_named_call_argument_in_unselected_functions(
     let span = error.span.unwrap();
     assert_eq!((span.start, span.end), (184, 190));
     assert_eq!(&invalid[span.start..span.end], "second");
+}
+
+#[test]
+fn hosted_usize_aliases_resolve_dependencies_in_their_defining_crates() {
+    const SOURCE: &str = r#"use first::VALUE as LEFT;
+use second::VALUE as RIGHT;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn answer() -> i32 {
+    (LEFT + 2usize * RIGHT) as i32
+}
+"#;
+    const CONTROL: &str = r#"#[unsafe(no_mangle)]
+pub extern "C" fn answer() -> i32 {
+    67
+}
+"#;
+    const REFERENCE: &str = "pub const VALUE: usize = NEXT;\n";
+
+    let target = TargetLayout::hosted_x86_64(HostedTargetOs::Windows);
+    let descriptor = |crate_name, source| {
+        ExternalUsizeConstant::parse(crate_name, source, target).unwrap()
+    };
+    let descriptors = [
+        descriptor("first", REFERENCE),
+        descriptor("second", REFERENCE),
+        descriptor("second", "pub const NEXT: usize = 18;\n"),
+        descriptor("first", "pub const NEXT: usize = 31;\n"),
+    ];
+    let compile = |source, constants| {
+        compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+            source,
+            "answer",
+            ObjectFormat::Coff,
+            target,
+            CodegenOptions::CHECKED,
+            HostedTypeImports::default(),
+            constants,
+        )
+        .map(|(object, _)| object)
+    };
+
+    let actual = compile(SOURCE, &descriptors).unwrap();
+    let expected = compile(CONTROL, &[]).unwrap();
+    assert_eq!(actual.bytes(), expected.bytes());
+
+    // Retain second::NEXT while removing only first::NEXT.
+    let error = compile(SOURCE, &descriptors[..3]).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Parse(ParseErrorKind::UnresolvedExternalConstantDependency),
+    );
+    assert_eq!(error.span, None);
 }
