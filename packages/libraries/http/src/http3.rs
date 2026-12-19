@@ -2047,4 +2047,67 @@ mod tests {
         }
         assert!(worker.join());
     }
+
+    #[test]
+    fn prepared_head_response_keeps_content_length_without_data() {
+        let prepare = |body: &[u8]| {
+            let mut bytes = Vector::new();
+            bytes.try_extend_from_slice(body).unwrap();
+            prepare_response(Http3ResponseJob {
+                stream_id: 0,
+                status: 200,
+                headers: [Header {
+                    name: "content-length".into(),
+                    value: "5".into(),
+                }]
+                .into(),
+                body: bytes,
+            })
+            .unwrap()
+        };
+
+        // The application supplies an empty body for HEAD and the full representation for GET.
+        let head = prepare(b"");
+        let get = prepare(b"hello");
+        let [QuicFrame::Stream {
+            id: 0,
+            offset: 0,
+            fin: true,
+            data: head_bytes,
+        }] = &head.frames[..]
+        else {
+            panic!("HEAD must finish on its only frame");
+        };
+        let (headers, used) = Http3Frame::decode(head_bytes).unwrap();
+        assert_eq!(used, head_bytes.len());
+        let response = Http3Client::new().response(&headers).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.headers.len(), 1);
+        assert_eq!(response.headers[0].name, "content-length");
+        assert_eq!(response.headers[0].value, "5");
+
+        let [
+            QuicFrame::Stream {
+                id: 0,
+                offset: 0,
+                fin: false,
+                data: get_headers,
+            },
+            QuicFrame::Stream {
+                id: 0,
+                offset,
+                fin: true,
+                data: get_data,
+            },
+        ] = &get.frames[..]
+        else {
+            panic!("GET must finish on its DATA frame");
+        };
+        assert_eq!(get_headers, head_bytes);
+        assert_eq!(*offset, used as u64);
+        let (data, consumed) = Http3Frame::decode(get_data).unwrap();
+        assert_eq!(consumed, get_data.len());
+        assert_eq!(data.kind, Http3FrameKind::Data);
+        assert_eq!(&data.payload[..], b"hello");
+    }
 }
