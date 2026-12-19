@@ -615,3 +615,52 @@ fn grouped_same_crate_binding_requires_proof_for_every_member() {
     let refused = "use crate::{parse_system_release}; mod unsupported;";
     assert!(matches!(check(refused), Err(Error::ConsumerParse(_))));
 }
+
+#[test]
+fn closed_root_globs_resolve_the_exact_catalog_type_or_refuse() {
+    use super::supplied_source_check::{RootTypeExportError as Error, resolve_closed_root_enum_export};
+    use crate::parser::{DeclarationNamespace, PublicDeclarationObservation};
+
+    let root = "mod interface_catalog; mod spare; pub use interface_catalog::*; pub use spare::*;";
+    let catalog = "const SEED: usize = 7; pub enum InterfaceCatalogError { Format }";
+    let spare = "pub const InterfaceCatalogError: usize = 0; pub enum Other { Format }";
+    let edges = [
+        SourceAssociation { declaring: 0, name: "spare", child: 1 },
+        SourceAssociation { declaring: 0, name: "interface_catalog", child: 2 },
+    ];
+    let name = "InterfaceCatalogError";
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let check = |root, spare| resolve_closed_root_enum_export([root, spare, catalog], &edges, name, target, features);
+
+    let found = check(root, spare).unwrap();
+    assert_eq!(found.unit, 2);
+    let start = catalog.find(name).unwrap();
+    assert_eq!(found.declaration, PublicDeclarationObservation {
+        item: 1,
+        namespace: DeclarationNamespace::Type,
+        name_span: crate::Span { start, end: start + name.len() },
+    });
+    assert_eq!(
+        &root[found.export_span.start..found.export_span.end],
+        "pub use interface_catalog::*;",
+    );
+
+    let competitor = "pub enum InterfaceCatalogError { Other }";
+    assert_eq!(
+        check(root, competitor),
+        Err(Error::AmbiguousType { first_unit: 2, second_unit: 1 }),
+    );
+    let unexported = "mod interface_catalog; mod spare; pub use spare::*;";
+    assert_eq!(check(unexported, spare), Err(Error::MissingType));
+    assert_eq!(check(root, "pub type InterfaceCatalogError = u8;"), Err(Error::UnprovenProvider(1)));
+    assert!(matches!(check(root, "pub enum Other {"), Err(Error::ProviderParse { unit: 1, .. })));
+
+    let unresolved_glob = "mod interface_catalog; mod spare; pub use interface_catalog::*; pub use absent::*;";
+    assert_eq!(check(unresolved_glob, spare), Err(Error::UnsupportedRoot));
+    let trailing = "mod interface_catalog; mod spare; pub use interface_catalog::*; const T: u8 = 0;";
+    assert_eq!(check(trailing, spare), Err(Error::UnsupportedRoot));
+    assert_eq!(resolve_closed_root_enum_export(
+        [root, spare, catalog], &edges[..1], name, target, features,
+    ), Err(Error::InvalidEdges));
+}

@@ -5042,6 +5042,13 @@ pub(crate) struct NamedRootValueExport<'source> {
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
+pub(crate) struct RootWildcardExport<'source> {
+    pub(crate) owner: &'source str,
+    pub(crate) span: Span,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
 pub(crate) struct SameCrateImportName<'source> {
     pub(crate) name: &'source str,
     pub(crate) name_span: Span,
@@ -11424,6 +11431,63 @@ impl<'source> Parser<'source> {
             end = head.span.end;
         }
         whitespace(end..self.source.len()).then_some(heads)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_closed_wildcard_exports(
+        mut self,
+    ) -> Option<(
+        [InspectedModuleDeclaration<'source>; 2],
+        [Option<RootWildcardExport<'source>>; 2],
+    )> {
+        let heads = [self.observe_bare_module_head()?, self.observe_bare_module_head()?];
+        if heads[0].name == heads[1].name {
+            return None;
+        }
+        let whitespace = |range: core::ops::Range<usize>| {
+            self.source.get(range).is_some_and(|text| text.bytes().all(|byte| byte.is_ascii_whitespace()))
+        };
+        let mut end = 0;
+        for head in heads {
+            if !whitespace(end..head.span.start)
+                || !whitespace(head.span.start.checked_add(3)?..head.name_span.start)
+                || !whitespace(head.name_span.end..head.span.end.checked_sub(1)?)
+            {
+                return None;
+            }
+            end = head.span.end;
+        }
+
+        let mut exports: [Option<RootWildcardExport<'source>>; 2] = [None; 2];
+        for index in 0..exports.len() {
+            if self.peek().ok()?.is_none() {
+                break;
+            }
+            let public = self.take_text("pub").ok()??;
+            let keyword = self.take_text("use").ok()??;
+            let owner = self.named_identifier().ok()?;
+            let separator = self.take_text("::").ok()??;
+            let star = self.take_text("*").ok()??;
+            let terminator = self.take_text(";").ok()??;
+            if !heads.iter().any(|head| head.name == owner.text)
+                || exports[..index].iter().flatten().any(|export| export.owner == owner.text)
+            {
+                return None;
+            }
+            for token in [public, keyword, owner, separator, star, terminator] {
+                if !whitespace(end..token.span.start) {
+                    return None;
+                }
+                end = token.span.end;
+            }
+            exports[index] = Some(RootWildcardExport {
+                owner: owner.text,
+                span: Span { start: public.span.start, end },
+            });
+        }
+
+        (self.peek().ok()?.is_none() && whitespace(end..self.source.len()))
+            .then_some((heads, exports))
     }
 
     #[cfg(test)]

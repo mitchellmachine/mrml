@@ -660,3 +660,98 @@ fn resolve_public_import_provider(
     };
     Ok((proof.item, proof.name_span, parameter.ty, signature.return_type))
 }
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum RootTypeExportError {
+    UnsupportedRoot,
+    InvalidEdges,
+    ProviderParse { unit: usize, error: super::CompileError },
+    UnprovenProvider(usize),
+    MissingType,
+    AmbiguousType { first_unit: usize, second_unit: usize },
+}
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct ResolvedRootTypeExport {
+    pub(super) unit: usize,
+    pub(super) declaration: crate::parser::PublicDeclarationObservation,
+    pub(super) export_span: crate::Span,
+}
+
+#[cfg(test)]
+pub(super) fn resolve_closed_root_enum_export(
+    units: [&str; 3],
+    associations: &[SourceAssociation<'_>],
+    name: &str,
+    target: TargetLayout,
+    features: SourceFeatures<'_>,
+) -> Result<ResolvedRootTypeExport, RootTypeExportError> {
+    use RootTypeExportError as Error;
+
+    let supplied = SuppliedSourceSet::new::<3, 2, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+        &units, associations, target, features,
+    ).map_err(|_| Error::InvalidEdges)?;
+    let (heads, exports) = super::Parser::new(units[0]).observe_closed_wildcard_exports()
+        .ok_or(Error::UnsupportedRoot)?;
+    if associations.len() != heads.len()
+        || !distinct_root_children(associations)
+        || !heads.iter().all(|head| associations.iter().any(|edge| edge.name == head.name))
+    {
+        return Err(Error::InvalidEdges);
+    }
+
+    // Every listed glob must have a proved provider, even after a match is found.
+    let mut resolved: Option<ResolvedRootTypeExport> = None;
+    for export in exports.into_iter().flatten() {
+        let (unit, session) = supplied.child_session(0, export.owner)
+            .map_err(|_| Error::InvalidEdges)?;
+        if let Some(declaration) = prove_closed_enum_provider(session, unit, name)? {
+            if let Some(earlier) = resolved.as_ref() {
+                return Err(Error::AmbiguousType { first_unit: earlier.unit, second_unit: unit });
+            }
+            resolved = Some(ResolvedRootTypeExport {
+                unit, declaration, export_span: export.span,
+            });
+        }
+    }
+    resolved.ok_or(Error::MissingType)
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn prove_closed_enum_provider(
+    session: SourceSession<'_>,
+    unit: usize,
+    name: &str,
+) -> Result<Option<crate::parser::PublicDeclarationObservation>, RootTypeExportError> {
+    use crate::parser::{DeclarationNamespace, ModuleMember, PublicDeclarationObservation};
+    use RootTypeExportError as Error;
+
+    let mut module = Module::<4, 0>::empty();
+    let parsed = parse_source_session_into(session, &mut module, None)
+        .map_err(|error| Error::ProviderParse { unit, error })?;
+
+    // The complete provider profile covers enum declarations and value
+    // constants. An import or any other item may expose an unproved type.
+    let mut matching = None;
+    for (item, member) in parsed.module.members() {
+        match member {
+            ModuleMember::Item(Item::Enum(declaration)) => {
+                if declaration.name == name && matching.replace((item, declaration)).is_some() {
+                    return Err(Error::UnprovenProvider(unit));
+                }
+            }
+            ModuleMember::Item(Item::Const(_)) => {}
+            _ => return Err(Error::UnprovenProvider(unit)),
+        }
+    }
+    Ok(matching.filter(|(_, declaration)| declaration.public).map(|(item, declaration)| {
+        PublicDeclarationObservation {
+            item,
+            namespace: DeclarationNamespace::Type,
+            name_span: declaration.name_span,
+        }
+    }))
+}
