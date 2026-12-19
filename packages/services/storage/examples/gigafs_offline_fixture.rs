@@ -10,40 +10,62 @@ pub(super) const BLOCK: usize = 4096;
 pub(super) const LOGICAL_EOF: u64 = 2 * BLOCK as u64 + 5;
 pub(super) const FILE_ID: u64 = 7;
 
+#[cfg(test)]
 pub(super) fn image() -> Vec<u8> {
     build_image(Layout::InteriorHole)
 }
 
+#[cfg(test)]
 pub(super) fn trailing_hole_image() -> Vec<u8> {
     build_image(Layout::TrailingHole)
 }
 
+#[cfg(test)]
 pub(super) fn adjacent_data_image() -> Vec<u8> {
     build_image(Layout::AdjacentData)
 }
 
+#[cfg(test)]
 pub(super) fn range_cap_image() -> Vec<u8> {
     build_image(Layout::RangeCap)
 }
 
+/// Encode one nonempty payload into the ordinary 10-block hosted image layout.
+/// This operation uses only the supplied bytes and acquires no output handle.
+pub(super) fn encode_single_payload(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > BLOCK {
+        return None;
+    }
+    Some(build_image(Layout::SingleFile(payload, None)))
+}
+
+#[cfg(test)]
 pub(super) fn single_file_image(payload: &[u8]) -> Vec<u8> {
-    assert!(!payload.is_empty() && payload.len() <= BLOCK);
-    build_image(Layout::SingleFile(payload, None))
+    encode_single_payload(payload).expect("fixture payload must fit in one block")
 }
 
 enum Layout<'a> {
     SingleFile(&'a [u8], Option<&'a [u8]>),
+    #[cfg(test)]
     RangeCap,
+    #[cfg(test)]
     InteriorHole,
+    #[cfg(test)]
     TrailingHole,
+    #[cfg(test)]
     AdjacentData,
 }
 
 fn build_image(layout: Layout<'_>) -> Vec<u8> {
+    #[cfg(test)]
     let trailing_hole = matches!(layout, Layout::TrailingHole | Layout::RangeCap);
+    #[cfg(test)]
     let range_cap = matches!(layout, Layout::RangeCap);
+    #[cfg(not(test))]
+    let (trailing_hole, range_cap) = (false, false);
     let (single_file, sibling) = match layout {
         Layout::SingleFile(payload, sibling) => (Some(payload), sibling),
+        #[cfg(test)]
         _ => (None, None),
     };
     let data_blocks = single_file.map_or(1, |payload| payload.len().div_ceil(BLOCK));
@@ -90,23 +112,31 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
     };
     let first = ExtentRecord::data(file, 3, 0, data_blocks as u32, 9, first_digest).unwrap();
     let single_extent = [first];
+    #[cfg(test)]
     let interior_hole = [
         first,
         ExtentRecord::hole(file, 3, 1, 1).unwrap(),
         ExtentRecord::data(file, 3, 2, 1, 10, hex(LAST_DIGEST)).unwrap(),
     ];
+    #[cfg(test)]
     let final_hole = [first, ExtentRecord::hole(file, 3, 1, 2).unwrap()];
+    #[cfg(test)]
     let adjacent_data = [
         first,
         ExtentRecord::data(file, 3, 1, 1, 10, hex(LAST_DIGEST)).unwrap(),
         ExtentRecord::hole(file, 3, 2, 1).unwrap(),
     ];
+    #[cfg(test)]
     let long_hole = [first, ExtentRecord::hole(file, 3, 1, 16).unwrap()];
     let (extents, logical_digest): (&[ExtentRecord], [u8; 32]) = match layout {
         Layout::SingleFile(payload, _) => (&single_extent, digest(payload)),
+        #[cfg(test)]
         Layout::RangeCap => (&long_hole, hex(RANGE_CAP_DIGEST)),
+        #[cfg(test)]
         Layout::InteriorHole => (&interior_hole, hex(LOGICAL_DIGEST)),
+        #[cfg(test)]
         Layout::TrailingHole => (&final_hole, hex(TRAILING_HOLE_DIGEST)),
+        #[cfg(test)]
         Layout::AdjacentData => (&adjacent_data, hex(ADJACENT_DATA_DIGEST)),
     };
     FileMetadata::new(
@@ -169,6 +199,7 @@ fn build_image(layout: Layout<'_>) -> Vec<u8> {
     image
 }
 
+#[cfg(test)]
 pub(super) fn two_named_files_image() -> Vec<u8> {
     build_image(Layout::SingleFile(b"chosen!", Some(b"sibling")))
 }
@@ -186,11 +217,40 @@ pub(super) fn hex(text: &str) -> [u8; 32] {
 
 // Independently derived SHA3-256 of each complete padded extent and the logical file.
 const FIRST_DIGEST: &str = "d83ed197f063082934b3a2ad7d5ed2f628effaa6779e7fef194724bec4f750d5";
+#[cfg(test)]
 const LAST_DIGEST: &str = "66517844ec4c830a57adb1a997dba2a558aa66f740cdd2e6c770f58c6b2ece1c";
+#[cfg(test)]
 const LOGICAL_DIGEST: &str = "e9f561b59cc367631ce70a6b757f5a27c67fa8d32de50fc8242872331beb50f0";
+#[cfg(test)]
 const TRAILING_HOLE_DIGEST: &str = "b3868a624236a0a417353933544665c83ed01a64ce5b9afdb75cc364863c46db";
+#[cfg(test)]
 const ADJACENT_DATA_DIGEST: &str = "17e666f9d69f80f5a7bfe15c5cc585a6dea105b4629b72fccdd05e5dbb716084";
+#[cfg(test)]
 const RANGE_CAP_DIGEST: &str = "37216767f0657b36fc58b47522ac4bf722cf6f48797ba1b68f5c51d2dac01f59";
+
+#[test]
+fn bounded_single_payload_preserves_qualified_image_bytes() {
+    let payload = b"GigaFS disposable candidate payload\n";
+    let image = encode_single_payload(payload).unwrap();
+    assert_eq!(image.len(), 10 * BLOCK);
+    assert_eq!(
+        digest(&image),
+        hex("b0d1aed4294e0077f0d00fc62bd914db1477acec0fddd1cfe65fa09d8de47150"),
+    );
+    assert!(encode_single_payload(&[]).is_none());
+    assert!(encode_single_payload(&[0; BLOCK + 1]).is_none());
+    for length in [1, BLOCK] {
+        let payload = vec![0x35; length];
+        let bytes = encode_single_payload(&payload).unwrap();
+        let mut scratch = vec![0; bytes.len()];
+        let image = mrml_storage::OfflineGigaFsImage::<16, 16>::open::<32, 16>(
+            &bytes, digest(&bytes), &mut scratch,
+        ).unwrap();
+        let mut readback = vec![0; length];
+        assert_eq!(image.read_file(FILE_ID, 0, &mut readback).unwrap(), length);
+        assert_eq!(readback, payload);
+    }
+}
 
 #[test]
 fn contiguous_two_block_offline_read() {
