@@ -676,7 +676,7 @@ pub(super) enum RootTypeExportError {
 }
 
 #[cfg(test)]
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ResolvedRootExport {
     pub(super) unit: usize,
     pub(super) declaration: crate::parser::PublicDeclarationObservation,
@@ -711,9 +711,34 @@ pub(super) fn resolve_closed_root_export(
     let supplied = SuppliedSourceSet::new::<3, 2, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
         &units, associations, target, features,
     ).map_err(|_| Error::InvalidEdges)?;
-    let (heads, exports) = super::Parser::new(units[0]).observe_closed_root_exports()
+    prove_closed_root_exports::<2>(&supplied)?.into_iter().flatten()
+        .find(|(candidate_name, candidate)| {
+            *candidate_name == name && candidate.declaration.namespace == namespace
+        })
+        .map(|(_, candidate)| candidate)
+        .ok_or(match namespace {
+            DeclarationNamespace::Type => Error::MissingType,
+            DeclarationNamespace::Value => Error::MissingValue,
+        })
+}
+
+#[cfg(test)]
+type ClosedRootExports<'source> = [Option<(&'source str, ResolvedRootExport)>; 8];
+
+#[cfg(test)]
+fn prove_closed_root_exports<'source, const CHILDREN: usize>(
+    supplied: &SuppliedSourceSet<'source>,
+) -> Result<ClosedRootExports<'source>, RootTypeExportError> {
+    use crate::parser::DeclarationNamespace;
+    use RootTypeExportError as Error;
+
+    let root = supplied.units.first().ok_or(Error::UnsupportedRoot)?;
+    let (heads, exports) = super::Parser::new(root)
+        .observe_closed_root_exports_with_children::<CHILDREN>()
         .ok_or(Error::UnsupportedRoot)?;
-    if associations.len() != heads.len()
+    let associations = supplied.associations;
+    if supplied.units.len().checked_sub(1) != Some(CHILDREN)
+        || associations.len() != CHILDREN
         || !distinct_root_children(associations)
         || !heads.iter().all(|head| associations.iter().any(|edge| edge.name == head.name))
     {
@@ -722,7 +747,7 @@ pub(super) fn resolve_closed_root_export(
 
     // At most two export paths with at most four proved declarations each.
     // Complete every path and check conflicts before satisfying any query.
-    let mut merged: [Option<(&str, ResolvedRootExport)>; 8] = core::array::from_fn(|_| None);
+    let mut merged: ClosedRootExports<'source> = [None; 8];
     for export in exports.into_iter().flatten() {
         let (unit, session) = supplied.child_session(0, export.owner)
             .map_err(|_| Error::InvalidEdges)?;
@@ -745,15 +770,7 @@ pub(super) fn resolve_closed_root_export(
             *slot = Some((member.name, ResolvedRootExport { unit, declaration, export_span: export.span }));
         }
     }
-    merged.into_iter().flatten()
-        .find(|(candidate_name, candidate)| {
-            *candidate_name == name && candidate.declaration.namespace == namespace
-        })
-        .map(|(_, candidate)| candidate)
-        .ok_or(match namespace {
-            DeclarationNamespace::Type => Error::MissingType,
-            DeclarationNamespace::Value => Error::MissingValue,
-        })
+    Ok(merged)
 }
 
 #[cfg(test)]
@@ -816,4 +833,96 @@ fn prove_closed_export_provider<'source>(
         proved[index] = Some(declaration);
     }
     Ok(proved)
+}
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum RootImportGroupError {
+    Root(RootTypeExportError),
+    InvalidConsumer,
+    ConsumerParse(crate::ParseError),
+    MissingGroup,
+    MissingMember(crate::Span),
+    AmbiguousMember(crate::Span),
+    ShadowedMember(crate::Span),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BoundRootImport {
+    pub(super) import_span: crate::Span,
+    pub(super) provider: ResolvedRootExport,
+}
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct CheckedRootImportGroup {
+    pub(super) consumer_unit: usize,
+    pub(super) members: [Option<BoundRootImport>; 6],
+}
+
+#[cfg(test)]
+pub(super) fn check_closed_root_import_group(
+    units: [&str; 4],
+    associations: &[SourceAssociation<'_>],
+    consumer_module: &str,
+    target: TargetLayout,
+    features: SourceFeatures<'_>,
+) -> Result<CheckedRootImportGroup, RootImportGroupError> {
+    use RootImportGroupError as Error;
+
+    let supplied = SuppliedSourceSet::new::<4, 3, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+        &units, associations, target, features,
+    ).map_err(|_| Error::Root(RootTypeExportError::InvalidEdges))?;
+    let exports = prove_closed_root_exports::<3>(&supplied).map_err(Error::Root)?;
+    let (consumer_unit, consumer) = supplied.child_session(0, consumer_module)
+        .map_err(|_| Error::InvalidConsumer)?;
+    let members = bind_root_import_group(consumer, &exports)?;
+    Ok(CheckedRootImportGroup { consumer_unit, members })
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn bind_root_import_group(
+    session: SourceSession<'_>,
+    exports: &ClosedRootExports<'_>,
+) -> Result<[Option<BoundRootImport>; 6], RootImportGroupError> {
+    use crate::parser::{DeclarationNamespace, ModuleMember};
+    use RootImportGroupError as Error;
+
+    let mut module = Module::<4, 1>::empty();
+    let imports = super::Parser::new(session.source)
+        .with_target_layout(session.target)
+        .with_source_features(session.features)
+        .parse_module_observing_same_crate_imports(&mut module)
+        .map_err(Error::ConsumerParse)?
+        .filter(|imports| imports.grouped)
+        .ok_or(Error::MissingGroup)?;
+
+    let mut bound = [None; 6];
+    for (slot, import) in bound.iter_mut().zip(imports.names.into_iter().flatten()) {
+        let mut candidates = exports.iter().flatten()
+            .filter(|(name, _)| *name == import.name);
+        let (_, provider) = candidates.next().ok_or(Error::MissingMember(import.name_span))?;
+        if candidates.next().is_some() {
+            return Err(Error::AmbiguousMember(import.name_span));
+        }
+
+        let local_type = module.type_item(import.name);
+        let shadows = match provider.declaration.namespace {
+            DeclarationNamespace::Type => local_type.is_some(),
+            DeclarationNamespace::Value => module.declares_value(import.name)
+                || local_type.is_some_and(|(_, item)| {
+                    matches!(item, Item::Struct(decl) if decl.has_value_constructor)
+                }),
+        };
+        if shadows || module.members().any(|(_, member)| {
+            matches!(member, ModuleMember::Import(alias) if alias.binds_name() && alias.name == import.name)
+        }) {
+            return Err(Error::ShadowedMember(import.name_span));
+        }
+
+        *slot = Some(BoundRootImport { import_span: import.name_span, provider: *provider });
+    }
+    Ok(bound)
 }

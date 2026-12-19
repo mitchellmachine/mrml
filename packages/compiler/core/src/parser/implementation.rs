@@ -5065,6 +5065,7 @@ pub(crate) struct SameCrateImportName<'source> {
 #[cfg(test)]
 pub(crate) struct SameCrateImports<'source> {
     pub(crate) names: [Option<SameCrateImportName<'source>>; 6],
+    pub(crate) grouped: bool,
 }
 
 pub struct Parser<'source> {
@@ -11443,14 +11444,32 @@ impl<'source> Parser<'source> {
 
     #[cfg(test)]
     pub(crate) fn observe_closed_root_exports(
-        mut self,
+        self,
     ) -> Option<(
         [InspectedModuleDeclaration<'source>; 2],
         [Option<RootPublicExport<'source>>; 2],
     )> {
-        let heads = [self.observe_bare_module_head()?, self.observe_bare_module_head()?];
-        if heads[0].name == heads[1].name {
+        self.observe_closed_root_exports_with_children()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_closed_root_exports_with_children<const CHILDREN: usize>(
+        mut self,
+    ) -> Option<(
+        [InspectedModuleDeclaration<'source>; CHILDREN],
+        [Option<RootPublicExport<'source>>; 2],
+    )> {
+        if !matches!(CHILDREN, 2 | 3) {
             return None;
+        }
+        let first = self.observe_bare_module_head()?;
+        let mut heads = [first; CHILDREN];
+        for index in 1..CHILDREN {
+            let head = self.observe_bare_module_head()?;
+            if heads[..index].iter().any(|earlier| earlier.name == head.name) {
+                return None;
+            }
+            heads[index] = head;
         }
         let whitespace = |range: core::ops::Range<usize>| {
             self.source.get(range).is_some_and(|text| text.bytes().all(|byte| byte.is_ascii_whitespace()))
@@ -11609,16 +11628,16 @@ impl<'source> Parser<'source> {
 
     #[cfg(test)]
     fn same_crate_import_names(&mut self) -> Result<SameCrateImports<'source>, ParseError> {
-        let names = if let Some(open) = self.take_text("{")? {
-            self.observe_flat_use_group(open)?
+        let (names, grouped) = if let Some(open) = self.take_text("{")? {
+            (self.observe_flat_use_group(open)?, true)
         } else {
             let name = self.named_identifier()?;
             let mut single = [None; 6];
             single[0] = Some(SameCrateImportName { name: name.text, name_span: name.span });
-            single
+            (single, false)
         };
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
-        Ok(SameCrateImports { names })
+        Ok(SameCrateImports { names, grouped })
     }
 
     #[cfg(test)]

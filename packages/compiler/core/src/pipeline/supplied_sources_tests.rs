@@ -777,3 +777,74 @@ fn mixed_root_proves_every_named_member_before_merging() {
         assert_eq!(query_catalog(refused, MIXED_CATALOG, MIXED_STATEMENT), Err(Error::UnsupportedRoot));
     }
 }
+
+#[test]
+fn closed_consumer_group_binds_exact_namespaces_and_refuses_partial_groups() {
+    use super::supplied_source_check::{RootImportGroupError as Error, check_closed_root_import_group};
+    use crate::parser::DeclarationNamespace::{Type, Value};
+
+    const ROOT: &str = concat!(
+        "mod interface_catalog; mod online_statement; mod consumer; ",
+        "pub use interface_catalog::*; ",
+        "pub use online_statement::{ONLINE_STATEMENT_PREFIX, StatementError, UnverifiedUpdateStatement};",
+    );
+    let edges = [
+        MIXED_ROOT_EDGES[0],
+        MIXED_ROOT_EDGES[1],
+        SourceAssociation { declaring: 0, child: 3, name: "consumer" },
+    ];
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let check = |catalog, consumer| check_closed_root_import_group(
+        [ROOT, catalog, MIXED_STATEMENT, consumer], &edges, "consumer", target, features,
+    );
+
+    let consumer = concat!(
+        "use crate::{InterfaceCatalogError, ONLINE_STATEMENT_PREFIX, StatementError, UnverifiedUpdateStatement}; ",
+        "const InterfaceCatalogError: usize = 5; fn check() -> bool { true }",
+    );
+    let found = check(MIXED_CATALOG, consumer).unwrap();
+    assert_eq!(found.consumer_unit, 3);
+    assert_eq!(found.members.iter().flatten().count(), 4);
+    for (bound, (source, unit, item, name, namespace)) in found.members.iter().flatten().zip([
+        (MIXED_CATALOG, 1, 0, "InterfaceCatalogError", Type),
+        (MIXED_STATEMENT, 2, 0, "ONLINE_STATEMENT_PREFIX", Value),
+        (MIXED_STATEMENT, 2, 1, "StatementError", Type),
+        (MIXED_STATEMENT, 2, 2, "UnverifiedUpdateStatement", Type),
+    ]) {
+        assert_eq!(&consumer[bound.import_span.start..bound.import_span.end], name);
+        let provider = bound.provider;
+        assert_eq!((provider.unit, provider.declaration.item, provider.declaration.namespace), (unit, item, namespace));
+        let span = provider.declaration.name_span;
+        assert_eq!(&source[span.start..span.end], name);
+    }
+
+    let member_span = |source: &str, member: &str| {
+        let start = source.find(member).unwrap();
+        crate::Span { start, end: start + member.len() }
+    };
+    let missing = "use crate::{InterfaceCatalogError, Absent};";
+    assert_eq!(check(MIXED_CATALOG, missing), Err(Error::MissingMember(member_span(missing, "Absent"))));
+
+    let dual_namespace = concat!(
+        "pub enum InterfaceCatalogError { Format } ",
+        "pub const StatementError: usize = 8;",
+    );
+    let ambiguous = "use crate::{InterfaceCatalogError, StatementError};";
+    assert_eq!(
+        check(dual_namespace, ambiguous),
+        Err(Error::AmbiguousMember(member_span(ambiguous, "StatementError"))),
+    );
+
+    let shadowed = "use crate::{InterfaceCatalogError, ONLINE_STATEMENT_PREFIX}; const ONLINE_STATEMENT_PREFIX: usize = 1;";
+    assert_eq!(
+        check(MIXED_CATALOG, shadowed),
+        Err(Error::ShadowedMember(member_span(shadowed, "ONLINE_STATEMENT_PREFIX"))),
+    );
+    let incomplete = "use crate::{InterfaceCatalogError, StatementError}; mod unsupported;";
+    assert!(matches!(check(MIXED_CATALOG, incomplete), Err(Error::ConsumerParse(_))));
+    assert_eq!(
+        check(MIXED_CATALOG, "use crate::InterfaceCatalogError;"),
+        Err(Error::MissingGroup),
+    );
+}
