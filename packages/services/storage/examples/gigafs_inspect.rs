@@ -16,7 +16,7 @@ use mrml_storage::{DIRECTORY_METADATA_BYTES, GigaFsImageReader, GigaFsReadAt, Gi
 const MAX_IMAGE_BYTES: u64 = MAX_OFFLINE_IMAGE_BYTES as u64;
 const ROOT_ENTRY_LIMIT: usize = 8;
 const PAGE_SIZE: usize = 4;
-const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-root SHA3_256 SLOT IMAGE\n       gigafs_inspect --offline-boot-pair [--receipt] SHA3_256 IMAGE\n       gigafs_inspect --offline-boot-volume SHA3_256 BASENAME (Linux only)\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\n       gigafs_inspect --offline-boot-volume-stdin SHA3_256\nInspect a synthetic regular file up to 1 MiB. --offline-boot-volume separately accepts an exact 2494464-byte regular image from the current directory on Linux for byte inventory only.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-root: report the selected root prefix of a digest-pinned image. SLOT is primary or secondary.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\n--offline-boot-pair: report checked bytes for KERNEL.mrp and SYSTEM.mrs in one recovered image; --receipt includes image length and verified digest. No signature or trust check.\n--offline-boot-volume-stdin: accept exactly 2494464 raw image bytes and EOF on stdin for bytes-only inventory on Linux and Windows. Use a binary producer, close stdin, and enforce a timeout in the caller. Interactive stdin is refused. This mode checks byte integrity only.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
+const HELP: &str = "Usage: gigafs_inspect [--memory] [--root-primary|--root-secondary|--entries-primary|--entries-secondary] IMAGE\n       gigafs_inspect --offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE\n       gigafs_inspect --offline-root SHA3_256 SLOT IMAGE\n       gigafs_inspect --offline-boot-pair [--receipt] SHA3_256 IMAGE\n       gigafs_inspect --offline-boot-volume SHA3_256 BASENAME (Linux only)\n       gigafs_inspect --offline-entries-page SHA3_256 SLOT START_OR_TOKEN IMAGE\n       gigafs_inspect --offline-boot-volume-stdin SHA3_256 [--expect-members KERNEL_SHA3_256 SYSTEM_SHA3_256]\nInspect a synthetic regular file up to 1 MiB. --offline-boot-volume separately accepts an exact 2494464-byte regular image from the current directory on Linux for byte inventory only.\nDefault: report geometry and both superblock copies.\n--root-primary / --root-secondary: inspect the selected root prefix.\n--entries-primary / --entries-secondary: report up to eight immediate entries; no child reads.\n--memory: inspect the same bounded input through a memory cursor.\n--offline-read SHA3_256 OBJECT OFFSET LENGTH IMAGE: read exact bytes from a digest-pinned offline image.\n--offline-root: report the selected root prefix of a digest-pinned image. SLOT is primary or secondary.\n--offline-entries-page: report four stored-order root entries per page. SLOT is primary or secondary. Pass start, then the token printed after next=.\n--offline-boot-pair: report checked bytes for KERNEL.mrp and SYSTEM.mrs in one recovered image; --receipt includes image length and verified digest. No signature or trust check.\n--offline-boot-volume-stdin: accept exactly 2494464 raw image bytes and EOF on stdin for bytes-only inventory on Linux and Windows. Use a binary producer, close stdin, and enforce a timeout in the caller. Interactive stdin is refused. --expect-members compares both recovered member digests to the supplied pins before output. This mode checks byte integrity only.\nA valid zero-length read exits 0 with empty stdout. A refused read exits 1 with empty stdout and a diagnostic on stderr.\n";
 
 #[derive(Clone, Copy)]
 enum Inspection {
@@ -214,18 +214,18 @@ fn inspect_boot_volume(
     let mut bytes = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES];
     read_boot_volume_snapshot(&mut input, &mut bytes)?;
     check_extent(&input.0)?;
-    report_boot_volume_snapshot(&bytes, pin)
+    report_boot_volume_snapshot(&bytes, pin, None)
 }
 
 #[cfg(any(test, target_os = "linux", windows))]
-fn report_boot_volume_snapshot(bytes: &[u8], pin: [u8; 32]) -> Result<Vec<u8>, BootInventoryError> {
+fn report_boot_volume_snapshot(bytes: &[u8], pin: [u8; 32], member_pins: Option<[[u8; 32]; 2]>) -> Result<Vec<u8>, BootInventoryError> {
     let image = OfflineGigaFsImage::open_boot_volume_snapshot(bytes, pin, &mut [0; 4096])
         .map_err(boot_pair_open_error)?;
-    format_boot_pair(&image, bytes.len(), pin, true)
+    format_boot_pair(&image, bytes.len(), pin, true, member_pins)
 }
 
 #[cfg(any(test, target_os = "linux", windows))]
-fn inspect_boot_volume_stream(mut input: impl Read, pin: [u8; 32]) -> Result<Vec<u8>, BootInventoryError> {
+fn inspect_boot_volume_stream(mut input: impl Read, pin: [u8; 32], member_pins: Option<[[u8; 32]; 2]>) -> Result<Vec<u8>, BootInventoryError> {
     let mut bytes = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES];
     input.read_exact(&mut bytes).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -239,10 +239,10 @@ fn inspect_boot_volume_stream(mut input: impl Read, pin: [u8; 32]) -> Result<Vec
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
         Err(_) => return Err("cannot read boot-volume image".into()),
     }
-    report_boot_volume_snapshot(&bytes, pin)
+    report_boot_volume_snapshot(&bytes, pin, member_pins)
 }
 
-fn boot_volume_stdin_command(pin: [u8; 32]) -> Result<Vec<u8>, &'static str> {
+fn boot_volume_stdin_command(pin: [u8; 32], member_pins: Option<[[u8; 32]; 2]>) -> Result<Vec<u8>, &'static str> {
     #[cfg(any(target_os = "linux", windows))]
     {
         #[cfg(target_os = "linux")]
@@ -261,11 +261,11 @@ fn boot_volume_stdin_command(pin: [u8; 32]) -> Result<Vec<u8>, &'static str> {
         #[cfg(windows)]
         let handle = stdin.as_handle().try_clone_to_owned();
         let input = fs::File::from(handle.map_err(|_| "cannot read boot-volume stdin")?);
-        inspect_boot_volume_stream(input, pin).map_err(BootInventoryError::message)
+        inspect_boot_volume_stream(input, pin, member_pins).map_err(BootInventoryError::message)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = pin;
+        let _ = (pin, member_pins);
         Err("boot-volume stdin inventory requires Linux or Windows")
     }
 }
@@ -299,7 +299,7 @@ fn report_boot_pair(bytes: &[u8], digest: [u8; 32], receipt: bool) -> Result<Vec
     let mut scratch = vec![0; bytes.len()];
     let image = OfflineGigaFsImage::<16, 16>::open::<32, 16>(bytes, digest, &mut scratch)
         .map_err(boot_pair_open_error)?;
-    format_boot_pair(&image, bytes.len(), digest, receipt)
+    format_boot_pair(&image, bytes.len(), digest, receipt, None)
 }
 
 fn format_boot_pair<const E: usize, const O: usize>(
@@ -307,6 +307,7 @@ fn format_boot_pair<const E: usize, const O: usize>(
     image_bytes: usize,
     digest: [u8; 32],
     receipt: bool,
+    member_pins: Option<[[u8; 32]; 2]>,
 ) -> Result<Vec<u8>, BootInventoryError> {
     use std::fmt::Write as _;
 
@@ -325,7 +326,7 @@ fn format_boot_pair<const E: usize, const O: usize>(
         files[0].root_generation(),
     ).expect("writing to String cannot fail");
     let mut buffer = [0; 4096];
-    for (name, file) in ["KERNEL.mrp", "SYSTEM.mrs"].into_iter().zip(files) {
+    for (index, (name, file)) in ["KERNEL.mrp", "SYSTEM.mrs"].into_iter().zip(files).enumerate() {
         let object = file.object().local();
         let length = file.file_state().length();
         if length > image_bytes as u64 {
@@ -344,9 +345,16 @@ fn format_boot_pair<const E: usize, const O: usize>(
             hash.update(chunk);
             offset += count as u64;
         }
+        let observed = hash.finalize();
+        if member_pins.is_some_and(|pins| pins[index] != observed) {
+            return Err([
+                "KERNEL.mrp SHA3-256 does not match",
+                "SYSTEM.mrs SHA3-256 does not match",
+            ][index].into());
+        }
         write!(report, "file name={name} object={object} generation={} bytes={length} sha3-256=", file.generation())
             .expect("writing to String cannot fail");
-        for byte in hash.finalize() {
+        for byte in observed {
             write!(report, "{byte:02x}").expect("writing to String cannot fail");
         }
         report.push('\n');
@@ -522,13 +530,19 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
 
     if args.next_if(|arg| arg == "--offline-boot-volume-stdin").is_some() {
-        let operands: Vec<_> = args.take(2).collect();
+        let operands: Vec<_> = args.take(5).collect();
+        let parse_pin = |arg: &std::ffi::OsString| arg.to_str().and_then(parse_digest);
         let result = match operands.as_slice() {
-            [digest] => digest.to_str().and_then(parse_digest),
-            _ => None,
-        }
-        .ok_or("expected exactly one SHA3_256 pin; see --help")
-        .and_then(boot_volume_stdin_command);
+            [digest] => parse_pin(digest)
+                .ok_or("expected exactly one SHA3_256 pin; see --help")
+                .and_then(|pin| boot_volume_stdin_command(pin, None)),
+            [digest, flag, kernel, system] if flag == "--expect-members" => {
+                parse_pin(digest).zip(parse_pin(kernel)).zip(parse_pin(system))
+                    .ok_or("expected image, KERNEL.mrp and SYSTEM.mrs SHA3_256 pins; see --help")
+                    .and_then(|((pin, kernel), system)| boot_volume_stdin_command(pin, Some([kernel, system])))
+            }
+            _ => Err("expected exactly one SHA3_256 pin; see --help"),
+        };
         return print_result(result);
     }
     if args.next_if(|arg| arg == "--offline-boot-volume").is_some() {
@@ -1532,7 +1546,7 @@ fn supplied_boot_volume_snapshots_share_inventory_contract() {
         "f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c",
     );
     assert_eq!(
-        report_boot_volume_snapshot(&snapshot, positive_pin).unwrap(),
+        report_boot_volume_snapshot(&snapshot, positive_pin, None).unwrap(),
         RETAINED_BOOT_VOLUME_INVENTORY,
     );
 
@@ -1542,7 +1556,7 @@ fn supplied_boot_volume_snapshots_share_inventory_contract() {
         "51163c19b0b79555a6bf466ad8b09bb4d583ee0ea04e74502cf51843e340cb42",
     );
     assert_eq!(
-        report_boot_volume_snapshot(&snapshot, kernel_only_pin),
+        report_boot_volume_snapshot(&snapshot, kernel_only_pin, None),
         Err(BootInventoryError::AbsentRootPair),
     );
 }
@@ -1583,7 +1597,7 @@ fn boot_volume_stream_accepts_fragmented_rehearsal_image() {
     let pin = offline_fixture::hex(
         "f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c",
     );
-    let inventory = inspect_boot_volume_stream(&mut stream, pin).unwrap();
+    let inventory = inspect_boot_volume_stream(&mut stream, pin, None).unwrap();
     assert_eq!(inventory, RETAINED_BOOT_VOLUME_INVENTORY);
     assert_eq!(stream.bytes, BOOT_VOLUME_SNAPSHOT_BYTES);
     assert_eq!(stream.eof_reads, 1);
@@ -1591,23 +1605,58 @@ fn boot_volume_stream_accepts_fragmented_rehearsal_image() {
 
 
 #[test]
+#[ignore = "feed one retained positive rehearsal image on binary stdin"]
+fn boot_volume_stream_compares_opt_in_member_pins() {
+    // Use --force-run-in-process with the hosted panic-abort harness.
+    let mut snapshot = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES];
+    let mut input = io::stdin().lock();
+    input.read_exact(&mut snapshot).unwrap();
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+
+    let image_pin = offline_fixture::hex(
+        "f7b1885c0685183886bf78fcd0b5237eeea30bcfe225d6c54e424077535f175c",
+    );
+    let pins = [
+        offline_fixture::hex("df31639fc996ed9782bb6d751bb3dad3dafb2e463a977fb1d39494478767445e"),
+        offline_fixture::hex("dae8b462176c55486c85c522fed60a6d0e4c7d94f5e2555d804c0e578d6accb4"),
+    ];
+    for expected in [None, Some(pins)] {
+        assert_eq!(
+            inspect_boot_volume_stream(Cursor::new(&snapshot), image_pin, expected).unwrap(),
+            RETAINED_BOOT_VOLUME_INVENTORY,
+        );
+    }
+    for (index, message) in [
+        "KERNEL.mrp SHA3-256 does not match",
+        "SYSTEM.mrs SHA3-256 does not match",
+    ].into_iter().enumerate() {
+        let mut wrong = pins;
+        wrong[index][0] ^= 1;
+        assert_eq!(
+            inspect_boot_volume_stream(Cursor::new(&snapshot), image_pin, Some(wrong)),
+            Err(BootInventoryError::Other(message)),
+        );
+    }
+}
+
+#[test]
 fn proposed_boot_volume_stream_requires_exact_frame_before_recovery() {
     let mut inert = vec![0; BOOT_VOLUME_SNAPSHOT_BYTES + 2];
     let mut pin = Sha3_256::digest(&inert[..BOOT_VOLUME_SNAPSHOT_BYTES]);
     pin[0] ^= 1;
     assert_eq!(
-        inspect_boot_volume_stream(Cursor::new(&inert[..BOOT_VOLUME_SNAPSHOT_BYTES - 1]), pin),
+        inspect_boot_volume_stream(Cursor::new(&inert[..BOOT_VOLUME_SNAPSHOT_BYTES - 1]), pin, None),
         Err(BootInventoryError::Other("short boot-volume image read")),
     );
     let mut oversized = Cursor::new(inert.as_slice());
     assert_eq!(
-        inspect_boot_volume_stream(&mut oversized, pin),
+        inspect_boot_volume_stream(&mut oversized, pin, None),
         Err(BootInventoryError::Other("trailing bytes after boot-volume image")),
     );
     assert_eq!(oversized.position(), (BOOT_VOLUME_SNAPSHOT_BYTES + 1) as u64);
     inert.truncate(BOOT_VOLUME_SNAPSHOT_BYTES);
     assert_eq!(
-        inspect_boot_volume_stream(Cursor::new(inert), pin),
+        inspect_boot_volume_stream(Cursor::new(inert), pin, None),
         Err(BootInventoryError::DigestMismatch),
     );
 }
