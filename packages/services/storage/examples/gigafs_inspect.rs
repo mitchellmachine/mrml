@@ -526,23 +526,56 @@ fn offline_root(args: &[std::ffi::OsString]) -> Result<Vec<u8>, &'static str> {
     inspect_with_digest(Path::new(path), true, Inspection::Root(secondary), Some(digest))
 }
 
+fn parse_boot_volume_stdin(
+    operands: &[std::ffi::OsString],
+) -> Result<([u8; 32], Option<[[u8; 32]; 2]>), &'static str> {
+    const USAGE: &str =
+        "expected SHA3_256 [--expect-members KERNEL_SHA3_256 SYSTEM_SHA3_256]; see --help";
+    let parse_pin = |arg: &std::ffi::OsString| arg.to_str().and_then(parse_digest).ok_or(USAGE);
+    match operands {
+        [digest] => Ok((parse_pin(digest)?, None)),
+        [digest, flag, kernel, system] if flag == "--expect-members" => {
+            Ok((parse_pin(digest)?, Some([parse_pin(kernel)?, parse_pin(system)?])))
+        }
+        _ => Err(USAGE),
+    }
+}
+
+#[test]
+fn boot_volume_stdin_parser_explains_malformed_member_options() {
+    let image = "11".repeat(32);
+    let kernel = "22".repeat(32);
+    let system = "33".repeat(32);
+    let parse = |args: &[&str]| {
+        let operands: Vec<_> = args.iter().map(|&arg| std::ffi::OsString::from(arg)).collect();
+        parse_boot_volume_stdin(&operands)
+    };
+    assert_eq!(parse(&[&image]), Ok(([0x11; 32], None)));
+    assert_eq!(
+        parse(&[&image, "--expect-members", &kernel, &system]),
+        Ok(([0x11; 32], Some([[0x22; 32], [0x33; 32]]))),
+    );
+
+    for operands in [
+        &[image.as_str(), "--expect-member", &kernel, &system][..],
+        &[image.as_str(), "--expect-members", &kernel][..],
+        &[image.as_str(), "--expect-members", &kernel, &system, "extra"][..],
+        &[image.as_str(), "--expect-members", &kernel, "bad-pin"][..],
+    ] {
+        assert_eq!(
+            parse(operands),
+            Err("expected SHA3_256 [--expect-members KERNEL_SHA3_256 SYSTEM_SHA3_256]; see --help"),
+        );
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
 
     if args.next_if(|arg| arg == "--offline-boot-volume-stdin").is_some() {
         let operands: Vec<_> = args.take(5).collect();
-        let parse_pin = |arg: &std::ffi::OsString| arg.to_str().and_then(parse_digest);
-        let result = match operands.as_slice() {
-            [digest] => parse_pin(digest)
-                .ok_or("expected exactly one SHA3_256 pin; see --help")
-                .and_then(|pin| boot_volume_stdin_command(pin, None)),
-            [digest, flag, kernel, system] if flag == "--expect-members" => {
-                parse_pin(digest).zip(parse_pin(kernel)).zip(parse_pin(system))
-                    .ok_or("expected image, KERNEL.mrp and SYSTEM.mrs SHA3_256 pins; see --help")
-                    .and_then(|((pin, kernel), system)| boot_volume_stdin_command(pin, Some([kernel, system])))
-            }
-            _ => Err("expected exactly one SHA3_256 pin; see --help"),
-        };
+        let result = parse_boot_volume_stdin(&operands)
+            .and_then(|(pin, member_pins)| boot_volume_stdin_command(pin, member_pins));
         return print_result(result);
     }
     if args.next_if(|arg| arg == "--offline-boot-volume").is_some() {
