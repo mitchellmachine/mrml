@@ -727,7 +727,7 @@ mod tests {
         ] {
             let mut module = Module::<2, 1>::empty();
             let (item, span, visibility) = Parser::new(source)
-                .parse_empty_module_with_observations_into(&mut module, None, Some("package_identifier"))
+                .parse_empty_module_with_observations_into(&mut module, None, Some("package_identifier"), None)
                 .unwrap()
                 .unwrap();
             assert_eq!(item, 1);
@@ -748,7 +748,7 @@ mod tests {
         let mut module = Module::<2, 0>::empty();
         let mut declaration = None;
         let error = Parser::new(source)
-            .parse_empty_module_with_observations_into(&mut module, Some(&mut declaration), Some("step"))
+            .parse_empty_module_with_observations_into(&mut module, Some(&mut declaration), Some("step"), None)
             .unwrap_err();
         assert_eq!(error.kind, ParseErrorKind::ExpectedItem);
         assert_eq!(error.span, Span { start: 24, end: 27 });

@@ -521,3 +521,58 @@ fn three_declared_siblings_select_the_exact_qualified_provider() {
         [root, spare, caller, &over_budget], &edges, os, features, "gateway::route",
     ), Err(Error::SourceByteLimit));
 }
+
+#[test]
+fn same_crate_import_requires_one_explicit_public_provider() {
+    use super::supplied_source_check::{SameCrateImportError as Error, check_same_crate_value_import};
+
+    let root = "mod online; mod system_release; pub use system_release::parse_system_release;";
+    let consumer = "use crate::parse_system_release; pub fn inspect() -> bool { true }";
+    let provider = "const SEED: usize = 7; pub fn parse_system_release(value: &str) -> bool { value.is_empty() }";
+    let online = SourceAssociation { declaring: 0, name: "online", child: 2 };
+    let system = SourceAssociation { declaring: 0, name: "system_release", child: 1 };
+    let edges = [online, system];
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+
+    let checked = check_same_crate_value_import(
+        [root, provider, consumer], &edges, "online", target, features,
+    ).unwrap();
+    assert_eq!(checked.consumer_unit, 2);
+    assert_eq!((checked.provider_unit, checked.provider_item), (1, 1));
+    let name = "parse_system_release";
+    let import_start = consumer.find(name).unwrap();
+    let provider_start = provider.find(name).unwrap();
+    assert_eq!(checked.import_span, crate::Span { start: import_start, end: import_start + name.len() });
+    assert_eq!(checked.provider_name_span, crate::Span { start: provider_start, end: provider_start + name.len() });
+    assert_eq!(checked.parameter_type, crate::ScalarType::StrReference { mutable: false });
+    assert_eq!(checked.result_type, crate::ScalarType::Bool);
+
+    for bad_provider in [
+        "pub fn other(value: &str) -> bool { false }",
+        "pub(crate) fn parse_system_release(value: &str) -> bool { false }",
+        "pub(self) fn parse_system_release(value: &str) -> bool { false }",
+        "pub fn parse_system_release(value: &str) -> bool { true }
+         fn parse_system_release(value: &str) -> bool { false }",
+    ] {
+        assert_eq!(check_same_crate_value_import(
+            [root, bad_provider, consumer], &edges, "online", target, features,
+        ), Err(Error::MissingProvider));
+    }
+    assert_eq!(check_same_crate_value_import(
+        [root, provider, consumer], &[online], "online", target, features,
+    ), Err(Error::InvalidEdges));
+    let wrong_owner = "mod online; mod system_release; pub use unknown::parse_system_release;";
+    assert_eq!(check_same_crate_value_import(
+        [wrong_owner, provider, consumer], &edges, "online", target, features,
+    ), Err(Error::InvalidEdges));
+
+    let shadowed = "use crate::parse_system_release; fn parse_system_release(value: &str) -> bool { false }";
+    assert_eq!(check_same_crate_value_import(
+        [root, provider, shadowed], &edges, "online", target, features,
+    ), Err(Error::ShadowedImport));
+    let refused = "use crate::parse_system_release; mod unsupported;";
+    assert!(matches!(check_same_crate_value_import(
+        [root, provider, refused], &edges, "online", target, features,
+    ), Err(Error::ConsumerParse(_))));
+}

@@ -520,3 +520,136 @@ fn check_declared_sibling_call(
         resolve_declared_sibling(supplied, caller_unit, callee, count, caller.module, provider_module)
     })
 }
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum SameCrateImportError {
+    UnsupportedRoot,
+    InvalidEdges,
+    MissingImport,
+    ShadowedImport,
+    ConsumerParse(crate::ParseError),
+    ProviderParse(crate::ParseError),
+    MissingProvider,
+}
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct BoundSameCrateValueImport {
+    pub(super) consumer_unit: usize,
+    pub(super) import_span: crate::Span,
+    pub(super) provider_unit: usize,
+    pub(super) provider_item: usize,
+    pub(super) provider_name_span: crate::Span,
+    pub(super) parameter_type: crate::ScalarType,
+    pub(super) result_type: crate::ScalarType,
+}
+
+#[cfg(test)]
+pub(super) fn check_same_crate_value_import(
+    units: [&str; 3],
+    associations: &[SourceAssociation<'_>],
+    consumer_module: &str,
+    target: TargetLayout,
+    features: SourceFeatures<'_>,
+) -> Result<BoundSameCrateValueImport, SameCrateImportError> {
+    use SameCrateImportError as Error;
+
+    let supplied = SuppliedSourceSet::new::<3, 2, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+        &units, associations, target, features,
+    ).map_err(|_| Error::InvalidEdges)?;
+    let (declarations, export) = super::Parser::new(units[0])
+        .observe_closed_named_value_export()
+        .ok_or(Error::UnsupportedRoot)?;
+    if associations.len() != 2
+        || !distinct_root_children(associations)
+        || !declarations.iter().all(|decl| associations.iter().any(|edge| edge.name == decl.name))
+        || !declarations.iter().any(|decl| decl.name == export.owner)
+    {
+        return Err(Error::InvalidEdges);
+    }
+
+    let (consumer_unit, consumer) = supplied.child_session(0, consumer_module)
+        .map_err(|_| Error::InvalidEdges)?;
+    let (provider_unit, provider) = supplied.child_session(0, export.owner)
+        .map_err(|_| Error::InvalidEdges)?;
+    if consumer_unit == provider_unit {
+        return Err(Error::InvalidEdges);
+    }
+    let import_span = observe_consumer_import(consumer, export.name)?;
+    let (provider_item, provider_name_span, parameter_type, result_type) =
+        resolve_public_import_provider(provider, export.name)?;
+    Ok(BoundSameCrateValueImport {
+        consumer_unit,
+        import_span,
+        provider_unit,
+        provider_item,
+        provider_name_span,
+        parameter_type,
+        result_type,
+    })
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn observe_consumer_import(
+    session: SourceSession<'_>,
+    exported_name: &str,
+) -> Result<crate::Span, SameCrateImportError> {
+    use SameCrateImportError as Error;
+
+    let mut module = Module::<4, 1>::empty();
+    let import = super::Parser::new(session.source)
+        .with_target_layout(session.target)
+        .with_source_features(session.features)
+        .parse_module_observing_same_crate_value_import(&mut module)
+        .map_err(Error::ConsumerParse)?
+        .filter(|import| import.name == exported_name)
+        .ok_or(Error::MissingImport)?;
+    if module.declares_value(import.name)
+        || module.type_item(import.name).is_some_and(|(_, item)| {
+            matches!(item, Item::Struct(declaration) if declaration.has_value_constructor)
+        })
+        || module.members().any(|(_, member)| {
+            matches!(member, crate::parser::ModuleMember::Import(alias) if alias.name == import.name)
+        })
+    {
+        return Err(Error::ShadowedImport);
+    }
+    Ok(import.name_span)
+}
+
+#[cfg(test)]
+#[inline(never)]
+fn resolve_public_import_provider(
+    session: SourceSession<'_>,
+    name: &str,
+) -> Result<(usize, crate::Span, crate::ScalarType, crate::ScalarType), SameCrateImportError> {
+    use SameCrateImportError as Error;
+
+    let mut module = Module::<4, 1>::empty();
+    let proof = super::Parser::new(session.source)
+        .with_target_layout(session.target)
+        .with_source_features(session.features)
+        .parse_module_observing_public_declaration(
+            &mut module, name, crate::parser::DeclarationNamespace::Value,
+        )
+        .map_err(Error::ProviderParse)?
+        .ok_or(Error::MissingProvider)?;
+    let Some(Some(Item::Function(function))) = module.items().get(proof.item) else {
+        return Err(Error::MissingProvider);
+    };
+    let constants = super::analyze_constants::<1, 8, 4, 1>(&module, session.target)
+        .map_err(|_| Error::MissingProvider)?;
+    let resolver = super::PipelineResolver { module: &module, constants: &constants, target: session.target };
+    let resolved = resolver.local_runtime_function(name, 1).ok_or(Error::MissingProvider)?;
+    if !core::ptr::eq(resolved, function) {
+        return Err(Error::MissingProvider);
+    }
+    let signature = crate::ConstantResolver::resolve_runtime_call::<1>(&resolver, name, 1)
+        .ok_or(Error::MissingProvider)?;
+    let [Some(parameter)] = signature.parameters else {
+        return Err(Error::MissingProvider);
+    };
+    Ok((proof.item, proof.name_span, parameter.ty, signature.return_type))
+}

@@ -4985,17 +4985,31 @@ type ParsedFunctionScope = (usize, Span, ParsedVisibility);
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DeclarationNamespace {
+pub(crate) enum DeclarationNamespace {
     Type,
     Value,
 }
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PublicDeclarationObservation {
-    item: usize,
-    namespace: DeclarationNamespace,
-    name_span: Span,
+pub(crate) struct PublicDeclarationObservation {
+    pub(crate) item: usize,
+    pub(crate) namespace: DeclarationNamespace,
+    pub(crate) name_span: Span,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct NamedRootValueExport<'source> {
+    pub(crate) owner: &'source str,
+    pub(crate) name: &'source str,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct SameCrateValueImport<'source> {
+    pub(crate) name: &'source str,
+    pub(crate) name_span: Span,
 }
 
 pub struct Parser<'source> {
@@ -11358,7 +11372,64 @@ impl<'source> Parser<'source> {
     }
 
     #[cfg(test)]
-    fn parse_module_observing_public_declaration<
+    pub(crate) fn observe_closed_named_value_export(
+        mut self,
+    ) -> Option<([InspectedModuleDeclaration<'source>; 2], NamedRootValueExport<'source>)> {
+        let first = self.observe_bare_module_head()?;
+        let second = self.observe_bare_module_head()?;
+        if first.name == second.name {
+            return None;
+        }
+        let public = self.take_text("pub").ok()??;
+        let keyword = self.take_text("use").ok()??;
+        let owner = self.named_identifier().ok()?;
+        let separator = self.take_text("::").ok()??;
+        let member = self.named_identifier().ok()?;
+        let terminator = self.take_text(";").ok()??;
+        if self.peek().ok()?.is_some() {
+            return None;
+        }
+
+        let whitespace = |range: core::ops::Range<usize>| {
+            self.source.get(range).is_some_and(|text| text.bytes().all(|byte| byte.is_ascii_whitespace()))
+        };
+        let mut end = 0;
+        for head in [first, second] {
+            if !whitespace(end..head.span.start)
+                || !whitespace(head.span.start.checked_add(3)?..head.name_span.start)
+                || !whitespace(head.name_span.end..head.span.end.checked_sub(1)?)
+            {
+                return None;
+            }
+            end = head.span.end;
+        }
+        for token in [public, keyword, owner, separator, member, terminator] {
+            if !whitespace(end..token.span.start) {
+                return None;
+            }
+            end = token.span.end;
+        }
+        whitespace(end..self.source.len()).then_some((
+            [first, second],
+            NamedRootValueExport { owner: owner.text, name: member.text },
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_module_observing_same_crate_value_import<
+        const MAX_ITEMS: usize,
+        const MAX_PARAMETERS: usize,
+    >(
+        self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    ) -> Result<Option<SameCrateValueImport<'source>>, ParseError> {
+        let mut import = None;
+        self.parse_empty_module_with_observations_into(module, None, None, Some(&mut import))?;
+        Ok(import)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_module_observing_public_declaration<
         const MAX_ITEMS: usize,
         const MAX_PARAMETERS: usize,
     >(
@@ -11401,7 +11472,7 @@ impl<'source> Parser<'source> {
             }
             let public = match (namespace, item) {
                 (DeclarationNamespace::Type, Item::Enum(_)) => item.public_type_name(),
-                (DeclarationNamespace::Value, Item::Const(_)) => item.public_value_name(),
+                (DeclarationNamespace::Value, Item::Const(_) | Item::Function(_)) => item.public_value_name(),
                 _ => None,
             };
             if public != Some(name) || result.is_some() {
@@ -11420,7 +11491,11 @@ impl<'source> Parser<'source> {
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         name: &str,
     ) -> Result<Option<(usize, Span)>, ParseError> {
-        let scope = self.parse_empty_module_with_observations_into(module, None, Some(name))?;
+        let scope = self.parse_empty_module_with_observations_into(
+            module, None, Some(name),
+            #[cfg(test)]
+            None,
+        )?;
         Ok(match scope {
             Some((item, span, ParsedVisibility::Crate)) => Some((item, span)),
             _ => None,
@@ -11485,7 +11560,11 @@ impl<'source> Parser<'source> {
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
     ) -> Result<(), ParseError> {
-        self.parse_empty_module_with_observations_into(module, declaration, None)
+        self.parse_empty_module_with_observations_into(
+            module, declaration, None,
+            #[cfg(test)]
+            None,
+        )
             .map(|_| ())
     }
 
@@ -11497,6 +11576,8 @@ impl<'source> Parser<'source> {
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
         observed_function_name: Option<&str>,
+        #[cfg(test)]
+        mut observed_same_crate_import: Option<&mut Option<SameCrateValueImport<'source>>>,
     ) -> Result<Option<ParsedFunctionScope>, ParseError> {
         debug_assert_eq!(module.item_count, 0);
         let mut function_scope = None;
@@ -11617,6 +11698,27 @@ impl<'source> Parser<'source> {
             if keyword.is_some_and(|token| token.text == "use") {
                 if no_mangle || naked || export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
+                }
+                #[cfg(test)]
+                if let Some(import) = observed_same_crate_import.as_deref_mut()
+                    && let Some(keyword) = keyword
+                    && import.is_none()
+                    && enabled
+                    && visibility.is_none()
+                    && start.span == keyword.span
+                    && module.item_count == 0
+                {
+                    let root = self.take()?;
+                    if !root.is_some_and(|token| token.text == "crate") {
+                        return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
+                    }
+                    self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+                    let name = self.named_identifier()?;
+                    self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+                    // The private source-set binder resolves this observation after EOF.
+                    // Ordinary import targets are intentionally left alone.
+                    *import = Some(SameCrateValueImport { name: name.text, name_span: name.span });
+                    continue;
                 }
                 self.use_declaration(module, public, enabled)?;
                 continue;
