@@ -141,6 +141,7 @@ pub enum CodegenErrorKind {
     UnknownRuntimeName,
     RuntimeTypeMismatch,
     ArrayTailReturnLengthMismatch,
+    ArrayTailReturnElementTypeMismatch,
     LocalConstGenericArgumentType,
     InvalidRangeType,
     InvalidRangeBounds,
@@ -2588,6 +2589,19 @@ fn compile_x86_64_typed_runtime_body<
                 && actual_count != expected_count =>
             {
                 CodegenErrorKind::ArrayTailReturnLengthMismatch
+            }
+            (
+                Some(ExprKind::Array { .. }),
+                RuntimeExpressionType::Array {
+                    element: RuntimeArrayElementType::Integer(Some(actual)),
+                    count: actual_count,
+                },
+                RuntimeExpressionType::Array {
+                    element: RuntimeArrayElementType::Integer(Some(expected)),
+                    count: expected_count,
+                },
+            ) if actual_count == expected_count && actual != expected => {
+                CodegenErrorKind::ArrayTailReturnElementTypeMismatch
             }
             _ => CodegenErrorKind::RuntimeTypeMismatch,
         };

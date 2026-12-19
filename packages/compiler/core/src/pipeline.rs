@@ -1266,6 +1266,9 @@ impl CompileError {
             CompileErrorKind::Codegen(CodegenErrorKind::ArrayTailReturnLengthMismatch) => {
                 "returned array length does not match the declared return type"
             }
+            CompileErrorKind::Codegen(CodegenErrorKind::ArrayTailReturnElementTypeMismatch) => {
+                "returned array element type does not match the declared return type"
+            }
             CompileErrorKind::Codegen(_) => "machine-code generation failed",
             CompileErrorKind::Object(_) => "object emission failed",
         }
