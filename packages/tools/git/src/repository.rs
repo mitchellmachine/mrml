@@ -5289,10 +5289,25 @@ impl Repository {
 
     fn read_selected_blob(
         format: ObjectFormat,
-        mut tree: ObjectId,
+        tree: ObjectId,
         path: &str,
         mut load: impl FnMut(ObjectId) -> Result<Object, RepositoryError>,
     ) -> Result<Vector<u8>, RepositoryError> {
+        let (id, _) = Self::selected_regular_tree_entry(format, tree, path, &mut load)?;
+        let blob = load(id)?;
+        if blob.kind != ObjectKind::Blob {
+            return Err(RepositoryError::InvalidReference);
+        }
+        Ok(blob.contents)
+    }
+
+    // The caller validates the path and supplies the existing object reader and its budget.
+    fn selected_regular_tree_entry(
+        format: ObjectFormat,
+        mut tree: ObjectId,
+        path: &str,
+        mut load: impl FnMut(ObjectId) -> Result<Object, RepositoryError>,
+    ) -> Result<(ObjectId, u32), RepositoryError> {
         let mut parts = path.split('/').peekable();
         while let Some(name) = parts.next() {
             let object = load(tree)?;
@@ -5306,11 +5321,7 @@ impl Repository {
                 return Err(RepositoryError::InvalidReference);
             }
             if parts.peek().is_none() && matches!(entry.mode, 0o100644 | 0o100755) {
-                let blob = load(entry.id)?;
-                if blob.kind == ObjectKind::Blob {
-                    return Ok(blob.contents);
-                }
-                return Err(RepositoryError::InvalidReference);
+                return Ok((entry.id, entry.mode));
             }
             if entry.mode != 0o40000 {
                 return Err(RepositoryError::UnsupportedFileType);
@@ -7571,6 +7582,20 @@ mod tests {
             };
             assert_eq!(&walk(tree_bytes + b"data\n".len()).unwrap()[..], b"data\n");
             assert!(matches!(walk(tree_bytes), Err(RepositoryError::GraphByteBudgetExceeded)));
+
+            let mut requested = Vector::new();
+            let leaf = Repository::selected_regular_tree_entry(
+                format,
+                root_id,
+                "nested/leaf.txt",
+                |id| {
+                    requested.push(id);
+                    let (_, object) = objects.iter().find(|(known, _)| *known == id).unwrap();
+                    Ok(object.clone())
+                },
+            ).unwrap();
+            assert_eq!(leaf, (blob_id, 0o100644));
+            assert_eq!(&requested[..], &[root_id, nested_id]);
         }
     }
 
