@@ -257,9 +257,8 @@ fn write_export(root: &Path, view: &ExportView<'_>) -> io::Result<()> {
     write_new("packed-refs", &packed)
 }
 
-fn write_stock_fixture(root: &Path) -> io::Result<()> {
+fn write_stock_fixture(root: &Path, candidate: &Fixture) -> io::Result<()> {
     let previous = Fixture::new();
-    let candidate = Fixture::at_generation(BlobPlacement::CommitPack, true);
     let previous_records = [previous.first.record(), previous.second.record()];
     let candidate_records = [candidate.first.record(), candidate.second.record()];
     let previous = admit_fixture(
@@ -269,7 +268,7 @@ fn write_stock_fixture(root: &Path) -> io::Result<()> {
         &[previous.first.bytes(), previous.second.bytes()],
     )?;
     let candidate = admit_fixture(
-        &candidate,
+        candidate,
         3,
         &candidate_records,
         &[candidate.first.bytes(), candidate.second.bytes()],
@@ -348,7 +347,8 @@ fn main() -> ExitCode {
     }
     if let [option, root] = args.as_slice() {
         if option == "--write-stock-fixture" {
-            return match write_stock_fixture(Path::new(root)) {
+            let candidate = Fixture::at_generation(BlobPlacement::CommitPack, true);
+            return match write_stock_fixture(Path::new(root), &candidate) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("stock fixture refused: {error}");
@@ -798,6 +798,39 @@ mod tests {
         assert_eq!(admitted.report().objects, 4);
         assert_eq!(admitted.report().reachable, 3);
         assert_eq!(admitted.export().paths().count(), 7);
+    }
+
+    #[test]
+    #[ignore = "writes a disposable export for the stock Git workflow"]
+    fn write_stock_fixture_with_duplicate_blob_in_successor() {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("MRML_GITD_STOCK_DUPLICATE_ROOT")
+                .expect("set an absolute fresh fixture directory under the worktree"),
+        );
+        assert!(root.is_absolute() && !root.exists());
+
+        let successor = Fixture::at_generation(BlobPlacement::BothPacks, true);
+        let records = [successor.first.record(), successor.second.record()];
+        assert_eq!(records.map(|record| record.objects), [2, 3]);
+        let files = [successor.first.bytes(), successor.second.bytes()];
+        let candidate = successor.candidate(&records);
+        let exact = Limits {
+            objects: 5,
+            ..OFFLINE_LIMITS
+        };
+        let checked = check_bounded(&candidate, &files, exact).unwrap();
+        assert_eq!((checked.objects, checked.reachable), (5, 4));
+
+        // A budget of four fits each member and the reachable closure.
+        // The physical duplicate still consumes a fifth entry.
+        let short = Limits { objects: 4, ..exact };
+        assert_eq!(
+            check_bounded(&candidate, &files, short).unwrap_err(),
+            Refusal::AggregateObjects,
+        );
+        assert!(!root.exists());
+
+        write_stock_fixture(&root, &successor).unwrap();
     }
 
     #[test]
