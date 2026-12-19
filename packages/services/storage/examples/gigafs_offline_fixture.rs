@@ -252,6 +252,59 @@ fn bounded_single_payload_preserves_qualified_image_bytes() {
     }
 }
 
+#[cfg(test)]
+fn write_and_verify_fixture<S>(
+    sink: &mut S,
+    image: &[u8],
+    finish_write: impl FnOnce(&mut S) -> std::io::Result<()>,
+) -> std::io::Result<()>
+where
+    S: std::io::Read + std::io::Write + std::io::Seek,
+{
+    use std::io::{Error, ErrorKind, SeekFrom};
+
+    // The owner supplies a fresh, empty sink positioned at byte zero.
+    sink.write_all(image)?;
+    finish_write(sink)?;
+    sink.seek(SeekFrom::Start(0))?;
+
+    let mut buffer = [0; BLOCK];
+    for expected in image.chunks(BLOCK) {
+        let actual = &mut buffer[..expected.len()];
+        sink.read_exact(actual)?;
+        if actual != expected {
+            return Err(Error::new(ErrorKind::InvalidData, "fixture readback differs"));
+        }
+    }
+
+    match sink.read_exact(&mut [0]) {
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(()),
+        Err(error) => Err(error),
+        Ok(()) => Err(Error::new(ErrorKind::InvalidData, "fixture readback has trailing bytes")),
+    }
+}
+
+#[test]
+fn single_payload_sink_requires_complete_same_handle_readback() {
+    use std::io::{Cursor, ErrorKind, Write};
+
+    let image = encode_single_payload(b"same-handle fixture").unwrap();
+    let mut complete = Cursor::new(Vec::new());
+    write_and_verify_fixture(&mut complete, &image, Write::flush).unwrap();
+    assert_eq!(complete.into_inner(), image);
+
+    let mut short = Cursor::new(Vec::new());
+    let error = write_and_verify_fixture(&mut short, &image, |sink| {
+        sink.flush()?;
+        // Model an otherwise successful write and finish with one unreadable byte.
+        assert_eq!(sink.get_ref(), &image);
+        sink.get_mut().truncate(image.len() - 1);
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+}
+
 #[test]
 fn contiguous_two_block_offline_read() {
     let mut payload = [b'A'; BLOCK + 1];
