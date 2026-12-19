@@ -729,23 +729,35 @@ mod hosted_statement_retention {
     #[test]
     fn hosted_history_selects_exact_policy_and_revision() {
         let setting = SettingId::new(1).unwrap();
-        let mut caps = CapabilitySpace::<6>::new();
-        let mut setup = |root, object| {
-            let schemas = [SettingSchema::bytes(setting, object, 64).unwrap()];
-            let config = ConfigurationService::<1, 8>::new(root, &schemas).unwrap();
+        let other_setting = SettingId::new(2).unwrap();
+        let other_object = ObjectId(702);
+        let mut caps = CapabilitySpace::<7>::new();
+        let mut setup = |root, object, schemas: &[SettingSchema]| {
+            let config = ConfigurationService::<2, 8>::new(root, schemas).unwrap();
             let control = caps.insert(root, Rights::CONTROL).unwrap();
             let read = caps.insert(object, Rights::READ).unwrap();
             let write = caps.insert(object, Rights::WRITE).unwrap();
             (config, control, read, write)
         };
-        let (mut left, left_control, left_read, left_write) = setup(ObjectId(700), ObjectId(701));
-        let (mut right, right_control, right_read, right_write) =
-            setup(ObjectId(710), ObjectId(711));
+        let (mut left, left_control, left_read, left_write) = setup(
+            ObjectId(700),
+            ObjectId(701),
+            &[
+                SettingSchema::bytes(setting, ObjectId(701), 64).unwrap(),
+                SettingSchema::bytes(other_setting, other_object, 64).unwrap(),
+            ],
+        );
+        let (mut right, right_control, right_read, right_write) = setup(
+            ObjectId(710),
+            ObjectId(711),
+            &[SettingSchema::bytes(setting, ObjectId(711), 64).unwrap()],
+        );
+        let other_read = caps.insert(other_object, Rights::READ).unwrap();
 
         let (encoded, length, signer, _) = crate::tests::configuration_release_records();
         let release = &encoded[..length];
         let statement = crate::tests::configuration_online_statement(release);
-        let verify = |config: &mut ConfigurationService<1, 8>,
+        let verify = |config: &mut ConfigurationService<2, 8>,
                       (control, read, write),
                       prior_revision: u64,
                       seed: [u8; 32]| {
@@ -880,6 +892,26 @@ mod hosted_statement_retention {
             right_reader.historical.as_bytes(),
             history[1].report.as_bytes()
         );
+
+        // A valid read capability for a different setting under the same root
+        // does not select this saved report.
+        let other_scope =
+            HostedStatementOwner::new(&mut left, &caps, left_control, other_read, other_setting)
+                .unwrap();
+        assert_eq!(other_scope.observe(other_read).unwrap().policy_revision(), None);
+        assert!(matches!(
+            other_scope.read_history(other_read, first_policy, 1, &history),
+            Err(ConfigError::WrongObject)
+        ));
+
+        let original_scope =
+            HostedStatementOwner::new(&mut left, &caps, left_control, left_read, setting).unwrap();
+        let saved = original_scope
+            .read_history(left_read, first_policy, 1, &history)
+            .unwrap()
+            .unwrap();
+        assert!(core::ptr::eq(saved, &history[0]));
+        assert_eq!(saved.report.read(interval), Ok(display));
     }
 
     #[test]
