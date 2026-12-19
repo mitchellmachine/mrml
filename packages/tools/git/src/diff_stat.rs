@@ -835,7 +835,7 @@ impl Repository {
             };
             let path = &old.or(new).ok_or(RepositoryError::UnsupportedLayout)?.path;
             if !selection.relative(path).is_some_and(|local| selection.selects(local))
-                || matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode)
+                || same_entry(old, new)
             {
                 continue;
             }
@@ -1004,7 +1004,7 @@ impl Repository {
         for (old, new) in ordered_entry_pairs(&before, &after) {
             let entry = new.or(old).ok_or(RepositoryError::UnsupportedLayout)?;
             if !selection.relative(&entry.path).is_some_and(|path| selection.selects(path))
-                || matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode)
+                || same_entry(old, new)
             {
                 continue;
             }
@@ -1177,7 +1177,7 @@ impl Repository {
         for (old, new) in ordered_entry_pairs(&base, &index.entries) {
             let path = &old.or(new).ok_or(RepositoryError::UnsupportedLayout)?.path;
             if !selection.relative(path).is_some_and(|local| selection.selects(local))
-                || matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode)
+                || same_entry(old, new)
             {
                 continue;
             }
@@ -1557,7 +1557,7 @@ impl Repository {
             {
                 return Err(RepositoryError::UnsupportedLayout);
             }
-            if matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode) {
+            if same_entry(old, new) {
                 continue;
             }
             saw_add |= old.is_none();
