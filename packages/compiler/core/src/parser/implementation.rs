@@ -5042,9 +5042,17 @@ pub(crate) struct NamedRootValueExport<'source> {
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
-pub(crate) struct RootWildcardExport<'source> {
+pub(crate) enum RootExportSelection<'source> {
+    Wildcard,
+    Named([Option<SameCrateImportName<'source>>; 3]),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct RootPublicExport<'source> {
     pub(crate) owner: &'source str,
     pub(crate) span: Span,
+    pub(crate) selection: RootExportSelection<'source>,
 }
 
 #[cfg(test)]
@@ -11434,11 +11442,11 @@ impl<'source> Parser<'source> {
     }
 
     #[cfg(test)]
-    pub(crate) fn observe_closed_wildcard_exports(
+    pub(crate) fn observe_closed_root_exports(
         mut self,
     ) -> Option<(
         [InspectedModuleDeclaration<'source>; 2],
-        [Option<RootWildcardExport<'source>>; 2],
+        [Option<RootPublicExport<'source>>; 2],
     )> {
         let heads = [self.observe_bare_module_head()?, self.observe_bare_module_head()?];
         if heads[0].name == heads[1].name {
@@ -11458,7 +11466,7 @@ impl<'source> Parser<'source> {
             end = head.span.end;
         }
 
-        let mut exports: [Option<RootWildcardExport<'source>>; 2] = [None; 2];
+        let mut exports: [Option<RootPublicExport<'source>>; 2] = [None; 2];
         for index in 0..exports.len() {
             if self.peek().ok()?.is_none() {
                 break;
@@ -11467,22 +11475,65 @@ impl<'source> Parser<'source> {
             let keyword = self.take_text("use").ok()??;
             let owner = self.named_identifier().ok()?;
             let separator = self.take_text("::").ok()??;
-            let star = self.take_text("*").ok()??;
-            let terminator = self.take_text(";").ok()??;
             if !heads.iter().any(|head| head.name == owner.text)
                 || exports[..index].iter().flatten().any(|export| export.owner == owner.text)
             {
                 return None;
             }
-            for token in [public, keyword, owner, separator, star, terminator] {
+            for token in [public, keyword, owner, separator] {
                 if !whitespace(end..token.span.start) {
                     return None;
                 }
                 end = token.span.end;
             }
-            exports[index] = Some(RootWildcardExport {
+
+            let selection = if let Some(star) = self.take_text("*").ok()? {
+                if !whitespace(end..star.span.start) {
+                    return None;
+                }
+                end = star.span.end;
+                RootExportSelection::Wildcard
+            } else {
+                if exports[..index].iter().flatten().any(|export| {
+                    matches!(export.selection, RootExportSelection::Named(_))
+                }) {
+                    return None;
+                }
+                let open = self.take_text("{").ok()??;
+                if !whitespace(end..open.span.start) {
+                    return None;
+                }
+                let names = self.observe_flat_use_group::<3>(open).ok()?;
+                end = open.span.end;
+                // The group parser already proved the punctuation. Check only
+                // the closed root's whitespace requirement between its tokens.
+                for member in names.iter().flatten() {
+                    if !self.source.get(end..member.name_span.start)?.bytes()
+                        .all(|byte| byte.is_ascii_whitespace() || byte == b',')
+                    {
+                        return None;
+                    }
+                    end = member.name_span.end;
+                }
+                let terminator_start = self.peek().ok()??.span.start;
+                if !self.source.get(end..terminator_start)?.bytes()
+                    .all(|byte| byte.is_ascii_whitespace() || matches!(byte, b',' | b'}'))
+                {
+                    return None;
+                }
+                end = terminator_start;
+                RootExportSelection::Named(names)
+            };
+
+            let terminator = self.take_text(";").ok()??;
+            if !whitespace(end..terminator.span.start) {
+                return None;
+            }
+            end = terminator.span.end;
+            exports[index] = Some(RootPublicExport {
                 owner: owner.text,
                 span: Span { start: public.span.start, end },
+                selection,
             });
         }
 
@@ -11535,28 +11586,39 @@ impl<'source> Parser<'source> {
     }
 
     #[cfg(test)]
-    fn same_crate_import_names(&mut self) -> Result<SameCrateImports<'source>, ParseError> {
-        let mut imports = SameCrateImports { names: [None; 6] };
-        let mut record_name = |parser: &mut Self| {
+    fn observe_flat_use_group<const COUNT: usize>(
+        &mut self,
+        open: Token<'source>,
+    ) -> Result<[Option<SameCrateImportName<'source>>; COUNT], ParseError> {
+        let mut names: [Option<SameCrateImportName<'source>>; COUNT] = [None; COUNT];
+        self.use_group_members(|parser| {
             let name = parser.named_identifier()?;
-            if imports.names.iter().flatten().any(|previous| previous.name == name.text) {
+            if names.iter().flatten().any(|previous| previous.name == name.text) {
                 return Err(parser.error(ParseErrorKind::UnsupportedUsePath, Some(name)));
             }
-            let slot = imports.names.iter_mut().find(|entry| entry.is_none())
+            let slot = names.iter_mut().find(|entry| entry.is_none())
                 .ok_or_else(|| parser.error(ParseErrorKind::TooManyImports, Some(name)))?;
             *slot = Some(SameCrateImportName { name: name.text, name_span: name.span });
             Ok(())
-        };
-        if let Some(open) = self.take_text("{")? {
-            self.use_group_members(record_name)?;
-            if imports.names[0].is_none() {
-                return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(open)));
-            }
-        } else {
-            record_name(self)?;
+        })?;
+        if names.iter().all(Option::is_none) {
+            return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(open)));
         }
+        Ok(names)
+    }
+
+    #[cfg(test)]
+    fn same_crate_import_names(&mut self) -> Result<SameCrateImports<'source>, ParseError> {
+        let names = if let Some(open) = self.take_text("{")? {
+            self.observe_flat_use_group(open)?
+        } else {
+            let name = self.named_identifier()?;
+            let mut single = [None; 6];
+            single[0] = Some(SameCrateImportName { name: name.text, name_span: name.span });
+            single
+        };
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
-        Ok(imports)
+        Ok(SameCrateImports { names })
     }
 
     #[cfg(test)]

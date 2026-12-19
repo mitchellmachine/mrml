@@ -664,3 +664,116 @@ fn closed_root_globs_resolve_the_exact_catalog_type_or_refuse() {
         [root, spare, catalog], &edges[..1], name, target, features,
     ), Err(Error::InvalidEdges));
 }
+
+const MIXED_PACKAGE_FORMAT_ROOT: &str = concat!(
+    "mod interface_catalog; mod online_statement; ",
+    "pub use interface_catalog::*; ",
+    "pub use online_statement::{ONLINE_STATEMENT_PREFIX, StatementError, UnverifiedUpdateStatement};",
+);
+const MIXED_CATALOG: &str = "pub enum InterfaceCatalogError { Format }";
+const MIXED_STATEMENT: &str = concat!(
+    "pub const ONLINE_STATEMENT_PREFIX: usize = 7; ",
+    "pub enum StatementError { Format, Channel, Release, Validity, Artifacts } ",
+    "pub struct UnverifiedUpdateStatement { tag: u8 }",
+);
+const MIXED_ROOT_EDGES: [SourceAssociation<'static>; 2] = [
+    SourceAssociation { declaring: 0, child: 1, name: "interface_catalog" },
+    SourceAssociation { declaring: 0, child: 2, name: "online_statement" },
+];
+
+#[test]
+fn mixed_root_parses_the_exact_online_statement_group() {
+    use crate::parser::RootExportSelection;
+
+    let actual = include_str!("../../../../libraries/package-format/src/lib.rs");
+    let prefix = "pub use online_statement::{";
+    let start = actual.find(prefix).unwrap();
+    let end = start + actual[start..].find(';').unwrap() + 1;
+    let (_, [glob, group]) = super::Parser::new(MIXED_PACKAGE_FORMAT_ROOT)
+        .observe_closed_root_exports().unwrap();
+    assert!(matches!(glob.unwrap().selection, RootExportSelection::Wildcard));
+    let group = group.unwrap();
+    let RootExportSelection::Named(members) = group.selection else {
+        panic!("expected the parsed named group");
+    };
+    assert_eq!(group.owner, "online_statement");
+    let statement = &MIXED_PACKAGE_FORMAT_ROOT[group.span.start..group.span.end];
+    assert_eq!(statement, &actual[start..end]);
+    for (member, name) in members.into_iter().zip([
+        "ONLINE_STATEMENT_PREFIX", "StatementError", "UnverifiedUpdateStatement",
+    ]) {
+        let member = member.unwrap();
+        let begin = member.name_span.start - group.span.start;
+        let end = member.name_span.end - group.span.start;
+        assert_eq!(member.name, name);
+        assert_eq!(&actual[start + begin..start + end], name);
+    }
+    assert!(super::Parser::new(actual).observe_closed_root_exports().is_none());
+}
+
+#[test]
+fn mixed_root_proves_every_named_member_before_merging() {
+    use super::supplied_source_check::{RootTypeExportError as Error, resolve_closed_root_export};
+    use crate::parser::{DeclarationNamespace::{Type, Value}, PublicDeclarationObservation};
+
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let check = |root, catalog, statement, name, namespace| resolve_closed_root_export(
+        [root, catalog, statement], &MIXED_ROOT_EDGES, name, namespace, target, features,
+    );
+    for (source, unit, item, name, namespace) in [
+        (MIXED_CATALOG, 1, 0, "InterfaceCatalogError", Type),
+        (MIXED_STATEMENT, 2, 0, "ONLINE_STATEMENT_PREFIX", Value),
+        (MIXED_STATEMENT, 2, 1, "StatementError", Type),
+        (MIXED_STATEMENT, 2, 2, "UnverifiedUpdateStatement", Type),
+    ] {
+        let found = check(MIXED_PACKAGE_FORMAT_ROOT, MIXED_CATALOG, MIXED_STATEMENT, name, namespace).unwrap();
+        let start = source.find(name).unwrap();
+        assert_eq!(found.unit, unit);
+        assert_eq!(found.declaration, PublicDeclarationObservation {
+            item, namespace, name_span: crate::Span { start, end: start + name.len() },
+        });
+        let statement = if unit == 1 {
+            "pub use interface_catalog::*;"
+        } else {
+            "pub use online_statement::{ONLINE_STATEMENT_PREFIX, StatementError, UnverifiedUpdateStatement};"
+        };
+        assert_eq!(&MIXED_PACKAGE_FORMAT_ROOT[found.export_span.start..found.export_span.end], statement);
+    }
+    assert_eq!(check(
+        MIXED_PACKAGE_FORMAT_ROOT, MIXED_CATALOG, MIXED_STATEMENT, "ONLINE_STATEMENT_PREFIX", Type,
+    ), Err(Error::MissingType));
+
+    let query_catalog = |root, catalog, statement| {
+        check(root, catalog, statement, "InterfaceCatalogError", Type)
+    };
+    let last = "UnverifiedUpdateStatement";
+    let start = MIXED_PACKAGE_FORMAT_ROOT.find(last).unwrap();
+    let error = Error::UnprovenNamedMember { unit: 2, span: crate::Span { start, end: start + last.len() } };
+    assert_eq!(query_catalog(MIXED_PACKAGE_FORMAT_ROOT, MIXED_CATALOG,
+        "pub const ONLINE_STATEMENT_PREFIX: usize = 7; pub enum StatementError { Format }",
+    ), Err(error));
+    assert_eq!(query_catalog(MIXED_PACKAGE_FORMAT_ROOT,
+        "pub enum InterfaceCatalogError { Format } pub enum StatementError { Other }", MIXED_STATEMENT,
+    ), Err(Error::AmbiguousType { first_unit: 1, second_unit: 2 }));
+    assert_eq!(query_catalog(MIXED_PACKAGE_FORMAT_ROOT,
+        "pub enum InterfaceCatalogError { Format } pub const ONLINE_STATEMENT_PREFIX: usize = 8;", MIXED_STATEMENT,
+    ), Err(Error::AmbiguousValue { first_unit: 1, second_unit: 2 }));
+
+    let same_spelling_other_namespace =
+        "pub enum InterfaceCatalogError { Format } pub const StatementError: usize = 8;";
+    assert_eq!(check(
+        MIXED_PACKAGE_FORMAT_ROOT, same_spelling_other_namespace, MIXED_STATEMENT, "StatementError", Type,
+    ).unwrap().unit, 2);
+    assert_eq!(check(
+        MIXED_PACKAGE_FORMAT_ROOT, same_spelling_other_namespace, MIXED_STATEMENT, "StatementError", Value,
+    ).unwrap().unit, 1);
+
+    for refused in [
+        "mod interface_catalog; mod online_statement; pub use interface_catalog::*; pub use online_statement::{StatementError, StatementError};",
+        "mod interface_catalog; mod online_statement; pub use interface_catalog::{InterfaceCatalogError}; pub use online_statement::{StatementError};",
+        "mod interface_catalog; mod online_statement; pub use interface_catalog::*; pub use online_statement::{StatementError, *};",
+    ] {
+        assert_eq!(query_catalog(refused, MIXED_CATALOG, MIXED_STATEMENT), Err(Error::UnsupportedRoot));
+    }
+}

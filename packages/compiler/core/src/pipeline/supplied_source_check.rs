@@ -668,13 +668,16 @@ pub(super) enum RootTypeExportError {
     InvalidEdges,
     ProviderParse { unit: usize, error: super::CompileError },
     UnprovenProvider(usize),
+    UnprovenNamedMember { unit: usize, span: crate::Span },
     MissingType,
+    MissingValue,
     AmbiguousType { first_unit: usize, second_unit: usize },
+    AmbiguousValue { first_unit: usize, second_unit: usize },
 }
 
 #[cfg(test)]
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct ResolvedRootTypeExport {
+pub(super) struct ResolvedRootExport {
     pub(super) unit: usize,
     pub(super) declaration: crate::parser::PublicDeclarationObservation,
     pub(super) export_span: crate::Span,
@@ -687,13 +690,28 @@ pub(super) fn resolve_closed_root_enum_export(
     name: &str,
     target: TargetLayout,
     features: SourceFeatures<'_>,
-) -> Result<ResolvedRootTypeExport, RootTypeExportError> {
+) -> Result<ResolvedRootExport, RootTypeExportError> {
+    resolve_closed_root_export(
+        units, associations, name, crate::parser::DeclarationNamespace::Type, target, features,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn resolve_closed_root_export(
+    units: [&str; 3],
+    associations: &[SourceAssociation<'_>],
+    name: &str,
+    namespace: crate::parser::DeclarationNamespace,
+    target: TargetLayout,
+    features: SourceFeatures<'_>,
+) -> Result<ResolvedRootExport, RootTypeExportError> {
+    use crate::parser::DeclarationNamespace;
     use RootTypeExportError as Error;
 
     let supplied = SuppliedSourceSet::new::<3, 2, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
         &units, associations, target, features,
     ).map_err(|_| Error::InvalidEdges)?;
-    let (heads, exports) = super::Parser::new(units[0]).observe_closed_wildcard_exports()
+    let (heads, exports) = super::Parser::new(units[0]).observe_closed_root_exports()
         .ok_or(Error::UnsupportedRoot)?;
     if associations.len() != heads.len()
         || !distinct_root_children(associations)
@@ -702,56 +720,100 @@ pub(super) fn resolve_closed_root_enum_export(
         return Err(Error::InvalidEdges);
     }
 
-    // Every listed glob must have a proved provider, even after a match is found.
-    let mut resolved: Option<ResolvedRootTypeExport> = None;
+    // At most two export paths with at most four proved declarations each.
+    // Complete every path and check conflicts before satisfying any query.
+    let mut merged: [Option<(&str, ResolvedRootExport)>; 8] = core::array::from_fn(|_| None);
     for export in exports.into_iter().flatten() {
         let (unit, session) = supplied.child_session(0, export.owner)
             .map_err(|_| Error::InvalidEdges)?;
-        if let Some(declaration) = prove_closed_enum_provider(session, unit, name)? {
-            if let Some(earlier) = resolved.as_ref() {
-                return Err(Error::AmbiguousType { first_unit: earlier.unit, second_unit: unit });
+        for member in prove_closed_export_provider(session, unit, export.selection)?
+            .into_iter().flatten()
+        {
+            let declaration = member.observation;
+            if let Some((_, earlier)) = merged.iter().flatten().find(|(key, earlier)| {
+                *key == member.name && earlier.declaration.namespace == declaration.namespace
+            }) {
+                return Err(match declaration.namespace {
+                    DeclarationNamespace::Type =>
+                        Error::AmbiguousType { first_unit: earlier.unit, second_unit: unit },
+                    DeclarationNamespace::Value =>
+                        Error::AmbiguousValue { first_unit: earlier.unit, second_unit: unit },
+                });
             }
-            resolved = Some(ResolvedRootTypeExport {
-                unit, declaration, export_span: export.span,
-            });
+            let slot = merged.iter_mut().find(|entry| entry.is_none())
+                .ok_or(Error::UnprovenProvider(unit))?;
+            *slot = Some((member.name, ResolvedRootExport { unit, declaration, export_span: export.span }));
         }
     }
-    resolved.ok_or(Error::MissingType)
+    merged.into_iter().flatten()
+        .find(|(candidate_name, candidate)| {
+            *candidate_name == name && candidate.declaration.namespace == namespace
+        })
+        .map(|(_, candidate)| candidate)
+        .ok_or(match namespace {
+            DeclarationNamespace::Type => Error::MissingType,
+            DeclarationNamespace::Value => Error::MissingValue,
+        })
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct ProvedRootExport<'source> {
+    name: &'source str,
+    public: bool,
+    observation: crate::parser::PublicDeclarationObservation,
 }
 
 #[cfg(test)]
 #[inline(never)]
-fn prove_closed_enum_provider(
-    session: SourceSession<'_>,
+fn prove_closed_export_provider<'source>(
+    session: SourceSession<'source>,
     unit: usize,
-    name: &str,
-) -> Result<Option<crate::parser::PublicDeclarationObservation>, RootTypeExportError> {
-    use crate::parser::{DeclarationNamespace, ModuleMember, PublicDeclarationObservation};
+    selection: crate::parser::RootExportSelection<'_>,
+) -> Result<[Option<ProvedRootExport<'source>>; 4], RootTypeExportError> {
+    use crate::parser::{DeclarationNamespace, ModuleMember, PublicDeclarationObservation, RootExportSelection};
     use RootTypeExportError as Error;
 
     let mut module = Module::<4, 0>::empty();
     let parsed = parse_source_session_into(session, &mut module, None)
         .map_err(|error| Error::ProviderParse { unit, error })?;
 
-    // The complete provider profile covers enum declarations and value
-    // constants. An import or any other item may expose an unproved type.
-    let mut matching = None;
+    let mut declarations: [Option<ProvedRootExport<'source>>; 4] = [None; 4];
     for (item, member) in parsed.module.members() {
-        match member {
-            ModuleMember::Item(Item::Enum(declaration)) => {
-                if declaration.name == name && matching.replace((item, declaration)).is_some() {
-                    return Err(Error::UnprovenProvider(unit));
-                }
-            }
-            ModuleMember::Item(Item::Const(_)) => {}
+        let (name, name_span, public, namespace) = match member {
+            ModuleMember::Item(Item::Enum(decl)) =>
+                (decl.name, decl.name_span, decl.public, DeclarationNamespace::Type),
+            ModuleMember::Item(Item::Const(decl)) =>
+                (decl.name, decl.name_span, decl.public, DeclarationNamespace::Value),
+            ModuleMember::Item(Item::Struct(decl))
+                if matches!(selection, RootExportSelection::Named(_)) && !decl.has_value_constructor =>
+                (decl.name, decl.name_span, decl.public, DeclarationNamespace::Type),
             _ => return Err(Error::UnprovenProvider(unit)),
+        };
+        if declarations.iter().flatten().any(|prior| {
+            prior.name == name && prior.observation.namespace == namespace
+        }) {
+            return Err(Error::UnprovenProvider(unit));
         }
+        let slot = declarations.get_mut(item).ok_or(Error::UnprovenProvider(unit))?;
+        *slot = Some(ProvedRootExport {
+            name, public, observation: PublicDeclarationObservation { item, namespace, name_span },
+        });
     }
-    Ok(matching.filter(|(_, declaration)| declaration.public).map(|(item, declaration)| {
-        PublicDeclarationObservation {
-            item,
-            namespace: DeclarationNamespace::Type,
-            name_span: declaration.name_span,
+
+    let RootExportSelection::Named(members) = selection else {
+        return Ok(declarations.map(|entry| entry.filter(|declaration| declaration.public)));
+    };
+    let mut proved = [None; 4];
+    for (index, member) in members.into_iter().flatten().enumerate() {
+        let mut matches = declarations.iter().flatten()
+            .filter(|declaration| declaration.public && declaration.name == member.name);
+        let error = || Error::UnprovenNamedMember { unit, span: member.name_span };
+        let declaration = matches.next().copied().ok_or_else(&error)?;
+        if matches.next().is_some() {
+            return Err(error());
         }
-    }))
+        proved[index] = Some(declaration);
+    }
+    Ok(proved)
 }

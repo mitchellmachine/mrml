@@ -192,3 +192,11 @@ kind = "included-file"
 line = 3950
 path = "packages/compiler/core/src/parser/tests.rs"
 reason = "Read the original ComponentServiceLaunchHandoffError declaration to check the explicit LaunchHandoff payload type owner."
+
+[[build_input]]
+fingerprint = "fnv1a64:e48c7843ef2cc5a3"
+id = "included-file.package-format-mixed-root-export-source"
+kind = "included-file"
+line = 688
+path = "packages/compiler/core/src/pipeline/supplied_sources_tests.rs"
+reason = "Read the original online_statement grouped export and verify its member names and spans in the bounded mixed root fixture."
