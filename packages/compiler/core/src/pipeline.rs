@@ -1288,6 +1288,9 @@ impl CompileError {
             CompileErrorKind::Codegen(CodegenErrorKind::ClosedRecordFieldValueTypeMismatch) => {
                 "record field value must have type u8"
             }
+            CompileErrorKind::Codegen(CodegenErrorKind::TupleFieldInitializerTypeMismatch) => {
+                "tuple field type does not match the local type annotation"
+            }
             CompileErrorKind::Codegen(_) => "machine-code generation failed",
             CompileErrorKind::Object(_) => "object emission failed",
         }

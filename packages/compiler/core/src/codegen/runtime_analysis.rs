@@ -4010,8 +4010,24 @@ fn resolve_runtime_local_type<
         }
     };
     if !runtime_types_compatible(initializer_type, local_type) {
+        let kind = if local.ty.is_some()
+            && matches!(
+                tree.expression(tree.root()).map(|expression| expression.kind),
+                Some(ExprKind::TupleField { .. })
+            )
+            && [initializer_type, local_type].into_iter().all(|ty| matches!(
+                ty,
+                RuntimeExpressionType::Bool
+                    | RuntimeExpressionType::Char
+                    | RuntimeExpressionType::Integer(Some(_))
+            ))
+        {
+            CodegenErrorKind::TupleFieldInitializerTypeMismatch
+        } else {
+            CodegenErrorKind::RuntimeTypeMismatch
+        };
         return Err(CodegenError {
-            kind: CodegenErrorKind::RuntimeTypeMismatch,
+            kind,
             span: translate_span(body_start, local.initializer_span),
         });
     }
