@@ -1784,6 +1784,10 @@ impl NativeDirectory {
 
     pub fn create_file(&self, name: &CStr, mode: u32) -> Option<NativeFile> {
         const O_WRONLY: u64 = 1;
+        self.create_file_with_access(name, mode, O_WRONLY)
+    }
+
+    fn create_file_with_access(&self, name: &CStr, mode: u32, access: u64) -> Option<NativeFile> {
         const O_CREAT: u64 = 64;
         const O_EXCL: u64 = 128;
         const O_NOFOLLOW: u64 = 0x2_0000;
@@ -1796,7 +1800,7 @@ impl NativeDirectory {
             return None;
         }
         let how = OpenHow {
-            flags: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            flags: access | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
             mode: u64::from(mode),
             resolve: RESOLVE_NO_XDEV
                 | RESOLVE_NO_MAGICLINKS
@@ -2209,6 +2213,58 @@ pub fn unix_time_millis() -> u64 {
 #[cfg(all(test, unix))]
 mod tests {
     use core::alloc::{GlobalAlloc, Layout};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run from a dedicated disposable fixture parent"]
+    fn hosted_grant_exclusive_create_keeps_one_read_write_handle() {
+        extern crate std;
+        use super::{NativeDirectory, NativeFile, safe_child_name};
+        use std::ffi::{CStr, CString};
+        use std::os::unix::ffi::OsStrExt;
+
+        struct Grant<'a> {
+            directory: &'a NativeDirectory,
+            leaf: &'a CStr,
+            read: bool,
+            create_write: bool,
+        }
+
+        impl Grant<'_> {
+            fn create(self) -> Option<NativeFile> {
+                if !self.read || !self.create_write || !safe_child_name(self.leaf) {
+                    return None;
+                }
+                const O_RDWR: u64 = 2;
+                self.directory.create_file_with_access(self.leaf, 0o600, O_RDWR)
+            }
+        }
+
+        let cwd = std::env::current_dir().unwrap();
+        let cwd = CString::new(cwd.as_os_str().as_bytes()).unwrap();
+        let parent = NativeDirectory::open_root(&cwd).unwrap();
+        let scratch_name = c"gigafs-read-write-fixture";
+        let scratch = parent.create_directory(scratch_name, 0o700).unwrap();
+        let leaf = c"fixture.img";
+        let issue = |read, create_write| Grant { directory: &scratch, leaf, read, create_write };
+
+        assert!(issue(false, true).create().is_none());
+        assert!(issue(true, false).create().is_none());
+        let file = issue(true, true).create().unwrap();
+        let payload = b"GigaFS hosted readback";
+        assert_eq!(file.write(payload), Some(payload.len()));
+        assert!(file.sync());
+        assert!(issue(true, true).create().is_none());
+        assert!(file.seek_absolute(0));
+        let mut readback = [0; b"GigaFS hosted readback".len()];
+        assert_eq!(file.read(&mut readback), Some(payload.len()));
+        assert_eq!(&readback, payload);
+        assert_eq!(file.read(&mut [0]), Some(0));
+        drop(file);
+        assert!(scratch.remove_file(leaf));
+        drop(scratch);
+        assert!(parent.remove_directory(scratch_name));
+    }
 
     #[test]
     fn pthread_attribute_layout_matches_linux_x86_64_abi() {
