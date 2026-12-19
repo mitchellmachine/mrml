@@ -1651,6 +1651,58 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "run from a dedicated disposable fixture parent"]
+    fn hosted_fixture_grant_preflights_one_retained_directory_leaf() {
+        struct Grant<'a> {
+            directory: &'a DirectoryCapability,
+            leaf: &'a str,
+            read: bool,
+            create_write: bool,
+        }
+
+        impl<'a> Grant<'a> {
+            fn preflight(self) -> Result<(&'a DirectoryCapability, &'a str), &'static str> {
+                if !self.read || !self.create_write {
+                    return Err("fixture requires read and create/write");
+                }
+                validate_capability_child_name(self.leaf).map_err(|_| "invalid fixture leaf")?;
+                Ok((self.directory, self.leaf))
+            }
+        }
+
+        let root = std::env::current_dir().unwrap();
+        let parent = DirectoryCapability::open_root(root.to_str().unwrap()).unwrap();
+        let name = "gigafs-grant-preflight";
+        let scratch = parent.create_directory(name, 0o700).unwrap();
+        let issue = |leaf, read, create_write| Grant {
+            directory: &scratch,
+            leaf,
+            read,
+            create_write,
+        };
+
+        for (read, create_write) in [(false, true), (true, false)] {
+            assert!(matches!(
+                issue("fixture.img", read, create_write).preflight(),
+                Err("fixture requires read and create/write")
+            ));
+        }
+        assert!(matches!(
+            issue("nested/fixture.img", true, true).preflight(),
+            Err("invalid fixture leaf")
+        ));
+        let (directory, leaf) = issue("fixture.img", true, true).preflight().unwrap();
+        assert!(core::ptr::eq(directory, &scratch));
+        assert_eq!(leaf, "fixture.img");
+        assert!(scratch.read_directory().unwrap().iter().all(|entry| {
+            entry.name == "." || entry.name == ".."
+        }));
+        drop(scratch);
+        parent.remove_directory(name).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn retained_directory_capability_rejects_escape_links_and_replacement() {
         use std::os::unix::fs::symlink;
 
