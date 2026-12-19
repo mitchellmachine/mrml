@@ -476,6 +476,15 @@ The command verifies the bounded image copy before reporting the selected
 slot, root object ID, generation, and entry count. A digest mismatch exits
 with status 1 and empty stdout.
 
+For a renamed copy of the expected image, keep the SHA3-256 from the
+original receipt and pass the new path.
+
+    gigafs_inspect --offline-root SHA3_256 primary renamed.img
+
+The pin follows the image bytes. If a different image is supplied at the
+original path, the same pin yields `image SHA3-256 does not match` on stderr,
+exit status 1, and empty stdout.
+
 ### Page through a digest-pinned offline root
 
 Run the following against a synthetic regular image of at most 1 MiB. Obtain
