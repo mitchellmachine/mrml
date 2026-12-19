@@ -1298,3 +1298,96 @@ fn attached_statement_observes_unbound_import_before_the_next_provider_refusal()
         span: Span { start: 277, end: 283 },
     }));
 }
+
+#[test]
+fn attached_release_declaration_keeps_slice_result_and_lifetime_spans() {
+    use super::supplied_source_check::HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES;
+    use crate::parser::TypeRef;
+    use crate::{Lexer, Span};
+
+    let units = PACKAGE_FORMAT_ASSOCIATION_UNITS;
+    let edges = package_format_association_edges();
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let supplied = SuppliedSourceSet::new::<32, 32, HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES>(
+        &units, &edges, target, features,
+    ).unwrap();
+    let declaration_span = Span { start: 8974, end: 14714 };
+    let observed = supplied.observe_attached_public_function_declaration::<32, 1>(
+        "system_release", declaration_span, "parse_system_release",
+    ).unwrap();
+    assert_eq!(observed.unit, 1);
+    assert_eq!(observed.owner.name, "system_release");
+    assert_eq!(observed.owner.span, Span { start: 183, end: 202 });
+    assert_eq!(observed.syntax.span, declaration_span);
+
+    let function = observed.syntax.function;
+    assert!(function.public);
+    assert_eq!(function.name, "parse_system_release");
+    assert_eq!(function.name_span, Span { start: 8981, end: 9001 });
+    assert_eq!(function.body, Span { start: 9073, end: 14714 });
+    let [Some(parameter)] = function.parameters() else {
+        panic!("expected the declared slice parameter");
+    };
+    let check_type = |ty: TypeRef<'_>, text: &str, start, end| {
+        assert_eq!(ty.text, text);
+        assert_eq!(ty.span, Span { start, end });
+        assert_eq!(&units[1][start..end], text);
+    };
+    assert_eq!(parameter.name, "bytes");
+    check_type(parameter.ty, "&[u8]", 9009, 9014);
+    let slice = parameter.ty.observe_borrowed_slice().unwrap();
+    assert_eq!(slice.ampersand, Span { start: 9009, end: 9010 });
+    assert_eq!(&units[1][slice.ampersand.start..slice.ampersand.end], "&");
+    check_type(slice.slice, "[u8]", 9010, 9014);
+    check_type(slice.element, "u8", 9011, 9013);
+
+    let result = function.return_type.unwrap();
+    check_type(result, "Result<SystemReleaseArtifact<'_>, SystemReleaseError>", 9019, 9072);
+    let application = result.observe_named_type_application::<2>().unwrap();
+    check_type(application.name, "Result", 9019, 9025);
+    let [artifact, error] = application.arguments;
+    check_type(artifact, "SystemReleaseArtifact<'_>", 9026, 9051);
+    check_type(error, "SystemReleaseError", 9053, 9071);
+    let argument = artifact.observe_named_type_application::<1>().unwrap();
+    check_type(argument.name, "SystemReleaseArtifact", 9026, 9047);
+    let [lifetime] = argument.arguments;
+    check_type(lifetime, "'_", 9048, 9050);
+    let mut tokens = Lexer::new(lifetime.text);
+    assert_eq!(tokens.next_token().unwrap().unwrap().reference_lifetime_name(), Some("_"));
+    assert!(tokens.next_token().unwrap().is_none());
+}
+
+#[test]
+fn public_function_declaration_syntax_requires_bare_top_level_complete_span() {
+    use crate::Span;
+
+    const DECLARATION: &str = "pub fn example(bytes: &[u8]) -> Result<View<'_>, Error> {}";
+    let exact = Span { start: 0, end: DECLARATION.len() };
+    assert!(super::Parser::new(DECLARATION)
+        .observe_public_function_declaration::<1>(exact, "example")
+        .is_ok());
+    assert!(super::Parser::new(DECLARATION)
+        .observe_public_function_declaration::<1>(exact, "other")
+        .is_err());
+    assert!(super::Parser::new(DECLARATION)
+        .observe_public_function_declaration::<1>(Span { start: 0, end: exact.end - 1 }, "example")
+        .is_err());
+
+    for (source, prefix) in [
+        (
+            "mod child { pub fn example(bytes: &[u8]) -> Result<View<'_>, Error> {} }",
+            "mod child { ",
+        ),
+        (
+            "#[cfg(test)] pub fn example(bytes: &[u8]) -> Result<View<'_>, Error> {}",
+            "#[cfg(test)] ",
+        ),
+    ] {
+        let start = prefix.len();
+        let span = Span { start, end: start + DECLARATION.len() };
+        assert!(super::Parser::new(source)
+            .observe_public_function_declaration::<1>(span, "example")
+            .is_err());
+    }
+}

@@ -983,6 +983,50 @@ impl<'source> SuppliedSourceSet<'source> {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum AttachedFunctionDeclarationError {
+    Association(RootAssociationError),
+    InactiveOrMissingOwner,
+    Declaration { unit: usize, error: crate::ParseError },
+}
+
+#[cfg(test)]
+pub(super) struct AttachedPublicFunctionDeclaration<'source, const MAX_PARAMETERS: usize> {
+    pub(super) unit: usize,
+    pub(super) owner: crate::parser::InspectedModuleDeclaration<'source>,
+    pub(super) syntax: crate::parser::PublicFunctionDeclarationSyntax<'source, MAX_PARAMETERS>,
+}
+
+#[cfg(test)]
+impl<'source> SuppliedSourceSet<'source> {
+    pub(super) fn observe_attached_public_function_declaration<
+        const ITEMS: usize,
+        const MAX_PARAMETERS: usize,
+    >(
+        &self,
+        owner_name: &str,
+        span: crate::Span,
+        name: &str,
+    ) -> Result<AttachedPublicFunctionDeclaration<'source, MAX_PARAMETERS>, AttachedFunctionDeclarationError> {
+        use crate::parser::ObservedRootItem;
+        use AttachedFunctionDeclarationError as Error;
+
+        let attached = self.associate_complete_root::<ITEMS>().map_err(Error::Association)?;
+        let (owner, (unit, source)) = attached.iter().flatten().find_map(|entry| match entry.observation {
+            ObservedRootItem::Module { declaration, .. } if declaration.name == owner_name =>
+                entry.child.map(|child| (declaration, child)),
+            _ => None,
+        }).ok_or(Error::InactiveOrMissingOwner)?;
+        let syntax = super::Parser::new(source)
+            .with_target_layout(self.target)
+            .with_source_features(self.features)
+            .observe_public_function_declaration::<MAX_PARAMETERS>(span, name)
+            .map_err(|error| Error::Declaration { unit, error })?;
+        Ok(AttachedPublicFunctionDeclaration { unit, owner, syntax })
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum RootImportGroupError {
     UnsupportedTarget,

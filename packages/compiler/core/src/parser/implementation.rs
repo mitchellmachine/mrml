@@ -5095,6 +5095,97 @@ pub(crate) struct RootValueImportObservation<'source> {
     pub(crate) parse_result: Result<(), ParseError>,
 }
 
+/// A complete, lexically top-level public Rust function declaration.
+/// The enclosing unit and the function body have no semantic proof here.
+#[cfg(test)]
+pub(crate) struct PublicFunctionDeclarationSyntax<'source, const MAX_PARAMETERS: usize> {
+    pub(crate) span: Span,
+    pub(crate) function: Function<'source, MAX_PARAMETERS>,
+}
+
+#[cfg(test)]
+pub(crate) struct BorrowedSliceSyntax<'source> {
+    pub(crate) ampersand: Span,
+    pub(crate) slice: TypeRef<'source>,
+    pub(crate) element: TypeRef<'source>,
+}
+
+#[cfg(test)]
+pub(crate) struct NamedTypeApplicationSyntax<'source, const ARGS: usize> {
+    pub(crate) name: TypeRef<'source>,
+    pub(crate) arguments: [TypeRef<'source>; ARGS],
+}
+
+#[cfg(test)]
+impl<'source> TypeRef<'source> {
+    fn source_span(self, within: Span) -> Option<Span> {
+        self.text.get(within.start..within.end)?;
+        Some(Span {
+            start: self.span.start.checked_add(within.start)?,
+            end: self.span.start.checked_add(within.end)?,
+        })
+    }
+
+    /// Syntax of an immutable slice reference with an elided lifetime.
+    pub(crate) fn observe_borrowed_slice(self) -> Option<BorrowedSliceSyntax<'source>> {
+        let mut lexer = Lexer::new(self.text);
+        let ampersand = lexer.next_token().ok()??;
+        if ampersand.text != "&" {
+            return None;
+        }
+        let open = lexer.next_token().ok()??;
+        let (element, slice) = slice_type_parts(&mut lexer, open)?;
+        if lexer.next_token().ok()?.is_some() {
+            return None;
+        }
+        let contents = self.text.get(open.span.end..slice.end.checked_sub(1)?)?;
+        let start = open.span.end.checked_add(contents.len() - contents.trim_start().len())?;
+        let end = start.checked_add(element.len())?;
+        Some(BorrowedSliceSyntax {
+            ampersand: self.source_span(ampersand.span)?,
+            slice: TypeRef {
+                text: self.text.get(slice.start..slice.end)?,
+                span: self.source_span(slice)?,
+            },
+            element: TypeRef { text: element, span: self.source_span(Span { start, end })? },
+        })
+    }
+
+    /// Keeps every argument as a source-backed reference, including lifetime tokens.
+    pub(crate) fn observe_named_type_application<const ARGS: usize>(
+        self,
+    ) -> Option<NamedTypeApplicationSyntax<'source, ARGS>> {
+        if ARGS == 0 {
+            return None;
+        }
+        let mut parser = Parser::new(self.text);
+        let name = parser.named_identifier().ok()?;
+        parser.take_text("<").ok()??;
+        let mut arguments = [self; ARGS];
+        for (index, argument) in arguments.iter_mut().enumerate() {
+            let (ty, consumed_close) = parser.type_until_comma_or_generic_close(false).ok()?;
+            *argument = TypeRef { text: ty.text, span: self.source_span(ty.span)? };
+            if index + 1 == ARGS {
+                if !consumed_close {
+                    parser.take_text(">").ok()??;
+                }
+            } else {
+                if consumed_close {
+                    return None;
+                }
+                parser.take_text(",").ok()??;
+            }
+        }
+        if parser.take().ok()?.is_some() {
+            return None;
+        }
+        Some(NamedTypeApplicationSyntax {
+            name: TypeRef { text: name.text, span: self.source_span(name.span)? },
+            arguments,
+        })
+    }
+}
+
 pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
@@ -7871,6 +7962,61 @@ impl<'source> Parser<'source> {
                 end: body_expression_start + body_expression.len(),
             },
         })
+    }
+
+    /// Parses one exact caller-selected declaration without admitting any other
+    /// item in its unit. The prefix walk only proves a lexical item boundary.
+    #[cfg(test)]
+    pub(crate) fn observe_public_function_declaration<const MAX_PARAMETERS: usize>(
+        self,
+        span: Span,
+        expected_name: &str,
+    ) -> Result<PublicFunctionDeclarationSyntax<'source, MAX_PARAMETERS>, ParseError> {
+        let unsupported = ParseErrorKind::ExpectedItem;
+        let prefix = self.source.get(..span.end)
+            .filter(|text| text.get(span.start..).is_some() && span.start < span.end)
+            .ok_or_else(|| self.error(unsupported, None))?;
+        let mut parser = Self::new(prefix);
+        parser.configuration_target = self.configuration_target;
+        parser.configuration_features = self.configuration_features;
+        parser.lexer.skip_source_header();
+        let mut item_boundary = true;
+        while let Some(token) = parser.peek()? {
+            if token.span.start >= span.start {
+                break;
+            }
+            parser.take()?;
+            item_boundary = match token.kind {
+                TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => {
+                    parser.delimited_group(token)?;
+                    token.kind == TokenKind::OpenBrace
+                }
+                TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket => {
+                    return Err(parser.error(ParseErrorKind::UnexpectedClosingDelimiter, Some(token)));
+                }
+                TokenKind::Semicolon => true,
+                _ => false,
+            };
+        }
+
+        let start = parser.peek()?;
+        if !item_boundary || !start.is_some_and(|token| token.span.start == span.start) {
+            return Err(parser.error(unsupported, start));
+        }
+        if parser.parse_visibility()? != ParsedVisibility::Public {
+            return Err(parser.error(unsupported, start));
+        }
+        let keyword = parser.take()?;
+        if !keyword.is_some_and(|token| token.text == "fn") {
+            return Err(parser.error(unsupported, keyword));
+        }
+        let function = parser.function::<MAX_PARAMETERS>(
+            true, false, false, FunctionAbi::Rust, false, false,
+        )?;
+        if function.name != expected_name || function.body.end != span.end {
+            return Err(ParseError { kind: unsupported, span: function.name_span });
+        }
+        Ok(PublicFunctionDeclarationSyntax { span, function })
     }
 
     fn crate_attributes(&mut self) -> Result<(), ParseError> {
