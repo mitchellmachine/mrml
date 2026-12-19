@@ -375,6 +375,58 @@ mod tests {
     }
 
     #[test]
+    fn owner_retirement_unblocks_wait_all_and_commits_abandonment_once() {
+        let mut mutex = MutexState::Free;
+        assert_eq!(mutex.try_acquire(OWNER), Acquisition::Acquired);
+        assert_eq!(mutex.try_acquire(OWNER), Acquisition::Acquired);
+        let mut objects = [automatic(true), semaphore(1), Object::Mutex(mutex)];
+        let order = [0, 1, 2];
+
+        let held = snapshot(&objects);
+        assert_eq!(
+            wait_now(&mut objects, &order, WaitMode::All),
+            Ok(WaitResult::WouldBlock)
+        );
+        assert_eq!(snapshot(&objects), held);
+
+        let Object::Mutex(mutex) = &mut objects[2] else {
+            unreachable!();
+        };
+        assert!(mutex.observe_lifecycle(FixtureLifecycle::CommittedRetirement(OWNER)));
+        assert_eq!(
+            snapshot(&objects),
+            [
+                State::Signal(true),
+                State::Count(1),
+                State::Mutex(MutexState::Abandoned)
+            ]
+        );
+
+        assert_eq!(
+            wait_now(&mut objects, &order, WaitMode::All),
+            Ok(WaitResult::AllAcquiredAbandoned { first_index: 2 })
+        );
+        let committed = snapshot(&objects);
+        assert_eq!(
+            committed,
+            [
+                State::Signal(false),
+                State::Count(0),
+                State::Mutex(MutexState::Owned {
+                    owner: PEER,
+                    depth: NonZeroU32::MIN,
+                }),
+            ]
+        );
+
+        assert_eq!(
+            wait_now(&mut objects, &order, WaitMode::All),
+            Ok(WaitResult::WouldBlock)
+        );
+        assert_eq!(snapshot(&objects), committed);
+    }
+
+    #[test]
     fn wait_all_reports_first_abandoned_mutex_in_request_order() {
         let mut objects = [
             Object::Mutex(MutexState::Free),
