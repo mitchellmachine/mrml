@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 37dd6b236c4ef746409a3aed8d7fff309ac82c24 (committed 2026-12-19T02:36:57-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
+Source revision 01c73551f53bc11dddc6201d240dc71c87ef1f5e (committed 2026-12-19T02:47:54-03:30). Classification path baseline 4caedbb1c76d3433261cb0ea31e807fc260928b3.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,23 +28,23 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 240 | 225648 | 8244870 | 8244874 | 1648974–4122435 | 82.449–206.122 | Uncalibrated |
-| High | 730 | 563214 | 21477613 | 21477767 | 4295523–10738807 | 214.776–536.940 | Uncalibrated |
+| Critical | 240 | 225697 | 8247326 | 8247330 | 1649466–4123663 | 82.473–206.183 | Uncalibrated |
+| High | 731 | 563476 | 21486525 | 21486679 | 4297305–10743263 | 214.865–537.163 | Uncalibrated |
 | Medium | 222 | 111800 | 3992171 | 3992646 | 798435–1996086 | 39.922–99.804 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 273 | 88347 | 3574195 | 3574780 | 714839–1787098 | 35.742–89.355 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1471 | 990308 | 37330612 | 37331897 | 7466123–18665306 | 373.306–933.265 | Uncalibrated |
+| **Total** | 1472 | 990619 | 37341980 | 37343265 | 7468396–18670990 | 373.420–933.549 | Uncalibrated |
 
 ## Trust boundaries
 
 | Impact | Area | Rust files | Physical LOC | One-read tokens | Purchased credits | Pro 500 weekly pp | Impact rationale |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Critical | Boot trust and recovery | 32 | 33854 | 255452–638630 | 12.773–31.931 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
-| Critical | Hypervisor and platform execution | 38 | 39912 | 304369–760921 | 15.218–38.046 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
+| Critical | Hypervisor and platform execution | 38 | 39961 | 304860–762149 | 15.243–38.107 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 74 | 96174 | 682044–1705109 | 34.102–85.255 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 96 | 55708 | 407111–1017776 | 20.356–50.889 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
-| High | Compiler and build integrity | 38 | 173355 | 1445463–3613657 | 72.273–180.683 | Uncalibrated | Generated code and build inputs shared by trusted software |
+| High | Compiler and build integrity | 39 | 173617 | 1447246–3618113 | 72.362–180.906 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 83 | 41439 | 294963–737406 | 14.748–36.870 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 201 | 131034 | 993791–2484477 | 49.690–124.224 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 157 | 66263 | 471554–1178885 | 23.578–58.944 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
@@ -78,6 +78,7 @@ None.
 - <code>deploy/compose/tests/gitd_preview_metadata.rs</code>
 - <code>deploy/compose/tests/http01_dual_loopback_route.rs</code>
 - <code>packages/compiler/core/src/linker/archive.rs</code>
+- <code>packages/compiler/core/src/pipeline/supplied_sources_tests.rs</code>
 - <code>packages/compiler/core/src/semantics/annotated_local_initializer.rs</code>
 - <code>packages/compiler/core/src/semantics/byte_record_layout.rs</code>
 - <code>packages/compiler/core/src/semantics/hosted_array_descriptor_tests.rs</code>
