@@ -11291,8 +11291,7 @@ impl<'source> Parser<'source> {
         declarations
     }
 
-    #[cfg(test)]
-    pub(crate) fn observe_complete_bare_module_pair_for_test(
+    pub(crate) fn observe_complete_bare_module_pair(
         mut self,
     ) -> Option<[InspectedModuleDeclaration<'source>; 2]> {
         let first = self.observe_bare_module_head()?;
@@ -11327,8 +11326,7 @@ impl<'source> Parser<'source> {
         whitespace(end..self.source.len()).then_some([first, second])
     }
 
-    #[cfg(test)]
-    pub(crate) fn parse_module_observing_crate_function_for_test<
+    pub(crate) fn parse_module_observing_crate_function<
         const MAX_ITEMS: usize,
         const MAX_PARAMETERS: usize,
     >(

@@ -2,28 +2,10 @@
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn parse_crate_child_call_for_test(
-        source: &str,
-    ) -> Result<ExpressionTree<'_, 8>, ExpressionError> {
-        let mut parser = ExpressionParser::<8>::new(source);
-        let token = parser.take()?;
-        let root = token
-            .filter(|token| token.kind == TokenKind::Identifier && token.text == "crate")
-            .ok_or_else(|| parser.error(ExpressionErrorKind::ExpectedExpression, token))?;
-        parser.qualified_module_name(root)?;
-        let (callee, span) = parser.qualified_module_name(root)?;
-        let opening = parser.peek()?;
-        if !opening.is_some_and(|token| token.kind == TokenKind::OpenParen) {
-            return Err(parser.error(ExpressionErrorKind::ExpectedExpression, opening));
-        }
-        let call = parser.identifier_or_call(callee, span, 0)?;
-        parser.finish_root(call)
-    }
-
     #[test]
     fn isolated_crate_child_call_keeps_the_qualified_name_and_normal_refusal() {
         let source = "crate::system_generation::package_identifier(value)";
-        let tree = parse_crate_child_call_for_test(source).unwrap();
+        let tree = parse_crate_child_call(source).unwrap();
         let call = tree.expression(tree.root()).unwrap();
         let ExprKind::Call { callee, arguments, argument_count } = call.kind else {
             panic!("expected the qualified call");
@@ -48,7 +30,7 @@ pub(crate) mod tests {
             "crate::system_generation::package_identifier",
             "self::system_generation::package_identifier(value)",
         ] {
-            assert!(parse_crate_child_call_for_test(source).is_err(), "{source}");
+            assert!(parse_crate_child_call(source).is_err(), "{source}");
         }
     }
 

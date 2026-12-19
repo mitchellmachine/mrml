@@ -2,7 +2,6 @@
 // the repository source-size ceiling while preserving one private codegen namespace.
 mod options;
 
-#[cfg(test)]
 pub(crate) mod qualified_call_check;
 
 include!("codegen/api_and_assembly.rs");

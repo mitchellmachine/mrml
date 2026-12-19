@@ -1,107 +1,11 @@
-use super::{Item, Module, SourceSession, TargetLayout, parse_source_session_into};
+use super::{Item, Module, TargetLayout, parse_source_session_into};
+use super::supplied_source_check::{
+    SourceSetError, SuppliedSourceSet, ResolvedSourceFunction as FixtureFunction,
+    check_declared_package_format_call, check_package_format_call_with, closed_package_format_root,
+    resolve_declared_package_format_sibling, resolve_source_function as resolve_fixture_function,
+};
+use super::SourceAssociation;
 use crate::SourceFeatures;
-
-#[derive(Clone, Copy)]
-struct SourceAssociation<'source> {
-    declaring: usize,
-    name: &'source str,
-    child: usize,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum SourceSetError {
-    TooManyUnits,
-    TooManyAssociations,
-    SourceByteLimit,
-    MissingDeclaringUnit(usize),
-    MissingChildUnit(usize),
-    SelfAssociation(usize),
-    DuplicateAssociation(usize),
-    MissingAssociation,
-}
-
-struct SuppliedSourceSet<'source> {
-    units: &'source [&'source str],
-    associations: &'source [SourceAssociation<'source>],
-    target: TargetLayout,
-    features: SourceFeatures<'source>,
-}
-
-impl<'source> SuppliedSourceSet<'source> {
-    fn new<
-        const MAX_UNITS: usize,
-        const MAX_ASSOCIATIONS: usize,
-        const MAX_SOURCE_BYTES: usize,
-    >(
-        units: &'source [&'source str],
-        associations: &'source [SourceAssociation<'source>],
-        target: TargetLayout,
-        features: SourceFeatures<'source>,
-    ) -> Result<Self, SourceSetError> {
-        if units.len() > MAX_UNITS {
-            return Err(SourceSetError::TooManyUnits);
-        }
-        if associations.len() > MAX_ASSOCIATIONS {
-            return Err(SourceSetError::TooManyAssociations);
-        }
-        let bytes = units
-            .iter()
-            .try_fold(0usize, |total, unit| total.checked_add(unit.len()));
-        if bytes.is_none_or(|total| total > MAX_SOURCE_BYTES) {
-            return Err(SourceSetError::SourceByteLimit);
-        }
-        for (index, association) in associations.iter().enumerate() {
-            if association.declaring >= units.len() {
-                return Err(SourceSetError::MissingDeclaringUnit(association.declaring));
-            }
-            if association.child >= units.len() {
-                return Err(SourceSetError::MissingChildUnit(association.child));
-            }
-            if association.declaring == association.child {
-                return Err(SourceSetError::SelfAssociation(association.declaring));
-            }
-            if associations[..index].iter().any(|earlier| {
-                earlier.declaring == association.declaring && earlier.name == association.name
-            }) {
-                return Err(SourceSetError::DuplicateAssociation(index));
-            }
-        }
-        Ok(Self {
-            units,
-            associations,
-            target,
-            features,
-        })
-    }
-
-    fn child_session(
-        &self,
-        declaring: usize,
-        name: &str,
-    ) -> Result<(usize, SourceSession<'source>), SourceSetError> {
-        if declaring >= self.units.len() {
-            return Err(SourceSetError::MissingDeclaringUnit(declaring));
-        }
-        let association = self
-            .associations
-            .iter()
-            .find(|association| association.declaring == declaring && association.name == name)
-            .ok_or(SourceSetError::MissingAssociation)?;
-        let source = self
-            .units
-            .get(association.child)
-            .copied()
-            .ok_or(SourceSetError::MissingChildUnit(association.child))?;
-        Ok((
-            association.child,
-            SourceSession {
-                source,
-                target: self.target,
-                features: self.features,
-            },
-        ))
-    }
-}
 
 // The exact three sources in the Windows package-format sibling fixture.
 const PACKAGE_FORMAT_UNITS: [&str; 3] = [
@@ -258,58 +162,6 @@ fn supplied_source_set_checks_bounds_before_lookup() {
     );
 }
 
-#[derive(Debug, Eq, PartialEq)]
-struct FixtureFunction<'source> {
-    unit: usize,
-    item: usize,
-    body: &'source str,
-    parameter_name: &'source str,
-    parameter_type: crate::ScalarType,
-    return_type: crate::ScalarType,
-}
-
-#[inline(never)]
-fn resolve_fixture_function<'source>(
-    unit: usize,
-    session: SourceSession<'source>,
-    name: &str,
-    argument_count: usize,
-    require_crate_visibility: bool,
-) -> Option<FixtureFunction<'source>> {
-    let target = session.target;
-    let mut module = Module::<2, 1>::empty();
-    let crate_function = if require_crate_visibility {
-        Some(
-            super::Parser::new(session.source)
-                .with_target_layout(target)
-                .with_source_features(session.features)
-                .parse_module_observing_crate_function_for_test(&mut module, name)
-                .ok()??,
-        )
-    } else {
-        parse_source_session_into(session, &mut module, None).ok()?;
-        None
-    };
-    let constants = super::analyze_constants::<1, 8, 2, 1>(&module, target).ok()?;
-    let resolver = super::PipelineResolver { module: &module, constants: &constants, target };
-    let function = resolver.local_runtime_function(name, argument_count)?;
-    let item = module.items().iter().position(|item| {
-        matches!(item, Some(Item::Function(candidate)) if core::ptr::eq(candidate, function))
-    })?;
-    if crate_function.is_some_and(|observed| observed != (item, function.name_span)) {
-        return None;
-    }
-    let signature = crate::ConstantResolver::resolve_runtime_call::<1>(&resolver, name, argument_count)?;
-    Some(FixtureFunction {
-        unit,
-        item,
-        body: function.body_expression,
-        parameter_name: function.parameters().first()?.as_ref()?.name,
-        parameter_type: signature.parameters[0]?.ty,
-        return_type: signature.return_type,
-    })
-}
-
 fn resolve_package_format_sibling<'source>(
     supplied: &SuppliedSourceSet<'source>,
     caller: usize,
@@ -328,29 +180,6 @@ fn resolve_package_format_sibling<'source>(
     )
 }
 
-fn resolve_declared_package_format_sibling<'source>(
-    supplied: &SuppliedSourceSet<'source>,
-    caller: usize,
-    callee: &str,
-    argument_count: usize,
-    component: &str,
-    generation: &str,
-) -> Option<FixtureFunction<'source>> {
-    let (child_name, function_name) = callee.strip_prefix("crate::")?.split_once("::")?;
-    if function_name.contains("::") {
-        return None;
-    }
-    let (caller_unit, _) = supplied.child_session(0, component).ok()?;
-    if caller_unit != caller || generation != child_name {
-        return None;
-    }
-    let (owner, session) = supplied.child_session(0, generation).ok()?;
-    if owner == caller {
-        return None;
-    }
-    resolve_fixture_function(owner, session, function_name, argument_count, true)
-}
-
 #[test]
 fn supplied_package_format_call_binds_only_the_crate_visible_sibling() {
     let units = PACKAGE_FORMAT_UNITS;
@@ -363,7 +192,7 @@ fn supplied_package_format_call_binds_only_the_crate_visible_sibling() {
     assert_eq!(local.parameter_type, crate::ScalarType::StrReference { mutable: false });
     assert_eq!(local.return_type, crate::ScalarType::Bool);
 
-    let expression = crate::expression::tests::parse_crate_child_call_for_test(local.body)
+    let expression = crate::expression::parse_crate_child_call(local.body)
         .unwrap();
     let call = expression.expression(expression.root()).unwrap();
     let crate::ExprKind::Call { callee, argument_count, .. } = call.kind else {
@@ -400,61 +229,12 @@ fn supplied_package_format_call_binds_only_the_crate_visible_sibling() {
     assert!(resolve_package_format_sibling(&self_supplied, caller, callee, argument_count).is_none());
 }
 
-#[inline(never)]
-fn check_fixture_caller<const NODES: usize>(
-    session: SourceSession<'_>,
-    local: &FixtureFunction<'_>,
-    tree: &crate::ExpressionTree<'_, NODES>,
-    target: crate::codegen::qualified_call_check::BoundQualifiedCall<'_>,
-) -> Result<(usize, usize), crate::CodegenErrorKind> {
-    let unsupported = crate::CodegenErrorKind::RuntimeExpressionUnsupported;
-    let mut module = Module::<2, 1>::empty();
-    let parsed = parse_source_session_into(session, &mut module, None).map_err(|_| unsupported)?;
-    let Some(Some(Item::Function(caller))) = parsed.module.items().get(local.item) else {
-        return Err(unsupported);
-    };
-    if !core::ptr::eq(caller.body_expression, local.body) {
-        return Err(unsupported);
-    }
-    crate::codegen::qualified_call_check::check_bound_call(caller, tree, target)
-}
-
 fn check_package_format_sibling_call(
     supplied: &SuppliedSourceSet<'_>,
 ) -> Result<(usize, usize), crate::CodegenErrorKind> {
     check_package_format_call_with(supplied, |caller, callee, count| {
         resolve_package_format_sibling(supplied, caller, callee, count)
     })
-}
-
-fn check_package_format_call_with<'source>(
-    supplied: &SuppliedSourceSet<'source>,
-    resolve_sibling: impl FnOnce(usize, &str, usize) -> Option<FixtureFunction<'source>>,
-) -> Result<(usize, usize), crate::CodegenErrorKind> {
-    let unsupported = crate::CodegenErrorKind::RuntimeExpressionUnsupported;
-    let (caller, session) = supplied.child_session(0, "component_resolution").map_err(|_| unsupported)?;
-    let local = resolve_fixture_function(caller, session, "package_identifier", 1, false)
-        .ok_or(unsupported)?;
-    let tree = crate::expression::tests::parse_crate_child_call_for_test(local.body)
-        .map_err(|_| unsupported)?;
-    let Some(crate::ExprKind::Call { callee, argument_count, .. }) =
-        tree.expression(tree.root()).map(|expression| expression.kind)
-    else {
-        return Err(unsupported);
-    };
-    let sibling = resolve_sibling(caller, callee, argument_count).ok_or(unsupported)?;
-    let bound = crate::codegen::qualified_call_check::BoundQualifiedCall {
-        owner: (sibling.unit, sibling.item),
-        callee,
-        parameter: crate::RuntimeCallParameter {
-            name: sibling.parameter_name,
-            ty: sibling.parameter_type,
-        },
-        result: sibling.return_type,
-        body: sibling.body,
-    };
-    let (_, session) = supplied.child_session(0, "component_resolution").map_err(|_| unsupported)?;
-    check_fixture_caller(session, &local, &tree, bound)
 }
 
 #[test]
@@ -505,27 +285,18 @@ fn check_closed_package_format_sibling_call(
     let [root, _, _] = supplied.units else {
         return Err(unsupported);
     };
-    let [component, generation] = super::Parser::new(root)
-        .observe_complete_bare_module_pair_for_test()
-        .ok_or(unsupported)?;
-    if (component.name, generation.name) != ("component_resolution", "system_generation")
-        || supplied.associations.len() != 2
-    {
+    let [component, generation] = closed_package_format_root(root).ok_or(unsupported)?;
+    if supplied.associations.len() != 2 {
         return Err(unsupported);
     }
-    check_package_format_call_with(supplied, |caller, callee, count| {
-        resolve_declared_package_format_sibling(
-            supplied, caller, callee, count, component.name, generation.name,
-        )
-    })
+    check_declared_package_format_call(supplied, component.name, generation.name)
 }
-
 #[test]
 fn closed_root_consumes_exact_edges_before_checking_the_real_sibling_call() {
     let (root, _) = PACKAGE_FORMAT_UNITS[0].split_once("pub use ").unwrap();
     assert_eq!(root, "mod component_resolution;\nmod system_generation;\n");
     let [component, generation] = super::Parser::new(root)
-        .observe_complete_bare_module_pair_for_test()
+        .observe_complete_bare_module_pair()
         .unwrap();
     assert_eq!(component.name_span, crate::Span { start: 4, end: 24 });
     assert_eq!(component.span, crate::Span { start: 0, end: 25 });
@@ -562,4 +333,48 @@ fn closed_root_consumes_exact_edges_before_checking_the_real_sibling_call() {
         let supplied = package_format_source_set(&units, &associations).unwrap();
         assert_eq!(check_closed_package_format_sibling_call(&supplied), Err(unsupported), "{root}");
     }
+}
+
+#[test]
+fn hosted_package_check_checks_the_real_call_and_refuses_unsupported_inputs() {
+    use super::{HostedPackageCheck, HostedPackageCheckError};
+
+    let (root, _) = PACKAGE_FORMAT_UNITS[0].split_once("pub use ").unwrap();
+    let [caller, provider] = PACKAGE_FORMAT_ASSOCIATIONS;
+    let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+    let features = SourceFeatures::new(&[]).unwrap();
+    let units = [root, PACKAGE_FORMAT_UNITS[1], PACKAGE_FORMAT_UNITS[2]];
+    let check = HostedPackageCheck::new([provider, caller], target, features).unwrap();
+    assert_eq!(check.check(units), Ok((2, 1)));
+    let swapped = HostedPackageCheck::new(
+        [SourceAssociation { child: 2, ..caller }, SourceAssociation { child: 1, ..provider }],
+        target, features,
+    ).unwrap();
+    assert_eq!(swapped.check([root, units[2], units[1]]), Ok((1, 1)));
+    assert_eq!(check.check(PACKAGE_FORMAT_UNITS), Err(HostedPackageCheckError::UnsupportedRoot));
+    assert_eq!(
+        HostedPackageCheck::new([caller, caller], target, features).err(),
+        Some(HostedPackageCheckError::InvalidEdges),
+    );
+    let same_child = SourceAssociation { child: caller.child, ..provider };
+    assert_eq!(
+        HostedPackageCheck::new([caller, same_child], target, features).err(),
+        Some(HostedPackageCheckError::InvalidEdges),
+    );
+
+    assert_eq!(
+        HostedPackageCheck::new([provider, caller], TargetLayout::X86_64, features).err(),
+        Some(HostedPackageCheckError::UnsupportedTarget),
+    );
+
+    let self_provider = PACKAGE_FORMAT_UNITS[2].replacen("pub(crate)", "pub(self)", 1);
+    assert_eq!(
+        check.check([root, units[1], &self_provider]),
+        Err(HostedPackageCheckError::Call(crate::CodegenErrorKind::RuntimeExpressionUnsupported)),
+    );
+    let wrong_arg = PACKAGE_FORMAT_UNITS[1].replacen("value: &str", "value: bool", 1);
+    assert_eq!(
+        check.check([root, &wrong_arg, units[2]]),
+        Err(HostedPackageCheckError::Call(crate::CodegenErrorKind::RuntimeTypeMismatch)),
+    );
 }

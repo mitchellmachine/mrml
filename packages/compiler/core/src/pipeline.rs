@@ -1,5 +1,11 @@
 mod closed_enum;
 mod closed_record;
+mod supplied_source_check;
+
+pub use supplied_source_check::{
+    HOSTED_PACKAGE_CHECK_MAX_SOURCE_BYTES, HostedPackageCheck, HostedPackageCheckError,
+    SourceAssociation,
+};
 
 use crate::parser::InspectedModuleDeclaration;
 use crate::semantics::{

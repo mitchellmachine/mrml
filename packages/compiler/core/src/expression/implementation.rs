@@ -2440,6 +2440,24 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     configuration_target: Option<crate::TargetLayout>,
 }
 
+pub(crate) fn parse_crate_child_call(
+    source: &str,
+) -> Result<ExpressionTree<'_, 8>, ExpressionError> {
+    let mut parser = ExpressionParser::<8>::new(source);
+    let token = parser.take()?;
+    let root = token
+        .filter(|token| token.kind == TokenKind::Identifier && token.text == "crate")
+        .ok_or_else(|| parser.error(ExpressionErrorKind::ExpectedExpression, token))?;
+    parser.qualified_module_name(root)?;
+    let (callee, span) = parser.qualified_module_name(root)?;
+    let opening = parser.peek()?;
+    if !opening.is_some_and(|token| token.kind == TokenKind::OpenParen) {
+        return Err(parser.error(ExpressionErrorKind::ExpectedExpression, opening));
+    }
+    let call = parser.identifier_or_call(callee, span, 0)?;
+    parser.finish_root(call)
+}
+
 impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
     pub const fn new(source: &'source str) -> Self {
         Self {
