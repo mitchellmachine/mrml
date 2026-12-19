@@ -860,11 +860,17 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::FlatConditionalReturnTypeMismatch) => {
                 "conditional result type does not match the declared return type"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::BooleanRightShiftOperand) => {
+                "right shift count must have an integer type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::BooleanArithmeticNegationOperand) => {
                 "cannot apply unary minus to a Boolean operand"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::LogicalOperandTypeMismatch) => {
                 "logical operator operand must have type bool"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::AdditionIntegerOperandTypeMismatch) => {
+                "integer addition operands must have the same type"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::OrderedIntegerOperandTypeMismatch) => {
                 "integer comparison operands must have the same type"

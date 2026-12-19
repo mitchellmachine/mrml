@@ -286,9 +286,11 @@ pub(crate) fn check_scalar_reassignments_outside_parameter_return<
     }
     check_explicit_character_cast_operands(module, selected)?;
     check_explicit_fixed_array_index_operands(module, selected)?;
-    check_integer_comparison_operands(module, selected)?;
+    check_resolved_integer_binary_operands(module, selected, false)?;
     check_boolean_logical_operands(module, selected)?;
-    check_boolean_negation_operands(module, selected)
+    check_boolean_negation_operands(module, selected)?;
+    check_resolved_integer_binary_operands(module, selected, true)?;
+    check_boolean_right_shift_operands(module, selected)
 }
 
 fn check_explicit_character_cast_operands<const ITEMS: usize, const PARAMETERS: usize>(
@@ -450,9 +452,10 @@ fn check_explicit_fixed_array_index_operands<const ITEMS: usize, const PARAMETER
     Ok(())
 }
 
-fn check_integer_comparison_operands<const ITEMS: usize, const PARAMETERS: usize>(
+fn check_resolved_integer_binary_operands<const ITEMS: usize, const PARAMETERS: usize>(
     module: &Module<'_, ITEMS, PARAMETERS>,
     selected: &crate::Function<'_, PARAMETERS>,
+    addition: bool,
 ) -> Result<(), SemanticError> {
     if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
         return Ok(());
@@ -469,17 +472,22 @@ fn check_integer_comparison_operands<const ITEMS: usize, const PARAMETERS: usize
             continue;
         }
         let Some(result) = function.return_type else { continue };
+        let expected = if addition { "u8" } else { "bool" };
         if !matches!(
             resolve_local_signature_scalar_type(module, result, false),
-            LocalScalarTypeResolution::Resolved("bool")
+            LocalScalarTypeResolution::Resolved(actual) if actual == expected
         ) {
             continue;
         }
         let Ok(body) = function.parse_body_expression::<3>() else { continue };
         let Some(expression) = body.expression(body.root()) else { continue };
-        let crate::ExprKind::Binary { operator: crate::BinaryOperator::Less | crate::BinaryOperator::Equal | crate::BinaryOperator::NotEqual, left, right } =
-            expression.kind
-        else { continue };
+        let crate::ExprKind::Binary { operator, left, right } = expression.kind else { continue };
+        let mismatch = match (addition, operator) {
+            (true, crate::BinaryOperator::Add) => SemanticErrorKind::AdditionIntegerOperandTypeMismatch,
+            (false, crate::BinaryOperator::Less | crate::BinaryOperator::Equal | crate::BinaryOperator::NotEqual) =>
+                SemanticErrorKind::OrderedIntegerOperandTypeMismatch,
+            _ => continue,
+        };
         let parameter_type = |id| {
             let operand = body.expression(id)?;
             let crate::ExprKind::Identifier(name) = operand.kind else { return None };
@@ -508,7 +516,7 @@ fn check_integer_comparison_operands<const ITEMS: usize, const PARAMETERS: usize
                 offset.checked_add(right_span.end),
             ) else { continue };
             return Err(SemanticError {
-                kind: SemanticErrorKind::OrderedIntegerOperandTypeMismatch,
+                kind: mismatch,
                 span: crate::Span { start, end },
             });
         }
@@ -633,6 +641,61 @@ fn check_boolean_negation_operands<const ITEMS: usize, const PARAMETERS: usize>(
         ) else { continue };
         return Err(SemanticError {
             kind: SemanticErrorKind::BooleanArithmeticNegationOperand,
+            span: crate::Span { start, end },
+        });
+    }
+    Ok(())
+}
+
+fn check_boolean_right_shift_operands<const ITEMS: usize, const PARAMETERS: usize>(
+    module: &Module<'_, ITEMS, PARAMETERS>,
+    selected: &crate::Function<'_, PARAMETERS>,
+) -> Result<(), SemanticError> {
+    if module.members().any(|(_, member)| matches!(member, crate::parser::ModuleMember::Import(_))) {
+        return Ok(());
+    }
+    for item in module.items().iter().flatten() {
+        let Item::Function(function) = item else { continue };
+        if core::ptr::eq(function, selected)
+            || function.is_generic()
+            || function.constant
+            || function.unsafe_function
+            || function.naked
+            || function.abi != crate::FunctionAbi::Rust
+        {
+            continue;
+        }
+        let Some(result) = function.return_type else { continue };
+        let LocalScalarTypeResolution::Resolved(result_type) =
+            resolve_local_signature_scalar_type(module, result, false)
+        else { continue };
+        if crate::IntegerType::from_name(result_type).is_none() {
+            continue;
+        }
+        let Ok(body) = function.parse_body_expression::<3>() else { continue };
+        let Some(expression) = body.expression(body.root()) else { continue };
+        let crate::ExprKind::Binary { operator: crate::BinaryOperator::ShiftRight, left, right } =
+            expression.kind
+        else { continue };
+        let (Some(left), Some(right)) = (body.expression(left), body.expression(right))
+        else { continue };
+        let (crate::ExprKind::Identifier(value), crate::ExprKind::Identifier(count)) =
+            (left.kind, right.kind)
+        else { continue };
+        if function.body_expression.get(left.span.start..left.span.end) != Some(value)
+            || function.body_expression.get(right.span.start..right.span.end) != Some(count)
+            || !is_unambiguous_parameter_of_type(module, function, left.kind, result_type)
+            || !is_unambiguous_bool_parameter(module, function, right.kind)
+        {
+            continue;
+        }
+        let offset = function.body_expression_span.start;
+        let (Some(start), Some(end)) = (
+            offset.checked_add(right.span.start),
+            offset.checked_add(right.span.end),
+        ) else { continue };
+        return Err(SemanticError {
+            kind: SemanticErrorKind::BooleanRightShiftOperand,
             span: crate::Span { start, end },
         });
     }
