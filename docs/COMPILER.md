@@ -430,12 +430,17 @@ It rejects an out-of-range ordinal, a self-edge, or a repeated parent/name
 pair before opening files or writing records. File-count, path-length, and
 per-file source limits match batch inspection.
 
-Each output line has `unit`, `supplied_children` and `inspection` fields.
+Each output line has `unit`, `supplied_children`, `inspection` and
+`declaration` fields. For the first refusal at a complete bare private
+`mod NAME;`, `declaration` records the normalized name and its name and
+declaration byte spans. Without such an observation it is JSON null.
 `supplied_children` lists the supplied `name` and child `unit` in edge argument
-order. `inspection` holds the existing per-file record. The command reports
-the supplied edges independently of the source parser. An active `mod`
-declaration still produces its ordinary parse error, and later input files
-are inspected. The command performs inspection only.
+order. An edge's `declaration_verified` is true only when the declaration
+was observed in that parent unit and its name matches exactly. A false value
+leaves the edge unverified, including declarations after the first refusal.
+`inspection` holds the existing per-file record. An active `mod` declaration
+still produces its ordinary parse error, and later input files are
+inspected. The command performs inspection only.
 
 ### Read a mixed batch result
 

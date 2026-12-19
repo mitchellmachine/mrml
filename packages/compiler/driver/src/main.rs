@@ -305,7 +305,7 @@ fn application_main() -> Result<()> {
             let arguments = mrml_runtime::command_arguments_preserving_empty();
             return inspect_source_set_json(
                 &arguments[2..],
-                inspect_source_json_file,
+                |request| inspect_source_json_file_with(request, true),
                 write_source_inspection_json,
             );
         }
@@ -686,19 +686,57 @@ fn source_inspection_read_error(input: &str, message: &str) -> mrml_error::Error
     anyhow!("could not read source {:?}: {}", input, message)
 }
 
+struct SourceInspectionDeclaration {
+    name: Text,
+    name_span: mrml_rustc::Span,
+    span: mrml_rustc::Span,
+}
+
+type SourceInspectionRecord = (mrml_json::Value, Option<SourceInspectionDeclaration>);
+
 fn inspect_source_json_file(request: &SourceInspection<'_>) -> (mrml_json::Value, Result<()>) {
+    let ((record, _), outcome) = inspect_source_json_file_with(request, false);
+    (record, outcome)
+}
+
+fn inspect_source_json_file_with(
+    request: &SourceInspection<'_>,
+    observe_declaration: bool,
+) -> (SourceInspectionRecord, Result<()>) {
     let source = match mrml_runtime::read_file_text_with_limit(request.input, MAX_SOURCE_BYTES) {
         Ok(source) => source,
         Err(error) => {
             let message = source_inspection_read_message(error);
             let record = source_inspection_error_json(request.input, message.as_str(), None);
-            return (record, Err(source_inspection_read_error(request.input, message.as_str())));
+            return (
+                (record, None),
+                Err(source_inspection_read_error(request.input, message.as_str())),
+            );
         }
     };
-    let result = parse_inspected_source::<MAX_ITEMS, MAX_PARAMETERS>(request, &source);
-    let record = source_inspection_json(request.input, &source, &result);
+    inspect_source_json_text::<MAX_ITEMS, MAX_PARAMETERS>(request, &source, observe_declaration)
+}
+
+fn inspect_source_json_text<const ITEMS: usize, const PARAMETERS: usize>(
+    request: &SourceInspection<'_>,
+    source: &str,
+    observe_declaration: bool,
+) -> (SourceInspectionRecord, Result<()>) {
+    let (result, declaration) = if observe_declaration {
+        mrml_rustc::pipeline::inspect_source_module_with_declaration::<ITEMS, PARAMETERS>(
+            source, request.target, request.features,
+        )
+    } else {
+        (parse_inspected_source::<ITEMS, PARAMETERS>(request, source), None)
+    };
+    let record = source_inspection_json(request.input, source, &result);
     let outcome = result.map(|_| ()).map_err(|_| anyhow!("source inspection failed"));
-    (record, outcome)
+    let declaration = declaration.map(|declaration| SourceInspectionDeclaration {
+        name: declaration.name.into(),
+        name_span: declaration.name_span,
+        span: declaration.span,
+    });
+    ((record, declaration), outcome)
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -734,10 +772,10 @@ fn inspect_sources_json(
     inspect_source_batch(request, inspect_file, |_, record| write_record(&record))
 }
 
-fn inspect_source_batch(
+fn inspect_source_batch<T>(
     request: SourceInspectionBatch<'_>,
-    mut inspect_file: impl FnMut(&SourceInspection<'_>) -> (mrml_json::Value, Result<()>),
-    mut write_record: impl FnMut(usize, mrml_json::Value) -> Result<()>,
+    mut inspect_file: impl FnMut(&SourceInspection<'_>) -> (T, Result<()>),
+    mut write_record: impl FnMut(usize, T) -> Result<()>,
 ) -> Result<()> {
     let mut failed = false;
     for (unit, input) in request.inputs.iter().enumerate() {
@@ -783,7 +821,7 @@ fn parse_source_inspection_edge(argument: &str) -> Option<SourceInspectionEdge<'
 
 fn inspect_source_set_json(
     mut arguments: &[Text],
-    inspect_file: impl FnMut(&SourceInspection<'_>) -> (mrml_json::Value, Result<()>),
+    inspect_file: impl FnMut(&SourceInspection<'_>) -> (SourceInspectionRecord, Result<()>),
     mut write_record: impl FnMut(&mrml_json::Value) -> Result<()>,
 ) -> Result<()> {
     let mut edges = Vector::<SourceInspectionEdge<'_>>::new();
@@ -826,17 +864,35 @@ fn inspect_source_set_json(
         }
     }
 
-    inspect_source_batch(request, inspect_file, |unit, inspection| {
+    inspect_source_batch(request, inspect_file, |unit, (inspection, declaration)| {
         let mut supplied_children = Vector::new();
         for edge in edges.iter().filter(|edge| edge.parent == unit) {
+            let declaration_verified = declaration
+                .as_ref()
+                .is_some_and(|declaration| declaration.name.as_str() == edge.name);
             supplied_children
                 .try_push(mrml_json::object([
+                    ("declaration_verified", declaration_verified.into()),
                     ("name", edge.name.into()),
                     ("unit", edge.child.into()),
                 ]))
                 .map_err(|_| anyhow!("could not allocate source inspection record"))?;
         }
+        let declaration = declaration.map(|declaration| {
+            let span_json = |span: mrml_rustc::Span| {
+                mrml_json::object([
+                    ("byte_end", span.end.into()),
+                    ("byte_start", span.start.into()),
+                ])
+            };
+            mrml_json::object([
+                ("name", declaration.name.into()),
+                ("name_span", span_json(declaration.name_span)),
+                ("span", span_json(declaration.span)),
+            ])
+        });
         write_record(&mrml_json::object([
+            ("declaration", declaration.into()),
             ("inspection", inspection),
             ("supplied_children", mrml_json::Value::Array(supplied_children)),
             ("unit", unit.into()),
@@ -4259,9 +4315,7 @@ mod tests {
                 } else {
                     "fn leaf() {}"
                 };
-                let result = parse_inspected_source::<1, 0>(request, source);
-                let record = source_inspection_json(request.input, source, &result);
-                (record, result.map(|_| ()).map_err(|_| anyhow!("source inspection failed")))
+                inspect_source_json_text::<1, 0>(request, source, true)
             },
             |record| {
                 records.push(mrml_json::stringify(record));
@@ -4280,11 +4334,12 @@ mod tests {
             records.iter().map(Text::as_str).collect::<std::vec::Vec<_>>(),
             [
                 concat!(
-                    r#"{"inspection":{"diagnostic":{"message":"source parsing failed","span":{"byte_end":3,"byte_start":0,"column":1,"line":1}},"path":"root.rs","status":"error"},"#,
-                    r#""supplied_children":[{"name":"second","unit":2},{"name":"first","unit":1}],"unit":0}"#,
+                    r#"{"declaration":{"name":"first","name_span":{"byte_end":9,"byte_start":4},"span":{"byte_end":10,"byte_start":0}},"#,
+                    r#""inspection":{"diagnostic":{"message":"source parsing failed","span":{"byte_end":3,"byte_start":0,"column":1,"line":1}},"path":"root.rs","status":"error"},"#,
+                    r#""supplied_children":[{"declaration_verified":false,"name":"second","unit":2},{"declaration_verified":true,"name":"first","unit":1}],"unit":0}"#,
                 ),
-                r#"{"inspection":{"active_items":1,"path":"repeated.rs","status":"ok"},"supplied_children":[],"unit":1}"#,
-                r#"{"inspection":{"active_items":1,"path":"repeated.rs","status":"ok"},"supplied_children":[],"unit":2}"#,
+                r#"{"declaration":null,"inspection":{"active_items":1,"path":"repeated.rs","status":"ok"},"supplied_children":[],"unit":1}"#,
+                r#"{"declaration":null,"inspection":{"active_items":1,"path":"repeated.rs","status":"ok"},"supplied_children":[],"unit":2}"#,
             ],
         );
     }

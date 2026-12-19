@@ -4787,6 +4787,14 @@ impl ParseErrorKind {
     }
 }
 
+/// Source-local evidence for a bare private out-of-line module declaration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InspectedModuleDeclaration<'source> {
+    pub name: &'source str,
+    pub name_span: Span,
+    pub span: Span,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParseError {
     pub kind: ParseErrorKind,
@@ -11280,8 +11288,19 @@ impl<'source> Parser<'source> {
     // Keep the large module out of the parser's return value on the compile path.
     // Callers supply a fresh empty table and discard it if parsing fails.
     pub(crate) fn parse_empty_module_into<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    ) -> Result<(), ParseError> {
+        self.parse_empty_module_observing_declaration_into(module, None)
+    }
+
+    pub(crate) fn parse_empty_module_observing_declaration_into<
+        const MAX_ITEMS: usize,
+        const MAX_PARAMETERS: usize,
+    >(
         mut self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
     ) -> Result<(), ParseError> {
         debug_assert_eq!(module.item_count, 0);
         self.lexer.skip_source_header();
@@ -11591,7 +11610,24 @@ impl<'source> Parser<'source> {
                         Item::TraitImplementation(implementation)
                     }
                 }
-                _ => return Err(self.error(ParseErrorKind::ExpectedItem, keyword)),
+                _ => {
+                    let error = self.error(ParseErrorKind::ExpectedItem, keyword);
+                    if let Some(declaration) = declaration
+                        && enabled
+                        && visibility.is_none()
+                        && let Some(keyword) = keyword
+                        && start.span == keyword.span
+                        && keyword.text == "mod"
+                        && let Ok((name, Some(span))) = self.module_declaration_head(keyword)
+                    {
+                        *declaration = Some(InspectedModuleDeclaration {
+                            name: name.text,
+                            name_span: name.span,
+                            span,
+                        });
+                    }
+                    return Err(error);
+                }
             };
             let item = if let Some(export_abi) = export_abi {
                 match item {

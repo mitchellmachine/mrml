@@ -172,7 +172,7 @@ fn supplied_source_set_parses_the_explicit_package_format_children() {
         assert_eq!(unit, edge.child);
         assert_eq!(session.source, units[unit]);
         let mut module = Module::<2, 1>::empty();
-        let parsed = parse_source_session_into(session, &mut module).unwrap();
+        let parsed = parse_source_session_into(session, &mut module, None).unwrap();
         assert_eq!(parsed.module.item_count(), 2);
         assert_eq!(
             parsed

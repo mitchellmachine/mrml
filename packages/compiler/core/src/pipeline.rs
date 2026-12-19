@@ -1,6 +1,7 @@
 mod closed_enum;
 mod closed_record;
 
+use crate::parser::InspectedModuleDeclaration;
 use crate::semantics::{
     checked_integer_const_argument, const_call_parts, evaluate_scalar_const_function,
     resolve_module_scalar_type_name,
@@ -1350,11 +1351,12 @@ fn parse_source_session_into<
 >(
     session: SourceSession<'source>,
     module: &'module mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
 ) -> Result<ParsedSource<'module, 'source, MAX_ITEMS, MAX_PARAMETERS>, CompileError> {
     Parser::new(session.source)
         .with_target_layout(session.target)
         .with_source_features(session.features)
-        .parse_empty_module_into(module)
+        .parse_empty_module_observing_declaration_into(module, declaration)
         .map_err(|error| CompileError {
             kind: CompileErrorKind::Parse(error.kind),
             span: Some(error.span),
@@ -1368,13 +1370,40 @@ pub fn inspect_source_module<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
     target: TargetLayout,
     features: crate::SourceFeatures<'source>,
 ) -> Result<usize, CompileError> {
+    inspect_source_module_inner::<MAX_ITEMS, MAX_PARAMETERS>(source, target, features, None)
+}
+
+/// Preserves the inspection result and observes the first refused bare private
+/// out-of-line module declaration, when the parser reaches a complete head.
+pub fn inspect_source_module_with_declaration<
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    source: &'source str,
+    target: TargetLayout,
+    features: crate::SourceFeatures<'source>,
+) -> (Result<usize, CompileError>, Option<InspectedModuleDeclaration<'source>>) {
+    let mut declaration = None;
+    let result = inspect_source_module_inner::<MAX_ITEMS, MAX_PARAMETERS>(
+        source, target, features, Some(&mut declaration),
+    );
+    (result, declaration)
+}
+
+fn inspect_source_module_inner<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    source: &'source str,
+    target: TargetLayout,
+    features: crate::SourceFeatures<'source>,
+    declaration: Option<&mut Option<InspectedModuleDeclaration<'source>>>,
+) -> Result<usize, CompileError> {
     let session = SourceSession {
         source,
         target,
         features,
     };
     let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
-    let parsed = parse_source_session_into(session, &mut module)?;
+    let parsed = parse_source_session_into(session, &mut module, declaration)?;
     validate_direct_scalar_returns(parsed.module)?;
     Ok(parsed.module.item_count())
 }
@@ -2513,6 +2542,43 @@ mod hosted_array_alias_layout_reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspection_observes_only_first_bare_private_out_of_line_declaration() {
+        let target = TargetLayout::X86_64;
+        let features = crate::SourceFeatures::new(&[]).unwrap();
+        let source = "// caf\u{e9}\r\nmod r#type; mod later;";
+        let (result, declaration) =
+            inspect_source_module_with_declaration::<1, 0>(source, target, features);
+        assert_eq!(result, inspect_source_module::<1, 0>(source, target, features));
+        assert_eq!(
+            result.unwrap_err(),
+            CompileError {
+                kind: CompileErrorKind::Parse(ParseErrorKind::ExpectedItem),
+                span: Some(Span { start: 10, end: 13 }),
+            },
+        );
+        assert_eq!(
+            declaration,
+            Some(InspectedModuleDeclaration {
+                name: "type",
+                name_span: Span { start: 14, end: 20 },
+                span: Span { start: 10, end: 21 },
+            }),
+        );
+        for source in [
+            "pub mod child;",
+            "mod child {}",
+            "mod ;",
+            "mod child",
+            "#[cfg(false)] mod child; fn leaf() {}",
+        ] {
+            let (observed, declaration) =
+                inspect_source_module_with_declaration::<1, 0>(source, target, features);
+            assert_eq!(observed, inspect_source_module::<1, 0>(source, target, features));
+            assert_eq!(declaration, None);
+        }
+    }
 
     type Artifact = ObjectFile<1024>;
 
