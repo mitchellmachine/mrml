@@ -306,6 +306,26 @@ fn single_payload_sink_requires_complete_same_handle_readback() {
 }
 
 #[test]
+fn single_payload_sink_refuses_same_length_readback_mismatch() {
+    use std::io::{Cursor, ErrorKind, Write};
+
+    let image = encode_single_payload(b"same-length readback fixture").unwrap();
+    let mut sink = Cursor::new(Vec::new());
+    let last = image.len() - 1;
+    let error = write_and_verify_fixture(&mut sink, &image, |sink| {
+        sink.flush()?;
+        assert_eq!(sink.get_ref(), &image);
+        sink.get_mut()[last] ^= 1;
+        Ok(())
+    })
+    .unwrap_err();
+
+    assert_eq!(sink.get_ref().len(), image.len());
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "fixture readback differs");
+}
+
+#[test]
 fn contiguous_two_block_offline_read() {
     let mut payload = [b'A'; BLOCK + 1];
     payload[BLOCK - 1] = b'B';
