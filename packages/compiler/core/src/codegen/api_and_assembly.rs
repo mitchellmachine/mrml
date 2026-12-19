@@ -140,6 +140,7 @@ pub enum CodegenErrorKind {
     UnsupportedRuntimeOperator,
     UnknownRuntimeName,
     RuntimeTypeMismatch,
+    ArrayTailReturnLengthMismatch,
     LocalConstGenericArgumentType,
     InvalidRangeType,
     InvalidRangeBounds,
@@ -2573,8 +2574,25 @@ fn compile_x86_64_typed_runtime_body<
         });
     }
     if !runtime_types_compatible(expression_type, expected_type) {
+        let kind = match (
+            tree.expression(tree.root()).map(|expression| expression.kind),
+            expression_type,
+            expected_type,
+        ) {
+            (
+                Some(ExprKind::Array { .. }),
+                RuntimeExpressionType::Array { element: actual, count: actual_count },
+                RuntimeExpressionType::Array { element: expected, count: expected_count },
+            ) if actual == expected
+                && actual != RuntimeArrayElementType::Default
+                && actual_count != expected_count =>
+            {
+                CodegenErrorKind::ArrayTailReturnLengthMismatch
+            }
+            _ => CodegenErrorKind::RuntimeTypeMismatch,
+        };
         return Err(CodegenError {
-            kind: CodegenErrorKind::RuntimeTypeMismatch,
+            kind,
             span: translate_span(function.body_expression_span.start, body.tail_span),
         });
     }

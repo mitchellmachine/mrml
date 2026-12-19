@@ -1263,6 +1263,9 @@ impl CompileError {
             CompileErrorKind::Codegen(CodegenErrorKind::ConstFunctionRuntimeParameterUnsupported) => {
                 "this compiler profile requires constant arguments for calls to const functions"
             }
+            CompileErrorKind::Codegen(CodegenErrorKind::ArrayTailReturnLengthMismatch) => {
+                "returned array length does not match the declared return type"
+            }
             CompileErrorKind::Codegen(_) => "machine-code generation failed",
             CompileErrorKind::Object(_) => "object emission failed",
         }
