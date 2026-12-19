@@ -15,7 +15,7 @@
 | System-release edges | 3 |
 | Feature declarations | 145 |
 | Artifact declarations | 186 |
-| Exact build-input declarations | 304 |
+| Exact build-input declarations | 305 |
 | Declared integration tests | 11 |
 | Declared examples | 8 |
 | Declared benchmarks | 1 |
