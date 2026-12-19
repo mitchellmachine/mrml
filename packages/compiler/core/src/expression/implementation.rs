@@ -235,6 +235,16 @@ pub enum ScalarType {
     },
 }
 
+pub(crate) fn unify_integer_operand_types(
+    left: Option<IntegerType>,
+    right: Option<IntegerType>,
+) -> Result<Option<IntegerType>, ()> {
+    if left.is_some() && right.is_some() && left != right {
+        return Err(());
+    }
+    Ok(left.or(right))
+}
+
 pub(crate) const fn allows_typed_builtin_index(source: ScalarType) -> bool {
     matches!(source, ScalarType::Integer(IntegerType::Usize))
 }

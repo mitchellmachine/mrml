@@ -15615,10 +15615,7 @@ fn unify_integer_types(
     else {
         return Err(CodegenErrorKind::RuntimeTypeMismatch);
     };
-    if left.is_some() && right.is_some() && left != right {
-        return Err(CodegenErrorKind::RuntimeTypeMismatch);
-    }
-    Ok(left.or(right))
+    crate::expression::unify_integer_operand_types(left, right).map_err(|()| CodegenErrorKind::RuntimeTypeMismatch)
 }
 
 fn evaluate_runtime_call_arguments<R: ConstantResolver, const MAX_NODES: usize>(

@@ -860,6 +860,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::FlatConditionalReturnTypeMismatch) => {
                 "conditional result type does not match the declared return type"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::OrderedIntegerOperandTypeMismatch) => {
+                "integer comparison operands must have the same type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::InvalidBuiltinArrayIndexOperand) => {
                 "fixed-array index must have type usize"
             }
